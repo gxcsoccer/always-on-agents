@@ -1,6 +1,6 @@
 import type { Entry } from "./connectors/declarations";
 import type { ScopeKind } from "./events";
-import type { RunOutcome } from "./run-panel";
+import type { RunOutcome, RunReference } from "./run-panel";
 
 export type TurnOutcome = RunOutcome;
 export type WorkflowTurn = {
@@ -8,6 +8,7 @@ export type WorkflowTurn = {
   trigger: string;
   outcome: TurnOutcome;
   workId: string | null;
+  run?: RunReference | null;
   tokens: number | null;
 };
 export type WorkflowTrigger = {

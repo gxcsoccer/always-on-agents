@@ -133,8 +133,20 @@ it("claims only the invited tenant and keeps both sides of a quoted conversation
   const sent = { id, text: "Here is an issue about a missing receipt." };
   expect((await request(url, sent, stranger)).status).toBe(404);
   expect((await request("web/agents/another/messages", sent, owner)).status).toBe(404);
-  expect((await request(url, sent, owner)).status).toBe(202);
-  expect((await request(url, sent, owner)).status).toBe(202);
+  const firstPost = await request(url, sent, owner);
+  expect(firstPost.status).toBe(202);
+  const accepted = await firstPost.json() as { accepted: boolean; run?: { turn_id: string; scope: string } };
+  const replay = await request(url, sent, owner);
+  expect(replay.status).toBe(202);
+  expect(await replay.json()).toEqual(accepted);
+  const pending = (await read())[0];
+  if (env.RUN_OUTCOMES === "record") {
+    expect(accepted.run).toMatchObject({ turn_id: expect.any(String), scope: expect.any(String) });
+    expect(pending.run).toMatchObject({ ...accepted.run, outcome: "queued" });
+  } else {
+    expect(accepted).toEqual({ accepted: true });
+    expect(pending).not.toHaveProperty("run");
+  }
   expect((await request(url, { ...sent, text: "other content" }, owner)).status).toBe(409);
   const person = (await reg().webViewer(owner.split("=")[1]))!.person;
   const brain = (env as unknown as Env).BRAIN.getByName(`${tenant}:user:${person}`);
@@ -142,7 +154,8 @@ it("claims only the invited tenant and keeps both sides of a quoted conversation
   await wake(brain);
   const rows = await read();
   expect(rows.map((x) => x.text)).toEqual([sent.text, "Check the delivery receipt."]);
-  expect(rows[0]).not.toHaveProperty("run");
+  if (env.RUN_OUTCOMES === "record") expect(rows[0].run).toEqual(rows[1].run);
+  else expect(rows[0]).not.toHaveProperty("run");
   let readPanel: (() => Promise<Response>) | undefined;
   if (env.RUN_OUTCOMES === "record") {
     const canonical = await runInDurableObject(brain,(_brain,state) => state.storage.sql.exec("SELECT id AS turn_id,outcome,reason AS reason_code,started AS started_at,ended AS ended_at FROM turn_runs").one());
@@ -189,7 +202,7 @@ it("claims only the invited tenant and keeps both sides of a quoted conversation
       // An older delivery can survive without a recorded logical turn.
       state.storage.sql.exec("DELETE FROM turn_runs WHERE id=?", last.turn_id);
     });
-    expect((await read(second))[3].run).toBeNull();
+    expect((await read(second)).slice(2).map(message => message.run)).toEqual([null, null]);
   }
   await runInDurableObject(reg(), (_instance, state) => {
     state.storage.sql.exec("DELETE FROM web_members WHERE tenant = ?", tenant);
@@ -539,6 +552,13 @@ it("reopens the requester's web work, forwards one note, and executes only the c
   const works = (await list()).works;
   expect(works).toHaveLength(1);
   const work = works[0];
+  if (env.RUN_OUTCOMES === "record") {
+    const { run } = work as typeof work & { run: { turn_id: string; scope: string } };
+    expect(run).toMatchObject({ turn_id: expect.any(String), scope: tenant + ":user:" + person });
+    const panel = await request(root + "/runs/" + run.turn_id + "?" + new URLSearchParams({ scope: run.scope }), undefined, owner);
+    expect(panel.status).toBe(200);
+    expect(await panel.json()).toMatchObject({ turn_id: run.turn_id });
+  } else expect(work).not.toHaveProperty("run");
   expect(work).toMatchObject({ title: "Check tests", message: "p:" + message, state: "进行中" });
   expect(work.replies).toHaveLength(1);
   expect(work).toMatchObject({ resultMessage: null });
@@ -806,4 +826,85 @@ it.runIf(env.RUN_OUTCOMES === "record")("opens a delivered message's run with it
   const stopped = await request(stop, revision, cookie);
   expect(stopped.status).toBe(200);
   expect(await stopped.json()).toMatchObject({ turn_id: ref.turn_id, outcome: "delivered", revision: detail.revision });
+});
+
+it("preserves the accepted receipt when ingest does not retain a web input", async () => {
+  const stub = env.BRAIN.getByName("no-inbox-row:user:member");
+  await runInDurableObject(stub, async (brain, state) => {
+    const ingest = vi.spyOn(brain, "ingest").mockResolvedValue({ accepted: true, duplicate: false });
+    try {
+      const receipt = await brain.webPost(crypto.randomUUID(), "Check the receipt.");
+      expect(receipt).toEqual(env.RUN_OUTCOMES === "record" ? { accepted: true, run: null } : { accepted: true });
+      expect(ingest).toHaveBeenCalledOnce();
+      expect(state.storage.sql.exec("SELECT id FROM inbox").toArray()).toEqual([]);
+    } finally {
+      ingest.mockRestore();
+    }
+  });
+});
+
+it.runIf(env.RUN_OUTCOMES === "record")("keeps original queued turn references usable after two web inputs coalesce", async () => {
+  installFakeModel();
+  const tenant = "web-coalescing";
+  const sub = crypto.randomUUID(), email = sub + "@gmail.com";
+  const invitation = await invite(tenant, email);
+  const cookie = await member(sub, email);
+  expect((await request("web/invitations/accept", { invite: invitation }, cookie)).status).toBe(200);
+  const root = "web/agents/" + tenant;
+  const post = async (body: { id: string; text: string }) => {
+    const response = await request(root + "/messages", body, cookie);
+    expect(response.status).toBe(202);
+    const { run } = await response.json() as { run: { scope: string; turn_id: string } };
+    return run;
+  };
+  const inputs = ["First item", "Second item"].map(text => ({ id: crypto.randomUUID(), text }));
+  const first = await post(inputs[0]);
+  const second = await post(inputs[1]);
+  expect(second.scope).toBe(first.scope);
+  expect(second.turn_id).not.toBe(first.turn_id);
+  model.replies([call("send_message", { text: "Received both items." })], [say("")]);
+  const modelFetch = globalThis.fetch;
+  let release!: () => void, started!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const entering = new Promise<void>(resolve => { started = resolve; });
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    started();
+    await held;
+    return modelFetch(input, init);
+  });
+  const alarm = wake((env as unknown as Env).BRAIN.getByName(first.scope));
+  const query = "?" + new URLSearchParams({ scope: second.scope });
+  const path = root + "/runs/" + second.turn_id;
+  try {
+    await Promise.race([entering, alarm.then(() => { throw new Error("model request was not reached"); })]);
+    const inFlight = await request(root + "/messages", undefined, cookie);
+    const { messages: pending } = (await inFlight.json()) as { messages: ChatMessage[] };
+    expect(pending.map(row => row.author)).toEqual(["person", "person"]);
+    for (const message of pending) expect(message.run).toMatchObject({ ...first, outcome: "deciding" });
+    const merged = await request(path + query, undefined, cookie);
+    expect(merged.status).toBe(200);
+    const row = (await merged.json()) as { revision: number };
+    expect(row).toMatchObject({ turn_id: second.turn_id, outcome: "merged", merged_into: first.turn_id });
+    const oldStop = await request(path + "/stop" + query, { expected_revision: row.revision }, cookie);
+    expect(oldStop.status).toBe(200);
+    expect(await oldStop.json()).toMatchObject({ outcome: "merged", merged_into: first.turn_id });
+    const main = root + "/runs/" + first.turn_id;
+    const current = await request(main + query, undefined, cookie);
+    const live = (await current.json()) as { revision: number };
+    expect(live).toMatchObject({ turn_id: first.turn_id, outcome: "deciding", can: { stop: true } });
+    const stopped = await request(main + "/stop" + query, { expected_revision: live.revision }, cookie);
+    expect(stopped.status).toBe(200);
+    expect(await stopped.json()).toMatchObject({ turn_id: first.turn_id, outcome: "stopped" });
+  } finally {
+    release();
+    await alarm;
+    vi.unstubAllGlobals();
+  }
+  const history = await request(root + "/messages", undefined, cookie);
+  const { messages } = (await history.json()) as { messages: ChatMessage[] };
+  expect(messages.map(row => row.author)).toEqual(["person", "person"]);
+  for (const message of messages) expect(message.run).toMatchObject({ ...first, outcome: "stopped" });
+  expect(await post(inputs[1])).toEqual(first);
+
+  expect(modelCalls).toHaveLength(1);
 });
