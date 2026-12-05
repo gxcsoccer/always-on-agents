@@ -8,7 +8,13 @@ import type {
   WebLinkRoutes,
 } from "../../../src/person-links/web-contract";
 import { api, ApiError, apiResponse } from "./api";
-import { challengeView, identityView, remainingTime, type IdentityView } from "./chat-identity";
+import {
+  challengeView,
+  identityView,
+  remainingTime,
+  retryDelay,
+  type IdentityView,
+} from "./chat-identity";
 import { Button, Dialog, Facts, Panel, PanelRow } from "./ui";
 
 const pollInterval = 3000;
@@ -88,6 +94,8 @@ export function ChatIdentityPanel({
           setView({ state: error.message });
         } else if (error instanceof ApiError && error.message === "linking_unavailable") {
           setView({ state: "unavailable" });
+        } else if (error instanceof ApiError && error.status === 503) {
+          setView({ state: "unverified" });
         } else if (poll && !(error instanceof ApiError && [403, 404].includes(error.status))) {
           setProblem("暂时无法核对关联进度，稍后会自动重试。");
         } else {
@@ -203,9 +211,13 @@ export function ChatIdentityPanel({
       </span>
       <Panel title="聊天身份">
         {view.state === "loading" && <PanelRow title="正在读取聊天身份…" />}
-        {view.state === "error" && (
+        {(view.state === "error" || view.state === "unverified") && (
           <PanelRow
-            title="暂时无法核对聊天身份"
+            title={
+              view.state === "unverified"
+                ? "暂时无法确认聊天身份，稍后重试"
+                : "暂时无法核对聊天身份"
+            }
             action={
               <Button disabled={busy} onClick={refresh}>
                 重新查看
@@ -230,7 +242,7 @@ export function ChatIdentityPanel({
             <h3>{view.code ? "把关联码发给" + name : "等待聊天端确认"}</h3>
             <p>
               {view.code
-                ? "在飞书里打开和" + name + "的一对一聊天，发送下面的关联码。"
+                ? "在飞书里打开和" + name + "的一对一聊天，发送下面的关联码，再按提示回复「确认」。"
                 : "如果已发送关联码，请在飞书私聊中确认。获取新码后，旧码会失效。"}
             </p>
             {view.code && view.expires > now && (
@@ -320,13 +332,7 @@ export function ChatIdentityPanel({
         {view.state === "locked" && (
           <PanelRow
             title="暂时无法获取新关联码"
-            description={
-              new Date(view.retryAt).toLocaleTimeString("zh-CN", {
-                hour: "2-digit",
-                minute: "2-digit",
-                second: "2-digit",
-              }) + " 后可再试。"
-            }
+            description={retryDelay(view.retryAt, now)}
             action={
               <Button disabled={busy || now < view.retryAt} onClick={issue}>
                 获取新关联码

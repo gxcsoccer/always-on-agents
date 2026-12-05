@@ -39,7 +39,14 @@ export type WorkflowItem = {
 };
 export type WorkflowDetail = WorkflowItem & { recentTurns: WorkflowTurn[]; etag: string };
 
+/** Known private definition, viewed with admin standing outside its source audience. */
+export type OperationalWorkflowDetail = Pick<WorkflowDetail, "id" | "status" | "generation" | "etag" | "can"> & {
+  view: "operational";
+};
+export type WorkflowDetailResponse = WorkflowDetail | OperationalWorkflowDetail;
+
 export type Affects = {
+  hasHiddenDependents?: true;
   timers: { id: string; name: string }[];
   workflows: { id: string; name: string }[];
 };

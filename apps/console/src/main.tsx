@@ -612,7 +612,7 @@ function App() {
               id={route?.[2]?.split("/")[3]}
             />
           ) : settingsHome || accountSettings ? (
-            <section className="aoa workspace-settings-page">
+            <section className="aoa settings-page workspace-settings-page">
               <PageHeader title={accountSettings || !agent ? "账号" : "设置"} />
               {agent && !accountSettings && (
                 <Panel title="渠道与授权">

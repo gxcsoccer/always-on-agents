@@ -2,7 +2,17 @@ import type { WebIdentityResponse } from "../../../src/person-identity";
 import type { LinkChallenge } from "../../../src/person-links/web-contract";
 
 export type IdentityView =
-  | { state: "loading" | "unavailable" | "none" | "error" | "expired" | "refused" | "cancelled" }
+  | {
+      state:
+        | "loading"
+        | "unavailable"
+        | "none"
+        | "error"
+        | "unverified"
+        | "expired"
+        | "refused"
+        | "cancelled";
+    }
   | { state: "locked"; retryAt: number }
   | { state: "linked"; name: string; generation?: number }
   | { state: "waiting"; attempt: string; expires: number; code?: string }
@@ -68,4 +78,9 @@ export function challengeView(
 export function remainingTime(until: number, now: number) {
   const seconds = Math.max(0, Math.ceil((until - now) / 1000));
   return Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0");
+}
+
+export function retryDelay(until: number, now: number) {
+  const minutes = Math.ceil((until - now) / 60000);
+  return minutes > 0 ? "约 " + minutes + " 分钟后可再试。" : "现在可以再试。";
 }

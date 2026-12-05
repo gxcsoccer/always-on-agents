@@ -138,7 +138,7 @@ export function Members({
   }
 
   return (
-    <section className="aoa member-page" aria-labelledby="workspace-title">
+    <section className="aoa settings-page member-page" aria-labelledby="workspace-title">
       <Tabs.Root
         defaultValue="members"
         className="member-tabs"

@@ -76,12 +76,30 @@ export function MyAuthorizations({
       />
     );
   return (
-    <section className="aoa access-page">
+    <section className="aoa settings-page access-page">
       <PageHeader
         title="我的授权"
         description={name + "以你的名义使用 GitHub 时，会用到这里的授权。"}
       />
-      {list.error ? (
+      {identity.status === 503 ||
+      (list.status === 503 &&
+        (list.error === "chat_verification_unavailable" || identity.data?.link?.state === "linked")) ? (
+        <Panel title="GitHub">
+          <PanelRow
+            title="暂时无法确认聊天身份，稍后重试"
+            action={
+              <Button
+                onClick={() => {
+                  identity.refresh();
+                  list.refresh();
+                }}
+              >
+                重新查看
+              </Button>
+            }
+          />
+        </Panel>
+      ) : list.error ? (
         <ReadProblem status={list.status} retry={list.refresh} />
       ) : !list.data ? (
         <p role="status">正在读取授权…</p>
@@ -139,6 +157,8 @@ export function MyAuthorizations({
     </section>
   );
 }
+const hiddenImpactNote = "另有私聊里的提醒或工作流也会暂停，未在此列出。";
+
 function AuthorizationDetail({ name, agent, id, onExpired, navigate }: Props & { id: string }) {
   const path = grants(agent) + "/" + id;
   const detail = useWorkFeed<GrantDetail>(path, onExpired);
@@ -194,7 +214,7 @@ function AuthorizationDetail({ name, agent, id, onExpired, navigate }: Props & {
   }
   const impact = attempt?.record.affects;
   return (
-    <section className="aoa access-page">
+    <section className="aoa settings-page access-page">
       <button
         className="access-back"
         onClick={() => navigate("/a/" + agent + "/settings/authorizations")}
@@ -210,7 +230,10 @@ function AuthorizationDetail({ name, agent, id, onExpired, navigate }: Props & {
         <Panel title="已撤销本地授权">
           <PanelRow
             title={receipt.pending ? "正在通知受影响的工作" : "撤销已完成"}
-            description={receipt.pending ? "部分工作尚未确认暂停。" : name + "已停止使用这项授权。"}
+            description={[
+              receipt.pending ? "部分工作尚未确认暂停。" : name + "已停止使用这项授权。",
+              receipt.affects.hasHiddenDependents && hiddenImpactNote,
+            ].filter(Boolean).join(" ")}
           />
         </Panel>
       ) : detail.error || (detail.data && !mine) ? (
@@ -279,7 +302,7 @@ function AuthorizationDetail({ name, agent, id, onExpired, navigate }: Props & {
               {impact && (
                 <div className="access-impact">
                   {impact.timers.length + impact.workflows.length === 0 ? (
-                    <p>当前记录中没有会暂停的工作。</p>
+                    !impact.hasHiddenDependents && <p>当前记录中没有会暂停的工作。</p>
                   ) : (
                     <>
                       <b>这些工作会暂停</b>
@@ -299,6 +322,7 @@ function AuthorizationDetail({ name, agent, id, onExpired, navigate }: Props & {
                       </ul>
                     </>
                   )}
+                  {impact.hasHiddenDependents && <p>{hiddenImpactNote}</p>}
                 </div>
               )}
               {error && <p role="alert">{error}</p>}
@@ -343,7 +367,7 @@ export function GitHubSettings({
   );
   const canView = first.data?.can?.viewMembers === true;
   return (
-    <section className="aoa access-page">
+    <section className="aoa settings-page access-page">
       {params.has("turn") && params.has("scope") && (
         <button
           className="access-back"

@@ -1,4 +1,5 @@
 .identity-section .aoa-panel__row { flex-wrap:wrap; }
+.identity-section .aoa-panel__note { max-inline-size:32em; margin-block-start:var(--aoa-space-1); }
 .identity-step { padding:var(--aoa-space-4); }
 .identity-step h3 { margin:0; font:var(--aoa-type-body-strong); }
 .identity-step p,.identity-problem { margin:var(--aoa-space-2) 0; color:var(--aoa-secondary); font:var(--aoa-type-body); }

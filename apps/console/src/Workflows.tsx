@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import type { WorkflowDetail, WorkflowItem } from "../../../src/workflow-types";
+import type { WorkflowDetailResponse, WorkflowItem } from "../../../src/workflow-types";
 import { api, ApiError } from "./api";
 import { useWorkFeed } from "./WorkFeed";
 import { RunDetails } from "./RunDetails";
@@ -121,14 +121,15 @@ function WorkflowIndex({ agent, params, navigate, onExpired }: Props) {
 function WorkflowView({ agent, id, params, navigate, onExpired, works }: Props & { id: string }) {
   const path = "agents/" + agent + "/workflows/" + id,
     base = "/a/" + agent + "/workflows";
-  const { data: item, error, refresh } = useWorkFeed<WorkflowDetail>(path, onExpired);
+  const { data: detail, error, refresh } = useWorkFeed<WorkflowDetailResponse>(path, onExpired);
+  const item = detail && !error && !("view" in detail) ? detail : undefined;
   const [busy, setBusy] = useState(false),
     [notice, setNotice] = useState("");
   const attempt = useRef<{ version: string; key: string } | null>(null);
   const controller = useRef<AbortController | null>(null);
   useEffect(() => () => controller.current?.abort(), []);
   const run =
-    params.get("turn") && params.get("scope")
+    item && params.get("turn") && params.get("scope")
       ? { turn_id: params.get("turn")!, scope: params.get("scope")! }
       : undefined;
   const baseline = params.get("cursor")
@@ -153,7 +154,7 @@ function WorkflowView({ agent, id, params, navigate, onExpired, works }: Props &
     navigate(base + "/" + id + "?" + baseline, replace);
   }
   async function stop() {
-    if (!item?.can.stop || !attempt.current || controller.current) return;
+    if (error || !detail?.can.stop || !attempt.current || controller.current) return;
     const request = attempt.current,
       c = new AbortController();
     controller.current = c;
@@ -194,6 +195,30 @@ function WorkflowView({ agent, id, params, navigate, onExpired, works }: Props &
       }
     }
   }
+  const stopControl = detail?.can.stop && !error && (
+    <div className="workflow-stop">
+      <Dialog
+        title="停止这个工作流？"
+        description="停止后不再响应新的事件，已发出的消息保留。如需再次启用，请建立新的工作流。"
+        confirm="确认停止"
+        irreversible
+        onConfirm={stop}
+        trigger={
+          <Button
+            variant="danger"
+            className="workflow-stop-button"
+            disabled={busy}
+            onClick={() => {
+              if (attempt.current?.version !== detail.etag)
+                attempt.current = { key: crypto.randomUUID(), version: detail.etag };
+            }}
+          >
+            停止工作流
+          </Button>
+        }
+      />
+    </div>
+  );
   const turns = item?.recentTurns ?? [];
   const linked = new Set(turns.filter((t) => sameRun(t.run, run)).map((t) => t.workId));
   return (
@@ -207,6 +232,14 @@ function WorkflowView({ agent, id, params, navigate, onExpired, works }: Props &
           <p role="alert">
             暂时无法查看这个工作流。 <Button onClick={refresh}>再查一次</Button>
           </p>
+        ) : detail && "view" in detail ? (
+          <div className="workflow-heading">
+            <PageHeader
+              title={state(detail)}
+              description="这条工作流设在私聊里，这里只显示状态。"
+            />
+            {stopControl}
+          </div>
         ) : !item ? (
           <p role="status">正在读取详情…</p>
         ) : (
@@ -219,30 +252,7 @@ function WorkflowView({ agent, id, params, navigate, onExpired, works }: Props &
                 />
                 {pauseNotice(item) && <small>{pauseNotice(item)}</small>}
               </div>
-              {item.can.stop && (
-                <div className="workflow-stop">
-                  <Dialog
-                    title="停止这个工作流？"
-                    description="停止后不再响应新的事件，已发出的消息保留。如需再次启用，请建立新的工作流。"
-                    confirm="确认停止"
-                    irreversible
-                    onConfirm={stop}
-                    trigger={
-                      <Button
-                        variant="danger"
-                        className="workflow-stop-button"
-                        disabled={busy}
-                        onClick={() => {
-                          if (attempt.current?.version !== item.etag)
-                            attempt.current = { key: crypto.randomUUID(), version: item.etag };
-                        }}
-                      >
-                        停止工作流
-                      </Button>
-                    }
-                  />
-                </div>
-              )}
+              {stopControl}
             </div>
             <section className="workflow-rules">
               <h2>运行规则</h2>

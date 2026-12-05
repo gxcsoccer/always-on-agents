@@ -5,6 +5,7 @@ import {
   challengeView,
   identityView,
   remainingTime,
+  retryDelay,
   type IdentityView,
 } from "../apps/console/src/chat-identity";
 
@@ -70,6 +71,11 @@ describe("personal chat identity in settings", () => {
     }
     expect(challengeView({ state: "expired" }, issued)).toEqual({ state: "expired" });
     expect(challengeView({ state: "linked" }, issued)).toBe("refresh");
+  });
+  it("shows a rounded-up retry duration until the retry becomes available", () => {
+    expect(retryDelay(481001, 1000)).toBe("约 9 分钟后可再试。");
+    expect(retryDelay(61000, 1000)).toBe("约 1 分钟后可再试。");
+    expect(retryDelay(1000, 1000)).toBe("现在可以再试。");
   });
   it("counts down to the shared deadline without becoming negative", () => {
     expect(remainingTime(61001, 1000)).toBe("1:01");
