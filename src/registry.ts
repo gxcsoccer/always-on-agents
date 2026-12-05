@@ -10,7 +10,7 @@ import { scopeName } from "./events";
 
 import type { MemberChange } from "./web/member-types";
 import { applyInvitations, manageMembers } from "./web/members";
-import { liveChatName } from "./person-links/directory";
+import { LinkLookupUnavailable, liveChatName } from "./person-links/directory";
 import { lookupRecord } from "./person-links/lookup-record";
 import { linkingEnabled } from "./person-links/types";
 import type { ViewerLink } from "./person-identity";
@@ -598,6 +598,12 @@ export class Registry extends DurableObject<Env> {
       sql.exec("INSERT INTO web_sessions VALUES (?, ?, ?)", hash, identity.sub, now + SESSION_SECONDS * 1000);
       return { token };
     });
+  }
+
+  /** RPC serializes errors without subclass fields; preserve the reason explicitly across this one boundary. */
+  async viewerLinkResult(tenant:string, authenticated:Entry) {
+    try { return {link:await this.lookupViewerLink(tenant,authenticated)}; }
+    catch (failure) { return {failure:failure instanceof LinkLookupUnavailable ? failure.reason : "temporary" as const}; }
   }
 
   async lookupViewerLink(tenant: string, authenticated: Entry): Promise<ViewerLink | null> {
