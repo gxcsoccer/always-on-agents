@@ -46,6 +46,9 @@ describe("reply details", () => {
     } as RunPanel;
     expect(verdict(panel).outcome).toContain("等小林授权");
     expect(verdict(panel).outcome).toContain("截止");
+    const untimed = verdict({ ...panel, wait: { on: { label: "小林" }, deadline_at: null } });
+    expect(untimed.outcome).toContain("等小林授权");
+    expect(untimed.outcome).not.toContain("截止");
     expect(verdict({ ...panel, wait: null }).outcome).not.toContain("小林");
   });
 });

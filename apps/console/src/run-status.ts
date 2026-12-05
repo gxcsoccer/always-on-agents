@@ -119,7 +119,7 @@ export function verdict(panel: RunPanel) {
   if (panel.outcome === "waiting_confirmation" || panel.outcome === "waiting_grant") {
     const who = displayName(panel.wait?.on ?? panel.subject);
     if (who) sentence = "正在等" + who + (panel.outcome === "waiting_grant" ? "授权。" : "确认。");
-    if (panel.wait) sentence += "截止到 " + dateTime(panel.wait.deadline_at) + "。";
+    if (panel.wait?.deadline_at != null) sentence += "截止到 " + dateTime(panel.wait.deadline_at) + "。";
   }
   if (panel.outcome === "stopped" && panel.stopped_by)
     sentence = displayName(panel.stopped_by) + "停止了这次处理。";

@@ -32,8 +32,8 @@ function within<T>(use: (bench: ReturnType<typeof bench>) => T | Promise<T>): Pr
   return runInDurableObject(env.BRAIN.getByName(`acme:user:requests-${++scopes}`), (_instance: unknown, state: DurableObjectState) => use(bench(state)));
 }
 
-function bench(state: DurableObjectState) {
-  const store = new BrainStore(state);
+function bench(state: DurableObjectState, record?: "record") {
+  const store = new BrainStore(state,record);
   const woken: number[] = [];
   const appended: unknown[] = [];
   const settings: Record<string, string> = {};
@@ -144,6 +144,39 @@ function bench(state: DurableObjectState) {
 }
 
 describe("requests that wait, by themselves", () => {
+  it("settles an ended request from an earlier delivered reply to the same turn", () =>
+    runInDurableObject(env.BRAIN.getByName("acme:user:" + crypto.randomUUID()), (_,state) => {
+      const { store, requests, request, run } = bench(state,"record");
+      const turns = store.turns!;
+      const asked = request("wait");
+      const turn = turns.admit("request",asked.id,{kind:"chat",entry:null},1,"deciding");
+      turns.decide(turn,"waiting_confirmation","question_shown");
+      run("report");
+      turns.link("run","report",turn);
+      store.sql.exec("UPDATE runs SET status='done' WHERE id='report'");
+      store.sql.exec("INSERT INTO outbox(idem,run_id,target,text,authored,status,next_at,created_at) VALUES ('msg:reply','report',?,'example',1,'sent',0,2)",TARGET);
+      turns.settleChat("report");
+      expect(turns.get(turn)?.outcome).toBe("waiting_confirmation");
+      requests.endRequest(asked.id,"void","request closed");
+      expect(turns.get(turn)).toMatchObject({outcome:"delivered",reason:"channel_accepted"});
+    }));
+
+  it.each(["cancelled","void","failed"] as const)("closes a shown wait when its owner reports %s", async status => {
+    await runInDurableObject(env.BRAIN.getByName("acme:user:" + crypto.randomUUID()), (_brain,state) => {
+      const { store, requests, request } = bench(state,"record");
+      const turns = store.turns!;
+      const person = {issuer:"feishu",realm:JSON.stringify(["cli_1","org_1"]),subject:"ou_1"};
+      const current = request("waiting",{person:person.subject,events:JSON.stringify({said:[],on:"authorisation"})});
+      const id = turns.admit("request",current.id,{kind:"chat",entry:person},10,"deciding");
+      requests.shown({idem:"invite:" + current.interaction,interaction:current.interaction,target:TARGET},"reached");
+      const waiting = turns.get(id)!;
+      expect(turns.panel(waiting,true,true,person).wait).toEqual({deadline_at:current.until,on:{label:"Self",ref:"self"}});
+      expect(turns.panel(waiting,false,false,{...person,realm:"other"}).wait?.on).toBeNull();
+      requests.endRequest(current.id,status,"closed by owner");
+      expect(turns.panel(turns.get(id)!,true,true,person)).toMatchObject({outcome:"unknown",reason_code:"missing_evidence",ended_at:expect.any(Number),wait:null,can:{stop:false}});
+    });
+  });
+
   it("ends a request once, says so once, and never reopens one that has ended", async () => {
     await within(({ requests, request, kept, audited }) => {
       for (const status of ["waiting", "resuming", "answering"]) request(`r_${status}`, { status });

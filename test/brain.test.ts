@@ -4,6 +4,7 @@ import { env } from "cloudflare:workers";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { readDecision, readTiedDecision, wantsStanding } from "../src/brain/agent";
+import { TurnRuns } from "../src/brain/turn-runs";
 import { BUDGET_RECHECK_MS } from "../src/brain/runner";
 import { MIGRATIONS, migrate } from "../src/brain/schema";
 import { MAX_RESULT_TEXT, clipResult } from "../src/workers/sandbox/result";
@@ -1105,6 +1106,34 @@ describe("tasks and approvals", () => {
     );
 
   const answersSent = async (id: string) => (await task(id).calls()).filter((c: any) => c.method === "answer").map((c: any) => c.args);
+
+  it.runIf(env.RUN_OUTCOMES === "record").each(["result", "lost"] as const)(
+    "delivers the actual worker %s report after an approval was denied", async kind => {
+      const {stub, id, code} = await taskAwaitingApproval();
+      expect(await reply(stub,id,"bob",`deny ${code}`,"deny")).toMatchObject({decision:"deny"});
+      const panel = () => runInDurableObject(stub, (_, state) => {
+        const turns = new TurnRuns(state.storage.sql);
+        const turn = turns.get(turns.from("task",id)!)!;
+        return turns.panel(turn,true,true,null);
+      });
+      await stub.taskEvent(id, 2, kind, {text:"No change was made."});
+      if (kind === "lost") expect(await panel()).toMatchObject({outcome:"unknown",can:{stop:false}});
+      model.replies([call("send_message",{text:"Not done."})],[say("")]);
+      const fake = globalThis.fetch;
+      let observed = false;
+      vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (!observed && String(input).includes("responses")) {
+          observed = true;
+          expect(await panel()).toMatchObject({outcome:"deciding",can:{stop:true}});
+        }
+        return fake(input,init);
+      });
+      try { await wake(stub); } finally { vi.stubGlobal("fetch", fake); }
+      expect(observed).toBe(true);
+      expect(await panel()).toMatchObject({outcome:"delivered",can:{stop:false}});
+      expect((await stub.outboxSince("console",0)).map((row: {text:string}) => row.text)).toContain("Not done.");
+    },
+  );
 
   it("starts a task once and tells the worker which Brain to report to", async () => {
     const { stub, id, name } = await taskAwaitingApproval();

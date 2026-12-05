@@ -397,6 +397,7 @@ export class Requests implements Wakes {
       // as that, and nothing more is said to that request.
       if (again) this.#s.sql.exec("UPDATE outbox SET status = CASE WHEN uncertain = 0 THEN 'void' ELSE 'unverified' END WHERE idem LIKE 'invited:%' AND status = 'pending' AND json_valid(substr(idem, 9)) AND json_extract(substr(idem, 9), '$[0]') = ?", waiting.interaction);
       // The way in may be one already sent for an earlier request: how that went is known, and is said now.
+      if (!aside && this.#s.turns && this.#s.rows("SELECT 1 FROM outbox WHERE idem=? AND status='sent'",`invite:${waiting.interaction}`).length) this.#recordShownWait(now);
       if (aside) {
         const sent = moved ?? this.#s.rows<{ status: string; target: string }>("SELECT status, target FROM outbox WHERE idem = ?", `invite:${waiting.interaction}`)[0];
         if (moved) now.direct = 1;
@@ -440,6 +441,9 @@ export class Requests implements Wakes {
     // Shown where they asked, for them alone, and certainly not arrived: it goes to them
     // directly instead. Once: from then on it is a way in sent somewhere else, and how that
     // goes is said as for any such. The one that failed is left as it is.
+    if (how === "reached" && this.#s.turns) {
+      for (const waiting of this.#s.rows<Continuation>("SELECT * FROM continuations WHERE interaction=? AND status='waiting' AND direct=0",row.interaction)) this.#recordShownWait(waiting);
+    }
     const original = String(row.idem) === `invite:${row.interaction}`;
     const directly = (waiting: Continuation) => (JSON.parse(waiting.events) as { directly?: Target }).directly !== undefined;
     for (const waiting of this.#s.rows<Continuation>("SELECT * FROM continuations WHERE interaction = ? AND status = 'waiting' AND direct IN (1, 2)", row.interaction)) {
@@ -601,14 +605,19 @@ export class Requests implements Wakes {
     }
   }
 
-  #tell(waiting: Continuation, how: "reached" | "failed" | "unknown", target: string): void {
-    if (how === "reached" && this.#s.turns && waiting.status === "waiting") {
+  #recordShownWait(waiting: Continuation) {
+    if (this.#s.turns && waiting.status === "waiting") {
       const evidence = JSON.parse(waiting.events);
       const turn = this.#s.turns.from("request",waiting.id);
+      const person = this.#s.turns.waitEntry(turn,waiting.person);
       if (evidence.githubLowApproval || evidence.githubOperation || evidence.on === "approval")
-        this.#s.turns.decide(turn,"waiting_confirmation","question_shown",null,waiting.until);
-      else if (evidence.on === "authorisation") this.#s.turns.decide(turn,"waiting_grant","grant_requested",null,waiting.until);
+        this.#s.turns.decide(turn,"waiting_confirmation","question_shown",person,waiting.until);
+      else if (evidence.on === "authorisation") this.#s.turns.decide(turn,"waiting_grant","grant_requested",person,waiting.until);
     }
+  }
+
+  #tell(waiting: Continuation, how: "reached" | "failed" | "unknown", target: string): void {
+    if (how === "reached") this.#recordShownWait(waiting);
     // A way in that arrived where this request is shown, to its person in its place (as it was placed: see wait): that
     // conversation has told them of it, and stays having told them, whatever it comes to wait on next (see told).
     if (how === "reached" && waiting.direct === 2 && (JSON.parse(waiting.events) as { here?: string }).here === target) {
@@ -939,6 +948,7 @@ export class Requests implements Wakes {
     const shown = this.#s.rows<{ interaction: string }>("SELECT interaction FROM continuations WHERE id = ?", id)[0]?.interaction;
     const ended = this.#s.rows("UPDATE continuations SET status = ?, ended_at = ?, why = ? WHERE id = ? AND status IN ('waiting', 'resuming', 'answering') RETURNING id", status, Date.now(), why, id);
     if (ended.length && status === "expired") this.#s.turns?.decide(this.#s.turns.from("request",id),"expired","wait_deadline");
+    if (ended.length && ["void","failed","cancelled","unverified"].includes(status)) this.#s.turns?.childClosed("request",id);
     if (ended.length > 0) this.#s.audit("(system)", "request.ended", { request: id, as: status, why });
     // If whoever carried the work out has not said how it ended, the request's end says it only
     // where that is about the work itself: called off, out of time, no longer standing. That its

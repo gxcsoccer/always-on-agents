@@ -1,7 +1,7 @@
 import type { ConnectorViewer } from "../connector-viewer";
 import { canonicalTurnIdSql } from "./turn-runs";
 import { mayStopTurn } from "./turn-stops";
-import { openOutcome, sameEntry } from "../run-panel";
+import { sameEntry } from "../run-panel";
 import { verifiedGithubEntry } from "../connectors/github-viewer";
 import { lowReply, lowHolds } from "./github-low-approvals";
 import { githubWriteMode } from "../connectors/github-dispatch";
@@ -931,7 +931,7 @@ export class BrainAgent extends DurableObject<Env> {
     const turns = this.#store.turns;
     const record = turns?.get(id);
     if (!access || !turns || !record) return null;
-    return turns.panel(record,access.detailed,openOutcome(record.outcome) && access.canControl,viewer.entry);
+    return turns.panel(record,access.detailed,access.canControl,viewer.entry);
   }
 
   async stopTurn(id: string, viewer: ConnectorViewer, revision: number) {

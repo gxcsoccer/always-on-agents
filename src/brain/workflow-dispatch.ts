@@ -369,6 +369,7 @@ export class WorkflowDispatcher {
           );
           q.save("delivery", turn, { key: deliveryKey, state: "pending" });
         });
+      this.turns?.link("outbox",deliveryKey,run);
       const receipt = row.delivery
         ? await this.host.readDelivery(spec, deliveryKey)
         : await this.host.deliver(spec, deliveryKey, message);
