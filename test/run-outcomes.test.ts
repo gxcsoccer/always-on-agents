@@ -1,0 +1,112 @@
+import { env, exports } from "cloudflare:workers";
+import { registry } from "../src/registry";
+import type { Env } from "../src/env";
+import { runInDurableObject } from "cloudflare:test";
+import { describe, expect, it } from "vitest";
+import { BrainStore } from "../src/brain/store";
+import { TurnRuns } from "../src/brain/turn-runs";
+import { canTransition, outcomeReasons, runOutcomes, type RunOutcome } from "../src/run-panel";
+import { runPanelRoute } from "../src/run-panel-route";
+
+const workflow = {kind:"workflow",entry:null} as const;
+function withStorage(test: (state: DurableObjectState) => void | Promise<void>) {
+  return runInDurableObject(env.BRAIN.getByName("fixture:user:"+crypto.randomUUID()),async (_brain,state) => test(state));
+}
+
+describe("persisted turn outcomes", () => {
+  it("permits exactly the documented transitions and restores only a proved checkpoint", () => {
+    const active = ["queued","deciding","executing","paused","waiting_confirmation","waiting_grant"];
+    const settle = ["delivered","delivery_unconfirmed","partial","execution_error","send_failed","no_reply","incomplete","ineligible","no_change","nothing_to_report"];
+    const allowed: Partial<Record<RunOutcome,string[]>> = {
+      queued:["deciding","merged","paused"], deciding:["executing","waiting_grant","waiting_confirmation","paused",...settle],
+      executing:["deciding","waiting_grant","waiting_confirmation","paused",...settle],
+      waiting_grant:["deciding","paused","expired"], waiting_confirmation:["deciding","paused","expired"],
+      delivered:["answered"], delivery_unconfirmed:["delivered","send_failed"],
+      unknown:[...settle,"merged","expired"],
+    };
+    for (const from of runOutcomes) for (const to of runOutcomes) {
+      const expected = from !== to && (allowed[from]?.includes(to) || active.includes(from) && ["unknown","stopped"].includes(to));
+      expect(canTransition(from,to),from+" → "+to).toBe(!!expected);
+    }
+    expect(canTransition("paused","executing","executing")).toBe(true);
+    expect(canTransition("paused","deciding","executing")).toBe(false);
+    expect(canTransition("unknown","deciding")).toBe(false);
+    expect(canTransition("unknown","deciding","deciding")).toBe(true);
+    expect(Object.keys(outcomeReasons).sort()).toEqual([...runOutcomes].sort());
+  });
+
+  it("replays input and merge decisions and returns a panel without captured steps", () => withStorage(state => {
+    const turns = new TurnRuns(state.storage.sql);
+    const now = Date.now();
+    const a = turns.admit("inbound","a",workflow,now);
+    const b = turns.admit("inbound","b",workflow,now+1);
+    expect(turns.admit("inbound","a",workflow,now+2)).toBe(a);
+    turns.merge(b,a);
+    turns.merge(b,a);
+    expect(turns.get(b)).toMatchObject({outcome:"merged",merged_into:a,revision:2});
+    expect(turns.decide(a,"deciding","input_admitted")).toBe(true);
+    expect(turns.decide(a,"delivered","question_shown")).toBe(false);
+    expect(turns.decide(a,"delivery_unconfirmed","receipt_missing")).toBe(true);
+    expect(turns.decide(a,"delivered","channel_accepted")).toBe(true);
+    expect(turns.decide(a,"executing","task_accepted")).toBe(false);
+    const persisted = new TurnRuns(state.storage.sql);
+    const panel = persisted.panel(persisted.get(a)!,true,false,null);
+    expect(panel).toMatchObject({outcome:"delivered",reason_code:"channel_accepted",steps:[],deliveries:[],subject:null,root_trace_id:null,can:{stop:false}});
+  }));
+
+  it("keeps a shown wait, timeout and native receipt independent from the selected viewer", () => withStorage(state => {
+    const turns = new TurnRuns(state.storage.sql), now = Date.now();
+    const member = {issuer:"example",realm:"scope",subject:"member"};
+    const id = turns.admit("request","request",workflow,now,"deciding");
+    turns.decide(id,"waiting_confirmation","question_shown",member,now+1000);
+    turns.start(id,"question","receipt","send",now,"question");
+    turns.end(id,"question",now+20,false,"accepted");
+    const personal = turns.panel(turns.get(id)!,true,false,member);
+    const trimmed = turns.panel(turns.get(id)!,false,false,null);
+    expect(personal).toMatchObject({outcome:"waiting_confirmation",wait:{deadline_at:now+1000},subject:{kind:"person"},steps:[{duration_ms:20}],deliveries:[{receipt:{state:"accepted"}}]});
+    expect(trimmed).toMatchObject({outcome:personal.outcome,revision:personal.revision,subject:null,steps:[],deliveries:[]});
+    turns.decide(id,"expired","wait_deadline");
+    expect(turns.decide(id,"deciding","wait_resumed")).toBe(false);
+  }));
+
+  it.runIf(env.RUN_OUTCOMES === "record")("reads one authorized representation and rechecks access before a 304", async () => {
+    const db = registry(env as unknown as Env);
+    const tenant = "panel-" + crypto.randomUUID().slice(0,8);
+    const {api_key} = await db.createTenant(tenant,"Fixture");
+    const principal = {issuer:"fixture",realm:"realm",subject:"member"};
+    await db.setConnectorAdmins(tenant,[principal]);
+    const scope = tenant+":user:person";
+    const id = await runInDurableObject(env.BRAIN.getByName(scope),(_brain,state) => {
+      const turns = new TurnRuns(state.storage.sql);
+      const id = turns.admit("fixture","receipt",workflow,Date.now(),"deciding");
+      turns.decide(id,"delivered","channel_accepted");
+      return id;
+    });
+    const url = "https://console.test/v1/agents/"+tenant+"/runs/"+id+"?scope="+encodeURIComponent(scope);
+    const headers = {authorization:"Bearer "+api_key,"X-Aoa-Viewer":JSON.stringify({entry:principal,viewerRole:"agentAdmin"})};
+    const request = (extra: Record<string,string> = {}) => exports.default.fetch(new Request(url,{headers:{...headers,...extra}}));
+    const response = await request();
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({outcome:"delivered",steps:[],subject:null});
+    const etag = response.headers.get("etag")!;
+    expect((await request({"If-None-Match":etag})).status).toBe(304);
+    await db.setConnectorAdmins(tenant,[]);
+    expect((await request({"If-None-Match":etag})).status).toBe(403);
+  });
+
+  it("keeps capture and the public read route inert when disabled", async () => {
+    const reply = await runPanelRoute(new Request("https://example.invalid/"),{...env,RUN_OUTCOMES:"off"},"fixture","missing");
+    expect(reply.status).toBe(404);
+    await withStorage(state => {
+      const store = new BrainStore(state,"off");
+      const before = state.storage.sql.exec("SELECT name FROM sqlite_master ORDER BY name").toArray();
+      const incoming = {source:"timer",source_id:"occurrence",kind:"timer",session_key:"test",principal:{kind:"timer" as const,id:"rule",explicit:false}};
+      expect(store.insertEvent(incoming)).toBe(true);
+      expect(store.insertEvent(incoming)).toBe(false);
+      expect(store.rows("SELECT status FROM inbox WHERE source_id='occurrence'")).toEqual([{status:"pending"}]);
+      expect(store.rows("SELECT COUNT(*) AS n FROM outbox")).toEqual([{n:0}]);
+      expect(store.turns).toBeUndefined();
+      expect(state.storage.sql.exec("SELECT name FROM sqlite_master ORDER BY name").toArray()).toEqual(before);
+    });
+  });
+});

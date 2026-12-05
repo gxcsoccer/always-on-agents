@@ -5,6 +5,8 @@
  */
 import { type InboundEvent, type Scope, type Target, parseScope } from "../events";
 
+import { TurnRuns } from "./turn-runs";
+
 export type Row = Record<string, any>;
 
 export interface InboxRow {
@@ -44,9 +46,12 @@ export class BrainStore {
   readonly sql: SqlStorage;
   readonly #ctx: DurableObjectState;
 
-  constructor(ctx: DurableObjectState) {
+  readonly turns?: TurnRuns;
+
+  constructor(ctx: DurableObjectState, outcomeMode?: string) {
     this.#ctx = ctx;
     this.sql = ctx.storage.sql;
+    if (outcomeMode === "record") this.turns = new TurnRuns(this.sql);
   }
 
   /** One synchronous step: everything done inside is kept together, or, if it throws, not at all. */
@@ -154,6 +159,10 @@ export class BrainStore {
       // (Written as it stands from the first: one that came late, or only ends the others, never waits.)
       latest && (late || latest.void) ? "dropped" : "pending",
     );
+    if (this.turns && !late && !latest?.void) {
+      const stored = this.rows<{id:number; received_at:number}>("SELECT id,received_at FROM inbox WHERE source=? AND source_id=?",event.source,event.source_id)[0];
+      this.turns.input(stored.id,event,stored.received_at);
+    }
     return true;
   }
 }

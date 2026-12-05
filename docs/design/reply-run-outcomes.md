@@ -34,7 +34,7 @@ The table defines the one enum stored on a run. A selected reply also exposes it
 | `incomplete` | 没有完成 | — | Timer occurrence or workflow batch owner closes unmet required work, e.g. `step_limit`. A timer marked `done` only supplies the firing event. |
 | `ineligible` | 按规则没有交办 | — | Admission policy rejects a **concrete delegation request** for the verified initiating principal. A tool missing from the offered set or an ordinary read supplies no such evidence. |
 | `no_change` | 没有变化 | — | Probe owner commits `fingerprint_unchanged` for the skipped occurrence with the skip counter, before any model call. |
-| `nothing_to_report` | 无需汇报 | — | Dispatcher commits the explicit structured quiet decision before releasing the current batch lease. |
+| `nothing_to_report` | 无需汇报 | — | Dispatcher commits the explicit structured quiet decision (`explicit_quiet`) before releasing the current batch lease. |
 | `stopped` | 已停止 | — | The run owner accepts an authorized stop and fences further work (§3). |
 | `merged` | 已合并 | — | Queue owner seals distinct input turns into one canonical turn. Each absorbed turn references that target. Provider redelivery deduplicates to the original input. |
 

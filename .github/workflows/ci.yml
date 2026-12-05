@@ -93,12 +93,17 @@ jobs:
           - job: team-workflows-dispatch
             declarations: github-read,github-write,github-triggers
             workflows: dispatch
+          - job: run-outcomes
+            declarations: github-read,github-write,github-triggers
+            workflows: dispatch
+            outcomes: record
     env:
       CONNECTOR_DECLARATIONS: ${{ matrix.declarations }}
       TEAM_WORKFLOWS: ${{ matrix.workflows }}
+      RUN_OUTCOMES: ${{ matrix.outcomes }}
     steps:
       - name: Record the local reproduction command
-        run: echo "Re-run with \`${CONNECTOR_DECLARATIONS:+CONNECTOR_DECLARATIONS=$CONNECTOR_DECLARATIONS }${TEAM_WORKFLOWS:+TEAM_WORKFLOWS=$TEAM_WORKFLOWS }pnpm check\`." >> "$GITHUB_STEP_SUMMARY"
+        run: echo "Re-run with \`${CONNECTOR_DECLARATIONS:+CONNECTOR_DECLARATIONS=$CONNECTOR_DECLARATIONS }${TEAM_WORKFLOWS:+TEAM_WORKFLOWS=$TEAM_WORKFLOWS }${RUN_OUTCOMES:+RUN_OUTCOMES=$RUN_OUTCOMES }pnpm check\`." >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4

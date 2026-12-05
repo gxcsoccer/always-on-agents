@@ -834,6 +834,7 @@ export class Tasks implements Wakes {
         this.#s.sql.exec("INSERT OR IGNORE INTO task_where (task_id, target) SELECT ?1, place FROM (SELECT COALESCE((SELECT target FROM run_place WHERE run_id = ?2), CASE WHEN NOT EXISTS (SELECT 1 FROM run_place WHERE run_id = ?2) THEN (SELECT target FROM sessions WHERE id = ?3) END) AS place) WHERE place IS NOT NULL", id, run.id, run.session_id);
         // (And which run handed it over: see Runner.owed.)
         this.#s.sql.exec("INSERT OR IGNORE INTO task_run (task_id, run_id) VALUES (?, ?)", id, run.id);
+        this.#s.turns?.link("task",id,this.#s.turns.from("run",run.id));
         // What its worker is to be given is kept with one that waits: it is started later, by settle, with nobody calling.
         if (waits) this.#s.sql.exec("INSERT INTO task_queued (task_id, options, next_at) VALUES (?, ?, ?)", id, JSON.stringify(options), this.#queuedUntil(String(from)) ?? now + QUEUED_PLACE_MS);
         // (And what its worker said to keep of it, for work that may go on from it: see #handed.)
@@ -972,6 +973,7 @@ export class Tasks implements Wakes {
       }
       if (this.#s.rows("SELECT 1 FROM task_events WHERE task_id = ? LIMIT 1", task.id).length > 0) {
         this.#s.sql.exec("UPDATE tasks SET status = 'running', updated_at = ? WHERE id = ? AND status = 'dispatching'", Date.now(), task.id);
+        this.#s.turns?.task(task.id,"executing","task_accepted");
         return answer(this.#s.rows<Row>("SELECT * FROM tasks WHERE id = ?", task.id)[0]);
       }
       // No place, and no word of it: whether it started is not known, and is found out rather than guessed.
@@ -1049,6 +1051,7 @@ export class Tasks implements Wakes {
     // Answered, or heard from in the meantime: it began.
     if (started || this.#s.rows("SELECT 1 FROM task_events WHERE task_id = ? LIMIT 1", task.id).length > 0) {
       this.#s.sql.exec("UPDATE tasks SET status = 'running', updated_at = ? WHERE id = ? AND status = 'dispatching'", Date.now(), task.id);
+      this.#s.turns?.task(task.id,"executing","task_accepted");
       return answer(this.#s.rows<Row>("SELECT * FROM tasks WHERE id = ?", task.id)[0]);
     }
     // Not answered, twice: whether the worker took it is not known. It is kept as exactly that,
@@ -1366,6 +1369,7 @@ export class Tasks implements Wakes {
         await giveBack(row.task_id);
       } else if (answer || heard()) {
         this.#s.sql.exec("UPDATE tasks SET status = 'running', updated_at = ? WHERE id = ? AND status = 'dispatching'", Date.now(), row.task_id);
+        this.#s.turns?.task(row.task_id,"executing","task_accepted");
         done();
       } else later(QUEUED_AGAIN_MS);
     }
@@ -1901,6 +1905,8 @@ export class Tasks implements Wakes {
       Date.now(),
       taskId,
     );
+    if (status === "lost" || status === "unconfirmed") this.#s.turns?.task(taskId,"unknown","task_unconfirmed");
+    if (status === "succeeded" || status === "failed") this.#s.turns?.task(taskId,"deciding","task_returned");
     if (TERMINAL_TASK.has(status)) workIs(this.#s, { id: taskId, worker: String(current.worker), sessionKey: String(current.session_key), person: (current.requested_by as string | null) ?? null }, taskEnd(status));
     // The watchdog has nothing left to watch.
     if (TERMINAL_TASK.has(status)) this.#s.sql.exec("UPDATE timers SET status = 'done' WHERE id = ? AND status = 'active'", `watch_${taskId}`);
@@ -2024,6 +2030,7 @@ export class Tasks implements Wakes {
       // Any word from the worker shows that it began: one whose start was not answered is running from here on.
       if (task.status === "unconfirmed" && (kind === "progress" || kind === "recovered")) {
         this.#s.sql.exec("UPDATE tasks SET status = 'running', updated_at = ? WHERE id = ? AND status = 'unconfirmed'", Date.now(), taskId);
+        this.#s.turns?.task(taskId,"executing","task_accepted");
         this.#s.sql.exec("DELETE FROM unconfirmed WHERE task_id = ?", taskId);
       }
       if (kind === "progress") {
@@ -2088,6 +2095,7 @@ export class Tasks implements Wakes {
             refusing = { question: String(body.id ?? "") };
             this.#owePushRefusal(taskId, refusing.question, String(ask), session.id, asked);
           }
+          if (where) this.#s.turns?.link("outbox",ask,this.#s.turns.from("task",taskId));
           if (where) this.#b.enqueue(ask, session.id, null, `Task "${task.title}" is paused and needs approval to ${what}\n\n${how}`, question, undefined, { target: where });
           else {
             // (And so it is kept as not asked: nobody is told, and it cannot be approved.)
@@ -2335,6 +2343,7 @@ export class Tasks implements Wakes {
       const reported = () => this.#s.rows("SELECT 1 FROM task_events WHERE task_id = ? LIMIT 1", row.task_id).length > 0;
       const began = () => {
         this.#s.sql.exec("UPDATE tasks SET status = 'running', updated_at = ? WHERE id = ? AND status = 'unconfirmed'", Date.now(), row.task_id);
+        this.#s.turns?.task(row.task_id,"executing","task_accepted");
         this.#s.sql.exec("DELETE FROM unconfirmed WHERE task_id = ?", row.task_id);
       };
       const task = waiting();

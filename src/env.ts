@@ -25,6 +25,7 @@ export interface Env {
   OPENAI_API_KEY: string;
   /** "shadow" owns passive definitions; "dispatch" also admits verified events and ticks. */
   TEAM_WORKFLOWS?: string;
+  RUN_OUTCOMES?: string;
   BRAIN_MODEL: string;
   /** Optional: a cheap model that first filters updates of watched repositories before they are judged (RFC #231); unset, none is filtered first. */
   WATCH_FILTER_MODEL?: string;
