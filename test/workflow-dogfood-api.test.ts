@@ -75,7 +75,21 @@ function state(chat: Chat) {
   );
 }
 function recordedTurns(chat: Chat) {
-  return rowsOf(chat.stub, "SELECT state,steps FROM workflow_batches WHERE tenant=? ORDER BY rowid", TENANT);
+  return rowsOf(chat.stub, "SELECT state,steps,due FROM workflow_batches WHERE tenant=? ORDER BY rowid", TENANT);
+}
+async function receiveSummary(chat: Chat, text: string, sendReviews: () => Promise<void>) {
+  // Hold the clock while delivering events and let the production scheduler set the batch deadline.
+  vi.useFakeTimers({ toFake: ["Date"] });
+  model.replies([say(text)]);
+  await sendReviews();
+  await rest(chat.stub);
+  const batches = await recordedTurns(chat);
+  expect(batches).toMatchObject([{ state: "open", steps: 0 }]);
+  expect(chat.heard()).not.toContain(text);
+  expect(batches[0].due).toBeGreaterThan(Date.now());
+  vi.setSystemTime(batches[0].due);
+  await rest(chat.stub);
+  expect(chat.heard().filter((message) => message === text)).toHaveLength(1);
 }
 function createPreview(repository: string, tools: string[]) {
   model.replies(
@@ -237,7 +251,10 @@ async function activate(
 describe.runIf(enabled)("group review workflow through chat, signed events and the workbench", () => {
   beforeEach(setupGithubWorld);
   useGithubInstallation(installation);
-  afterEach(() => vi.unstubAllGlobals());
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
 
   it("authorizes, confirms, summarizes two reviews once, revokes and stops", async () => {
     const fixture = await authorizeMember();
@@ -247,16 +264,10 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
     expect((await revoke(key, member, row.id, "0".repeat(64), "stale")).status).toBe(412);
     expect((await authRows(key, member))[0].authorization.version).toBe(version);
     const before = modelCalls.length;
-    model.replies([say(summary)]);
-    await review(101);
-    await review(102, PRIVATE, 8);
-    await vi.waitFor(
-      async () => {
-        await wake(chat.stub);
-        expect(chat.heard().filter((t) => t === summary)).toHaveLength(1);
-      },
-      { interval: 200, timeout: 19_000 },
-    );
+    await receiveSummary(chat, summary, async () => {
+      await review(101);
+      await review(102, PRIVATE, 8);
+    });
     const turns = modelCalls.slice(before);
     expect(turns).toHaveLength(1);
     const request = JSON.parse(turns[0].input.find((item: { role?: string }) => item.role === "user").content);
@@ -296,7 +307,7 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
     expect(await recordedTurns(chat)).toHaveLength(1);
     expect(modelCalls).toHaveLength(stopped);
     expect(chat.heard().filter((t) => t === summary)).toHaveLength(1);
-  }, 40_000);
+  }, 15_000);
 
   it("keeps the reviewed public-read workflow active when an unrelated personal grant is revoked", async () => {
     const fixture = await authorizeMember();
@@ -307,19 +318,11 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
     expect(await state(chat)).toMatchObject([{ state: "active", generation: 1 }]);
     const before = modelCalls.length;
     const text = "公开评审摘要：请补充测试。";
-    model.replies([say(text)]);
-    await review(105, PUBLIC);
-    await vi.waitFor(
-      async () => {
-        await wake(chat.stub);
-        expect(chat.heard().filter((message) => message === text)).toHaveLength(1);
-      },
-      { timeout: 19_000, interval: 200 },
-    );
+    await receiveSummary(chat, text, () => review(105, PUBLIC));
     expect(modelCalls.slice(before)).toHaveLength(1);
     expect(await state(chat)).toMatchObject([{ state: "active", generation: 1 }]);
     expect(await recordedTurns(chat)).toMatchObject([{ steps: 1 }]);
-  }, 35_000);
+  }, 15_000);
 
   describe("after DELETE succeeds and before another event", () => {
     let observed: Awaited<ReturnType<typeof state>>;
