@@ -11,6 +11,7 @@ import {
   count,
   events,
   identity,
+  pauseNotice,
   state,
   trigger,
   usage,
@@ -82,6 +83,7 @@ function WorkflowIndex({ agent, params, navigate, onExpired }: Props) {
                       {state(item)}
                     </b>
                     {why(item) && <small>{why(item)}</small>}
+                    {pauseNotice(item) && <small>{pauseNotice(item)}</small>}
                   </span>
                   <span>
                     <b data-level={usage(item).atLimit ? "unsure" : undefined}>
@@ -210,10 +212,13 @@ function WorkflowView({ agent, id, params, navigate, onExpired, works }: Props &
         ) : (
           <>
             <div className="workflow-heading">
-              <PageHeader
-                title={item.name}
-                description={[state(item), why(item)].filter(Boolean).join(" · ")}
-              />
+              <div>
+                <PageHeader
+                  title={item.name}
+                  description={[state(item), why(item)].filter(Boolean).join(" · ")}
+                />
+                {pauseNotice(item) && <small>{pauseNotice(item)}</small>}
+              </div>
               {item.can.stop && (
                 <div className="workflow-stop">
                   <Dialog
