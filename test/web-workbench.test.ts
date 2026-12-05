@@ -588,6 +588,11 @@ it("reopens the requester's web work, forwards one note, and executes only the c
     state.storage.sql.exec("DELETE FROM meta WHERE key=?", guard);
   });
   const delivered = (await (await request(url, undefined, owner)).json()) as { askMessage: string };
+  const { messages: activeMessages } = await (await request(root + "/messages", undefined, owner)).json() as {messages:ChatMessage[]};
+  const prompt = activeMessages.find(message => message.id === delivered.askMessage)?.text;
+  expect(prompt).toContain("git status");
+  expect(prompt).toMatch(/To approve, reply: approve [A-Z0-9]{4}/);
+  expect(prompt).toMatch(/To refuse, reply: deny [A-Z0-9]{4}/);
   const choice = { question, option: "allow" };
   expect((await request(url + "/decision", choice, owner)).status).toBe(202);
   expect((await request(url + "/decision", choice, owner)).status).toBe(202);
@@ -807,7 +812,6 @@ it("preserves the accepted receipt when ingest does not retain a web input", asy
 });
 
 it.runIf(env.RUN_OUTCOMES === "record")("keeps original queued turn references usable after two web inputs coalesce", async () => {
-  installFakeModel();
   const tenant = "web-coalescing";
   const sub = crypto.randomUUID(), email = sub + "@gmail.com";
   const invitation = await invite(tenant, email);
@@ -820,25 +824,38 @@ it.runIf(env.RUN_OUTCOMES === "record")("keeps original queued turn references u
     const { run } = await response.json() as { run: { scope: string; turn_id: string } };
     return run;
   };
-  const inputs = ["First item", "Second item"].map(text => ({ id: crypto.randomUUID(), text }));
-  const first = await post(inputs[0]);
-  const second = await post(inputs[1]);
-  expect(second.scope).toBe(first.scope);
-  expect(second.turn_id).not.toBe(first.turn_id);
-  model.replies([call("send_message", { text: "Received both items." })], [say("")]);
+  const person = (await reg().webViewer(cookie.split("=")[1]))!.person;
+  const scope = tenant + ":user:" + person;
+  const brain = (env as unknown as Env).BRAIN.getByName(scope);
+  const marker = "Coalescing fixture " + crypto.randomUUID();
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(Date.now() + 60_000);
+  const previousFetch = globalThis.fetch;
+  installFakeModel();
+  model.replies([call("send_message", { text: "Received both items." })]);
   const modelFetch = globalThis.fetch;
   let release!: () => void, started!: () => void;
   const held = new Promise<void>(resolve => { release = resolve; });
   const entering = new Promise<void>(resolve => { started = resolve; });
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input) !== env.OPENAI_BASE_URL + "/responses" || !String(init?.body).includes(marker)) return previousFetch(input, init);
     started();
     await held;
     return modelFetch(input, init);
   });
-  const alarm = wake((env as unknown as Env).BRAIN.getByName(first.scope));
-  const query = "?" + new URLSearchParams({ scope: second.scope });
-  const path = root + "/runs/" + second.turn_id;
+  let alarm: ReturnType<typeof wake> | undefined;
   try {
+    // Native alarms are scheduled on the application clock, one minute ahead of real time.
+    // The fixture wakes this object explicitly after both POST receipts have arrived.
+    const inputs = ["First", "Second"].map(order => ({ id: crypto.randomUUID(), text: order + " " + marker }));
+    const first = await post(inputs[0]);
+    const second = await post(inputs[1]);
+    expect(first.scope).toBe(scope);
+    expect(second.scope).toBe(scope);
+    expect(second.turn_id).not.toBe(first.turn_id);
+    alarm = wake(brain);
+    const query = "?" + new URLSearchParams({ scope });
+    const path = root + "/runs/" + second.turn_id;
     await Promise.race([entering, alarm.then(() => { throw new Error("model request was not reached"); })]);
     const inFlight = await request(root + "/messages", undefined, cookie);
     const { messages: pending } = (await inFlight.json()) as { messages: ChatMessage[] };
@@ -858,18 +875,28 @@ it.runIf(env.RUN_OUTCOMES === "record")("keeps original queued turn references u
     const stopped = await request(main + "/stop" + query, { expected_revision: live.revision }, cookie);
     expect(stopped.status).toBe(200);
     expect(await stopped.json()).toMatchObject({ turn_id: first.turn_id, outcome: "stopped" });
-  } finally {
     release();
     await alarm;
-    vi.unstubAllGlobals();
-  }
-  const history = await request(root + "/messages", undefined, cookie);
-  const { messages } = (await history.json()) as { messages: ChatMessage[] };
-  expect(messages.map(row => row.author)).toEqual(["person", "person"]);
-  for (const message of messages) expect(message.run).toMatchObject({ ...first, outcome: "stopped" });
-  expect(await post(inputs[1])).toEqual(first);
+    const history = await request(root + "/messages", undefined, cookie);
+    const { messages } = (await history.json()) as { messages: ChatMessage[] };
+    expect(messages.map(row => row.author)).toEqual(["person", "person"]);
+    for (const message of messages) expect(message.run).toMatchObject({ ...first, outcome: "stopped" });
+    expect(await post(inputs[1])).toEqual(first);
 
-  expect(modelCalls).toHaveLength(1);
+    expect(modelCalls).toHaveLength(1);
+  } finally {
+    release();
+    try {
+      await alarm;
+    } finally {
+      vi.stubGlobal("fetch", previousFetch);
+      vi.useRealTimers();
+      await runInDurableObject(env.BRAIN.getByName(scope), async (_, state) => {
+        await state.storage.deleteAlarm();
+        expect(await state.storage.getAlarm()).toBeNull();
+      });
+    }
+  }
 });
 
 it("shows active private cancellation choices only to their addressee and hides them after a choice", async () => {

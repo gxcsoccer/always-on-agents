@@ -1782,15 +1782,20 @@ export class BrainAgent extends DurableObject<Env> {
   // A private outbox row no longer holds the words of a delivered prompt. Only these
   // two reader-facing channels may reconstruct a still-open question at its original address.
   async #activePrompt(id: number, connector: "web" | "console"): Promise<string> {
-    const query = () => this.#store.rows<{idem:string; ask:string|null; closed:string|null; guard:string|null; target:string}>(
-      "SELECT idem,ask,closed,guard,target FROM outbox WHERE id=? AND private=1 AND status='sent' AND text='' AND json_extract(target,'$.connector')=? AND (idem GLOB 'ask:*' OR idem GLOB 'which:*')", id, connector,
+    const query = () => this.#store.rows<{idem:string; ask:string|null; closed:string|null; guard:string|null; target:string; status:string}>(
+      `SELECT idem,ask,closed,guard,target,status FROM outbox
+       WHERE id=? AND private=1 AND json_extract(target,'$.connector')=?
+         AND (idem GLOB 'ask:*' OR idem GLOB 'which:*')
+         AND ((status='sent' AND text='') OR (?='console' AND idem GLOB 'which:*'))`, id, connector, connector,
     )[0];
     const row = query();
     if (!row) return "";
     const hidden = connector === "web" ? "此问题的详情已隐藏。" : "Private question details are no longer shown.";
     const scope = this.#store.scope();
-    if (row.closed || row.guard || (connector === "web" && (scope.kind !== "user" || JSON.parse(row.target).address?.session !== webSessionKey))) return hidden;
+    if ((row.status !== "sent" && row.status !== "pending") || row.closed || row.guard) return hidden;
+    if (connector === "web" && (scope.kind !== "user" || JSON.parse(row.target).address?.session !== webSessionKey)) return hidden;
     if (row.idem.startsWith("which:")) {
+      if (scope.kind === "chat" && connector === "console") return this.#requests.groupConsoleChoice(row.idem, row.target) ?? hidden;
       if (scope.kind !== "user") return hidden;
       const session = this.#store.rows<{id:string}>("SELECT id FROM sessions WHERE session_key=?", connector === "web" ? webSessionKey : "dm")[0];
       return (session && this.#requests.activeChoice(row.idem, session.id, scope.id)) ?? hidden;
@@ -1850,16 +1855,18 @@ export class BrainAgent extends DurableObject<Env> {
    */
   async outboxSince(connector: string, afterId: number, limit = 50): Promise<{ id: number; text: string; status: string; created_at: number }[]> {
     // A question withdrawn before it went out was never said to anyone, on any channel.
-    const rows = this.#store.rows<{ id: number; text: string; status: string; created_at: number }>(
-      "SELECT id, text, status, created_at FROM outbox WHERE id > ? AND json_extract(target, '$.connector') = ? AND status NOT IN ('withdrawn', 'reconciling', 'void', 'draft') AND NOT (status = 'pending' AND ask IS NOT NULL AND closed IS NOT NULL) ORDER BY id LIMIT ?",
-      afterId,
-      connector,
-      Math.min(limit, 200),
+    const groupPull = connector === "console" && this.#store.scope().kind === "chat";
+    const rows = this.#store.rows<{ id: number; text: string; status: string; created_at: number; group_choice: number }>(
+      "SELECT id, text, status, created_at, (? AND private=1 AND idem GLOB 'which:*') AS group_choice FROM outbox WHERE id > ? AND json_extract(target, '$.connector') = ? AND status NOT IN ('withdrawn', 'reconciling', 'void', 'draft') AND NOT (status = 'pending' AND ask IS NOT NULL AND closed IS NOT NULL) ORDER BY id LIMIT ?",
+      groupPull ? 1 : 0, afterId, connector, Math.min(limit, 200),
     );
-    if (connector === "console") {
-      for (const row of rows) if (!row.text && row.status === "sent") row.text = await this.#activePrompt(row.id, connector);
+    const messages = [];
+    for (const {group_choice, ...row} of rows) {
+      if (group_choice || (connector === "console" && !row.text && row.status === "sent"))
+        row.text = await this.#activePrompt(row.id, "console");
+      messages.push(row);
     }
-    return rows;
+    return messages;
   }
 
   /**
