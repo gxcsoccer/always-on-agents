@@ -1,3 +1,4 @@
+import { shadow } from "../connector-shadow";
 import { comparePersonalStanding, observeOperation } from "../connectors/github-authority-shadow";
 import type { Env } from "../env";
 import { parseScope } from "../events";
@@ -97,7 +98,7 @@ export class GitHubOperations {
     );
     const stored = this.row(request.id);
     const accepted = stored?.proposal === frozen && active(stored);
-    if (accepted && stored.phase === "pending") observeOperation(request, undefined, "wait");
+    if (accepted && stored.phase === "pending") void shadow(() => observeOperation(request, undefined, "wait"));
     return accepted;
   }
   async askGithub(id: string) {
@@ -358,7 +359,7 @@ export class GitHubOperations {
       live.generation === r.personal.generation &&
       live.mark === r.personal.mark
     );
-    await comparePersonalStanding(r,typeof live === "object" ? live : null,stands).catch(() => {});
+    await shadow(() => comparePersonalStanding(r, typeof live === "object" ? live : null, stands));
     return stands;
   }
   async comment(
@@ -502,7 +503,7 @@ export class GitHubOperations {
         if (winner.via === "feishu" && !(await this.personalStands(r)))
           return { not: "personal grant changed" };
         const result = await fresh(r, winner);
-        observeOperation(r, winner, "not" in result ? "refuse" : "allow", "not" in result);
+        void shadow(() => observeOperation(r, winner, "not" in result ? "refuse" : "allow", "not" in result));
         return "not" in result ? result : { ok: { ticket: result.ok, revision: row.revision } };
       },
       claim: ({ ticket, revision }) =>

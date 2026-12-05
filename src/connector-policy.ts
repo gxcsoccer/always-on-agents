@@ -101,18 +101,14 @@ export function evaluatePolicy(input: PolicyInput): PolicyResult {
 /** Disagreements only. Neither subjects nor call references belong in shared logs. */
 export function comparePolicy(tier: Tier, live: Decision, result: PolicyResult) {
   if (live === result.decision) return;
-  try {
-    console.warn(
-      JSON.stringify({
-        connector_policy: "shadow",
-        tier,
-        live,
-        shadow: result.decision,
-        waits: result.pending.map((h) => h.origin),
-        refusals: result.refusals,
-      }),
-    );
-  } catch {
-    // A telemetry sink cannot hold or abort a native operation.
-  }
+  console.warn(
+    JSON.stringify({
+      connector_policy: "shadow",
+      tier,
+      live,
+      shadow: result.decision,
+      waits: result.pending.map((h) => h.origin),
+      refusals: result.refusals,
+    }),
+  );
 }

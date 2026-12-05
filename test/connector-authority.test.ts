@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { shadow } from "../src/connector-shadow";
 import { bindAuthority } from "../src/connector-authority";
 import {
   observeOperation,
@@ -40,7 +41,7 @@ const source = (path: string) => ({
 });
 
 describe("host-owned connector observations", () => {
-  it("compares the exact frozen winning route and keeps a failing log sink outside the native claim", () => {
+  it("compares the exact frozen winning route and keeps a failing log sink outside the native claim", async () => {
     const log = vi.spyOn(console, "warn").mockImplementation(() => {});
     const proposal = { ...request, personal: grant };
     try {
@@ -56,7 +57,7 @@ describe("host-owned connector observations", () => {
       log.mockImplementation(() => {
         throw Error("log sink unavailable");
       });
-      expect(() => observeOperation(proposal, undefined, "allow")).not.toThrow();
+      await expect(shadow(() => observeOperation(proposal, undefined, "allow"))).resolves.toBeUndefined();
     } finally {
       log.mockRestore();
     }

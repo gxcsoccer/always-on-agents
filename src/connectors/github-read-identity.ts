@@ -1,3 +1,4 @@
+import { shadow } from "../connector-shadow";
 import { observeOrdinary } from "./github-authority-shadow";
 import { type Scope, scopeName } from "../events";
 import type { Env } from "../env";
@@ -44,10 +45,12 @@ export async function publicReader(env: Env, scope: Scope, repo: string, reposit
   const facts = { visibility: "public" as const, covered: installed, publicContent: true, personal: !!person, unsteered: !!person, member: place.kind === "internal_group" };
   const audit = { repo, place, facts };
   const choice = credentialFor({ kind: "repo.read", tier: "read", repo, route: "/repos/{repo}/…" }, place, facts);
-  if (actor.callId) {
+  void shadow(() => {
+    const call = actor.callId;
+    if (!call) return;
     const identity = "use" in choice ? choice.use === "personal" ? (person ? "personalOAuth" : undefined) : choice.use : undefined;
-    observeOrdinary(tool,actor.callId,identity,true,"use" in choice && (choice.use !== "personal" || !!person) ? "allow" : "refuse");
-  }
+    observeOrdinary(tool, call, identity, true, "use" in choice && (choice.use !== "personal" || !!person) ? "allow" : "refuse");
+  });
   if (!("use" in choice)) return { problem: "identity" };
   if (choice.use === "personal") return person ? { use: "personal", ...person, audit } : { problem: "identity" };
   return { use: choice.use, audit };

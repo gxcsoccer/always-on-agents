@@ -1,3 +1,4 @@
+import { shadow } from "../connector-shadow";
 import { observeDisclosure } from "../connectors/github-disclosure-shadow";
 import { reviewSourcesVisible } from "../connectors/github-personal-review";
 /**
@@ -395,7 +396,7 @@ export class BrainAgent extends DurableObject<Env> {
     if (r.op.kind === "review" && r.op.body) {
       const sources = r.origin.run ? JSON.parse(this.#store.meta("sources:"+r.origin.run) ?? "[]") : [];
       const visible = !!r.origin.run && reviewSourcesVisible(r.repo,sources);
-      this.ctx.waitUntil(observeDisclosure(r,sources,visible).catch(() => {}));
+      this.ctx.waitUntil(shadow(() => observeDisclosure(r, sources, visible)));
       if (!visible) return false;
     }
     return this.#operationChat.stands(r,winner);

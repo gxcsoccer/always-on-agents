@@ -1,3 +1,4 @@
+import { shadow } from "../connector-shadow";
 /**
  * What a run's tools do: the Brain's own (memory, timers, messages, reviews) and the way into a
  * connector's tools, for one run. Built on the Brain's database; the requests part, the outbox and
@@ -270,7 +271,7 @@ export class RunTools {
       const made = await reminderGrant(this.#b.env, this.#s.scope(), acting.origin, acting.person, place, repo, identity).catch(() => "later" as const);
       if (made === "later") return (later = true), false;
       if (made === "no") return unconfirmed.push(repo), false;
-      await observeReminder(this.#s.scope(),acting.origin,acting.person,place,run.id,made,identity).catch(() => {});
+      await shadow(() => observeReminder(this.#s.scope(), acting.origin, acting.person, place, run.id, made, identity));
       grants.push(made);
       return true;
     };
