@@ -182,9 +182,9 @@ describe.runIf(env.RUN_OUTCOMES === "record")("stopping while the worker is wait
     expect(await (await card.reload()).json()).toMatchObject({ outcome: "stopped" });
   });
 
-  it.fails("shows the person and deadline for a visible approval instead of returning deciding", () => {
+  it.fails("shows who is being waited on when a worker approval has no deadline", () => {
     expect(card.panel).toMatchObject({
-      outcome: "waiting_confirmation", wait: { on: { label: expect.any(String) }, deadline_at: expect.any(Number) },
+      outcome: "waiting_confirmation", wait: { on: { ref: "self" }, deadline_at: null },
       can: { stop: true },
     });
   });
