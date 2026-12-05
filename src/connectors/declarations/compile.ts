@@ -1,4 +1,4 @@
-import type { Binding, Bundle, Decl, Schema, Slot } from "./index";
+import type { Binding, Bundle, ChannelDestination, Decl, Schema, Slot } from "./index";
 import { digest, freeze, snapshot, type Immutable } from "./content";
 import { validateBundle } from "./validate";
 
@@ -158,7 +158,10 @@ function checkedEntry(registration: Registration): ManifestEntry {
       case "channel":
         if (!d.places.length) throw new Error("channel has no places: " + d.key);
         bind(d.verify, "channel.verify");
-        for (const slot of ["dedupe", "normalize", "routeReply", "standing", "deliver"] as const) bind(d[slot], slot);
+        for (const slot of ["dedupe", "normalize"] as const) bind(d[slot], slot);
+        if (d.delivery !== "none") {
+          for (const slot of ["routeReply", "standing", "deliver"] as const) bind(d[slot], slot);
+        }
         break;
       case "skill":
         for (const path of Object.values(d.files)) {
@@ -194,6 +197,16 @@ function checkedEntry(registration: Registration): ManifestEntry {
   bundle.declarations.sort((a, b) => compare(keyOf(a), keyOf(b)));
   return { bundle, adapterDigest, files: files as Record<string, string>,
     bindings: Array.from(handlers.values(), ({ name, slot }) => ({ name, slot })).sort((a,b) => compare(a.name,b.name)) };
+}
+
+/** Work destinations are chosen at binding time. An event's source channel has no implied delivery rights. */
+export function compileDestination(catalog: Catalog, ref: ChannelDestination) {
+  const bundle = catalog.bundles.find(b => b.bundle.connector === ref.connector && b.digest === ref.digest);
+  const channel = bundle?.bundle.declarations.find(d => d.kind === "channel" && d.key === ref.key && d.revision === ref.revision);
+  if (channel?.kind !== "channel") throw Error("unknown pinned destination channel");
+  if (channel.delivery === "none") throw Error("receive-only destination channel");
+  if (!channel.places.includes(ref.kind)) throw Error("unsupported destination place");
+  return channel;
 }
 
 /** Pure registration. Compilation does not invoke handlers, resolve credentials or change dispatch. */

@@ -102,8 +102,9 @@ type Tool = Header & { kind: "tool"; description: Text; input: Schema; output: S
   | { tier: "proposeHighWrite"; identities: GrantIdentity[]; freeze: Handler; routes: {
       via: Via; as: GrantIdentity; verify: Handler }[]; recheck: Handler; send: Handler; readback: Handler })
 type Channel = Header & { kind: "channel"; connection: Key; places: Place[];
-  verify: Handler; dedupe: Handler; normalize: Handler; routeReply: Handler;
-  standing: Handler; deliver: Handler }
+  verify: Handler; dedupe: Handler; normalize: Handler } & (
+  | { delivery: "none" }
+  | { delivery?: never; routeReply: Handler; standing: Handler; deliver: Handler })
 type Skill = Header & { kind: "skill"; description: Text; files: Text;
   suggestedTools: Key[]; load: "onDemand" }
 type Trigger = Header & { kind: "trigger"; connection: Key; needs: Key[];
@@ -480,7 +481,9 @@ GitHub 适配器只按实际请求分类一次，再把结果映射到下表。�
 
 两种连接器跑相同的一致性用例：缺少授权、重复事件、撤销设置人委托、跨地点披露和停止与投递并发。只需新增清单、平台适配器和一处静态注册。共享宿主若要写入 GitLab 专有标识、权限、事件或批准字符串，说明契约缺项。[GitLab webhook 事件](https://docs.gitlab.com/user/project/integrations/webhook_events/) · [合并请求 API](https://docs.gitlab.com/api/merge_requests/)
 
-只读样例已加入编译目录。两种提供方运行上述五个用例，共用 Brain 的 SQLite 收件箱和设置人委托校验。测试驱动器负责接收事件和投递前的最终核验。GitLab 的接口响应、入站核验回执和授权状态使用模拟数据。当前渠道契约也要求被动渠道提供回复和投递处理器，样例在这两个入口均拒绝操作。线上事件绑定和隔离运行留待后续阶段验证。
+GitLab 在目录中将 webhook 渠道声明为 `delivery: "none"`，保留入站核验、去重和归一化处理。工作选择目的地时，编译器按连接器、渠道键、包摘要、声明修订和地点类型核对目标，并拒绝只收事件的渠道。已有双向渠道沿用三个出站处理器。
+
+两个提供方的验收用例共用影子事件绑定接口。设置人确认的预览摘要包含触发器、资源、授权依据和出站渠道。交接前核对具体地点、当前授权和来源受众，SQLite 所有者在记录认领的同一事务里复核设置人委托、绑定代次和活跃状态。暂停和停止会递增代次，重复事件可取回已有回执。每次影子调用均经过 `shadow()`，仅记录诊断状态。提供方响应和权限观测使用模拟数据，线上派发和隔离运行留待后续阶段验证。
 
 ## 9. 第五步的控制台投影
 

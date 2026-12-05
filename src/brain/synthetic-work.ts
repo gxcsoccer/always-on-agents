@@ -1,13 +1,13 @@
-import { accepts, eventMatches, type BoundTrigger, type Definition, type TriggerArgs, type TriggerDefinition, type VerifiedEvent } from "../connector-triggers";
-import type { Catalog } from "../connectors/declarations/compile";
+import { accepts, eventMatches, type BoundTrigger, type Definition, type TriggerArgs, type VerifiedEvent } from "../connector-triggers";
+import { compileDestination, type Catalog } from "../connectors/declarations/compile";
 import { digest, snapshot } from "../connectors/declarations/content";
-import type { Json } from "../connectors/declarations";
+import { pinnedTrigger } from "../registered-triggers";
+import { shadow } from "../connector-shadow";
+import type { BindingAuthority as Authority, BindingReceipt as Receipt, ChannelDestination, EventBindingPort, Json } from "../connectors/declarations";
 
 // Opaque references supplied by the synthetic owner after verifying the entry, destination and grant generation.
-type Authority = { setter: string; place: string; grant: string };
 type Proposal = { definition: Definition; args: TriggerArgs };
-type Spec = { authority: Authority; triggers: BoundTrigger[]; expectedGeneration: number | null; expiresAt: number };
-type Receipt = { generation: number; state: "active" | "paused" | "stopped" };
+type Spec = { authority: Authority; destination?: ChannelDestination; triggers: BoundTrigger[]; expectedGeneration: number | null; expiresAt: number };
 type Live = Receipt & { spec: Spec };
 type Signal = ({ source: "event"; delivery: string } & VerifiedEvent) |
   { source: "schedule"; definition: Definition; binding: number; intendedAt: number };
@@ -45,15 +45,8 @@ export class SyntheticWork implements WorkHooks {
     this.storage.sql.exec("INSERT OR REPLACE INTO synthetic_work (key,value) VALUES (?,?)", JSON.stringify([this.binding, key]), JSON.stringify(value));
   }
 
-  private definition(ref: Definition): TriggerDefinition {
-    const entry = this.ports.catalog.bundles.find(b => b.bundle.connector === ref.connector && b.digest === ref.digest);
-    const trigger = entry?.bundle.declarations.find(d => d.kind === "trigger" && d.key === ref.key && d.revision === ref.revision);
-    if (trigger?.kind !== "trigger") throw Error("unknown pinned trigger");
-    return trigger;
-  }
-
   private bind({ definition, args }: Proposal, authority: Authority): BoundTrigger {
-    const trigger = this.definition(definition);
+    const trigger = pinnedTrigger(this.ports.catalog, definition);
     if (!accepts(trigger.input, args.input)) throw Error("invalid trigger input");
     const resource = this.ports.resource(definition, args.input, authority);
     if (!resource || !this.ports.stands(authority, resource)) throw Error("unbound resource");
@@ -72,13 +65,17 @@ export class SyntheticWork implements WorkHooks {
       ...(input !== undefined && probe && { changeProbe: { readTool: probe.readTool, validate: probe.validate, fingerprint: probe.fingerprint } }) };
   }
 
-  async preview(authority: Authority, proposals: Proposal[], expectedGeneration: number | null) {
+  async preview(authority: Authority, proposals: Proposal[], expectedGeneration: number | null,
+    event?: { destination: ChannelDestination; grantStands: HandoffChecks["grantStands"] }) {
+    if (event) compileDestination(this.ports.catalog, event.destination);
     if (!this.ports.stands(authority) || !proposals.length) throw Error("ineligible preview");
     if ((this.get<Live>("live")?.generation ?? null) !== expectedGeneration) throw Error("stale generation");
     const triggers = proposals.map(p => this.bind(p, authority));
+    if (event && (triggers.length !== 1 || triggers[0].source !== "event")) throw Error("expected one event trigger");
     const keys = triggers.map(t => JSON.stringify(snapshot([t.definition, t.args])));
     if (new Set(keys).size !== keys.length) throw Error("duplicate trigger binding");
-    const spec: Spec = structuredClone({ authority, triggers, expectedGeneration, expiresAt: Date.now() + 600_000 });
+    const spec: Spec = structuredClone({ authority, ...(event && { destination: event.destination }), triggers, expectedGeneration, expiresAt: Date.now() + 600_000 });
+    if (event && !await event.grantStands(spec.authority, spec.triggers[0].resource)) throw Error("grant no longer stands");
     const hash = await digest({ binding: this.binding, spec });
     const ref = crypto.randomUUID();
     this.put("preview:" + ref, { hash, spec });
@@ -95,6 +92,10 @@ export class SyntheticWork implements WorkHooks {
       const key = "activation:" + confirmation;
       const prior = this.get<{ hash: string; receipt: Receipt }>(key);
       if (prior) return prior.hash === hash ? prior.receipt : undefined;
+      if (spec.destination) {
+        compileDestination(this.ports.catalog, spec.destination);
+        for (const trigger of spec.triggers) pinnedTrigger(this.ports.catalog, trigger.definition);
+      }
       if (spec.triggers.some(t => !this.ports.stands(spec.authority, t.resource))) return;
       const live = this.get<Live>("live");
       if (spec.expiresAt <= Date.now() || (live?.generation ?? null) !== spec.expectedGeneration ||
@@ -138,6 +139,31 @@ export class SyntheticWork implements WorkHooks {
     });
   }
 
+  async bindEvent(actor: Authority, preview: string, hash: string, confirmation: string, checks: HandoffChecks) {
+    const shown = this.get<{ hash: string; spec: Spec }>("preview:" + preview);
+    if (!shown?.spec.destination || shown.hash !== hash || !confirmation) return;
+    const { authority, triggers } = shown.spec;
+    if (actor.setter !== authority.setter || actor.grant !== authority.grant || actor.place !== authority.place ||
+        !await checks.grantStands(authority, triggers[0].resource)) return;
+    return this.activate(actor, preview, hash, confirmation);
+  }
+
+  async recheckEvent(generation: number, signal: VerifiedEvent & { delivery: string }, place: string, checks: HandoffChecks) {
+    const live = this.get<Live>("live");
+    if (!live?.spec.destination || live.spec.authority.place !== place || live.generation !== generation) return "void";
+    compileDestination(this.ports.catalog, live.spec.destination);
+    for (const trigger of live.spec.triggers) pinnedTrigger(this.ports.catalog, trigger.definition);
+    const key = this.enqueue(generation, { ...signal, source: "event" });
+    if (!key) return "void";
+    if (this.get<{ claimed: boolean }>("fire:" + key)?.claimed) return "already_claimed";
+
+    const { authority, destination } = live.spec;
+    const { resource } = signal;
+    if (!await checks.grantStands(authority, resource) || !await checks.mayShow(authority, resource, destination) ||
+        !await checks.grantStands(authority, resource)) return "void";
+    return this.claim(key);
+  }
+
   // Claim and control are synchronous transactions in the same owner. A claim already won keeps its receipt.
   claim(key: string): "claimed" | "already_claimed" | "void" {
     return this.storage.transactionSync(() => {
@@ -145,10 +171,39 @@ export class SyntheticWork implements WorkHooks {
       if (!fire) return "void";
       if (fire.claimed) return "already_claimed";
       const live = this.get<Live>("live");
-      if (!live || live.state !== "active" || fire.generation !== live.generation ||
+      if (!live || live.state !== "active" || fire.generation !== live.generation || !this.ports.stands(live.spec.authority) ||
           fire.resources.some(resource => !this.ports.stands(live.spec.authority, resource))) return "void";
       this.put("fire:" + key, { ...fire, claimed: true });
       return "claimed";
     });
   }
+}
+
+type HandoffChecks = {
+  grantStands(authority: Authority, resource: string): Promise<boolean>;
+  mayShow(authority: Authority, resource: string, destination: ChannelDestination): Promise<boolean>;
+};
+
+// Only shadow receipts can leave this port. It never enqueues a live Brain event.
+export function shadowEventBindings(storage: DurableObjectStorage, binding: string,
+  ports: Omit<OwnerPorts, "validProbe"> & HandoffChecks): EventBindingPort {
+  let owner: SyntheticWork;
+  async function observe<T>(use: (work: SyntheticWork) => T | Promise<T>) {
+    let result: T | undefined;
+    await shadow(async () => {
+      owner ??= new SyntheticWork(storage, binding, { ...ports, validProbe: () => false });
+      result = await use(owner);
+    });
+    return result;
+  }
+  return {
+    preview: (authority, definition, input, destination, generation) => observe(async work => {
+      const { ref, digest } = await work.preview(authority, [{ definition, args: { input } }], generation,
+        { destination, grantStands: ports.grantStands });
+      return { ref, digest };
+    }),
+    bind: (actor, preview, digest, confirmation) => observe(work => work.bindEvent(actor, preview, digest, confirmation, ports)),
+    recheckBeforeHandoff: (generation, signal, place) => observe(work => work.recheckEvent(generation, signal, place, ports)),
+    control: (actor, generation, op) => observe(work => work.control(actor, binding, generation, op)),
+  };
 }

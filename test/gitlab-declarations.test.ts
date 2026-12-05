@@ -2,9 +2,8 @@ import { runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { describe, expect, it, vi } from "vitest";
 import config, { declarationBundles } from "../src/agent.config";
-import { delegationStands } from "../src/brain/delegation";
-import { BrainStore } from "../src/brain/store";
-import type { AdapterPorts, Binding, Ctx, Frozen, Json, Slot } from "../src/connectors/declarations";
+import { shadowEventBindings } from "../src/brain/synthetic-work";
+import type { AdapterPorts, Binding, ChannelDestination, Ctx, Frozen, Json, Slot } from "../src/connectors/declarations";
 import { compileCatalog } from "../src/connectors/declarations/compile";
 import { githubPins } from "../src/connectors/github-declarations";
 import { personalVerdict } from "../src/connectors/github-scheduled-authority";
@@ -69,6 +68,7 @@ function gitlab() {
   const ports = { provider };
   const read = () => slot("read.execute")(ports, ctx, frozen, input, "call");
   return { access, payload, ports, reads, read, response,
+    connector: "gitlab", trigger: "mergeRequest.changed", input: input as Json, resource: resource + "/merge_requests/2",
     removeGrant: () => { access.present = false; },
     grantStands: async () => (await slot("scope")(ports, ctx, frozen)) !== null,
     async deliveryKey() {
@@ -92,12 +92,13 @@ function github() {
   const repo = "sample/repo";
   const grant = { account: 2, generation: 1, mark: "1" };
   let present = true;
-  return { removeGrant: () => { present = false; },
+  return { connector: "github", trigger: "watch.pr", input: { repository: repo } as Json, resource: repo,
+    removeGrant: () => { present = false; },
     grantStands: async () => personalVerdict(grant, present ? grant : "unauthorised").state === "yes",
     async deliveryKey() {
       const pin = githubPins.webhookKey;
       const owner = pin.forOwner(async native => {
-        const result = native("pull_request", { action: "synchronize", repository: { full_name: repo },
+        const result = native("pull_request", { action: "opened", repository: { full_name: repo },
           pull_request: { id: 7, number: 2, head: { sha: revision }, base: {} } });
         if (!result?.event) throw Error("expected pull request event");
         return result.event.source_id;
@@ -121,11 +122,8 @@ describe("compile-only GitLab declarations", () => {
       ["projectAccess", "mergeRequest.read", "projectEvents", "summariseChanges", "mergeRequest.changed"].sort());
     expect(config.connectors.map(c => c.name)).not.toContain("gitlab");
     expect(manifest.bundle.declarations.filter(d => d.kind === "tool").map(d => d.tier)).toEqual(["read"]);
-    const { ports } = gitlab();
-    expect(await slot("routeReply")(ports, null, resource)).toBeNull();
-    expect(await slot("standing")(ports, ctx, resource, [])).toBe(false);
-    expect(await slot("deliver")(ports, ctx, resource, {}, "")).toEqual({ outcome: "refused", evidence: [] });
-    expect(ports.provider).not.toHaveBeenCalled();
+    expect(manifest.bundle.declarations.find(d => d.kind === "channel")).toMatchObject({ delivery: "none" });
+    for (const slot of ["routeReply", "standing", "deliver"]) expect(manifest.bindings.some(b => b.slot === slot)).toBe(false);
   });
   it("checks account generation, instance, project, IID and revision on simulated reads", async () => {
     const f = gitlab();
@@ -180,67 +178,104 @@ describe("compile-only GitLab declarations", () => {
   });
 });
 
-// The event-binding dispatcher is not live. Drive the existing Brain inbox and
-// delegation checks from a test owner, identically for both provider adapters.
-let sequence = 0;
+const authority = { setter: entry.subject, place: ctx.place, grant: "generation-1" };
 type Fixture = ReturnType<typeof github>;
-async function withBinding(use: (store: BrainStore) => Promise<void>) {
-  const brain = env.BRAIN.getByName("fixture:user:binding-" + ++sequence);
-  await runInDurableObject(brain, async (_instance, state) => {
-    const store = new BrainStore(state);
-    const mark = { subject: "instruction", revision: 1, holder: "original" };
-    store.sql.exec("INSERT INTO revisions (subject,revision,holder) VALUES (?,?,?)", mark.subject, mark.revision, mark.holder);
-    store.sql.exec("INSERT INTO timers (id,due_at,session_key,note,created_at,delegation) VALUES ('binding',0,?,'',1,?)",
-      ctx.place, JSON.stringify({ place: ctx.place, made_from: [mark], created_at: 1 }));
-    await use(store);
+
+function bench(storage: DurableObjectStorage, catalog: Awaited<ReturnType<typeof compileCatalog>>, provider: Fixture) {
+  const entry = catalog.bundles.find(b => b.bundle.connector === provider.connector)!;
+  const trigger = entry.bundle.declarations.find(d => d.key === provider.trigger);
+  if (trigger?.kind !== "trigger" || trigger.source !== "event") throw Error("missing event trigger");
+  const definition = { key: trigger.key, connector: provider.connector, digest: entry.digest, revision: trigger.revision };
+  const outbound = catalog.bundles.find(b => b.bundle.connector === "github")!;
+  const destination: ChannelDestination = { key: "repository", connector: "github", digest: outbound.digest, revision: 1, kind: "resourceThread" };
+  let delegated = true;
+  const open = () => shadowEventBindings(storage, "work", {
+    catalog, resource: () => provider.resource,
+    stands: (a, resource) => delegated && a.setter === authority.setter && a.grant === authority.grant &&
+      a.place === authority.place && (!resource || resource === provider.resource),
+    canControl: (actor, owner) => actor.setter === owner.setter && actor.grant === owner.grant,
+    grantStands: () => provider.grantStands(),
+    mayShow: a => provider.mayShow(a.place),
   });
+  const port = open();
+  const preview = (target = destination) => port.preview(authority, definition, provider.input, target, null);
+  const activate = async () => {
+    const shown = await preview();
+    expect(shown).toBeDefined();
+    expect(await port.bind(authority, shown!.ref, shown!.digest, "confirmed")).toEqual({ generation: 1, state: "active" });
+  };
+  const deliver = async (place = ctx.place) => open().recheckBeforeHandoff(1, {
+    connector: definition.connector, channel: trigger.channel, event: trigger.event, trigger: trigger.key,
+    resource: provider.resource, delivery: await provider.deliveryKey(),
+  }, place);
+  const passive = catalog.bundles.find(b => b.bundle.connector === "gitlab")!;
+  return { port, provider, preview, activate, deliver,
+    passive: { ...destination, connector: "gitlab", key: "projectEvents", digest: passive.digest },
+    revoke: () => { delegated = false; } };
 }
-async function deliver(store: BrainStore, provider: Fixture, destination = ctx.place, beforeCommit?: () => Promise<void>) {
-  if (delegationStands(store, "binding", 1) !== "live" || !await provider.grantStands()) return false;
-  const key = await provider.deliveryKey();
-  if (!await provider.mayShow(destination)) return false;
-  await beforeCommit?.();
-  if (!await provider.grantStands() || delegationStands(store, "binding", 1) !== "live") return false;
-  return store.insertEvent({ source: "fixture", source_id: key, kind: "change", session_key: destination,
-    principal: { kind: "automation", id: "source", display: "", explicit: false } });
-}
+
 describe.each([{ name: "GitHub", setup: github }, { name: "GitLab", setup: gitlab }])("$name read-only conformance", ({ setup }) => {
-  it("rejects a missing grant before a read or delivery", () => withBinding(async store => {
-    const provider = setup();
-    provider.removeGrant();
-    const read = vi.spyOn(provider, "mayShow");
-    expect(await deliver(store, provider)).toBe(false);
+  async function within(check: (binding: ReturnType<typeof bench>) => Promise<void>) {
+    const catalog = await compileCatalog(declarationBundles);
+    await runInDurableObject(env.BRAIN.getByName("fixture:user:" + crypto.randomUUID()), async (_instance, state) => {
+      await check(bench(state.storage, catalog, setup()));
+      expect(state.storage.sql.exec("SELECT id FROM inbox").toArray()).toEqual([]);
+    });
+  }
+  it("refuses to preview a passive destination for an event binding", () => within(async b => {
+    expect(await b.preview(b.passive)).toBeUndefined();
+    expect(await b.deliver()).toBe("void");
+  }));
+  it("rejects a missing grant before binding or reading", () => within(async b => {
+    const shown = (await b.preview())!;
+    b.provider.removeGrant();
+    expect(await b.preview()).toBeUndefined();
+    expect(await b.port.bind(authority, shown.ref, shown.digest, "confirmed")).toBeUndefined();
+    expect(await b.deliver()).toBe("void");
+  }));
+  it("rechecks the frozen grant after activation", () => within(async b => {
+    await b.activate();
+    b.provider.removeGrant();
+    const read = vi.spyOn(b.provider, "mayShow");
+    expect(await b.deliver()).toBe("void");
     expect(read).not.toHaveBeenCalled();
-    expect(store.rows("SELECT id FROM inbox")).toEqual([]);
   }));
-  it("admits a duplicated provider event once", () => withBinding(async store => {
-    const provider = setup();
-    expect((await Promise.all([deliver(store, provider), deliver(store, provider)])).sort()).toEqual([false, true]);
-    expect(store.rows("SELECT id FROM inbox")).toHaveLength(1);
+  it("claims a duplicate delivery once across reopened owners", () => within(async b => {
+    await b.activate();
+    expect((await Promise.all([b.deliver(), b.deliver()])).sort()).toEqual(["already_claimed", "claimed"]);
   }));
-  it("drops a delivery when the setter withdraws the instruction", () => withBinding(async store => {
-    const provider = setup();
-    expect(await deliver(store, provider, ctx.place, async () => {
-      store.sql.exec("UPDATE revisions SET deleted = 1 WHERE subject = 'instruction'");
-    })).toBe(false);
-    expect(store.rows("SELECT id FROM inbox")).toEqual([]);
+  it("rechecks setter delegation after the audience lookup", () => within(async b => {
+    await b.activate();
+    vi.spyOn(b.provider, "mayShow").mockImplementationOnce(async () => { b.revoke(); return true; });
+    expect(await b.deliver()).toBe("void");
   }));
-  it("withholds the same read in another place", () => withBinding(async store => {
-    const provider = setup();
-    expect(await deliver(store, provider, "elsewhere")).toBe(false);
-    expect(store.rows("SELECT id FROM inbox")).toEqual([]);
-    expect(await deliver(store, provider)).toBe(true);
+  it("binds disclosure to the frozen place and current audience", () => within(async b => {
+    await b.activate();
+    const current = vi.spyOn(b.provider, "mayShow");
+    expect(await b.deliver("elsewhere")).toBe("void");
+    expect(current).not.toHaveBeenCalled();
+    current.mockResolvedValueOnce(false);
+    expect(await b.deliver()).toBe("void");
+    expect(await b.deliver()).toBe("claimed");
   }));
-  it("honours a stop between reading the source and committing delivery", () => withBinding(async store => {
-    const provider = setup();
-    const entered = Promise.withResolvers<void>();
-    const resume = Promise.withResolvers<void>();
-    const pending = deliver(store, provider, ctx.place, () => { entered.resolve(); return resume.promise; });
+  it.each(["pause", "stop"] as const)("fences a handoff racing %s by generation", op => within(async b => {
+    await b.activate();
+    const entered = Promise.withResolvers<void>(), resume = Promise.withResolvers<boolean>();
+    vi.spyOn(b.provider, "mayShow").mockImplementationOnce(() => { entered.resolve(); return resume.promise; });
+    const racing = b.deliver();
     await entered.promise;
-    store.sql.exec("UPDATE timers SET status = 'cancelled' WHERE id = 'binding'");
-    resume.resolve();
-    expect(await pending).toBe(false);
-    expect(await deliver(store, provider)).toBe(false);
-    expect(store.rows("SELECT id FROM inbox")).toEqual([]);
+    expect(await b.port.control(authority, 2, op)).toBeUndefined();
+    const receipt = await b.port.control(authority, 1, op);
+    expect(receipt).toEqual({ state: op === "pause" ? "paused" : "stopped", generation: 2 });
+    resume.resolve(true);
+    expect(await racing).toBe("void");
+    expect(await b.deliver()).toBe("void");
+    expect(await b.port.control(authority, 1, op)).toEqual(receipt);
+  }));
+  it("contains observer failure before a shadow claim", () => within(async b => {
+    await b.activate();
+    vi.spyOn(b.provider, "mayShow").mockRejectedValueOnce(Error("observation unavailable"));
+    expect(await b.deliver()).toBeUndefined();
+    expect(await b.deliver()).toBe("claimed");
   }));
 });

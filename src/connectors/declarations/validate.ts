@@ -141,9 +141,12 @@ const declarations: Check = (value, path) => {
           send: string, readback: string, routes: list(shape({ via: vias, as: choices(...grantKinds), verify: string })) })(r, path);
       return shape({ ...tool, identities, tier: choices("read", "lowWrite"), execute: string })(r, path);
     }
-    case "channel":
-      return shape({ ...header, kind: choices("channel"), connection: string, places: uniqueList(choices("direct","group","resourceThread")),
-        verify: string, dedupe: string, normalize: string, routeReply: string, standing: string, deliver: string })(r, path);
+    case "channel": {
+      const common = { ...header, kind: choices("channel"), connection: string, places: uniqueList(choices("direct","group","resourceThread")),
+        verify: string, dedupe: string, normalize: string };
+      return r.delivery === "none" ? shape({ ...common, delivery: choices("none") })(r, path) :
+        shape({ ...common, routeReply: string, standing: string, deliver: string })(r, path);
+    }
     case "skill":
       return shape({ ...header, kind: choices("skill"), description: text, files: text, suggestedTools: refs, load: choices("onDemand") })(r, path);
     case "trigger":

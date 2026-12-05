@@ -102,8 +102,9 @@ type Tool = Header & { kind: "tool"; description: Text; input: Schema; output: S
   | { tier: "proposeHighWrite"; identities: GrantIdentity[]; freeze: Handler; routes: {
       via: Via; as: GrantIdentity; verify: Handler }[]; recheck: Handler; send: Handler; readback: Handler })
 type Channel = Header & { kind: "channel"; connection: Key; places: Place[];
-  verify: Handler; dedupe: Handler; normalize: Handler; routeReply: Handler;
-  standing: Handler; deliver: Handler }
+  verify: Handler; dedupe: Handler; normalize: Handler } & (
+  | { delivery: "none" }
+  | { delivery?: never; routeReply: Handler; standing: Handler; deliver: Handler })
 type Skill = Header & { kind: "skill"; description: Text; files: Text;
   suggestedTools: Key[]; load: "onDemand" }
 type Trigger = Header & { kind: "trigger"; connection: Key; needs: Key[];
@@ -478,7 +479,9 @@ The GitHub adapter classifies the actual request once and maps the result as fol
 
 Run exactly the same conformance cases for missing grant, duplicate event, withdrawn setter, cross-place disclosure and stop concurrent with delivery. The only additions should be the declaration bundle, provider adapter and its static registration. If a GitLab identifier, permission, event or approval string is required in the host, the contract is incomplete. [GitLab webhook events](https://docs.gitlab.com/user/project/integrations/webhook_events/) · [Merge requests API](https://docs.gitlab.com/api/merge_requests/)
 
-The compile-only catalogue includes this slice. Both providers run the five cases above against the Brain's SQLite inbox and setter-delegation checks. A test owner drives admission and the final delivery check. GitLab responses, ingress verification receipts and grant state are simulated. The channel contract currently requires reply and delivery slots even for passive events, so this adapter declines both. Live event binding and isolated execution remain later milestones.
+The GitLab catalogue marks its webhook channel `delivery: "none"`. Verification, deduplication and normalisation still accept inbound events. The compiler checks a proposed destination against its connector, channel key, package digest, declaration revision and supported place. This runs when work chooses its destination. Existing bidirectional declarations retain their three outbound handlers.
+
+Both provider fixtures use the same shadow event-binding port. The setter confirms a preview digest covering the trigger, resource, authority and outbound channel. A handoff checks the concrete place, current grant and source audience. The SQLite owner rechecks delegation, generation and active state in the transaction that records the claim. A pause or stop advances the generation. A repeated event can return the existing receipt. Each shadow call runs through `shadow()`; its only output is diagnostic state. Provider responses and authority observations are simulated. Live dispatch and isolated execution remain later milestones.
 
 ## 9. Step 5 console projection
 
