@@ -66,7 +66,8 @@ export function hasTurnRecords(db: SqlStorage) {
 }
 
 export function purgeTurnRecords(db: SqlStorage, before: number, now: number) {
-  if (!hasTurnRecords(db)) return;
+  if (!hasTurnRecords(db)) return false;
+  const batchSize = 500;
   const hasBatchOwners = db.exec(`SELECT name FROM sqlite_master WHERE type='table'
     AND name IN ('workflow_jobs','workflow_batches')`).toArray().length === 2;
   // Each owner supplies its native state. A historical panel outcome cannot keep its own record alive.
@@ -78,7 +79,7 @@ export function purgeTurnRecords(db: SqlStorage, before: number, now: number) {
     WHERE parent.kind='workflow' AND parent.turn=coalesce(candidate.merged_into,candidate.id)
       AND (b.state IN ('open','sealed') OR (b.state='running' AND b.until_at>?2)))` : "";
   // Delete whole turns. ON DELETE CASCADE removes only their origins and spans.
-  db.exec(`DELETE FROM turn_runs WHERE id IN (
+  const deleted = db.exec(`DELETE FROM turn_runs WHERE id IN (
     SELECT candidate.id FROM turn_runs candidate WHERE candidate.decided<?1 AND NOT EXISTS (
     SELECT 1 FROM turn_origins o WHERE o.turn=candidate.id AND (
       (o.kind='run' AND o.source=(SELECT value FROM meta WHERE key='active_run')
@@ -94,7 +95,8 @@ export function purgeTurnRecords(db: SqlStorage, before: number, now: number) {
         SELECT 1 FROM meta WHERE key='workflow-grant-prompt:'||json_extract(o.source,'$[0]')
           AND json_extract(value,'$.idem')='workflow-grant:'||o.source
           AND json_extract(value,'$.expires')>?2 AND coalesce(json_extract(value,'$.declined'),0)=0))
-    )) ${workflow} ORDER BY candidate.rowid LIMIT 500)`, before, now);
+    )) ${workflow} ORDER BY candidate.rowid LIMIT ?3) RETURNING id`, before, now, batchSize).toArray();
+  return deleted.length === batchSize;
 }
 
 /** A scope's own decision record. Sources are stable native keys, never audience credentials. */

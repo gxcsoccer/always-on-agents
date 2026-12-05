@@ -120,17 +120,29 @@ describe("persisted turn outcomes", () => {
     for (const id of [draft,notice,question,parent,input]) expect(turns.get(id)).toBeUndefined();
   }));
 
-  it("limits each housekeeping pass to 500 turns", () => withStorage(state => {
-    const db = state.storage.sql;
-    new TurnRuns(db);
-    db.exec(`WITH RECURSIVE sequence(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM sequence WHERE i<502)
-      INSERT INTO turn_runs(id,outcome,reason,started,decided,authority)
-      SELECT 'old-'||i,'queued','input_queued',1,1,'{}' FROM sequence`);
-    purgeTurnRecords(db,2,3);
-    expect(db.exec("SELECT count(*) AS n FROM turn_runs").one().n).toBe(2);
-    purgeTurnRecords(db,2,3);
-    expect(db.exec("SELECT count(*) AS n FROM turn_runs").one().n).toBe(0);
-  }));
+  it("schedules a full 500-turn batch again in two minutes and keeps daily housekeeping separate", async () => {
+    const stub = env.BRAIN.getByName("fixture:user:"+crypto.randomUUID());
+    await runInDurableObject(stub, async (brain,state) => {
+      const db = state.storage.sql;
+      new TurnRuns(db);
+      db.exec(`WITH RECURSIVE sequence(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM sequence WHERE i<502)
+        INSERT INTO turn_runs(id,outcome,reason,started,decided,authority)
+        SELECT 'old-'||i,'queued','input_queued',1,1,'{}' FROM sequence`);
+      const start = Date.now();
+      await brain.alarm();
+      const daily = db.exec("SELECT value FROM meta WHERE key='housekeeping_at'").one().value;
+      const followup = Number(db.exec("SELECT value FROM meta WHERE key='turn_purge_at'").one().value);
+      expect(db.exec("SELECT count(*) AS n FROM turn_runs").one().n).toBe(2);
+      expect(followup).toBeGreaterThanOrEqual(start + 120_000);
+      expect(followup).toBeLessThanOrEqual(Date.now() + 120_000);
+      expect(await state.storage.getAlarm()).toBe(followup);
+      db.exec("UPDATE meta SET value='1' WHERE key='turn_purge_at'");
+      await brain.alarm();
+      expect(db.exec("SELECT count(*) AS n FROM turn_runs").one().n).toBe(0);
+      expect(db.exec("SELECT value FROM meta WHERE key='turn_purge_at'").toArray()).toEqual([]);
+      expect(db.exec("SELECT value FROM meta WHERE key='housekeeping_at'").one().value).toBe(daily);
+    });
+  });
 
   it.runIf(env.RUN_OUTCOMES !== "record")("purges existing records on a rollback alarm and leaves untouched scopes without capture tables", async () => {
     for (const recorded of [false,true]) {
