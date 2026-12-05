@@ -565,6 +565,7 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
       expect(panel.status).toBe(200);
       expect(await panel.json()).toMatchObject({ turn_id: ref.turn_id });
       // Let the dispatcher read back the accepted outbox receipt on its scheduled retry.
+      expect(await rowsOf(chat.stub, "SELECT a.turn FROM workflow_batches b JOIN turn_origins a ON a.kind='outbox' AND a.source=b.delivery WHERE b.tenant=?", TENANT)).toEqual([{turn:ref.turn_id}]);
       const [batch] = await recordedTurns(chat);
       vi.setSystemTime(batch.due);
       await rest(chat.stub);

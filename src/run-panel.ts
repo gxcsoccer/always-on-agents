@@ -58,10 +58,10 @@ const active: RunOutcome[] = ["queued","deciding","executing","paused","waiting_
 export function openOutcome(state: RunOutcome) { return active.includes(state); }
 
 /** Evidence is checked by the source owner. These edges keep late or repeated owner callbacks from reopening work. */
-export function canTransition(from: RunOutcome, to: RunOutcome, checkpoint?: RunOutcome): boolean {
+export function canTransition(from: RunOutcome, to: RunOutcome, checkpoint?: RunOutcome, reason?: ReasonCode): boolean {
   if (from === to) return false;
   if (openOutcome(from) && (to === "stopped" || to === "unknown")) return true;
-  if (from === "unknown") return to === checkpoint || ["delivered","delivery_unconfirmed","send_failed","execution_error","incomplete","partial","no_reply","no_change","nothing_to_report","ineligible","merged","expired"].includes(to);
+  if (from === "unknown") return (to === "deciding" && reason === "input_admitted") || to === checkpoint || ["delivered","delivery_unconfirmed","send_failed","execution_error","incomplete","partial","no_reply","no_change","nothing_to_report","ineligible","merged","expired"].includes(to);
   if (from === "delivery_unconfirmed") return to === "delivered" || to === "send_failed";
   if (from === "delivered") return to === "answered";
   if (from === "queued") return ["deciding","merged","paused"].includes(to);

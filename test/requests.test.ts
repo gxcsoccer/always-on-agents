@@ -144,6 +144,23 @@ function bench(state: DurableObjectState, record?: "record") {
 }
 
 describe("requests that wait, by themselves", () => {
+  it("settles an ended request from an earlier delivered reply to the same turn", () =>
+    runInDurableObject(env.BRAIN.getByName("acme:user:" + crypto.randomUUID()), (_,state) => {
+      const { store, requests, request, run } = bench(state,"record");
+      const turns = store.turns!;
+      const asked = request("wait");
+      const turn = turns.admit("request",asked.id,{kind:"chat",entry:null},1,"deciding");
+      turns.decide(turn,"waiting_confirmation","question_shown");
+      run("report");
+      turns.link("run","report",turn);
+      store.sql.exec("UPDATE runs SET status='done' WHERE id='report'");
+      store.sql.exec("INSERT INTO outbox(idem,run_id,target,text,authored,status,next_at,created_at) VALUES ('msg:reply','report',?,'example',1,'sent',0,2)",TARGET);
+      turns.settleChat("report");
+      expect(turns.get(turn)?.outcome).toBe("waiting_confirmation");
+      requests.endRequest(asked.id,"void","request closed");
+      expect(turns.get(turn)).toMatchObject({outcome:"delivered",reason:"channel_accepted"});
+    }));
+
   it.each(["cancelled","void","failed"] as const)("closes a shown wait when its owner reports %s", async status => {
     await runInDurableObject(env.BRAIN.getByName("acme:user:" + crypto.randomUUID()), (_brain,state) => {
       const { store, requests, request } = bench(state,"record");

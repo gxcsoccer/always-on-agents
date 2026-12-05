@@ -99,7 +99,7 @@ export class TurnRuns {
     const storedSubject = subject ? JSON.stringify(subject) : null;
     const updatedWait = row.outcome === to && (to === "waiting_confirmation" || to === "waiting_grant")
       && (row.subject !== storedSubject || row.deadline !== deadline);
-    if (!updatedWait && !canTransition(row.outcome,to,row.checkpoint ?? undefined)) return false;
+    if (!updatedWait && !canTransition(row.outcome,to,row.checkpoint ?? undefined,reason)) return false;
     this.db.exec("UPDATE turn_runs SET outcome=?,reason=?,subject=?,revision=revision+1,decided=?,checkpoint=?,deadline=?,ended=? WHERE id=? AND revision=?",
       to,reason,storedSubject,Date.now(),to === "paused" || to === "unknown" ? row.outcome : null,deadline,openOutcome(to) ? null : Date.now(),id,row.revision);
     return true;
@@ -165,7 +165,7 @@ export class TurnRuns {
 
   childClosed(kind: "request" | "task", source: string) {
     const turn = this.from(kind,source);
-    if (turn && !this.hasOutstanding(turn)) this.decide(turn,"unknown","missing_evidence");
+    if (turn) this.settleTurn(turn);
   }
 
   taskResumed(task: string) {
@@ -198,12 +198,19 @@ export class TurnRuns {
   /** A physical run can close before its final send or after the send finished. Both boundaries settle here. */
   settleChat(run: string) {
     const turn = this.from("run",run);
-    const current = turn && this.get(turn);
+    if (turn && this.db.exec("SELECT 1 FROM runs WHERE id=? AND status='done'",run).toArray().length)
+      this.settleTurn(turn);
+  }
+
+  private settleTurn(turn: string) {
+    const current = this.get(turn);
     if (!current || !["deciding","executing","waiting_confirmation","waiting_grant","delivery_unconfirmed","unknown"].includes(current.outcome)) return;
-    const closed = this.db.exec<{status:string}>("SELECT status FROM runs WHERE id=?",run).toArray()[0];
-    if (closed?.status !== "done") return;
-    if (this.hasOutstanding(current.id)) return;
-    const replies = this.db.exec<{status:string;refused:number}>(`SELECT status, EXISTS (SELECT 1 FROM spans s WHERE s.turn_id=? AND s.outbound_id=CAST(outbox.id AS TEXT) AND s.receipt='refused') AS refused FROM outbox WHERE run_id=? AND (authored=1 OR idem LIKE 'answer:%') AND ask IS NULL AND interaction IS NULL ORDER BY id`,turn!,run).toArray();
+    if (this.hasOutstanding(turn)) return;
+    const replies = this.db.exec<{status:string;refused:number}>(`SELECT o.status, EXISTS(
+      SELECT 1 FROM spans s WHERE s.turn_id=a.turn AND s.outbound_id=CAST(o.id AS TEXT) AND s.receipt='refused'
+    ) AS refused FROM turn_origins a
+    JOIN runs r ON r.id=a.source AND r.status='done' JOIN outbox o ON o.run_id=r.id
+    WHERE a.turn=? AND a.kind='run' AND (o.authored=1 OR o.idem LIKE 'answer:%') AND o.ask IS NULL AND o.interaction IS NULL`,turn).toArray();
     if (!replies.length) {
       this.decide(turn,"unknown","missing_evidence");
       return;
