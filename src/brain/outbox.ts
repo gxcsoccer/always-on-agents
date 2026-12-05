@@ -677,7 +677,7 @@ export class Outbox implements Wakes {
       if (dead) this.#s.log("message_undeliverable", { outbox_id: row.id, error: isPrivate ? DELIVERY_WITHHELD : String(err).slice(0, 300) });
       if (dead && row.continuation) this.#b.requests.endRequest(row.continuation, gaveUp === "dead" ? "failed" : "unverified", "its answer could not be delivered");
       // A way in given up on: where it was put somewhere else than the request was made, that place is told it did not get there.
-      if (dead) this.#s.turns?.delivery(row,gaveUp === "dead" ? "refused" : "unconfirmed",Date.now());
+      if (dead) this.#s.turns?.delivery(row,!uncertain && err instanceof DeliveryRejected ? "refused" : "unconfirmed",Date.now());
       if (dead && row.interaction) this.#b.requests.shown(row, gaveUp === "dead" ? "failed" : "unknown");
       if (gone) {
         // (Kept, with nothing of the answer: whoever may ask how the thing stands is told that an answer to it was lost.)

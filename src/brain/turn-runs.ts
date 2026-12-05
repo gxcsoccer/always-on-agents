@@ -125,11 +125,12 @@ export class TurnRuns {
     if (closed?.status !== "done") return;
     const open = this.db.exec("SELECT 1 FROM tasks t JOIN turn_origins a ON a.source=t.id WHERE a.kind='task' AND a.turn=? AND t.status NOT IN ('succeeded','failed','lost','cancelled') LIMIT 1",turn!).toArray();
     if (open.length) return;
-    const replies = this.db.exec<{status:string}>(`SELECT status FROM outbox WHERE run_id=? AND (authored=1 OR idem LIKE 'answer:%') AND ask IS NULL AND interaction IS NULL ORDER BY id`,run).toArray();
+    const replies = this.db.exec<{status:string;refused:number}>(`SELECT status, EXISTS (SELECT 1 FROM spans s WHERE s.turn_id=? AND s.outbound_id=CAST(outbox.id AS TEXT) AND s.receipt='refused') AS refused FROM outbox WHERE run_id=? AND (authored=1 OR idem LIKE 'answer:%') AND ask IS NULL AND interaction IS NULL ORDER BY id`,turn!,run).toArray();
     if (!replies.length || replies.some(r=>["pending","draft"].includes(r.status))) return;
     if (replies.every(r=>r.status === "sent")) this.decide(turn,"delivered","channel_accepted");
-    else if (replies.some(r=>["unverified","reconciling"].includes(r.status))) this.decide(turn,"delivery_unconfirmed","receipt_missing");
-    else if (replies.every(r=>r.status === "dead")) this.decide(turn,"send_failed","channel_refused");
+    else if (replies.some(r=>["unverified","reconciling"].includes(r.status) || (r.status === "dead" && !r.refused))) this.decide(turn,"delivery_unconfirmed","receipt_missing");
+    else if (replies.every(r=>r.status === "dead" && r.refused)) this.decide(turn,"send_failed","channel_refused");
+    else if (replies.some(r=>r.status === "sent") && replies.some(r=>r.refused)) this.decide(turn,"partial","part_unavailable");
   }
   delivery(row: {id?:unknown; idem?:unknown; run_id?:unknown; authored?:unknown; attempts?:unknown; target?:unknown}, state: AttemptReceipt["state"] | "started", at: number) {
     const key = String(row.idem);
@@ -149,7 +150,7 @@ export class TurnRuns {
   }
   purge(before: number) {
     this.db.exec("DELETE FROM spans WHERE started_at<?",before);
-    this.db.exec("DELETE FROM turn_runs WHERE decided<? AND id NOT IN (SELECT a.turn FROM turn_origins a JOIN runs r ON a.source=r.id WHERE a.kind='run' AND r.status='running')",before);
+    this.db.exec("DELETE FROM turn_runs WHERE decided<? AND outcome NOT IN ('executing','waiting_grant','waiting_confirmation','paused') AND id NOT IN (SELECT a.turn FROM turn_origins a JOIN runs r ON a.source=r.id WHERE a.kind='run' AND r.status='running')",before);
   }
   panel(turn: Turn, detailed: boolean, canStop: boolean, viewer: Entry | null, repository: string | null = null): RunPanel {
     const spans = this.db.exec<Span>("SELECT * FROM spans WHERE turn_id=? ORDER BY started_at,rowid",turn.id).toArray();
@@ -168,7 +169,7 @@ export class TurnRuns {
       }
       // v1 operations are fixed vocabulary. No source text, resource labels or provider receipt is exposed.
       if (detailed) steps.push({trace_id:s.trace_id,span_id:s.span_id,stage:s.stage,state:s.status,
-        title:s.operation,summary:null,detail_hidden:false,evidence:[],started_at:s.started_at,
+        title:s.operation,summary:null,detail_hidden:true,evidence:[],started_at:s.started_at,
         ended_at:s.duration_ms === null ? null : s.started_at+s.duration_ms,duration_ms:s.duration_ms});
     }
     const who: Entry | null = turn.subject ? JSON.parse(turn.subject) : null;

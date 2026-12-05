@@ -31,6 +31,9 @@ export type PanelStep = {
   duration_ms: number | null; detail_hidden: boolean; evidence: Evidence[];
   title: string; summary: string | null; started_at: number; ended_at: number | null; output_ref?: string;
 };
+/** Viewer-scoped display fields can be absent or hidden: subject, title, origin.label,
+ * requested_by, repository, stopped_by and wait.on. A trimmed step may expose only its
+ * operation title and an empty evidence list. Neither implies the underlying fact is absent. */
 export type RunPanel = {
   turn_id: string; outcome: RunOutcome; reason_code: ReasonCode; subject: ReasonSubject | null;
   title: string | null; origin: {kind:TurnAuthority["kind"]; label:string|null; ref?:string};
