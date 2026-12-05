@@ -38,7 +38,7 @@ export async function githubAuthorizations(request: Request, url: URL, viewer: C
     { id, owner: ownerOnly ? ownName : undefined, offset: (page - 1) * pageSize });
   const projected = await Promise.all(bindings.slice(0, pageSize).map(async link => {
     const authorization = await env.GITHUB_GRANTS.getByName(link.name).authorizationView(
-      viewer.tenant, link.id, link, ownName === link.name ? who : undefined);
+      viewer.tenant, link.id, link, ownName === link.name ? who : undefined, viewer.role === "agentAdmin");
     return authorization && { id: link.id, authorization };
   }));
   if (viewer.role === "agentAdmin" && (!viewer.entry || !await db.isConnectorAdmin(viewer.tenant, viewer.entry)))

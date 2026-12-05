@@ -493,7 +493,7 @@ GitLab 在目录中将 webhook 渠道声明为 `delivery: "none"`，保留入站
 | 页面 | 拟议接口 | 可复用证据与待补投影 |
 | --- | --- | --- |
 | 就绪 | `GET /readiness` | 已有安装和能力检查，新增逐动作所需与实获事件/权限、状态、原因及有资格者可用的修复链接。 |
-| 授权 | `GET /authorizations`、`DELETE /authorizations/{id}` | 普通成员只能查看和撤销自己的授权。只有授权本人能看到自己的提供方登录名。agent 管理员查看他人授权时只返回授权种类、状态、关联及最近使用时间、入口类型。服务端在生成响应前过滤登录名，详情接口遵循同一规则。 |
+| 授权 | `GET /authorizations`、`DELETE /authorizations/{id}` | 普通成员只能查看和撤销自己的授权。本租户白名单内的 Agent 管理员可以在列表和详情中查看授权人的已验证入口标识（`member`）和 GitHub 登录名（`providerLogin`，缺失时为 `null`）。仅授权本人会收到用于撤销的 `version`。全局 operator 可见授权种类、状态、入口类型、关联时间和最近使用时间。[可见范围决定](https://github.com/gxcsoccer/always-on-agents/issues/322) |
 | 绑定 | `GET /bindings`、`DELETE /bindings/{id}` | 已有版本化 Registry 关系，新增地点 ↔ 资源、创建人/时间及可否解除。 |
 | 运行中 | `GET /running`、`POST /running/{id}/pause`、`POST /running/{id}/stop` | 查询只读汇总 Registry 的 watch/绑定及 Brain 的定时器、审批和授权等待，展示地点、执行依据、下次触发或开始等待的时间。暂停和停止只调用原所有者已支持的控制操作；结束等待不会撤销别人的授权。 |
 | 团队技能 | `GET /playbooks/{id}`、`POST /playbooks/preview`、`POST /playbooks/confirm`、`POST /playbooks/{id}/pause`、`DELETE /playbooks/{id}` | 拟新增按范围保存的修订记录，用于查看正文、派生、编辑、暂停和删除。聊天与控制台共用权限、预览摘要和版本检查。 |
