@@ -10,48 +10,104 @@ The Brain inserts one `turn_runs` row per admitted chat input or timer occurrenc
 
 The owner commits the transition with the originating fact under the current revision or lease. When owners occupy separate durable objects, the source commits a pending typed transition with its fact and retries using the same source key and monotonic revision. The turn owner applies that decision exactly once to the single run row. Until it arrives, both readers see the last committed outcome. Duplicate inputs return the original record. A late receipt updates its own attempt, and a resumed wait links a new trace. Neither can reopen a stopped turn. Retries deliver outstanding decisions without asking a reader to reconstruct them. Execution, permissions and sends continue to use their native records. GitHub similarly distinguishes check lifecycle and conclusion. OpenTelemetry gives spans timing and a small technical status vocabulary. Keep the product reason in a typed field. [GitHub check runs](https://docs.github.com/en/rest/checks/runs#create-a-check-run) · [OpenTelemetry span status](https://opentelemetry.io/docs/specs/otel/trace/api/#set-status)
 
-## 2. The twenty panel states
+## 2. The twenty panel labels and one additional quiet outcome
 
 The table defines the one enum stored on a run. A selected reply also exposes its own native delivery receipt. Its receipt never substitutes for the stored run outcome. When work settles, the owner writes the outcome of the required final answer using the linked final-send decision. In a multi-part request, the owner keeps the result of each required part. Intermediary acknowledgements, expired source text and missing optional telemetry cannot override the work outcome.
 
-| Value | Panel label | Owner and evidence at transition |
-| --- | --- | --- |
-| `deciding` | 判断中 | Brain admits the inputs and starts deciding what to do (`input_admitted`). |
-| `executing` | 执行中 | The execution owner accepts a handoff (`task_accepted`), or confirms that the child is running. |
-| `queued` | 排队中 | Inbox or workflow queue records admission blocked by a preceding turn (`binding_busy`). |
-| `waiting_confirmation` | 等某人确认 | Request owner persists an open question and evidence that the eligible person was asked. |
-| `waiting_grant` | 等某人授权 | Continuation owner records a shown authorization request with its generation and expiry. |
-| `delivered` | 已送达 | Outbox or workflow delivery owner records channel acceptance for this response. |
-| `answered` | 已答复 | Retention owner has removed the body and kept a correlated receive and confirmed final send (§4). |
-| `delivery_unconfirmed` | 送达未确认 | A send attempt crossed the send boundary and its acknowledgement is uncertain. Reconcile by its original key. |
-| `partial` | 部分完成 | Turn owner has a completed part, a specific unmet condition for another, and a reply explaining the gap. Retain references to all three. |
-| `paused` | 已暂停 | Budget owner parks the turn on its reservation boundary, or workflow owner suspends its generation after grant revocation. Record checkpoint and reason. Resume requires fresh authority, relevance and budget. |
-| `expired` | 已过期 | Wait owner atomically wins the deadline race for a still-open question (`wait_deadline`). |
-| `unknown` | 状态未知 | The owner cannot reconcile evidence (`missing_evidence` or `conflicting_evidence`). A missing worker progress counter alone is insufficient. |
-| `no_reply` | 没有回复 | Chat runner finishes a request that owed a reply with no result, outstanding handoff, wait or outbound message. |
-| `execution_error` | 执行出错 | Runner or executor records a terminal infrastructure error after retry handling. |
-| `send_failed` | 发送失败 | Delivery owner has a definitive permanent refusal for the selected send. An uncertain earlier attempt remains visible. |
-| `incomplete` | 没有完成 | Timer occurrence or workflow batch owner closes unmet required work, e.g. `step_limit`. A timer marked `done` only supplies the firing event. |
-| `ineligible` | 按规则没有交办 | Admission policy rejects a **concrete delegation request** for the verified initiating principal. A tool missing from the offered set or an ordinary read supplies no such evidence. |
-| `no_change` | 没有变化 | Probe owner commits `fingerprint_unchanged` for this occurrence with the skip counter. For explicitly quiet workflows see below. |
-| `stopped` | 已停止 | The run owner accepts an authorized stop and fences further work (§3). |
-| `merged` | 已合并 | Queue owner seals distinct input turns into one canonical turn. Each absorbed turn references that target. Provider redelivery deduplicates to the original input. |
+| Value | Panel label | First version | Owner and evidence at transition |
+| --- | --- | --- | --- |
+| `deciding` | 判断中 | — | Brain admits the inputs and starts deciding what to do (`input_admitted`). |
+| `executing` | 执行中 | v1 | The execution owner accepts a handoff (`task_accepted`), or confirms that the child is running. |
+| `queued` | 排队中 | — | Inbox or workflow queue records admission blocked by a preceding turn (`binding_busy`). |
+| `waiting_confirmation` | 等某人确认 | v1 | Request owner persists an open question and evidence that the eligible person was asked. |
+| `waiting_grant` | 等某人授权 | v1 | Continuation owner records a shown authorization request with its generation and expiry. |
+| `delivered` | 已送达 | v1 | Outbox or workflow delivery owner records channel acceptance for this response. |
+| `answered` | 已答复 | — | Retention owner has removed the body and kept a correlated receive and confirmed final send (§4). |
+| `delivery_unconfirmed` | 送达未确认 | v1 | A send attempt crossed the send boundary and its acknowledgement is uncertain. Reconcile by its original key. |
+| `partial` | 部分完成 | — | Turn owner has a completed part, a specific unmet condition for another, and a reply explaining the gap. Retain references to all three. |
+| `paused` | 已暂停 | — | Budget owner parks the turn on its reservation boundary, or workflow owner suspends its generation after grant revocation. Record checkpoint and reason. Resume requires fresh authority, relevance and budget. |
+| `expired` | 已过期 | v1 | Wait owner atomically wins the deadline race for a still-open question (`wait_deadline`). |
+| `unknown` | 状态未知 | v1 | The owner cannot reconcile evidence (`missing_evidence` or `conflicting_evidence`). A missing worker progress counter alone is insufficient. |
+| `no_reply` | 没有回复 | — | Chat runner finishes a request that owed a reply with no result, outstanding handoff, wait or outbound message. |
+| `execution_error` | 执行出错 | v1 | Runner or executor records a terminal infrastructure error after retry handling. |
+| `send_failed` | 发送失败 | v1 | Delivery owner has a definitive permanent refusal for the selected send. An uncertain earlier attempt remains visible. |
+| `incomplete` | 没有完成 | — | Timer occurrence or workflow batch owner closes unmet required work, e.g. `step_limit`. A timer marked `done` only supplies the firing event. |
+| `ineligible` | 按规则没有交办 | — | Admission policy rejects a **concrete delegation request** for the verified initiating principal. A tool missing from the offered set or an ordinary read supplies no such evidence. |
+| `no_change` | 没有变化 | — | Probe owner commits `fingerprint_unchanged` for the skipped occurrence with the skip counter, before any model call. |
+| `nothing_to_report` | Owner decision pending · proposed 无需汇报 | — | Dispatcher commits the explicit structured quiet decision before releasing the current batch lease. |
+| `stopped` | 已停止 | — | The run owner accepts an authorized stop and fences further work (§3). |
+| `merged` | 已合并 | — | Queue owner seals distinct input turns into one canonical turn. Each absorbed turn references that target. Provider redelivery deduplicates to the original input. |
 
-**Quiet workflows.** The current dispatcher returns `quiet` both when the model finishes without a message and when a limit leaves no final message. Record the branch before releasing the lease. We propose extending 没有变化 to “no reportable update” for an explicit playbook decision `nothing_to_report`. Require an explicit structured finish reason, no outstanding obligations and the live batch lease. The reason distinguishes this model turn from a probe that never woke the model. Preserve any independent effect receipts. Reaching the step cap with unfinished obligations gives 没有完成. If the finish reason is absent or ambiguous, use 状态未知. A complete, silent effect whose success matters is shown by its own receipt. Review should confirm the quiet wording. A transient delivery retry, a quiet return, and missing access to a source each require their own evidence.
+**Quiet completion.** A matching pre-model fingerprint writes `no_change / fingerprint_unchanged`. A model turn with an explicit structured quiet decision and no outstanding obligations writes `nothing_to_report / playbook_quiet`. This is a distinct stored value. Its Chinese label awaits the owner’s decision. Reaching the cap with unfinished work writes `incomplete / step_limit`. A missing or ambiguous finish writes `unknown / missing_evidence`. Independent effects keep their receipts.
+
+### Allowed transitions
+
+At creation the deciding owner supplies an applicable row from the table above and its reason. After creation accept only the following moves, with the guard checked under the current revision. Within an open state a new verified wait, task or checkpoint can update its reason/revision. Replaying the same source decision is a no-op.
+
+| From | Permitted next state and evidence |
+| --- | --- |
+| `queued` | `deciding` when claimed, `merged` when sealed into another turn, `paused` when parked. |
+| `deciding`, `executing` | Move between them on a verified handoff or return. A shown question enables `waiting_confirmation` or `waiting_grant`. A budget/grant checkpoint enables `paused`. A proven final outcome may be `delivered`, `delivery_unconfirmed`, `send_failed`, `partial`, `execution_error`, `incomplete`, `no_reply`, `ineligible`, `no_change` or `nothing_to_report`, only under the respective evidence above. |
+| Either `waiting_*` | `deciding` on an authorized answer or grant of the same generation, `expired` on a winning deadline, `paused` on a verified suspension. |
+| `paused` | Return to its recorded open checkpoint only after revalidating the budget, grant and generation. |
+| Any open state | `stopped` on an authorized stop that wins the fence. `unknown` on an explicit reconciliation failure. |
+| `delivery_unconfirmed` | `delivered` on acceptance for the **same final attempt**, or `send_failed` on definitive negative reconciliation of all uncertain sends. A late receipt still settles the attempt after a turn stop. |
+| `unknown` | Reconcile to the specific evidenced outcome only on new authoritative evidence for the same turn and attempt. A stop requires proof the turn is still open. |
+| `delivered` | `answered` only on confirmed text purge with eligible event receipts. |
+| Terminal | `answered`, `partial`, `expired`, `execution_error`, `send_failed`, `no_reply`, `incomplete`, `ineligible`, `no_change`, `nothing_to_report`, `stopped`, `merged` accept no subsequent outcome. A new attempt after terminal closure starts a linked turn. |
+
+Test every permitted edge with and without its evidence. Enumerate every other enum pair and reject it. Race expiry against confirmation, stop against claim, late receipt against stop, and cleanup against delivery. Replay duplicate and reordered versions after restart. Assert each viewer sees the same committed outcome, including when a subject or an entire step is hidden.
 
 ## 3. Steps and stopping a turn
 
-Use the RFC #323 channel-neutral span as **the step record**. Its owner opens a span at the actual call boundary, and ends it when the attempt completes. Store `started_at` as the RFC start and compute `ended_at` from start plus recorded duration (or null while open). Each execution attempt has its own span, keyed idempotently by the durable call/attempt identity. A restart reuses that key, and a missing end remains unknown. Existing transcript `items` and native operation or audit rows can reference the span. They do not copy timings or summaries. Derive a one-line summary at read time from the declared operation, fixed reason and viewer-admissible counts. This keeps text deterministic and avoids retaining model prose or private resource names. Apply source and audience checks before projecting steps, counts or links. Cross-trace handoffs use links. End the asking span while waiting.
+This change will add the minimal RFC #323 `spans` table to `github-integration`. It is the only durable step store for the detail panel and trace canvas. Within the owning scope, the primary key is `(trace_id, span_id)` using W3C IDs. A parent points inside that trace, and `links` carry cross-trace references. Persist `turn_id`, conversation and optional work/inbound/outbound references, `name`, `kind`, `operation`, four-station `stage`, `status`, optional `error_type`, safe attributes, `started_at` and nullable `duration_ms`. Index `(turn_id, started_at)` for ordered reads and enforce uniqueness of the owner’s operation/attempt key for replay. Store only opaque references and admissible counters. Apply the source event’s shorter retention or erasure to its span (§4). The receipt stub does not extend the life of steps that referred to cleared content. Its owner opens a span at the actual call boundary, and ends it when the attempt completes. Store `started_at` as the RFC start and compute `ended_at` from start plus recorded duration (or null while open). Each execution attempt has its own span, keyed idempotently by the durable call/attempt identity. A restart reuses that key, and a missing end remains unknown. Existing transcript `items` and native operation or audit rows can reference the span. They do not copy timings or summaries. Spans may carry typed object references: repository reference, object kind, PR or issue number, and an optional title reference. Resolve these per viewer. Admit each name, number, resolved title and count before composing the step title or summary. For example, a viewer might see “Read PR #482 in acme/click”, just “Read a pull request”, or no step if the operation itself is restricted. Derive the one-line summary from the declared operation, fixed reason and admissible fields. This keeps text deterministic and avoids retaining model prose or private resource names. Apply source and audience checks before projecting steps, counts or links. Cross-trace handoffs use links. End the asking span while waiting.
 
-A stop targets one scoped turn and its expected revision. For a chat turn, require the verified originator at the same entry. For a scheduled or workflow turn, require the setter or an eligible same-scope controller with equivalent resource/action rights. A coalesced turn needs authority over all affected inputs. A viewer role alone grants no control. Resolve the exact target and authorize again at commit, including a repeated request. Under a compare-and-set, store the first actor’s opaque principal reference, time, cause and stop key, increment the fence, close admission, and persist any cancellation or reconciliation still owed. A duplicate returns that result. A completed turn returns its actual result. A stale request cannot stop a successor. Display actor details only to authorized viewers.
+A stop targets one scoped turn and its expected revision. Every entry calls one policy, `mayStopTurn(actor, turn, entry)`. For chat, allow the verified originator at the same entry. Whether an agent administrator on the tenant’s `connector_admins` allowlist may stop someone else’s chat turn is an open owner decision. Either choice changes one predicate in this policy and leaves storage and readers intact. Group membership or channel moderator status confers no such permission. For a scheduled or workflow turn, require the setter or an eligible same-scope controller with equivalent resource/action rights. A coalesced turn needs authority over all affected inputs. A viewer role alone grants no control. Resolve the exact target and authorize again at commit, including a repeated request. Under a compare-and-set, store the first actor’s opaque principal reference, time, cause and stop key, increment the fence, close admission, and persist any cancellation or reconciliation still owed. A duplicate returns that result. A completed turn returns its actual result. A stale request cannot stop a successor. Display actor details only to authorized viewers.
 
 For queued work, suppress dispatch. For an active model call or read, abort where supported and discard late output at the fence while settling usage. Check the fence before each new tool, handoff, write claim and send. Cancel owned queued tasks and request cancellation of accepted tasks through their existing owner. Show unconfirmed child cancellation until that owner supplies evidence. An already claimed write or send retains its original receipt and readback path. Stopping the turn never repeats or reverses it. Resumed waits, alarm retries and late task callbacks must respect the fence. Other turns and future firings remain independent.
 
+**Panel read contract.** Both readers receive the same row revision. `RunOutcome` is the enum in §2, `ReasonCode` is the writer’s fixed reason, and `DeliveryReceipt` is the attempt’s native receipt. Times are Unix milliseconds. Return null for an absent or redacted subject and for a missing root trace. Filter deliveries, attempts, steps and references for the viewer before paging or counting.
+
+```ts
+type PanelResponse = {
+  turn_id: string
+  outcome: RunOutcome
+  reason_code: ReasonCode
+  subject: { kind: "person" | "authorization" | "workflow"; label: string } | null
+  decided_at: number
+  revision: number
+  root_trace_id: string | null
+  deliveries: Array<{
+    outbound_ref: string
+    receipt: DeliveryReceipt | null
+    attempts: Array<{ attempt_ref: string; receipt: DeliveryReceipt | null }>
+  }>
+  steps: Array<{
+    trace_id: string
+    span_id: string
+    title: string
+    summary: string | null
+    started_at: number
+    ended_at: number | null
+    output_ref?: string
+  }>
+}
+```
+
+**Worked example · chat → task → delivered.** One turn row persists throughout. The optional reason subject is empty in this example.
+
+| Boundary | Stored `turn_runs.outcome / reason_code` | Span evidence |
+| --- | --- | --- |
+| Chat input admitted | `deciding / input_admitted`, revision 1 | Trace A records the channel receive and the assistant’s model decision. |
+| Task accepted | `executing / task_accepted`, revision 2 | Trace A records the handoff. Trace B starts worker processing with a link to the handoff. |
+| Report returns and final answer is sent | Revision 2 remains until the channel gives a delivery decision. | Trace B ends. Trace C links to B and A and records report processing and the send attempt. |
+| Channel accepts the final answer | `delivered / channel_accepted`, revision 3 | A receipt points to that send. If it arrives later, its short trace links to the original send span. |
+
 ## 4. Retention, expiry and rollout
 
-- **Two retention boundaries.** At the existing 30-day work/text boundary, compact confirmed send and receive evidence into content-free event receipts *before* deleting terminal run/outbox detail. Keep scoped causal keys, event times, channel result, purge marker and the minimum opaque access proofs needed for current authorization. Use the existing event-identity horizon (365 days by default, shorter policy/deletion wins). Drop content, targets in clear text, names, resource references, step summaries and links from the stub. Detailed spans expire with their source evidence per RFC #323. The reader cannot use a transcript copy to recover expired text. In the compaction transaction, change the single run row from `delivered` to `answered` only for a matched, accepted final answer and confirmed text purge. Keep the compact run row through the second boundary. A redacted or unconfirmed delivery keeps its actual outcome. At the second boundary, purge the stubs and causal links. Continue to respect live settlements and native deduplication.
+- **Two retention boundaries.** At the existing 30-day work/text boundary, compact confirmed send and receive evidence into content-free event receipts *before* deleting terminal run/outbox detail. Keep scoped causal keys, event times, channel result, purge marker and the minimum opaque access proofs needed for current authorization. A stub expires by the earliest retention boundary or erasure of the event records supporting that send and receive. Brain currently keeps bodyless inbound identity for 365 days for deduplication and deletes terminal outbound rows at the 30-day work cutoff. The inbound rule does not grant new outbound evidence a 365-day lifetime. Creating a longer-lived final-send event and choosing its lifetime require an owner decision. Where supported evidence ends with the text, cleanup cannot emit `answered`. [Current housekeeping](../../src/brain/agent.ts) · [Event retention decision §6.7](https://github.com/gxcsoccer/always-on-agents/blob/1c39d0b16e188ae1108ce128031867b38cbb01d2/docs/design/reply-trace.zh-CN.md#67-保留和采样) Drop content, targets in clear text, names, resource references, step summaries and links from the stub. Detailed spans expire with their source evidence per RFC #323. The reader cannot use a transcript copy to recover expired text. In the compaction transaction, change the single run row from `delivered` to `answered` only for a matched, accepted final answer and confirmed text purge. Keep the compact run row through the second boundary. A redacted or unconfirmed delivery keeps its actual outcome. At the second boundary, purge the stubs and causal links. Continue to respect live settlements and native deduplication.
 - **Operation-approval expiry.** Both timeout paths in `Requests.resume` use one guarded expiry transition. Commit the expiry and a uniquely keyed notice intent for the original authorized conversation together. Recheck the route and disclosure at delivery. If the location is no longer admissible, record suppression. An approval that already won prevents expiry. A lost send receipt triggers readback of that attempt. Repeated alarms produce at most one logical notice. The notice cannot resume or authorize the operation.
-- **Migration and flags.** Add nullable references and outcome/span storage through an additive migration. Old writers can ignore it. Materialize historical facts in bounded, replayable batches only where existing receipts, waits or failures prove the result and attribution. Leave missing step times, stop actors and causal pairings absent. A bare `done` or skip count supplies no retrospective outcome. Gate new capture, stop admission, expiry notices and extended retention behind a default-off feature gate independent of workflow dispatch. With the gate off on a fresh store, tool lists, prompts, dispatch, alarms, sends, purge and model usage are identical. On disable, honor fences already accepted and settle existing obligations by their keys. Roll back a binary only after fenced work is quiescent.
+- **Migration and flags.** Add nullable references and outcome/span storage through an additive migration. Old writers can ignore it. Materialize historical facts in bounded, replayable batches only where existing receipts, waits or failures prove the result and attribution. Leave missing step times, stop actors and causal pairings absent. A bare `done` or skip count supplies no retrospective outcome. Use `RUN_OUTCOMES=off|record`, independently of workflow dispatch. An unset gate means `off`. Only `record` enables run and step capture, stop admission, approval-expiry notices and extended receipt retention. Replay identical chat, firing, stop, expiry and purge fixtures against the pre-change build and the migrated build with the gate unset and explicitly `off`. Compare tool lists, prompts, dispatch, alarms, sends, purge and model usage. Require zero new capture rows, accepted stops or expiry-notice intents. On disable, honor fences already accepted and settle existing obligations by their keys. Roll back a binary only after fenced work is quiescent.
 - **Optional runner evidence.** A span may carry versioned, nullable runner-reported `passed`, `total`, progress and a scoped output reference. Validate units, ranges and provenance, authorize the output when opened, and leave unreported values absent. Self-reported progress cannot settle a turn or prove a provider write.
 
-**Implementation order and acceptance.** First add outcomes and spans at the Brain runner, queue, probe, task and delivery owners, then stop. Exercise all twenty projections, quiet vs capped work, a timer firing with unsuccessful work, merged vs replayed events, revoked authority, a delivered acknowledgement during execution, and crash/retry around each stop boundary. Next test compaction at both deadlines, earlier deletion, visibility after membership loss, and both expiry/approval race orders. Compare old and migrated flag-off fixtures, including outbound and model call counts. Add the runner-evidence fields last. This PR proposes the contracts for review. [Brain runner](../../src/brain/runner.ts) · [Workflow dispatch](../../src/brain/workflow-dispatch.ts) · [Requests](../../src/brain/requests.ts) · [Housekeeping](../../src/brain/agent.ts)
+**Implementation order and acceptance.** First land the nine decision writers marked v1, the minimal span table and the shared read contract behind the gate. Then add the remaining evidenced outcome writers (including the distinct quiet outcome) and attributed stop, followed by retention and approval expiry, with runner evidence last. Until a writer lands, preserve the absence of evidence. Exercise every enum value, quiet vs capped work, a timer firing with unsuccessful work, merged vs replayed events, revoked authority, a delivered acknowledgement during execution, and crash/retry around each stop boundary. Next test compaction at both deadlines, earlier deletion, visibility after membership loss, and both expiry/approval race orders. Compare old and migrated flag-off fixtures, including outbound and model call counts. Add the runner-evidence fields last. This PR proposes the contracts for review. [Brain runner](../../src/brain/runner.ts) · [Workflow dispatch](../../src/brain/workflow-dispatch.ts) · [Requests](../../src/brain/requests.ts) · [Housekeeping](../../src/brain/agent.ts)
