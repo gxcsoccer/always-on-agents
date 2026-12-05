@@ -31,12 +31,103 @@ describe("the GitHub webhook endpoint", () => {
     const body = JSON.stringify(payload);
     return post("/v1/github/webhook", body, { "x-github-event": type, "x-hub-signature-256": await sign(secret, body) });
   };
+  it("joins four signed CI sources against live open heads and never starts a conversation for success", async () => {
+    const org = await tenant();
+    const repo = org + "/ci";
+    const { webhook_secret } = await registry().linkGithubRepo(repo,org);
+    const brain = brainFor(org + ":repo:" + repo);
+    const db = (q: string) => runInDurableObject(brain, (_i: unknown,s: DurableObjectState) => s.storage.sql.exec(q).toArray());
+    const repository = {id:61,full_name:repo,default_branch:"main"};
+    const head = "a".repeat(40);
+    const pr = (number: number) => ({number,state:"open",draft:false,user:{type:"User"},head:{sha:head,ref:"topic",repo:repository},base:{repo:repository}});
+    const previous = (env as any).GITHUB_CI_FOLLOWUP;
+    (env as any).GITHUB_CI_FOLLOWUP = JSON.stringify([{tenant:org,id:61,repo,epoch:"one",mode:"on",fix:true,push:true}]);
+    const check = {id:12,status:"completed",conclusion:"failure",name:"unit",head_sha:head,app:{id:99,slug:"external"},pull_requests:[]};
+    const run = {id:92,name:"build",path:".github/workflows/build.yml",status:"completed",conclusion:"failure",run_attempt:1,head_sha:head,repository,pull_requests:[{number:8},{number:9},{number:10}]};
+    const status = {id:52,context:"legacy",state:"failure",sha:head};
+    let pulls: number[] = [];
+    let green = false;
+    let packs = 0;
+    const previousFetch = globalThis.fetch;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.pathname.endsWith("/git-receive-pack")) { packs++; return new Response(); }
+      if (url.hostname !== "api.github.com") return previousFetch(input,init);
+      const path = url.pathname.slice(("/repos/"+repo).length);
+      if (path === "") return Response.json(repository);
+      if (path.startsWith("/contents/")) return Response.json({}, {status:404});
+      if (path === "/pulls") return Response.json(pulls.map(pr));
+      if (path.startsWith("/pulls/")) {
+        const n = Number(path.split("/").pop());
+        return Response.json(pulls.includes(n) ? pr(n) : {...pr(n),state:"closed"});
+      }
+      if (path.endsWith("/statuses")) return Response.json([green ? {...status,id:53,state:"success"} : status]);
+      if (path.endsWith("/check-runs")) return Response.json({total_count:1,check_runs:[green ? {...check,conclusion:"success"} : check]});
+      if (path === "/actions/runs") return Response.json({total_count:1,workflow_runs:[green ? {...run,conclusion:"success",run_attempt:2} : run]});
+      return Response.json({}, {status:404});
+    });
+    try {
+      const send = async (type:string, data:object) => (await deliver(webhook_secret,type,{repository,...data})).json();
+      for (const [type,data] of [
+        ["check_run",{action:"completed",check_run:check}],
+        ["check_suite",{action:"completed",check_suite:{id:32,status:"completed",conclusion:"failure",head_sha:head,pull_requests:[]}}],
+        ["workflow_run",{action:"completed",workflow_run:run}], ["status",status],
+      ] as const) {
+        expect(await send(type,data)).toMatchObject({duplicate:false,kind:"github.ci_signal"});
+        expect(await send(type,data)).toMatchObject({duplicate:true});
+      }
+      await wake(brain);
+      expect((await brain.inspect()).ci_rounds).toEqual([]);
+      expect(modelCalls).toHaveLength(0);
+      pulls = [7,8,9];
+      // A later index scan adds #7, which was absent from every delivery hint.
+      await db("UPDATE ci_sites SET scan_at=0");
+      model.replies([call("hand_over",{worker:"sandbox",title:"Fix",brief:"Commit a fix and push to topic.",repository:repo})],say(""),say(""),say(""));
+      await wake(brain);
+      expect((await brain.inspect()).ci_rounds.map((r:any)=>r.number).sort()).toEqual(pulls);
+      expect(await db("SELECT count(*) AS n FROM inbox WHERE kind='github.ci_failed'")).toEqual([{n:3}]);
+      expect(modelCalls.length).toBeGreaterThanOrEqual(2);
+      expect(modelCalls.every(req=>req.tools.every((tool:{name:string})=>tool.name==="send_message"))).toBe(true);
+      expect(modelCalls.some(req=>req.input.some((item:any)=>item.type==="function_call_output" && JSON.parse(item.output).error))).toBe(true);
+      expect(await db("SELECT count(*) AS n FROM tasks")).toEqual([{n:0}]);
+      expect(packs).toBe(0);
+      green=true;
+      const calls = modelCalls.length;
+      await send("workflow_run",{action:"completed",workflow_run:{...run,run_attempt:2,conclusion:"success"}});
+      await send("status",{...status,id:53,state:"success"});
+      await wake(brain);
+      expect((await brain.inspect()).ci_rounds.map((r:any)=>r.state)).toEqual(["verifying","verifying","verifying"]);
+      await db("UPDATE ci_rounds SET quiet_since=0");
+      await db("UPDATE ci_reads SET due=0");
+      await wake(brain);
+      expect((await brain.inspect()).ci_rounds.map((r:any)=>r.state)).toEqual(["recovered","recovered","recovered"]);
+      expect(modelCalls).toHaveLength(calls);
+      expect(await send("workflow_run",{action:"completed",workflow_run:run})).toMatchObject({duplicate:true});
+    } finally {
+      (env as any).GITHUB_CI_FOLLOWUP=previous;
+      vi.stubGlobal("fetch",previousFetch);
+    }
+  });
+
   const comment = (repo: string, id: number, body: string, association = "OWNER") => ({
     action: "created",
     repository: { full_name: repo },
     sender: { login: "dana", id: 77, type: "User" },
     issue: { number: 3, pull_request: {} },
     comment: { id, body, author_association: association, user: { id: 77 } },
+  });
+
+  it.each(["issues", "pull_request", "issue_comment", "pull_request_review_comment"])("requires a valid signature before dispatching a discussion entry: %s", async type => {
+    const id = await tenant();
+    const repo = id + "/signed";
+    await registry().linkGithubRepo(repo, id);
+    const base = comment(repo, 195, "@always-on-agent why did CI fail?");
+    const opening = ["issues", "pull_request"].includes(type);
+    const object = { ...base.comment, number: 3, created_at: new Date().toISOString() };
+    const payload = { ...base, repository: { id: 77, full_name: repo }, action: opening ? "opened" : "created", issue: object, pull_request: object, comment: object };
+    expect((await deliver("other secret", type, payload)).status).toBe(401);
+    expect((await post("/v1/github/webhook", JSON.stringify(payload), { "x-github-event": type })).status).toBe(401);
+    expect((await brainFor(id + ":repo:" + repo).inspect()).inbox.pending).toBe(0);
   });
 
   it("accepts an event signed with the repository's own secret and puts it in that tenant's repository scope", async () => {

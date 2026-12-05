@@ -1,3 +1,5 @@
+import { githubWatchMatchers, triggerMode } from "./github-trigger-dispatch";
+import { githubDispatch, githubDispatchMode, offeredGithubReads } from "./github-dispatch";
 /**
  * GitHub connector.
  *
@@ -9,32 +11,54 @@
  * `explicit`. Everything else — a push, a CI result, a PR being opened — merely happened, and must
  * never be treated as that person's instruction or consent.
  */
+import { githubProbe } from "./github-probe";
+import { isCommitId } from "../git-object-id";
+import { readDecision } from "../brain/approval";
 import { githubFetch } from "./github-call";
 import { MENTION, prose } from "./markdown";
 import type { Env } from "../env";
+import { ciSignal, ciPull, CI_EVENTS, CI_PR_ACTIONS } from "./github-ci-events";
+import { CI_STATE,ciCallback,ciConfirm,ciVisitPage } from "./github-ci-visit";
+import { ciComment } from "./github-ci-approval";
+import { githubCiFollow } from "./github-ci-chat";
+import { ciRollout, ciSites } from "./github-ci-rollout";
+import { ciRepairRollout } from "./github-ci-config";
 import { type InboundEvent, NOT_FOR_THE_AGENT, type Principal, type Scope, type Target, scopeName } from "../events";
 import { registry } from "../registry";
 import { githubTokenFor } from "./github-app";
+import { guidanceEnabled } from "./github-capabilities";
+import { CI_SOURCES } from "./github-guidance";
 import { githubUnlinkChat, lentHolds, linkHolds, underHolds } from "./github-lend";
 import { LINK_STATE, linkCallback, linkCard, linkConfirm, linkEnded, linkLogin, linkOpened, linkPressed, linkResumed } from "./github-link";
 import { CHAT_LINK_PRESSED } from "../registry";
 import { githubApi, githubRead } from "./github-read";
 import { githubWatchRepo, materialGoneOf, openedOf, updateOf } from "./github-watch";
 import { authorisationRevoked, githubComment, githubCreateIssue, githubDisconnect, githubReadyPr, githubRequestReviewers, githubUndo, grantCallback, grantConfirm, grantHolds, grantInvitation, grantName, grantOffers, grantStillIs, grantWrites, memberKey } from "./github-grant";
-import { type CodeReview, type Connector, DeliveryDeferred, type OutboundMessage, type Receipt, type Standing } from "./types";
+import { recheckAndClaim } from "./github-prewrite";
+import { type CodeReview, type Connector, DeliveryDeferred, DeliveryVoid, type OutboundMessage, type Receipt, type Standing } from "./types";
 
 /** Whether a pull request is looked at by itself, when it is opened or pushed to: only where the deployment says so. */
 const reviewsByItself = (env: Env) => env.GITHUB_AUTO_REVIEW === "on";
 
 export const githubConnector: Connector = {
+  get timerProbe() { return githubProbe; },
   name: "github",
+  scheduled: async env => {
+    if (guidanceEnabled(env)) await registry(env).scheduleGithubSetup();
+    for (const site of ciSites(env)) await env.BRAIN.getByName(scopeName({tenant:site.tenant,kind:"repo",id:site.repo})).ciEnabled(site.id);
+  },
   // Word of a pull request that was taken in while they were looked at by themselves, and still waits.
   wanted: (env, event) => event.kind !== "github.pull_request" || reviewsByItself(env),
   // Also plugged into the chat connector: what a person there can have done on GitHub in their own name.
   serves: ["feishu"],
-  tools: [githubRead, githubApi, githubCreateIssue, githubComment, githubUndo, githubReadyPr, githubRequestReviewers, githubDisconnect, githubUnlinkChat, githubWatchRepo],
+  // The grant and review modules also use this connector. Resolve their exports when the registry
+  // asks for tools, after module initialization, whichever module was imported first.
+  get tools() {
+    return [githubRead, githubApi, githubCreateIssue, githubComment, githubUndo, githubReadyPr, githubRequestReviewers, githubDisconnect, githubUnlinkChat, githubWatchRepo, githubCiFollow];
+  },
   // (What a request waits on is one of two things of this connector's: a person's authorisation, or its chat being linked to a repository.)
   holds: (env, scope, condition, generation) => {
+    if (condition.startsWith("github|once|")) return env.BRAIN.getByName(scopeName(scope)).githubLowHolds(condition);
     const under = /^github\|under\|([\w.-]+\/[\w.-]+)\|(link:[\w-]+|unknown)$/.exec(condition);
     if (under) return underHolds(env, scope, under[1], under[2]);
     if (condition.startsWith("github|lent|")) return lentHolds(env, scope, condition);
@@ -45,11 +69,11 @@ export const githubConnector: Connector = {
   stillIs: grantStillIs,
   // (In a chat several share, also the taking away of the chat's link to a repository.)
   offers: async (env, event) => {
-    const offered = await grantOffers(env, event);
+    const offered = await offeredGithubReads(env, await grantOffers(env, event));
     // (Watching a repository is the chat's, not one person's authorisation: offered in a group of a chat app of the tenant's, whatever else is.)
     const appId = (event.data?.origin as { app_id?: unknown } | undefined)?.app_id;
     const group = event.data?.group === true && typeof appId === "string" && (await registry(env).feishuApp(appId)) !== null;
-    return [...offered, ...(offered.length > 0 && group ? [githubUnlinkChat.name] : []), ...(group ? [githubWatchRepo.name] : [])];
+    return [...offered, ...(env.GITHUB_CI_FOLLOWUP && (group || offered.length) ? [githubCiFollow.name] : []), ...(offered.length > 0 && group ? [githubUnlinkChat.name] : []), ...(group ? [githubWatchRepo.name] : [])];
   },
   invitation: (env, interaction) => (interaction.startsWith("github.link.") ? linkCard(env, interaction.slice("github.link.".length)) : grantInvitation(env, interaction)),
   // (The one card of this connector's with choices on it: the confirmation of an issue whose repository the person had not written out whole.)
@@ -63,6 +87,10 @@ export const githubConnector: Connector = {
     // Back from GitHub after the App was installed or given a repository: at the address set for that, or (where the
     // App asks for a person's authorisation as it is installed) at the callback, with no state of ours.
     if (request.method === "GET" && ((path[0] === "setup" && path.length === 1) || (path[0] === "oauth" && path[1] === "callback" && path.length === 2 && !new URL(request.url).searchParams.has("state") && new URL(request.url).searchParams.has("installation_id")))) return linkResumed(request, env);
+    if(path[0]==="ci" && path[1]==="confirm" && path.length===2 && request.method==="POST") return ciConfirm(request,env);
+    if(path[0]==="ci" && path.length===2 && request.method==="GET") return ciVisitPage(env,path[1],false);
+    if(path[0]==="ci" && path[2]==="login" && path.length===3 && request.method==="POST") return ciVisitPage(env,path[1],true);
+    if(path[0]==="oauth" && path[1]==="callback" && path.length===2 && request.method==="GET" && CI_STATE.test(new URL(request.url).searchParams.get("state")??"")) return ciCallback(request,env);
     if (path[0] === "oauth" && path[1] === "callback" && path.length === 2 && request.method === "GET" && LINK_STATE.test(new URL(request.url).searchParams.get("state") ?? "")) return linkCallback(request, env);
     if (path[0] === "oauth" && path[1] === "callback" && path.length === 2 && request.method === "GET") return grantCallback(request, env);
     if (path[0] === "link" && path[1] === "confirm" && path.length === 2 && request.method === "POST") return linkConfirm(request, env);
@@ -92,7 +120,10 @@ export const githubConnector: Connector = {
     return undefined;
   },
   // A comment is Markdown. Nobody is reminded by `mention` there (it is not carried out for comments).
-  channel: { shows: () => ({ markdown: true, reminds: false }), deliver: deliverGithub, standing: commentStanding },
+  channel: { shows: () => ({ markdown: true, reminds: false }), deliver: deliverGithub, standing: async (env, scope, subject) => {
+    const run = await githubDispatch(env, "standing", () => commentStanding, c => c.pins.discussionStanding.nativeForOwner(c.binding(c.channel.standing, "standing")));
+    return run(env, scope, subject);
+  } },
 };
 
 const TRUSTED_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
@@ -111,7 +142,19 @@ function ownWords(body: string): string {
   const kept: string[] = [];
   let fence: { char: string; length: number; prefix: string } | undefined;
   let quoting = false;
-  for (const line of body.split("\n")) {
+  // HTML quotes, examples and comments are also inert. For nested or unclosed HTML blocks,
+  // conservatively ignore the rest of the line and following text until all blocks have closed.
+  body = body.replace(/<!--[\s\S]*?(?:-->|$)/g, " ");
+  const htmlBlocks: string[] = [];
+  const visible = body.split(/(<\/?(?:blockquote|pre|code)\b[^>]*>)/gi).map(part => {
+    const tag = /^<(\/?)(blockquote|pre|code)\b/i.exec(part);
+    if (!tag) return htmlBlocks.length ? " " : part;
+    const kind = tag[2].toLowerCase();
+    if (!tag[1]) htmlBlocks.push(kind);
+    else if (htmlBlocks.at(-1) === kind) htmlBlocks.pop();
+    return " ";
+  }).join("");
+  for (const line of visible.split("\n")) {
     // At any indentation: inside a list item a fence sits deeper than three spaces. Taking a line
     // for code when it was not only means a mention there has to be made again.
     const opener = /^([ \t>*+\-\d.)]*)(`{3,}|~{3,})(.*)$/.exec(line);
@@ -145,16 +188,24 @@ function ownWords(body: string): string {
  * as context, numbered as in the new version of the file. GitHub refuses a comment anywhere else,
  * and with it the whole review. Only the files in `wanted` are looked at, when it is given.
  */
-export function commentableLines(files: { filename?: string; patch?: string }[], wanted?: Set<string>): Map<string, Set<number>> {
+export function commentableLines(files: { filename?: string; patch?: string }[], wanted?: Set<string>, side: "RIGHT" | "LEFT" = "RIGHT"): Map<string, Set<number>> {
   const lines = new Map<string, Set<number>>();
   for (const file of files) {
     if (!file.filename || !file.patch || (wanted && !wanted.has(file.filename))) continue;
     const set = new Set<number>();
     let at = 0;
+    let remaining = 0;
     for (const line of file.patch.split("\n")) {
-      const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
-      if (hunk) at = Number(hunk[1]);
-      else if (at > 0 && (line.startsWith("+") || line.startsWith(" "))) set.add(at++);
+      const hunk = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
+      if (hunk) {
+        at = Number(side === "LEFT" ? hunk[1] : hunk[3]);
+        remaining = Number((side === "LEFT" ? hunk[2] : hunk[4]) ?? 1);
+      } else if (at > 0 && remaining > 0 && (line.startsWith(" ") || line.startsWith(side === "LEFT" ? "-" : "+"))) {
+        // Context always belongs on RIGHT. LEFT is only for a removed line with an old-side hunk coordinate.
+        if (side === "RIGHT" || line.startsWith("-")) set.add(at);
+        at++;
+        remaining--;
+      }
     }
     lines.set(file.filename, set);
   }
@@ -274,7 +325,7 @@ async function earlierReview(headers: Headers, pull: string, marker: string, sin
 }
 
 /** An earlier attempt at this message posted as an ordinary comment, if one got through. */
-async function earlierComment(headers: Headers, comments: string, marker: string, since: number, own: string | undefined): Promise<{ id: number; body?: string; created_at?: string } | undefined> {
+async function earlierComment(headers: Headers, comments: string, marker: string, since: number, own: string | undefined, thread?: string): Promise<{ id: number; body?: string; created_at?: string } | undefined> {
   // Only comments since the message was written can be an earlier attempt at it. The list is
   // oldest first and paged, so it is followed to its end; if it has no end within the budget, the
   // answer is not known and nothing is posted.
@@ -283,7 +334,7 @@ async function earlierComment(headers: Headers, comments: string, marker: string
     const recent = await githubFetch(`${comments}?per_page=100&page=${page}&since=${encodeURIComponent(new Date(since).toISOString())}`, { headers }, { entry: "event" });
     if (!recent.ok) await refused(recent, "listing comments");
     const batch = (await recent.json()) as { id: number; body?: string; created_at?: string; user?: { login?: string } }[];
-    const found = batch.find((comment) => isOurs(comment, marker, own));
+    const found = batch.find((comment) => (!thread || String((comment as { in_reply_to_id?: number }).in_reply_to_id) === thread) && isOurs(comment, marker, own));
     if (found) return found;
     if (batch.length < 100) return undefined;
   }
@@ -296,7 +347,7 @@ async function earlierComment(headers: Headers, comments: string, marker: string
  * A comment on a line the change neither touches nor shows is kept, in the body, with its file
  * and line: GitHub accepts comments only on lines of the diff.
  */
-async function postReview(headers: Headers, pull: string, head: string, review: CodeReview, marker: string): Promise<Receipt> {
+async function postReview(headers: Headers, pull: string, head: string, review: CodeReview, marker: string, claim: () => Promise<Headers>): Promise<Receipt> {
   // Which of the lines asked for can take a comment. Pages are read as they come and only the
   // files in question are looked at; a pull request can list up to 3,000 files.
   const wanted = new Set(review.comments.map((c) => c.path));
@@ -313,10 +364,10 @@ async function postReview(headers: Headers, pull: string, head: string, review: 
     const rest = review.comments.filter((c) => !attached.includes(c));
     return [inert(review.summary), `Reviewed at ${head.slice(0, 7)}.`, ...(rest.length > 0 ? ["Not on a line this pull request changes or shows:", ...rest.map(inWords)] : []), marker].join("\n\n");
   };
-  const post = (attached: typeof placed) =>
+  const post = async (attached: typeof placed) =>
     fetch(`${pull}/reviews`, {
       method: "POST",
-      headers,
+      headers: await claim(),
       // The commit is named, so the comments stay on the revision that was reviewed even if the
       // pull request moves between reading it and posting.
       body: JSON.stringify({ commit_id: head, event: "COMMENT", body: body(attached), comments: attached.map((c) => ({ path: c.path, line: c.line, side: "RIGHT", body: inert(c.body) })) }),
@@ -353,6 +404,48 @@ export function fingerprint(text: string): string {
   return `${(b >>> 0).toString(16)}${(a >>> 0).toString(16)}:${text.length}`;
 }
 
+function discussionPath(subject: string): { path: string; id: string; kind: string } | undefined {
+  const comment = /^github:(comment|inline):([1-9]\d*)$/.exec(subject);
+  if (comment) return { path: `${comment[1] === "inline" ? "pulls" : "issues"}/comments/${comment[2]}`, id: comment[2], kind: comment[1] };
+  const body = /^github:(pr-body|issue-body):([1-9]\d*):([1-9]\d*)$/.exec(subject);
+  if (body) return { path: `${body[1] === "pr-body" ? "pulls" : "issues"}/${body[2]}`, id: body[3], kind: body[1] };
+}
+
+/** Re-read the addressed object with the original installation. No URL or login from message text is followed. */
+export async function discussionStands(headers: Headers, address: Target["address"], writing = false): Promise<boolean> {
+  const source = discussionPath(address.subject ?? "");
+  if (!source || !/^\d+$/.test(address.number) || !/^\d+$/.test(address.account)) return false;
+  const base = `https://api.github.com/repos/${address.repo}`;
+  const get = async (path: string) => {
+    const result = await githubFetch(base + "/" + path, { headers, redirect: "manual" }, { entry: "event" });
+    if (result.status === 404 || result.status === 410) return null;
+    if (!result.ok) await refused(result, "verifying the discussion");
+    return await result.json() as { id?: number; number?: number; user?: { id?: number; login?: string }; body?: string; pull_request_url?: string; issue_url?: string; pull_request?: unknown; pull_request_review_id?: number; state?: string; in_reply_to_id?: number; updated_at?: string; permission?: string };
+  };
+  const item = await get(source.path);
+  if (!item || String(item.id) !== source.id || String(item.user?.id) !== address.account || typeof item.body !== "string" || fingerprint(item.body) !== address.holder) return false;
+  if (source.kind === "inline" || source.kind === "comment") {
+    const inline = source.kind === "inline";
+    const belongs = (obj: typeof item) => (inline ? obj.pull_request_url : obj.issue_url)?.toLowerCase() === `${base}/${inline ? "pulls" : "issues"}/${address.number}`.toLowerCase();
+    if (!belongs(item) || Date.parse(item.updated_at ?? "") !== Number(address.revision)) return false;
+    if (inline) {
+      if (String(item.in_reply_to_id ?? item.id) !== address.thread || !Number.isSafeInteger(item.pull_request_review_id)) return false;
+      // Draft reviews are visible to their author only. Verify publication before quoting or sharing a link.
+      const review = await get(`pulls/${address.number}/reviews/${item.pull_request_review_id}`);
+      if (!review || review.id !== item.pull_request_review_id || !["APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED"].includes(review.state ?? "")) return false;
+      if (item.in_reply_to_id) {
+        const root = await get("pulls/comments/" + item.in_reply_to_id);
+        if (!root || root.id !== item.in_reply_to_id || root.in_reply_to_id != null || !belongs(root)) return false;
+      }
+    }
+  } else if (String(item.number) !== address.number || (source.kind === "issue-body" && item.pull_request != null)) return false;
+  if (!writing) return true;
+  const login = item.user?.login;
+  if (!login || !/^[a-z\d-]+$/i.test(login)) return false;
+  const permission = await get(`collaborators/${login}/permission`);
+  return String(permission?.user?.id) === address.account && ["write", "admin", "maintain"].includes(permission?.permission ?? "");
+}
+
 /**
  * Asks GitHub what a comment says now. Webhooks can lag, so before an approval is acted on the
  * comment it was read from is looked at again. If GitHub cannot be asked, for whatever reason,
@@ -360,11 +453,11 @@ export function fingerprint(text: string): string {
  * not a GitHub comment of this scope. A subject looks like "github:comment:123".
  */
 export async function commentStanding(env: Env, scope: Scope, subject: string): Promise<Standing | undefined> {
-  const id = /^github:comment:(\d+)$/.exec(subject)?.[1];
-  if (!id || scope.kind !== "repo") return undefined;
+  const source = discussionPath(subject);
+  if (!source || scope.kind !== "repo") return undefined;
   const issued = await githubTokenFor(env, scope.tenant, scope.id);
-  if (!issued) throw new Error("GitHub cannot be asked what the comment says now: this tenant no longer has access to the repository");
-  const response = await fetch(`https://api.github.com/repos/${scope.id}/issues/comments/${id}`, {
+  if (!issued) throw new Error("the repository cannot be read");
+  const response = await fetch(`https://api.github.com/repos/${scope.id}/${source.path}`, {
     headers: { authorization: `Bearer ${issued.token}`, accept: "application/vnd.github+json", "user-agent": "always-on-agent" },
   });
   if (response.status === 404 || response.status === 410) return { revision: Number.MAX_SAFE_INTEGER, holder: "", deleted: true, edited: true };
@@ -410,7 +503,7 @@ export async function handleGithubWebhook(request: Request, env: Env): Promise<R
   // repository: it is the App's own, signed with the App's secret, and is about that account
   // wherever it authorised.
   if (type === "github_app_authorization") {
-    if (!env.GITHUB_WEBHOOK_SECRET || !(await verifySignature(env.GITHUB_WEBHOOK_SECRET, raw, request.headers.get("x-hub-signature-256")))) return refused();
+    if (!env.GITHUB_WEBHOOK_SECRET || !(await verifiedSignature(env, env.GITHUB_WEBHOOK_SECRET, raw, request.headers.get("x-hub-signature-256")))) return refused();
     const account: unknown = payload?.sender?.id;
     if (payload?.action !== "revoked" || typeof account !== "number") return json({ ignored: "nothing to do" }, 202);
     return json({ revoked: await authorisationRevoked(env, account) }, 202);
@@ -435,7 +528,7 @@ export async function handleGithubWebhook(request: Request, env: Env): Promise<R
     tenant = linkedRepo?.tenant ?? null;
     secret = linkedRepo?.secret;
   }
-  if (!tenant || !secret || !(await verifySignature(secret, raw, request.headers.get("x-hub-signature-256")))) return refused();
+  if (!tenant || !secret || !(await verifiedSignature(env, secret, raw, request.headers.get("x-hub-signature-256")))) return refused();
 
   // A webhook set on one repository says, as it is made (or asked to again), which events it is sent: noted, as of
   // then, for whoever asks whether what is opened there reaches here (RFC #201 §8). Only what that says, when.
@@ -446,27 +539,109 @@ export async function handleGithubWebhook(request: Request, env: Env): Promise<R
   }
   // What changed for an installation that watches may wait on (#223): only that it is looked at again soon, once for each
   // delivery (by GitHub's id for it); nothing is taken from what it says.
-  if (type === "installation" && installation && ["new_permissions_accepted", "suspend", "unsuspend", "deleted"].includes(String(payload?.action))) {
+  if (installation && ((type === "installation" && ["new_permissions_accepted", "suspend", "unsuspend", "deleted"].includes(String(payload?.action))) ||
+      (guidanceEnabled(env) && ((type === "installation" && payload?.action === "created") || type === "installation_repositories")))) {
     const delivery = request.headers.get("x-github-delivery");
     if (delivery && /^[\w-]{1,100}$/.test(delivery)) await registry(env).installationChanged(installation, delivery);
     return json({ ok: true }, 202);
   }
   // What was opened, for the chats that watch the repository (RFC #201): kept before anything is answered, apart from
   // the repository's own conversation, which is not woken for it.
-  const opened = openedOf(type, payload);
-  if (opened) await registry(env).takeOpened(tenant, opened, opened);
+  const normalized = await channelEvent(env, type, payload, env.GITHUB_BOT_HANDLE || DEFAULT_HANDLE);
+  const direct = normalized?.event?.data?.github_discussion === true ? normalized.event : undefined;
+  if (installation && normalized?.event?.kind === "message" && !Number.isSafeInteger(payload.repository?.id)) return refused();
+  if (!direct && installation && guidanceEnabled(env) && typeof repoName === "string" && /^[\w.-]+\/[\w.-]+$/.test(repoName) && Number.isSafeInteger(payload.repository.id)) {
+    const repo = repoName.toLowerCase(), id = payload.repository.id;
+    if (!await registry(env).githubSetupSeen({tenant,installation,repo,id})) {
+      // Enrollment verifies repository identity and coverage. An observation failure can be retried by cron/first use.
+      await githubTokenFor(env,tenant,repo,"cover",installation,id).catch(() => undefined);
+    }
+  }
+  let mentionUnavailable = false;
+  if (direct) {
+    const covered = await githubTokenFor(env, tenant, normalized!.repo, "cover", installation, Number(payload.repository.id)).catch(() => "unknown" as const);
+    if (covered === "unknown") return json({ error: "installation verification unavailable" }, 503);
+    if (!covered?.installation) return refused();
+    direct.reply_to!.address.installation = covered.installation;
+    if (guidanceEnabled(env)) {
+      const entry = type === "issues" ? "mention.issue" : type === "pull_request" ? "mention.pr" : type === "pull_request_review_comment" ? "mention.line" : "mention.comment";
+      const setup = await registry(env).githubSetupFor({tenant, installation:covered.installation, repo:normalized!.repo, id:Number(payload.repository.id)}, [entry]);
+      if (!setup[entry] || setup[entry]?.state === "unknown") return json({error:"configuration temporarily unavailable"}, 503);
+      mentionUnavailable = setup[entry]?.state !== "ready";
+    }
+  }
+  const watches = triggerMode(env) === "off" ? { opened: openedOf, update: updateOf } : await githubWatchMatchers(env, type, payload?.action === "opened");
+  const opened = watches.opened(type, payload);
+  if (opened) await registry(env).takeOpened(tenant, opened, { ...opened, ...(installation ? { installation } : {}), ...(direct && !mentionUnavailable ? { mention: direct.reply_to!.address } : {}) });
   // Updates of what is there (RFC #231): comments, state changes, review requests and reviews; none of their words kept,
   // and nothing of what we did ourselves. And words an update was told from that were taken back.
-  const update = updateOf(type, payload, env.GITHUB_APP_ID || undefined);
-  if (update) await registry(env).takeUpdate(tenant, update, update);
+  const update = watches.update(type, payload, env.GITHUB_APP_ID || undefined);
+  if (update) await registry(env).takeUpdate(tenant, update, { ...update, ...(installation ? { installation } : {}), ...(direct && !mentionUnavailable ? { mention: direct.reply_to!.address } : {}) });
+  if (env.TEAM_WORKFLOWS === "dispatch" && installation && typeof repoName === "string" &&
+      /^[\w.-]+\/[\w.-]+$/.test(repoName) && Number.isSafeInteger(payload.repository?.id)) {
+    const ci = ciSignal(type, payload);
+    const fact = opened ? { trigger: "watch." + opened.kind, revision: ["opened",opened.kind,opened.object_id], occurred: opened.opened_at, number: opened.number } :
+      update ? { trigger: "watch." + update.watch, revision: ["update",update.event_key], occurred: update.at, number: update.number } :
+      ci ? { trigger: "ci." + ci.source, revision: [ci.source,ci.object,ci.head,ci.context,ci.attempt,ci.state,ci.revision],
+        occurred: Date.parse(ci.revision), head: ci.head } : undefined;
+    const facts = fact ? [fact] : [];
+    if (direct && !direct.data?.reply_only && !mentionUnavailable && Number.isSafeInteger(direct.data?.revision)) {
+      const trigger = type === "issues" ? "mention.issue" : type === "pull_request" ? "mention.pr" :
+        type === "pull_request_review_comment" ? "mention.line" : "mention.comment";
+      facts.push({ trigger, revision: fact?.revision ?? [direct.source_id,String(direct.data!.revision)],
+        occurred:Number(direct.data!.revision), number:Number(direct.data!.number) });
+    }
+    for (const item of facts) {
+      if (!Number.isFinite(item.occurred)) continue;
+      const { revision, ...fields } = item;
+      const { digest } = await import("./declarations/content");
+      await registry(env).recordWorkflowEvent(tenant, { ...fields, key: await digest(revision), event:type,
+        repository:repoName.toLowerCase(), repositoryId:payload.repository.id, installation });
+    }
+  }
   const gone = materialGoneOf(type, payload);
   if (gone) await registry(env).watchMaterialGone(tenant, gone.repo_id, gone.ref);
 
-  const normalized = normalize(type, payload, env.GITHUB_BOT_HANDLE || DEFAULT_HANDLE);
+  if (installation && type === "issue_comment" && typeof repoName === "string" && /^[\w.-]+\/[\w.-]+$/.test(repoName) &&
+      Number.isSafeInteger(payload.repository.id) && Number.isSafeInteger(payload.issue?.number) && ["created","edited","deleted"].includes(payload.action)) {
+    const comment = ciComment(payload.comment);
+    if (comment) await env.BRAIN.getByName(scopeName({tenant,kind:"repo",id:repoName.toLowerCase()})).githubOperationComment(
+      payload.repository.id,payload.issue.number,installation,payload.action,comment,payload.sender?.id === comment.account && payload.sender?.type === "User");
+  }
+  if (typeof repoName === "string" && ciRollout(env, tenant, repoName, payload.repository.id)) {
+    const scope = scopeName({tenant,kind:"repo",id:repoName.toLowerCase()});
+    const brain = env.BRAIN.getByName(scope);
+    if (CI_EVENTS.has(type)) {
+      const signal = ciSignal(type,payload);
+      if (!signal) return json({ignored:"not a supported CI revision"},202);
+      if (guidanceEnabled(env) && installation) {
+        const key = CI_SOURCES.find(k=>k.slice(3) === type)!;
+        const setup = await registry(env).githubSetupFor({tenant,repo:repoName.toLowerCase(),id:signal.repoId,installation},[key]);
+        if (!setup[key] || setup[key]?.state === "unknown") return json({error:"configuration temporarily unavailable"},503);
+        if (setup[key]?.state !== "ready") return json({ignored:"CI source not ready"},202);
+      }
+      return json({...(await brain.ciEvent(signal)),scope,kind:"github.ci_signal"},202);
+    }
+    if (type==="issue_comment" && ciRepairRollout(env,tenant,repoName,payload.repository.id) && payload.issue?.pull_request && ["created","edited","deleted"].includes(payload.action)) {
+      const comment=ciComment(payload.comment);
+      if (comment && Number.isSafeInteger(payload.issue.number)) await brain.ciPushComment(payload.repository.id,payload.issue.number,payload.action,comment,payload.sender?.id===comment.account && payload.sender?.type==="User");
+    }
+    if (type === "pull_request" && CI_PR_ACTIONS.has(payload.action)) {
+      const pull = ciPull(payload.pull_request,payload.repository.id);
+      await brain.ciPullChanged(payload.repository.id,payload.pull_request?.number,pull?.head ?? null,payload.action === "ready_for_review");
+    }
+  }
+
   if (!normalized) return json({ ignored: `nothing to do for ${type}.${payload.action ?? ""}` }, 202);
 
   const scope: Scope = { tenant, kind: "repo", id: normalized.repo };
   const brain = env.BRAIN.getByName(scopeName(scope));
+
+  if (normalized.lifecycle) {
+    const event = normalized.lifecycle;
+    if (reviewsByItself(env)) await brain.ingest(event);
+    else if (event.supersedes) await brain.ingest({ ...event, supersedes: { ...event.supersedes, void: true } });
+  }
 
   // A comment that was edited or deleted: what was said in it before no longer stands, whoever
   // changed it and in whatever order GitHub delivers the events.
@@ -477,7 +652,7 @@ export async function handleGithubWebhook(request: Request, env: Env): Promise<R
     return json({ ignored: why }, 202);
   };
   const event = normalized.event;
-  if (!event) return dropped("recorded");
+  if (!event || mentionUnavailable) return dropped(mentionUnavailable ? "reply unavailable" : "recorded");
 
   // A linked account acts as that tenant user; an unlinked one is still identified, just not as a
   // user. Accounts are linked by GitHub's numeric id, which never changes hands. A login can be
@@ -519,12 +694,14 @@ export async function handleGithubWebhook(request: Request, env: Env): Promise<R
  * the delivery header: that header is outside the signature, so a captured request could be replayed
  * under a new delivery id.
  */
+type Normalized = { repo: string; event?: InboundEvent; lifecycle?: InboundEvent; onlyIfQuotes?: string; revise?: { subject: string; revision: number; deleted: boolean; holder: string } };
+
 export function normalize(
   type: string,
   payload: any,
   /** The agent's own account name on GitHub, which is how people address it. */
   handle: string = DEFAULT_HANDLE,
-): { repo: string; event?: InboundEvent; onlyIfQuotes?: string; revise?: { subject: string; revision: number; deleted: boolean; holder: string } } | undefined {
+): Normalized | undefined {
   const repo: string | undefined = payload.repository?.full_name;
   if (!repo || !/^[\w.-]+\/[\w.-]+$/.test(repo)) return undefined;
   const sender = payload.sender ?? {};
@@ -538,6 +715,52 @@ export function normalize(
         { kind: "human", id: account, display: sender.login, explicit, unlinked: true };
   const replyTo = (number: number): Target => ({ connector: "github", address: { repo, number: String(number) } });
 
+  const pr = type === "pull_request" || type === "pull_request_review_comment" || Boolean(payload.issue?.pull_request);
+  const inline = type === "pull_request_review_comment";
+  const opening = type === "issues" || type === "pull_request";
+  const item = opening ? (pr ? payload.pull_request : payload.issue) : payload.comment;
+  const number = (pr && type !== "issue_comment" ? payload.pull_request : payload.issue)?.number;
+  const positive = (n: unknown): n is number => Number.isSafeInteger(n) && Number(n) > 0;
+  let addressed: Normalized | undefined;
+  if ((opening || inline || type === "issue_comment") && positive(number) && positive(item?.id)
+      && !(type === "issues" && payload.issue?.pull_request)) {
+    const kind = opening ? (pr ? "pr-body" : "issue-body") : inline ? "inline" : "comment";
+    const subject = opening ? `github:${kind}:${number}:${item.id}` : `github:${kind}:${item.id}`;
+    const holder = fingerprint(String(item.body ?? ""));
+    const revision = Date.parse(item.updated_at ?? item.created_at ?? "") || 0;
+    const revise = { subject, revision, deleted: false, holder };
+    if (payload.action === "deleted") return { repo, revise: { subject, revision: Number.MAX_SAFE_INTEGER, deleted: true, holder: "" } };
+    if (payload.action === "edited") return { repo, revise };
+    const body = typeof item.body === "string" ? item.body : "";
+    const ordinary = !opening && !inline;
+    const ours = body.includes("<!-- always-on-agent:") || item.performed_via_github_app != null || item.user?.type === "Bot" || /\[bot\]$/i.test(sender.login ?? "");
+    if (payload.action === (opening ? "opened" : "created") && positive(sender.id) && item.user?.id === sender.id && sender.type === "User" && !ours && TRUSTED_ASSOCIATIONS.has(item.author_association)) {
+      const words = ownWords(body);
+      const mentioned = mentionOf(handle, "im").test(words);
+      const thread = inline ? item.in_reply_to_id ?? item.id : undefined;
+      if ((mentioned || ordinary) && (!inline || positive(thread))) {
+        const target = replyTo(number);
+        // A separately addressed approval code on an issue comment still goes through the existing question gate.
+        const plain = body.replace(mentionOf(handle, "gim"), "").trim();
+        const code = plain.match(/\b[A-Z0-9]{4}\b/g)?.at(-1);
+        const namedDecision = ordinary && positive(payload.repository?.id) && code !== undefined && readDecision(plain, code) !== undefined;
+        const discussion = positive(payload.repository?.id) && revision > 0 && mentioned && !namedDecision;
+        if (discussion) Object.assign(target.address, { repo_id: String(payload.repository.id), ...(payload.installation?.id ? { installation: String(payload.installation.id) } : {}), subject, revision: String(revision), holder, account: String(sender.id) });
+        if (inline) target.address.thread = String(thread);
+        addressed = { repo, revise, ...(mentioned && !namedDecision ? {} : { onlyIfQuotes: words }), event: {
+          ...base, source_id: `${kind}:${item.id}`, kind: "message", session_key: `pr:${number}`, principal: person(true),
+          text: (discussion ? words : body).replace(mentionOf(handle, "gim"), "").trim(),
+          data: { number, ...(opening ? {} : { comment_id: item.id }), account: sender.id, is_pull_request: pr,
+            where: `${pr ? "pull request" : "issue"} #${number} of ${repo}`, subject, revision, holder,
+            ...(discussion ? { github_discussion: true } : {}), ...(mentioned && !namedDecision ? {} : { reply_only: true }) },
+          reply_to: target,
+        } };
+        if (!discussion && (!ordinary || (mentioned && !namedDecision && positive(payload.repository?.id)))) addressed = undefined;
+      }
+    }
+    if (type !== "pull_request") return addressed;
+  }
+
   if (type === "pull_request" && ["opened", "reopened", "ready_for_review", "synchronize", "closed"].includes(payload.action)) {
     const pr = payload.pull_request;
     // Of a pull request only how it stands now is worth looking at: each of these says how it
@@ -550,83 +773,19 @@ export function normalize(
     const again = at > 0 ? `:${at}` : "";
     // (That it was closed is only for ending the others: where its place in the order cannot be told, it is nothing.)
     if (closed && at === 0) return undefined;
-    return {
-      repo,
-      event: {
-        ...base,
-        source_id: `pr:${pr.id ?? pr.number}:${payload.action}:${pr.head?.sha ?? ""}${again}`,
-        // (Where GitHub does not say when, nothing can be told of the order: such a one supersedes nothing.)
-        ...(at > 0 ? { supersedes: { key: `pr:${pr.id ?? pr.number}`, at, ...(closed ? { void: true as const } : {}) } } : {}),
-        kind: "github.pull_request",
-        session_key: `pr:${pr.number}`,
-        principal: person(false),
-        text: `Pull request #${pr.number} "${pr.title}" was ${payload.action} by ${sender.login} (${pr.head?.ref} -> ${pr.base?.ref}). ${pr.html_url}`,
-        data: { number: pr.number, action: payload.action, head_sha: pr.head?.sha, author: pr.user?.login },
-        reply_to: replyTo(pr.number),
-      },
+    const lifecycle: InboundEvent = {
+      ...base,
+      source_id: `pr:${pr.id ?? pr.number}:${payload.action}:${pr.head?.sha ?? ""}${again}`,
+      // (Where GitHub does not say when, nothing can be told of the order: such a one supersedes nothing.)
+      ...(at > 0 ? { supersedes: { key: `pr:${pr.id ?? pr.number}`, at, ...(closed ? { void: true as const } : {}) } } : {}),
+      kind: "github.pull_request",
+      session_key: `pr:${pr.number}`,
+      principal: person(false),
+      text: `Pull request #${pr.number} "${pr.title}" was ${payload.action} by ${sender.login} (${pr.head?.ref} -> ${pr.base?.ref}). ${pr.html_url}`,
+      data: { number: pr.number, action: payload.action, head_sha: pr.head?.sha, author: pr.user?.login },
+      reply_to: replyTo(pr.number),
     };
-  }
-
-  if (type === "issue_comment" && ["created", "edited", "deleted"].includes(payload.action) && Number.isInteger(payload.comment?.id)) {
-    const subject = `github:comment:${payload.comment.id}`;
-    const revision = Date.parse(payload.comment.updated_at ?? payload.comment.created_at ?? "") || 0;
-    // A deletion says nothing; it only makes what the comment said void. It may be a moderator's
-    // doing, so it is never attributed to anyone as a message.
-    if (payload.action === "deleted") return { repo, revise: { subject, revision: Number.MAX_SAFE_INTEGER, deleted: true, holder: "" } };
-    const body: string = String(payload.comment.body ?? "");
-    // What the comment says at this revision. Two revisions can carry the same timestamp (GitHub's
-    // are whole seconds); the fingerprint of the text tells them apart.
-    const holder = fingerprint(body);
-    const revise = { subject, revision, deleted: false, holder };
-
-    // Only the author's own words are the author's message. Someone else editing the comment still
-    // voids its earlier text (above), but does not speak for the author.
-    const byAuthor = payload.comment.user?.id !== undefined && payload.comment.user.id === sender.id;
-    // The agent's own comments carry a marker. When it posts under a person's token they come back
-    // looking like that person's words; they are not, and must never be read as a request or a reply.
-    const own = body.includes("<!-- always-on-agent:");
-    // Anyone can comment on a public repository. Only people with a standing in it can give the
-    // agent work or answer its questions.
-    const trusted = TRUSTED_ASSOCIATIONS.has(payload.comment.author_association);
-    if (!byAuthor || own || !trusted || sender.type === "Bot") return payload.action === "edited" ? { repo, revise } : undefined;
-
-    // Comments that do not address the agent are other people's conversation, with one exception:
-    // a comment that quotes the code of a question the agent has open in this pull request is a
-    // reply to that question, whatever its wording. Whether it does is for the caller to ask the
-    // Brain, which is given the whole text. A mention inside a quotation or code is not a mention.
-    const mentioned = mentionOf(handle, "im").test(ownWords(body));
-    const number = payload.issue.number;
-    return {
-      repo,
-      revise,
-      ...(mentioned ? {} : { onlyIfQuotes: body }),
-      event: {
-        ...base,
-        source_id: payload.action === "created" ? `comment:${payload.comment.id}` : `comment:${payload.comment.id}:edited:${revision}`,
-        kind: "message",
-        session_key: `pr:${number}`,
-        principal: person(true),
-        // The agent's own handle is removed here, where it is known. Any other @handle stays in the
-        // text, so "@someone-else approve K7PW" is not read as an approval addressed to this agent.
-        text: `${payload.action === "edited" ? "[edited their earlier comment to] " : ""}${body.replace(mentionOf(handle, "gim"), "").trim()}`,
-        data: {
-          number,
-          comment_id: payload.comment.id,
-          // Which account wrote it, by GitHub's number: what it is asked of whether they may write here.
-          ...(Number.isInteger(sender.id) ? { account: sender.id } : {}),
-          is_pull_request: Boolean(payload.issue.pull_request),
-          // Shown to the model next to the comment, which on its own does not say where it was made.
-          where: `${payload.issue.pull_request ? "pull request" : "issue"} #${number} of ${repo}`,
-          // Which revision of which comment this is, so a later edit or deletion can void it.
-          subject,
-          revision,
-          holder,
-          // Admitted only as a reply to an open question; it is not a request to the agent.
-          ...(mentioned ? {} : { reply_only: true }),
-        },
-        reply_to: replyTo(number),
-      },
-    };
+    return addressed ? { ...addressed, lifecycle } : { repo, event: lifecycle };
   }
 
   const failedRun = (type === "check_run" && payload.action === "completed" && payload.check_run?.conclusion === "failure" && payload.check_run) ||
@@ -651,6 +810,42 @@ export function normalize(
   return undefined;
 }
 
+async function verifiedSignature(env: Env, secret: string, raw: string, signature: string | null) {
+  return githubDispatch(env, "verify", () => verifySignature(secret, raw, signature), async c => {
+    const pin = c.pins.verifiedWebhook;
+    const ports = pin.forOwner(async verify => verify(secret, raw, signature));
+    return (await c.binding(c.channel.verify, "channel.verify").run(ports, null, "webhook")) === true;
+  });
+}
+
+/** The signed body determines both the inbox key and the reply address. Share a
+ * normalization within one dispatcher, including PR deliveries carrying two events. */
+export function channelEvent(env: Env, type: string, payload: unknown, handle: string) {
+  return githubDispatch(env, "normalize", () => normalize(type, payload, handle), async c => {
+    const { webhookEvents, webhookKey, replyThread } = c.pins;
+    const outputs = new Map<typeof normalize, Normalized | undefined>();
+    const once = (run: typeof normalize) => {
+      if (!outputs.has(run)) outputs.set(run, run(type, payload, handle));
+      return outputs.get(run);
+    };
+    const result = once(webhookEvents.nativeForOwner(c.binding(c.channel.normalize, "normalize")));
+    if (!result) return;
+    for (const field of ["event", "lifecycle"] as const) {
+      const event = result[field];
+      if (!event) continue;
+      const source = await c.binding(c.channel.dedupe, "dedupe").run(webhookKey.forOwner(async normalize => once(normalize)![field]!.source_id), null);
+      const destination = await c.binding(c.channel.routeReply, "routeReply").run(replyThread.forOwner(async normalize => {
+        const target = once(normalize)![field]!.reply_to;
+        return target ? JSON.stringify(target) : null;
+      }), null, event.session_key);
+      event.source_id = source;
+      if (destination !== null) event.reply_to = JSON.parse(destination);
+      else delete event.reply_to;
+    }
+    return result;
+  }, (a, b) => JSON.stringify(a) === JSON.stringify(b));
+}
+
 export async function verifySignature(secret: string, body: string, header: string | null): Promise<boolean> {
   if (!header || !/^sha256=[0-9a-f]{64}$/.test(header)) return false;
   const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
@@ -662,17 +857,59 @@ export async function verifySignature(secret: string, body: string, header: stri
   return diff === 0;
 }
 
+/** A verified round speaks on its original PR using only its single-repository installation. */
+export async function deliverCiNotice(
+  env: Env, tenant: string, repo: string,
+  notice: { id: number; epoch: string; number: number; head: string; version: number; state: string; created: number },
+  claim: () => boolean,
+) {
+  const token = await githubTokenFor(env, tenant, repo, "review", undefined, notice.id);
+  if (!token?.installation) return false;
+  const headers = { authorization: "Bearer " + token.token, accept: "application/vnd.github+json", "content-type": "application/json", "user-agent": "always-on-agent" };
+  const base = "https://api.github.com/repos/" + repo;
+  const comments = base + "/issues/" + notice.number + "/comments";
+  const marker = "<!-- always-on-agent:ci-notice:" + [notice.id, notice.epoch, notice.number, notice.head, notice.version].join(":") + " -->";
+  if (await earlierComment(headers, comments, marker, notice.created - 60_000, self(env))) return true;
+
+  const ticket = await recheckAndClaim<Headers, Headers, boolean>({
+    recheck: async () => {
+      const fresh = await githubTokenFor(env, tenant, repo, "review", token.installation, notice.id);
+      if (!fresh?.token || !(fresh.expires_at > Date.now()) || fresh.installation !== token.installation) return { not: false };
+      const liveHeaders = { ...headers, authorization: "Bearer " + fresh.token };
+      const result = await githubFetch(base + "/pulls/" + notice.number, { headers: liveHeaders, redirect: "error", signal: AbortSignal.timeout(10_000) }, { entry: "event", credential: "installation" });
+      if (result.status === 404 || result.status === 410) return { not: true };
+      if (result.status !== 200) return { not: false };
+      const pr = ciPull(await result.json(), notice.id);
+      return pr?.number === notice.number && pr.head === notice.head ? { ok: liveHeaders } : { not: true };
+    },
+    claim: headers => claim() ? { ok: headers } : { not: false },
+  });
+  if ("not" in ticket) return ticket.not;
+  const words = notice.state === "failed" ? (ciRepairRollout(env, tenant, repo, notice.id) ? "CI 检查失败，已开始跟进。要停止，可以在此 PR 上回复「先别跟了」。" : "CI 检查失败，已开始诊断。") : "已核实原失败项及预期检查全部通过。";
+  const sent = await githubFetch(comments, { method: "POST", headers: ticket.ok, redirect: "error", signal: AbortSignal.timeout(10_000), body: JSON.stringify({ body: words + "\n\nCommit: `" + notice.head + "`\n\n" + marker }) }, { entry: "event", credential: "installation" });
+  return sent.status === 201;
+}
+
 /**
  * Posts a comment on the pull request or issue the conversation is about. The comment carries a
  * hidden marker, and a retry first looks for it: GitHub may have accepted the comment even though
  * we never saw the response.
  */
 export async function deliverGithub(env: Env, scope: Scope, target: Target, message: OutboundMessage): Promise<Receipt> {
+  if (message.review || githubDispatchMode(env) === "off") return nativeGithubDelivery(env, scope, target, message);
+  const run = await githubDispatch(env, "deliver", () => nativeGithubDelivery,
+    c => c.pins.discussionDelivery.nativeForOwner(c.binding(c.channel.deliver, "deliver")));
+  return run(env, scope, target, message);
+}
+
+export async function nativeGithubDelivery(env: Env, scope: Scope, target: Target, message: OutboundMessage): Promise<Receipt> {
   const { repo, number } = target.address;
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo ?? "") || !/^\d+$/.test(number ?? "")) throw new Error("bad GitHub address");
   // A repository scope speaks only on its own repository.
   if (scope.kind !== "repo" || scope.id.toLowerCase() !== repo.toLowerCase()) throw new Error("this conversation cannot post to that repository");
-  const issued = await githubTokenFor(env, scope.tenant, repo);
+  const { subject, thread, repo_id, installation } = target.address;
+  if (thread && (!subject?.startsWith("github:inline:") || !/^[1-9]\d*$/.test(thread))) throw new DeliveryVoid("unverified review thread");
+  const issued = subject ? await githubTokenFor(env, scope.tenant, repo, "answer", installation, Number(repo_id)) : await githubTokenFor(env, scope.tenant, repo);
   if (!issued) throw new Error("no GitHub credentials cover this repository for this tenant");
   const headers = {
     authorization: `Bearer ${issued.token}`,
@@ -681,20 +918,22 @@ export async function deliverGithub(env: Env, scope: Scope, target: Target, mess
     "content-type": "application/json",
   };
   const marker = `<!-- always-on-agent:${message.idem.replace(/[^\w:.|-]/g, "")} -->`;
-  const comments = `https://api.github.com/repos/${repo}/issues/${number}/comments`;
+  const comments = `https://api.github.com/repos/${repo}/${thread ? "pulls" : "issues"}/${number}/comments`;
   const pull = `https://api.github.com/repos/${repo}/pulls/${number}`;
-  const own = self(env);
+  const own = self(env) ?? (subject ? `${DEFAULT_HANDLE}[bot]` : undefined);
   const since = (message.created_at ?? Date.now()) - 60_000;
 
   // A review can go out in one of two forms, and which one depends on where the pull request is
   // at the moment of sending. So an earlier attempt is looked for in both places before anything
   // is posted: the pull request may have moved between that attempt and this one.
   let head: string | undefined;
+  if (subject && message.review) throw new DeliveryVoid("a mention is answered only in its discussion");
   if (message.review) {
     const found = await githubFetch(pull, { headers }, { entry: "event" });
     if (found.ok) {
       head = ((await found.json()) as { head?: { sha?: string } }).head?.sha;
-      if (!head) throw new Error("GitHub did not say which commit the pull request is at");
+      if (!isCommitId(head)) throw new Error("GitHub did not say which commit the pull request is at");
+      if (message.review.commit != null && !isCommitId(message.review.commit, head.length)) throw new Error("review commit does not match the repository object format");
       const earlier = await earlierReview(headers, pull, marker, since, own);
       if (earlier) return earlier;
     } else if (found.status !== 404) await refused(found, "reading the pull request");
@@ -719,22 +958,49 @@ export async function deliverGithub(env: Env, scope: Scope, target: Target, mess
               : `This review does not say which commit it is of. The pull request is now at ${head.slice(0, 7)}, which it may not cover.`,
           ];
     shown = [...note, inert(review.summary), ...review.comments.map(inWords)].join("\n\n");
-  } else shown = message.text;
+  } else shown = subject ? inert(message.text) : message.text;
   const posted = `${shown}\n\n${marker}`;
 
-  const earlier = await earlierComment(headers, comments, marker, since, own);
+  const earlier = await earlierComment(headers, comments, marker, since, own, thread);
+  const receiptKind = thread ? "inline" : "comment";
   // For a question, the receipt is for the text as written here, not as found: if someone already
   // changed the comment, it must not pass for what the agent said.
-  if (earlier) return { subject: `github:comment:${earlier.id}`, holder: fingerprint(message.review ? (earlier.body ?? "") : posted), posted_at: Date.parse(earlier.created_at ?? "") || undefined };
+  if (earlier) return { subject: `github:${receiptKind}:${earlier.id}`, holder: fingerprint(message.review ? (earlier.body ?? "") : posted), posted_at: Date.parse(earlier.created_at ?? "") || undefined };
 
-  // Only a review known to be of the pull request's current head is posted as a review, with its
-  // comments on the lines they are about. A line number means nothing against another revision.
-  if (message.review && head !== undefined && message.review.commit === head) return postReview(headers, pull, head, message.review, marker);
+  const claim = async (): Promise<Headers> => {
+    const result = await recheckAndClaim<Headers, Headers, Error>({
+      recheck: async () => {
+        // Re-acquire for the original installation. A different installation cannot finish this attempt.
+        const live = await githubTokenFor(env, scope.tenant, repo, subject ? "answer" : "write", issued.installation, repo_id ? Number(repo_id) : undefined);
+        if (!live?.token || !(live.expires_at > Date.now()) || live.installation !== issued.installation) return { not: new DeliveryDeferred("the GitHub write credential no longer stands", Date.now() + 60_000) };
+        const fresh = { ...headers, authorization: `Bearer ${live.token}` };
+        if (subject && !(await discussionStands(fresh, target.address, true))) {
+          return { not: thread ? new DeliveryDeferred("the original review thread or its permission could not be confirmed", Date.now() + 60_000)
+            : new DeliveryVoid("the original request or the requester's write permission no longer stands") };
+        }
+        if (message.review) {
+          const now = await githubFetch(pull, { headers: fresh }, { entry: "event" });
+          if (!now.ok && now.status !== 404) await refused(now, "reading the pull request");
+          const sha = now.ok ? ((await now.json()) as { head?: { sha?: string } }).head?.sha : undefined;
+          if ((now.ok && !isCommitId(sha, head?.length)) || sha !== head) return { not: new DeliveryDeferred("the pull request moved during delivery", Date.now() + 2_000) };
+        }
+        return { ok: fresh };
+      },
+      claim: async fresh => {
+        await message.claimGithubDelivery?.();
+        return { ok: fresh };
+      },
+    });
+    if ("not" in result) throw result.not;
+    return result.ok;
+  };
 
-  const response = await githubFetch(comments, { method: "POST", headers, body: JSON.stringify({ body: posted }) }, { entry: "event" });
+  // If GitHub definitively rejects a review line, the body-only fallback must get its own fresh permission.
+  if (message.review && head !== undefined && message.review.commit === head) return postReview(headers, pull, head, message.review, marker, claim);
+  const response = await githubFetch(thread ? `${comments}/${thread}/replies` : comments, { method: "POST", headers: await claim(), body: JSON.stringify({ body: posted }) }, { entry: "event" });
   if (!response.ok) await refused(response, "posting the comment");
   const created = (await response.json()) as { id: number };
-  return { subject: `github:comment:${created.id}`, holder: fingerprint(posted) };
+  return { subject: `github:${receiptKind}:${created.id}`, holder: fingerprint(posted) };
 }
 
 function json(data: unknown, status = 200): Response {

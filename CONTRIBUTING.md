@@ -19,11 +19,37 @@ With Node 22 (22.18+), 24 (24.11+), or 26 and newer, `pnpm tasks ci-test` runs t
 
 GitHub Actions records the predicted cache status in the check job summary and executes the full suite each time. Failed cases include a local reproduction command. The restore and save steps show the cost of transporting the cache.
 
+CI also runs the full suite with `github-read`, `github-read-shadow`, `github-write-shadow`, `github-read,github-write`, `github-triggers-shadow`, `github-triggers` and `github-read,github-write,github-triggers`. Each job fails on an unexpected connector shadow mismatch. To reproduce a job, use its exact binding, for example `CONNECTOR_DECLARATIONS=github-read,github-write pnpm check`.
+
+### Timing Workers tests
+
+Set `AOA_TEST_TIMINGS` to a JSON report path to record Vitest's wall time for each test. The shared Brain alarm helper and the GitHub and Feishu history fixtures also log start and end timestamps for their alarm and storage RPCs. These spans include the round trip to the object. Both clocks are milliseconds. For example, this prints the 20 slowest cases from a fresh three-worker run.
+
+```sh
+CI=true VITEST_MAX_WORKERS=3 CONNECTOR_DECLARATIONS=github-read-shadow AOA_TEST_TIMINGS=/tmp/aoa-tests.json pnpm check > /tmp/aoa-tests.log 2>&1
+jq -r '[.testResults[] | .assertionResults[] | select(.duration != null)] | sort_by(-.duration)[:20][] | [.duration, .fullName] | @tsv' /tmp/aoa-tests.json
+```
+
+### Rehearsing an upgrade and rollback
+
+From a checkout with the locked dependencies installed, fetch both revisions and run:
+
+```sh
+git fetch origin main github-integration
+node e2e/upgrade-drill.mjs origin/main origin/github-integration
+```
+
+The drill boots the old Worker, the candidate and the old Worker again over the same temporary SQLite storage. Pass two commit SHAs to repeat a particular comparison. All three processes use this checkout’s Wrangler and dependencies. Feishu, GitHub and the model run as local stand-ins. The fixture seeds legacy reminder and task records in SQL and drives the production alarm handlers at each cutover. It checks delivery counts, receipts, outstanding work and a fresh write after rollback. When an upgrade suppresses the old answer to a finished one-shot reminder, the original group should receive one short explanation. If delivery was already attempted and the outcome is unknown, the notice says so and invites the group to ask again. A missing explanation for a withheld answer prints `FINDING` and exits 1 after the rollback checks. Other failed assertions stop the run at the affected step.
+
 ## Before you open a pull request
 
 - `pnpm check` passes, and exits with status 0. A run in which every test passes can still fail (an unhandled error does that); look at the exit status, not only the count.
 - New behaviour has a test. For anything that decides whether an action is allowed, test the refusals as well as the approvals.
 - The documentation says what the code now does. English and Chinese versions are kept side by side (`*.md` and `*.zh-CN.md`); please update both, or say in the pull request which one you could not.
+
+When a connector package's host-side adapter or its approval owner changes, refresh its reviewed source digest with
+`node .github/ci/github-adapter-digest.mjs --write`. Run it again after resolving a merge that touches these sources.
+Include the generated digest in the same change. `pnpm typecheck` verifies it.
 
 ## How the code is written
 

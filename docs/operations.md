@@ -4,6 +4,8 @@
 
 ## Deploying
 
+For an existing Worker, use the [GitHub declaration and team workflow rollout runbook](deploy/connector-workflow-rollout.md) to change flags, verify a stage and roll it back.
+
 You need a Cloudflare account on the Workers Paid plan (Durable Objects and Containers) with R2 enabled, and a Docker-compatible runtime on the machine you deploy from: `wrangler deploy` builds the sandbox image.
 
 ```bash
@@ -21,7 +23,13 @@ The Worker is served at `https://always-on-agent.<your-subdomain>.workers.dev`. 
 
 Then create a tenant (see below) and connect something to it: [Connectors](connectors.md).
 
-A deploy restarts the Durable Objects. Runs in progress resume from their transcripts, sandbox tasks keep their containers, and Feishu long connections reconnect within a few seconds.
+Cloudflare normally gives active Durable Objects up to five minutes to adopt deployed code. Runs resume from their transcripts and sandbox tasks keep their containers. The following handoff applies to the Feishu long connection. [Cloudflare code updates](https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/)
+
+After a forward deploy, the minute cron passes the running Worker's version to each registered link. Reading `GET /v1/admin/feishu-links/:app_id` or registering that app also passes it. A link on earlier code schedules its handoff within 100 ms of a newer hint. It waits for active frames, multipart messages and deferred card work to finish, checking every 500 ms. If they still have not finished after ten seconds, the link abandons that handoff and lets Cloudflare apply the deployment. On an idle link it persists a wakeup 500 ms ahead, closes the socket and resets. Feishu discovery, the handshake and platform scheduling add to the outage. In a quiet deployment detection can take a full cron interval. To verify a rollout, compare the status `version` with Wrangler's deployed ID and check `connected`.
+
+Only a distinct ID with a later upload timestamp can trigger a handoff. The link remembers the newest timestamp across restarts, so repeated hints cannot continually disconnect it. The timestamp describes the uploaded build. Cloudflare controls actual version assignment during gradual rollout or rollback. A rollback to an older build, missing metadata, and the first upgrade from code without this handoff can take the platform's usual five minutes. [Version metadata](https://developers.cloudflare.com/workers/runtime-apis/bindings/version-metadata/)
+
+Ordinary events can be redelivered. A card click is a synchronous callback with a three-second response window and no automatic retry. If filing takes over two seconds, the user sees a pending notice asking them to press again if the conversation never confirms the result. Filing continues, and a planned handoff waits for it. Cloudflare can still terminate the instance independently. If that interrupts filing, the user may need to press again. A replay of the same approval event ID is deduplicated in the Brain inbox. [Feishu callback semantics](https://open.feishu.cn/document/event-subscription-guide/callback-subscription/callback-overview)
 
 **Moving to the version in which requests wait.** Before it, a person who authorised reading their Feishu documents was told to send their request again; from it on, the request is kept and carried on (see [Connectors](connectors.md)). Someone who is in the middle of authorising when this version is deployed holds a card from the old one. That card still works and the token is stored, but the request made before the deploy was never kept, so it is not carried on. The page they land on says so for every case: a request that is waiting is carried on, and if nothing arrives within a few minutes they should ask again. An invitation from the old version that had not been delivered when this version is deployed is not sent by anything any more: it lapses within its ten minutes, and the person has to ask again. Nothing needs doing by hand. Messages that were already being retried at that moment are treated as possibly delivered: they are not given a fresh hour in which to be repeated.
 
@@ -38,6 +46,7 @@ Plain variables are in `wrangler.jsonc`; secrets are set with `wrangler secret p
 | `ADMIN_KEY` | secret, required | Guards the admin API. |
 | `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY` | secret | The GitHub App the agent acts as. With these, tokens are issued per installation and repository. |
 | `GITHUB_WEBHOOK_SECRET` | secret | The App's webhook secret. |
+| `GITHUB_FEISHU_PR_REVIEWS` | Variable | Set to `1` to let an explicit Feishu review request publish one GitHub App `COMMENT` on its PR. Off by default. Requires `GITHUB_BOT_HANDLE` and repository Pull requests write permission. |
 | `GITHUB_AUTO_REVIEW` | var | `on`: a pull request that is opened or pushed to is reviewed by itself (each review is a piece of sandbox work, and counts against the scope's daily allowance). Unset or anything else: only when someone asks the agent in the pull request (by mentioning it in a comment there). **This changed: before, pull requests were always reviewed by themselves; a deployment that wants that again sets `on`.** Turned off, word of pull requests that already waits is dropped the next time it would be taken up. Known limits while it is `on` (see #110): GitHub's clock is in seconds, so a pull request closed and reopened within one second with no push after is not reviewed until the next push, and of two pushes within one second delivered out of order the earlier may be the one reviewed; and a push delivered again across the upgrade to this version can be reviewed a second time. |
 | `GITHUB_BOT_HANDLE` | secret | The agent's account name on GitHub (an App's slug). How people address it. |
 | `GITHUB_BOT_EMAIL` | secret | The address sandbox commits are made under. |
@@ -50,6 +59,12 @@ Plain variables are in `wrangler.jsonc`; secrets are set with `wrangler secret p
 `FOLLOW_UPS` is no longer read: following up on a kept answer has been retired. A deployment that set it as a secret can delete it with `wrangler secret delete FOLLOW_UPS`.
 
 The sandboxed coding agent and its version are fixed in the `Dockerfile`.
+
+With Feishu PR reviews enabled, one request can cover several open, merged or closed PRs. The sandbox uses the base and head returned by GitHub. Each published review is a `COMMENT` on that head. The agent can acknowledge the start in Feishu. After the reviews finish, Feishu sends one combined receipt and labels merged or closed reviews for follow-up.
+
+Review coverage measures whether the sandbox read every changed file and hunk. The summary lists unavailable tests or builds separately. If part of the diff was unread, the App can publish verified findings with the reviewer's reason quoted at the start of the COMMENT. The Feishu receipt marks that review as partial.
+
+For a bare number such as `#63`, the agent checks recent visible repository references, the requester's own messages in the same conversation over the past day, and verified chat bindings. If the repository is ambiguous, the requester can reply to the question with `owner/repo`, or supply it as the next message within ten minutes. The original request and that answer are both checked before publication.
 
 ## Web workbench pilot
 
@@ -216,15 +231,18 @@ curl -X PUT -H "authorization: Bearer $ADMIN_KEY" -H "content-type: application/
   https://<your domain>/v1/admin/tenants/<tenant>/limits
 ```
 
-Their names: `scope_daily_tokens`, `tenant_daily_tokens`, `scope_active_tasks`, `tenant_sandboxes`, and `run_steps` (how many times one run of the agent may ask the model, 1–100), `task_minutes` (how long one sandbox task may run, 5–480), `task_model_calls` (how many times one sandbox task may ask the model, 1–5000). The first four are whole numbers, 0 or more; the last three have their own ranges and cannot be 0 (to have no tasks run, set how many may be under way to 0). `task_minutes` and `task_model_calls` are fixed for a task as it is handed over: one already running goes by what held when it began; `tenant_daily_tokens` is either 0 or at least 20000 (that much is set aside before every call to the model, so a smaller day could never begin one). The answer's `overrides` are the figures set for this tenant, and `least` and `most` the smallest and largest each may be. A tenant that does not exist answers 404; a change that is not well formed, 400.
+Their names: `scope_daily_tokens`, `scope_control_daily_tokens`, `tenant_daily_tokens`, `scope_active_tasks`, `tenant_sandboxes`, and `run_steps` (how many times one run of the agent may ask the model, 1–100), `task_minutes` (how long one sandbox task may run, 5–480), `task_model_calls` (how many times one sandbox task may ask the model, 1–5000). The first five are whole numbers, 0 or more; the last three have their own ranges and cannot be 0 (to have no tasks run, set how many may be under way to 0). `task_minutes` and `task_model_calls` are fixed for a task as it is handed over: one already running goes by what held when it began; `tenant_daily_tokens` is either 0 or at least 20000 (that much is set aside before every call to the model, so a smaller day could never begin one). The answer's `overrides` are the figures set for this tenant, and `least` and `most` the smallest and largest each may be. A tenant that does not exist answers 404; a change that is not well formed, 400.
 
-What 0 means: with `scope_daily_tokens` at 0 the agent itself makes no more calls to the model in that scope; sandbox tasks already under way finish, and what they spent is counted when they end. With `tenant_daily_tokens` at 0 neither the agent nor any sandbox of the tenant may begin another call. The two limits on work at once, at 0, only keep new work from being taken; what is under way is finished.
+Setting either ordinary daily token limit to zero closes ordinary model admission at that level. Running sandbox tasks finish and report their usage. Setting a concurrency limit to zero prevents new tasks from starting.
 
-A change takes effect in a scope from its next call to the model (a tool call already made goes by the figures as they were). A scope already paused because its day was spent goes on the next day (UTC): raising a limit does not wake it earlier.
+`scope_control_daily_tokens` is a separate allowance for addressed human control requests after ordinary admission closes. It defaults to 100,000 tokens per scope per UTC day. Set it to zero to also disable control model calls. Each control request gets at most one short model call. It can stop an eligible timer, task or repository watch. Other work stays queued. The scope inspection response reports `control_tokens_today`.
+
+Raising a daily limit wakes parked scopes to recheck admission. They also retry at the UTC day boundary.
 
 | What | Limit |
 |---|---|
 | Tokens per scope per day | 2,000,000 (can be set) |
+| Control tokens per scope per day | 100,000 (can be set) |
 | Tokens per tenant per day | 20,000,000 (can be set) |
 | Model steps per run | 16 (can be set) |
 | Events claimed into one run | 40 |

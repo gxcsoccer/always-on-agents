@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { contentDigest } from "../src/connectors/feishu-content";
 import { approvalCard, chatFacts, decrypt, normalize, normalizeCardAction, picturesBy, quotedBy, sentAt, kindOfFeishu, settledFeishu, verifySignature } from "../src/connectors/feishu";
 import { privateSessionKey } from "../src/events";
 import type { FeishuApp } from "../src/registry";
@@ -11,6 +12,33 @@ async function sha256Hex(text: string) {
   const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)));
   return [...digest].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
+
+describe("held message content on Feishu", () => {
+  it("recognises link previews and mention identities across the event and messages.get", async () => {
+    const event = [{ key: "@_user_1", id: { open_id: "ou_bot" } }, { key: "@_user_2", id: { open_id: "ou_alice" } }];
+    const current = [{ key: "@_user_7", id: "ou_alice", name: "new name" }, { key: "@_user_8", id: "cli_test" }];
+    const digest = (text: string, mentions: unknown[], preview?: string) => contentDigest(app, "text", JSON.stringify({ text, preview }), mentions);
+    const original = await digest("@_user_1 send https://example.org to @_user_2", event);
+    expect(original).toMatch(/^[0-9a-f]{64}$/);
+    const fetched = "@_user_8 send https://example.org to @_user_7";
+    expect(await digest(fetched, current, "Example")).toBe(original);
+    expect(await digest(fetched, [{ ...current[0], id: "ou_bob" }, current[1]])).not.toBe(original);
+    expect(await digest(fetched, [])).toBeUndefined();
+  });
+
+  it("keeps the rich text link destination, style and attachment in the comparison", async () => {
+    const link = { tag: "a", text: "project", href: "https://example.org/a" };
+    const pic = { tag: "img", image_key: "img_1" };
+    const post = (body: unknown) => contentDigest(app, "post", JSON.stringify(body));
+    const original = await post({ title: "plan", content: [[link, pic]] });
+    expect(original).toBeDefined();
+    expect(await post({ en_us: { content: [[{ style: [], href: link.href, text: link.text, tag: "a" }, pic]], title: "plan" } })).toBe(original);
+    for (const line of [[{ ...link, href: "https://example.org/b" }, pic], [{ ...link, style: ["lineThrough"] }, pic], [link, { ...pic, image_key: "img_2" }]]) {
+      expect(await post({ title: "plan", content: [line] })).not.toBe(original);
+    }
+    expect(await post({ content: [[{ tag: "at", user_id: "@_user_1" }]] })).toBeUndefined();
+  });
+});
 
 describe("verifying that an event came from Feishu", () => {
   it("decrypts the test vector from Feishu's documentation", async () => {
@@ -288,12 +316,12 @@ describe("fetching the message a group message was written in reply to", () => {
     // A colleague, in the same organisation: what the person points at by replying. Its words and what it links, marked as not theirs.
     const pointedAt = () => quotedBy("t-app", app, "oc_chat", "om_parent", alice, undefined, true);
     feishu(item({ sender: { id: "ou_bob", sender_type: "user", tenant_key: "t" } }));
-    expect(await pointedAt()).toEqual({ text: "the notes https://x.feishu.cn/docx/Doc1", other: true });
+    expect(await pointedAt()).toEqual({ snapshot: expect.objectContaining({ message_id: "om_parent", content_digest: expect.stringMatching(/^[a-f0-9]{64}$/) }), text: "the notes https://x.feishu.cn/docx/Doc1", other: true });
     // Only where the event said it is the very message replied to: named only as where the exchange began, nothing of it.
     expect(await look()).toEqual({});
     feishu(item({ sender: { id: "ou_bob", sender_type: "user", tenant_key: "t" }, msg_type: "image", body: { content: JSON.stringify({ image_key: "k" }) } }));
     // A picture of theirs is named too: what the person points at.
-    expect(await pointedAt()).toEqual({ text: "[picture]", other: true, pictures: [{ message: "om_parent", key: "k" }] });
+    expect(await pointedAt()).toEqual({ snapshot: expect.objectContaining({ message_id: "om_parent", content_digest: expect.stringMatching(/^[a-f0-9]{64}$/) }), text: "[picture]", other: true, pictures: [{ message: "om_parent", key: "k" }] });
     expect(await look()).toEqual({});
     for (const sender of [
       { id: "cli_other", id_type: "app_id", sender_type: "app", tenant_key: "t" },
@@ -393,7 +421,7 @@ describe("which documents a fetched message links", () => {
     expect(await fetched({ root_id: "om_root" })).toEqual({ text: "说了啥？" });
     expect(await fetched({ parent_id: "om_answer", root_id: "om_root" })).toEqual({ text: "说了啥？", replies_to: "feishu:message:om_answer" });
     // A colleague's message: its words and what it links, marked as another member's, and what it was written in reply to.
-    expect(await fetched({ parent_id: "om_answer", sender: { sender_type: "user", id: "ou_bob", tenant_key: "t" }, body: { content: JSON.stringify({ text: "bob's words https://x.feishu.cn/docx/BobsDoc0000000001" }) } }, true)).toEqual({ text: "bob's words https://x.feishu.cn/docx/BobsDoc0000000001", other: true, documents: [expect.objectContaining({ token: "BobsDoc0000000001" })], replies_to: "feishu:message:om_answer" });
+    expect(await fetched({ parent_id: "om_answer", sender: { sender_type: "user", id: "ou_bob", tenant_key: "t" }, body: { content: JSON.stringify({ text: "bob's words https://x.feishu.cn/docx/BobsDoc0000000001" }) } }, true)).toEqual({ snapshot: expect.objectContaining({ message_id: "om_p", content_digest: expect.stringMatching(/^[a-f0-9]{64}$/) }), text: "bob's words https://x.feishu.cn/docx/BobsDoc0000000001", other: true, documents: [expect.objectContaining({ token: "BobsDoc0000000001" })], replies_to: "feishu:message:om_answer" });
     // Not known to be the very message replied to: only where it points, as before.
     expect(await fetched({ parent_id: "om_answer", sender: { sender_type: "user", id: "ou_bob", tenant_key: "t" } })).toEqual({ replies_to: "feishu:message:om_answer" });
     // The app's own, or someone's from another organisation: nothing of what it says or links, only what it was written in reply to, so the chain can be followed past it.

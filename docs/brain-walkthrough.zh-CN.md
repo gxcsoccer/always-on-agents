@@ -161,7 +161,7 @@ flowchart TD
 
 - **静默默认**：系统提示词明确约定，模型直接输出的文本只是内部笔记，不会展示给任何人；**模型只有显式调用 `send_message` 或 `send_review` 才会写入 `outbox`**（系统自己的固定通知和审批提问另外入队）。这使得 Agent 面对大量无需回复的 CI / PR 事件时可以自然沉默。
 - **14 个内置工具**（`tools.ts`）：
-  - 沟通：`send_message`、`send_review`（支持绑定 40 位 commit SHA 与最多 30 条行级评论，不支持行级评论的渠道自动降级为纯文本）。
+  - 沟通：`send_message`、`send_review`（支持绑定 40 位 SHA-1 或 64 位 SHA-256 提交号与最多 30 条行级评论，不支持行级评论的渠道自动降级为纯文本）。
   - 记忆：`memory_list`、`memory_read`、`memory_write`、`memory_delete`。其中 `instructions.md` 写入/删除受 `#instructionEditors()` 保护——必须是纯由受信任渠道真人明确发言触发的 `run` 才能修改。
   - 定时：`set_timer`（延迟 5 秒至 1 年，周期最小 60 秒）、`list_timers`、`cancel_timer`。
   - 任务：`dispatch_task`、`task_status`、`answer_task`、`cancel_task`。

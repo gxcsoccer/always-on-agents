@@ -20,6 +20,47 @@ CREATE TABLE IF NOT EXISTS inbox (
 );
 CREATE INDEX IF NOT EXISTS inbox_status ON inbox (status, id);
 
+CREATE TABLE IF NOT EXISTS connector_once_approvals (
+  scope TEXT NOT NULL, gate TEXT NOT NULL, approval_call TEXT NOT NULL, evidence TEXT NOT NULL, PRIMARY KEY(scope,gate)
+);
+CREATE TABLE IF NOT EXISTS github_low_questions (
+  id TEXT PRIMARY KEY, scope TEXT NOT NULL, prompt TEXT NOT NULL, person TEXT NOT NULL, session TEXT NOT NULL,
+  app TEXT NOT NULL, org TEXT NOT NULL, expires INTEGER NOT NULL, decision TEXT, event TEXT, digest TEXT, decided INTEGER
+);
+CREATE INDEX IF NOT EXISTS github_low_question_expiry ON github_low_questions(expires);
+-- The repository owns the immutable proposal and the single execution claim.
+CREATE TABLE IF NOT EXISTS github_operations (
+  id TEXT PRIMARY KEY, repo_id INTEGER NOT NULL, number INTEGER NOT NULL, proposal TEXT NOT NULL,
+  phase TEXT NOT NULL, created INTEGER NOT NULL, expires INTEGER NOT NULL, revision INTEGER NOT NULL DEFAULT 0,
+  winner TEXT, github_question TEXT, question_started INTEGER NOT NULL DEFAULT 0, result TEXT
+);
+CREATE INDEX IF NOT EXISTS github_operations_place ON github_operations(repo_id, number, phase, expires);
+CREATE TABLE IF NOT EXISTS github_operation_origins (id TEXT PRIMARY KEY, proposal TEXT NOT NULL, expires INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS github_operation_jobs (
+  id TEXT PRIMARY KEY, due INTEGER NOT NULL, nonce TEXT, ticket TEXT, result TEXT, delivered INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS github_operation_locks (target TEXT PRIMARY KEY, request TEXT NOT NULL, expires INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS github_operation_inputs (
+  request TEXT NOT NULL, event TEXT NOT NULL, state TEXT NOT NULL, evidence TEXT, PRIMARY KEY(request, event)
+);
+-- A filed text is interpreted after its connector ACK. A crash retries from the original evidence.
+CREATE TABLE IF NOT EXISTS github_operation_word_work (
+  request TEXT NOT NULL, event TEXT NOT NULL, due INTEGER NOT NULL, result TEXT, PRIMARY KEY(request,event)
+);
+CREATE INDEX IF NOT EXISTS github_word_due ON github_operation_word_work(due);
+CREATE TABLE IF NOT EXISTS github_operation_chat_closed (request TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS github_operation_word_delivery (
+  request TEXT NOT NULL, event TEXT NOT NULL, unthreaded INTEGER NOT NULL, ordinary TEXT, PRIMARY KEY(request,event)
+);
+-- Only the originating conversation owns the address and outbox receipt of its card.
+CREATE TABLE IF NOT EXISTS github_operation_words (
+  request TEXT NOT NULL, event TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY(request,event)
+);
+CREATE TABLE IF NOT EXISTS github_operation_chats (
+  id TEXT PRIMARY KEY, repo_brain TEXT NOT NULL, session TEXT NOT NULL, person TEXT NOT NULL,
+  app TEXT NOT NULL, org TEXT NOT NULL, expires INTEGER NOT NULL, reminded INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS sessions (
   id TEXT PRIMARY KEY,
   session_key TEXT NOT NULL UNIQUE,
@@ -107,6 +148,44 @@ CREATE TABLE IF NOT EXISTS outbox (
 );
 CREATE INDEX IF NOT EXISTS outbox_status ON outbox (status, next_at);
 `;
+
+// Install before step 60 erases the old answer, and on stores already past that step in case a
+// rolled-back Worker leaves another old-format answer. Only a new transition earns a notice.
+const legacyReminderNotice = `
+CREATE TRIGGER IF NOT EXISTS withheld_one_shot_notice AFTER UPDATE OF status ON outbox
+WHEN OLD.status IN ('draft','pending') AND NEW.status IN ('void','unverified') AND NEW.text = ''
+  AND OLD.guard LIKE '%"delegation|%' AND OLD.guard NOT LIKE '%"basis|%'
+  AND OLD.run_id IS NOT NULL AND OLD.ask IS NULL AND OLD.review IS NULL AND OLD.interaction IS NULL
+BEGIN
+  INSERT INTO outbox(idem, target, text, next_at, created_at)
+  SELECT 'withheld:' || OLD.run_id, place.target,
+    CASE WHEN timer.note GLOB '*[一-鿿]*' THEN
+      CASE NEW.status WHEN 'unverified' THEN '无法确认这次提醒的答复是否送达。如仍需要，请再问一次。'
+        ELSE '这次提醒的答复已被拦下。' END
+    ELSE
+      CASE NEW.status WHEN 'unverified' THEN 'Delivery of this reminder’s answer could not be confirmed. Please ask again if needed.'
+        ELSE 'This reminder’s answer was withheld.' END
+    END, 0, unixepoch() * 1000
+  FROM inbox AS firing
+  JOIN timers AS timer ON timer.id = json_extract(CASE WHEN json_valid(firing.principal) THEN firing.principal END, '$.id')
+    AND firing.source_id = timer.id || ':' || timer.due_at AND firing.session_key = timer.session_key
+  JOIN timer_where AS place ON place.timer_id = timer.id AND place.target = OLD.target
+  WHERE firing.run_id = OLD.run_id AND firing.source = 'timer' AND firing.kind = 'timer'
+    AND timer.status = 'done' AND timer.every_s IS NULL
+    AND (timer.session_key = 'chat' OR timer.session_key GLOB 'thread:?*')
+    AND CASE WHEN json_valid(place.target) THEN
+      json_extract(place.target, '$.connector') = 'feishu' AND json_type(place.target, '$.address.app_id') = 'text'
+      AND json_type(place.target, '$.address.chat_id') = 'text' AND json_extract(place.target, '$.address.open_id') IS NULL
+      AND json_extract(place.target, '$.address.visible_to') IS NULL END
+    AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(OLD.guard) THEN OLD.guard END) AS g
+      WHERE g.type = 'object' AND json_extract(g.value, '$.connector') = 'brain'
+        AND json_extract(g.value, '$.condition') = 'delegation|' || timer.id || '|' ||
+          json_extract(CASE WHEN json_valid(timer.delegation) THEN timer.delegation END, '$.created_at'))
+  -- A firing can have more than one outbox row. One uncertain attempt takes precedence over
+  -- a definite non-delivery, while it is still possible to change the pending notice.
+  ON CONFLICT(idem) DO UPDATE SET text = excluded.text
+    WHERE NEW.status = 'unverified' AND outbox.status = 'pending' AND outbox.started = 0 AND outbox.target = excluded.target;
+END;`;
 
 /**
  * Later changes, applied in order and recorded, so a Brain created by an older deploy catches up
@@ -552,6 +631,43 @@ export const MIGRATIONS: string[] = [
   // reminder as a whole: never sent. One whose sending was begun keeps that it may have arrived (unverified); its words
   // are not kept. (Every attempt is also held to the same rule as it is made: see Requests.over.)
   `UPDATE outbox SET status = CASE WHEN started = 1 AND uncertain = 1 THEN 'unverified' ELSE 'void' END, text = '', review = NULL, error = NULL WHERE status IN ('pending', 'draft') AND guard LIKE '%"delegation|%' AND guard NOT LIKE '%"basis|%';`,
+  // Private watches own a copy of the request basis for as long as this subscription is live.
+  `CREATE TABLE IF NOT EXISTS setter_watches (version TEXT PRIMARY KEY, setter TEXT NOT NULL, repo_id INTEGER NOT NULL, spec TEXT NOT NULL, basis TEXT NOT NULL, created_at INTEGER NOT NULL, active_at INTEGER, ended INTEGER NOT NULL DEFAULT 0, check_at INTEGER NOT NULL);
+   CREATE UNIQUE INDEX IF NOT EXISTS setter_watches_live ON setter_watches(setter,repo_id) WHERE ended = 0;`,
+  // CI delivery ledger, open PR index and durable readback queue. Each activation owns its work.
+  `CREATE TABLE IF NOT EXISTS ci_sites (repo_id INTEGER PRIMARY KEY, epoch TEXT NOT NULL, page INTEGER NOT NULL DEFAULT 1, scan_at INTEGER NOT NULL, scan_since INTEGER NOT NULL);
+   CREATE TABLE IF NOT EXISTS ci_signals (id TEXT PRIMARY KEY, repo_id INTEGER NOT NULL, epoch TEXT NOT NULL, head TEXT NOT NULL, signal TEXT NOT NULL, received_at INTEGER NOT NULL);
+   CREATE INDEX IF NOT EXISTS ci_signal_head ON ci_signals(repo_id,epoch,head,received_at);
+   CREATE TABLE IF NOT EXISTS ci_pulls (repo_id INTEGER NOT NULL, number INTEGER NOT NULL, head TEXT NOT NULL, seen INTEGER NOT NULL, PRIMARY KEY(repo_id,number));
+   CREATE INDEX IF NOT EXISTS ci_pull_head ON ci_pulls(repo_id,head);
+   CREATE TABLE IF NOT EXISTS ci_reads (repo_id INTEGER NOT NULL, head TEXT NOT NULL, rev INTEGER NOT NULL DEFAULT 1, due INTEGER NOT NULL, tries INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(repo_id,head));
+   CREATE TABLE IF NOT EXISTS ci_rounds (repo_id INTEGER NOT NULL, epoch TEXT NOT NULL, number INTEGER NOT NULL, head TEXT NOT NULL, state TEXT NOT NULL, original TEXT NOT NULL, shape TEXT NOT NULL, quiet_since INTEGER NOT NULL, started INTEGER NOT NULL, updated INTEGER NOT NULL, version INTEGER NOT NULL, PRIMARY KEY(repo_id,epoch,number,head));
+   CREATE INDEX IF NOT EXISTS ci_round_head ON ci_rounds(repo_id,epoch,head);`,
+  `CREATE TABLE IF NOT EXISTS ci_cards (id TEXT PRIMARY KEY, repo_id INTEGER NOT NULL, epoch TEXT NOT NULL, number INTEGER NOT NULL, head TEXT NOT NULL, place TEXT NOT NULL, state TEXT NOT NULL, version INTEGER NOT NULL, due INTEGER, receipt TEXT, first_try INTEGER);
+   CREATE INDEX IF NOT EXISTS ci_cards_due ON ci_cards(due);
+   CREATE TABLE IF NOT EXISTS ci_pr_notices(repo_id INTEGER NOT NULL,epoch TEXT NOT NULL,number INTEGER NOT NULL,head TEXT NOT NULL,version INTEGER NOT NULL,state TEXT NOT NULL,created INTEGER NOT NULL,due INTEGER, PRIMARY KEY(repo_id,epoch,number,head,version));
+   CREATE INDEX IF NOT EXISTS ci_pr_notices_due ON ci_pr_notices(due);`,
+  `CREATE TABLE IF NOT EXISTS ci_proposals (id TEXT PRIMARY KEY, task TEXT NOT NULL, held TEXT NOT NULL, repo_id INTEGER NOT NULL, number INTEGER NOT NULL, old_sha TEXT NOT NULL, patch TEXT NOT NULL, state TEXT NOT NULL, at INTEGER NOT NULL, question TEXT, rev INTEGER NOT NULL DEFAULT 0, check_at INTEGER NOT NULL DEFAULT 0, approved_by INTEGER, UNIQUE(task,held));
+   CREATE INDEX IF NOT EXISTS ci_proposal_pr ON ci_proposals(repo_id,number,state);
+   CREATE TABLE IF NOT EXISTS ci_comments (proposal TEXT NOT NULL, key TEXT NOT NULL, action TEXT NOT NULL, comment TEXT NOT NULL, author INTEGER NOT NULL, PRIMARY KEY(proposal,key));
+   CREATE TABLE IF NOT EXISTS ci_objections(proposal TEXT NOT NULL, message TEXT NOT NULL, decision TEXT NOT NULL, PRIMARY KEY(proposal,message));
+   CREATE TABLE IF NOT EXISTS ci_stops(repo_id INTEGER NOT NULL, number INTEGER NOT NULL, stopped INTEGER NOT NULL, comment_id INTEGER NOT NULL, PRIMARY KEY(repo_id,number));
+   CREATE TABLE IF NOT EXISTS ci_control_words(key TEXT PRIMARY KEY, repo_id INTEGER NOT NULL, number INTEGER NOT NULL,action TEXT NOT NULL,word TEXT NOT NULL,due INTEGER);
+   CREATE INDEX IF NOT EXISTS ci_control_due ON ci_control_words(due);`,
+  legacyReminderNotice,
+  `CREATE TABLE IF NOT EXISTS review_setup_waits (task_id TEXT PRIMARY KEY, next_at INTEGER NOT NULL, expires INTEGER NOT NULL);
+   CREATE TABLE IF NOT EXISTS setter_setup_kinds (version TEXT NOT NULL, kind TEXT NOT NULL, enabled_at INTEGER, notice TEXT, PRIMARY KEY(version,kind));`,
+  `CREATE INDEX IF NOT EXISTS ci_signal_age ON ci_signals(received_at);
+   CREATE INDEX IF NOT EXISTS ci_signal_body_age ON ci_signals(received_at) WHERE signal!='{}';
+   CREATE INDEX IF NOT EXISTS ci_round_claim_head ON ci_rounds(repo_id,number,head);`,
+  // 68: receipt order across side_chat and inbox. Existing messages have no known position.
+  `CREATE INDEX IF NOT EXISTS side_chat_by_written ON side_chat (session_key, written_at);`,
+  `CREATE TABLE IF NOT EXISTS setup_disclosures (idem TEXT PRIMARY KEY, run_id TEXT NOT NULL, target TEXT, text TEXT NOT NULL);`,
+  `CREATE TABLE IF NOT EXISTS timer_probes (
+     timer TEXT PRIMARY KEY REFERENCES timers(id) ON DELETE CASCADE, resource TEXT NOT NULL,
+     baseline TEXT, identity TEXT, skips INTEGER NOT NULL DEFAULT 0
+   );
+   CREATE TABLE IF NOT EXISTS budget_controls (event INTEGER PRIMARY KEY REFERENCES inbox(id) ON DELETE CASCADE, decision TEXT NOT NULL);`,
 ];
 
 /** What a timer's kept place says of when it was set (timer_where.before): before places were kept (its place is made out as it first fires), or that none could be made out then, and it is to be set anew. */
@@ -615,7 +731,12 @@ function timerDelegation(sql: SqlStorage): void {
   if (!has.has("delegation")) sql.exec("ALTER TABLE timers ADD COLUMN delegation TEXT");
 }
 
-const BEFORE: Record<number, (sql: SqlStorage) => void> = { 48: repairAnswers, 51: memberLeftAt, 52: memberLeftAt, 56: timerDelegation };
+function sideChatReceiptOrder(sql: SqlStorage): void {
+  if (!sql.exec("SELECT 1 FROM pragma_table_info('side_chat') WHERE name = 'after_inbox'").toArray().length)
+    sql.exec("ALTER TABLE side_chat ADD COLUMN after_inbox INTEGER");
+}
+
+const BEFORE: Record<number, (sql: SqlStorage) => void> = { 48: repairAnswers, 51: memberLeftAt, 52: memberLeftAt, 56: timerDelegation, 59: (sql) => { sql.exec(legacyReminderNotice); }, 67: sideChatReceiptOrder };
 
 export function migrate(storage: DurableObjectStorage): void {
   const sql = storage.sql;

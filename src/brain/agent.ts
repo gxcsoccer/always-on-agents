@@ -1,3 +1,8 @@
+import { lowReply, lowHolds } from "./github-low-approvals";
+import { githubWriteMode } from "../connectors/github-dispatch";
+import { shadow } from "../connector-shadow";
+import { observeDisclosure } from "../connectors/github-disclosure-shadow";
+import { reviewSourcesVisible } from "../connectors/github-personal-review";
 /**
  * The Brain: one Durable Object per scope (a user, a group chat, a repository).
  *
@@ -15,25 +20,27 @@
  * Only alarm() executes runs, and alarms never overlap, so there is at most one run at a time.
  * Every write after an await re-checks that the run is still the active one.
  */
+import { notSteered, reviewReceiptText, taskReview } from "./pr-review";
+import { guidanceEnabled } from "../connectors/github-capabilities";
 import { DurableObject } from "cloudflare:workers";
 
-import { placeKind, shows, unshown, amend, aside, closeInvitation, currentRevision, holds, canRevisit, deliver, direct, offeredFor, pictures, quoted, received, standingOf, saysWhoWrites, stillIs, toolsOf, toolsOn, trusts, unreceived, wanted, writes } from "../connectors";
+import { placeKind, shows, unshown, amend, aside, closeInvitation, currentRevision, immutableInbox, holds, canRevisit, deliver, direct, offeredFor, pictures, quoted, received, standingOf, saysWhoWrites, stillIs, toolsOf, toolsOn, trusts, unreceived, wanted, writes } from "../connectors";
 import { webMessages, webQuote, webSessionKey, ensureWebTimeline } from "../web/history";
 import { workSpan } from "../work-trace";
 import { WORK_PAGE_SIZE, workOrder } from "../web/work-list";
 import { recordWorkSpan, listWorks, workTitle, workRow, workDetail, decisionFor } from "../web/works";
 import type { Env } from "../env";
-import { type InboundEvent, type Principal, isPrivateSession, type Target, type WorkerEventKind } from "../events";
+import { type InboundEvent, type Principal, scopeName, isPrivateSession, type Target, type WorkerEventKind } from "../events";
 import { messageText, respond } from "../model/openai";
 import { standsInChat } from "../connectors/feishu-docs";
-import { stillShowable } from "../connectors/github-read";
+import { showableReminderGrant } from "../connectors/github-read";
 import { collectAnchors, delegationOf, sayOnScope, delegationStands, type Mark, markOf, sayLapsed, syncHolders, timersGone, toSync, usedWell, keptAnchorsHold, keptAnchorsNow } from "./delegation";
-import { UNDELIVERED_FOR_MS, ask as askConfirm, calledOff as confirmCalledOff, noticeIdem as confirmIdem, noticeText as confirmText, stranded as strandedOf, strandedWake, delivered as confirmDelivered, pendingOf as confirmPending, redact as confirmRedact, undeliverable as confirmUndeliverable } from "./reminder-confirm";
+import { UNDELIVERED_FOR_MS, queueNotice, calledOff as confirmCalledOff, noticeText as confirmText, stranded as strandedOf, strandedWake, delivered as confirmDelivered, pendingOf as confirmPending, redact as confirmRedact, undeliverable as confirmUndeliverable } from "./reminder-confirm";
 import { reposIn } from "../connectors/repos-in";
 import { AMBIENT_RETENTION_MS, type WatchNotice, registry } from "../registry";
 import { firstWorker, guidance, workerKnown, workerNamed, workers } from "../workers";
 import { migrate } from "./schema";
-import { BrainStore, type InboxRow, type Row, type Wakes } from "./store";
+import { BrainStore, type RunRow, type InboxRow, type Row, type Wakes } from "./store";
 import { Outbox } from "./outbox";
 import { History } from "./history";
 import { Reminders } from "./reminders";
@@ -43,11 +50,25 @@ import { Tasks } from "./tasks";
 import { Marks } from "./marks";
 import { type Listening, SideChat, listeningLine } from "./side-chat";
 import { Timers } from "./timers";
+import { keepCiControl, stopped } from "./ci-controls";
+import { OperationRunner, type HeldOperation } from "./github-operation-runner";
+import { operationInvitation, operationPlaceStands } from "../connectors/github-propose-operation";
+import type { OperationReceipt } from "../connectors/github-approved-write";
+import { GitHubOperations, type OperationAnswer } from "./github-operations";
+import { OperationChat, type VerifiedChatInput } from "./github-operation-chat";
+import type { OperationAuth, OperationRequest, OperationDecision } from "../connectors/github-operation";
+import { CiPush } from "./ci-push";
+import type { CiTask, CiPatch, CiComment } from "../connectors/github-ci-approval";
+import { CiFollowup } from "./ci-followup";
+import type { CiSignal } from "../connectors/github-ci-events";
 import { Watch } from "./watch";
-import type { Dest, Opened, Update } from "../connectors/github-watch";
+import type { Dest, Mentioned, Opened, SetterEvent, Update } from "../connectors/github-watch";
 import { type Continuation, HAND_OVER, Requests } from "./requests";
+import { currentRevisionFeishu, deliveredReplyText } from "../connectors/feishu";
+import { WorkflowChat } from "./workflow-chat";
+import { BudgetControl } from "./budget-control";
 import { RunTools, unheard } from "./run-tools";
-import { basisHolds, basisHoldsNow, basisOf, collectBases, pinsOf, resolveBasis } from "./basis";
+import { type PlatformStanding, basisHolds, basisHoldsNow, basisOf, collectBases, missingBaseline, pinsOf, resolveBasis } from "./basis";
 import { Runner } from "./runner";
 import { limitsFrom } from "../limits";
 
@@ -94,14 +115,27 @@ export class BrainAgent extends DurableObject<Env> {
   readonly #side: SideChat;
   /** Repositories this chat watches: what was opened there, said here (RFC #201). */
   readonly #watch: Watch;
+  readonly #workflows: WorkflowChat;
+  readonly #ci: CiFollowup;
+  readonly #ciPush: CiPush;
+  readonly #operations: GitHubOperations;
+  readonly #operationRunner: OperationRunner;
+  readonly #operationChat: OperationChat;
   /** The parts that can ask to be woken. */
   readonly #parts: Wakes[];
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.#store = new BrainStore(ctx);
+    this.#operations = new GitHubOperations(this.#store, env);
+    this.#operationRunner = new OperationRunner(this.#store,env,this.#operations);
+    this.#operationChat = new OperationChat(this.#store, env);
+    this.#ciPush = new CiPush(this.#store, env, task => this.delegationLive(task, undefined, true));
+    this.#ci = new CiFollowup(this.#store, env);
     this.#side = new SideChat(this.#store);
     this.#watch = new Watch(this.#store, {
+      settle: () => this.#holdersOwed(),
+      platform: (ids) => this.#platformStands(ids),
       get env() {
         return brain.env;
       },
@@ -133,6 +167,7 @@ export class BrainAgent extends DurableObject<Env> {
         const session = this.#store.rows<{ id: string }>("SELECT id FROM sessions WHERE session_key = ?", sessionKey)[0]?.id;
         if (session) sayLapsed(this.#store, this.#outbox, session, timer);
       },
+      pauseItem: (run, timer, change) => this.#tools.pauseFeedback(run, timer, change),
       unbound: (sessionKey, timer) => {
         const session = this.#store.rows<{ id: string }>("SELECT id FROM sessions WHERE session_key = ?", sessionKey)[0]?.id;
         if (session) sayOnScope(this.#store, this.#outbox, session, timer, "timerNoScope");
@@ -162,7 +197,31 @@ export class BrainAgent extends DurableObject<Env> {
       // The same count the run loop adds its own calls to, written at once.
       spend: (tokens) => this.#runner.spend(tokens),
     });
+    this.#workflows = new WorkflowChat(this.env, ctx.storage, this.#store, {
+      verified: e => this.#isDecider(JSON.parse(e.principal), e.source) && this.#revisions.stillStands(e),
+      enqueue: (key,source,text) => {
+        const session = this.#store.rows<{id:string}>("SELECT id FROM sessions WHERE session_key=? ORDER BY rowid DESC LIMIT 1",source.session)[0];
+        if (!session) throw Error("Missing workflow session");
+        this.#outbox.enqueue(key,session.id,null,text,undefined,undefined,{target:source.target,authored:true});
+      },
+      stillShown: async (event, subject, text) => await deliveredReplyText(this.env,this.#store.scope(),{data:JSON.parse(event.data ?? "{}")},subject,text) === text,
+      revisit: async e => {
+        const data = JSON.parse(e.data ?? "{}");
+        const revision = await currentRevisionFeishu(this.env, this.#store.scope(), { data }, "feishu:message:" + data.message_id);
+        return typeof revision === "object" && !revision.edited && this.#revisions.stillStands(e);
+      },
+      send: (idem, e, text) => {
+        const session = this.#store.rows<{id:string; run_id:string | null}>("SELECT s.id,i.run_id FROM sessions s JOIN inbox i ON i.session_key=s.session_key WHERE i.id=?", e.id)[0];
+        if (!session || !e.reply_to) throw Error("Missing workflow conversation");
+        this.#outbox.enqueue(idem, session.id, session.run_id, text, undefined, undefined, { target: e.reply_to });
+      },
+    });
     this.#runner = new Runner(this.#store, {
+      control: new BudgetControl(this.#store, {
+        env: this.env, stands: e => this.#revisions.stillStands(e), watches: async e => [...await this.#watch.controls(e), ...await this.#workflows.stopTargets(e)],
+        cancelTask: (s, id) => this.#tasks.cancel(s, id),
+      }),
+      budgetWait: limits => registry(this.env).budgetWait(this.#store.scope().tenant, scopeName(this.#store.scope()), limits),
       // Read each time: not the value at construction.
       get env() {
         return brain.env;
@@ -199,17 +258,21 @@ export class BrainAgent extends DurableObject<Env> {
       },
     });
     this.#tools = new RunTools(this.#store, {
+      workflow: (event, call, words) => this.#workflows.use(event, call, words),
       // Read each time: not the value at construction.
       get env() {
         return brain.env;
       },
+      setterWatchKinds: (setter, repoId) => this.#watch.setters.kinds(setter, repoId),
+      setterWatch: (spec, version, source, marks) => this.#watch.setters.set(spec, version, source, marks),
+      cancelSetterWatch: (setter, repoId) => this.#watch.setters.cancel(setter, repoId),
       watchList: (name, dest) => this.#watch.list(name, dest),
       settleHolders: () => this.#holdersOwed(),
       platformStands: (ids, cacheMs) => this.#platformStands(ids, cacheMs),
       settleSending: (request) => this.settleSending(request),
       noticeShowable: async (id) => {
         const pending = confirmPending(this.#store, `reminder_confirm:${id}`);
-        return pending ? this.#noticeShowable(pending) : false;
+        return pending ? Boolean(await this.#showableItem(pending)) : false;
       },
       outside: this.#outside,
       actingFor: (runId) => this.#runner.actingFor(runId),
@@ -239,15 +302,31 @@ export class BrainAgent extends DurableObject<Env> {
       },
     });
     this.#outbox = new Outbox(this.#store, {
-      deliver: (target, message) => deliver(this.env, this.#store.scope(), target, message),
+      deliver: (target, message) => {
+        const send = () => deliver(this.env, this.#store.scope(), target, message);
+        return /^workflow-(preview|guidance):/.test(message.idem)
+          ? this.#workflows.deliver(message.idem, JSON.stringify(target), message.text, send) : send();
+      },
       sawOutside: (runId) => this.#runner.sawOutside(runId),
       questionsEnded: () => this.#tasks.questionsEnded(),
       actedFor: (runId) => this.#runner.actingFor(runId)?.person,
       showClosed: (ask) => this.#tasks.showClosed(ask),
-      watchGate: (row, window) => this.#watch.gate(row, window),
+      watchGate: async (row, window) => {
+        if (row.idem.startsWith("workflow:")) return await this.#workflows.runtime.outputStands(row.idem,row.target) && (!row.uncertain || (window && Date.now()-row.created_at<window)) ? "send" : "void";
+        if (!/^workflow-(preview|guidance):/.test(row.idem)) return this.#watch.gate(row, window);
+        if (row.uncertain && (!window || Date.now() - row.created_at >= window)) return "void";
+        const gate = await this.#workflows.gate(row);
+        return typeof gate === "object" ? gate : gate ? "send" : "void";
+      },
+      githubOperationVisible: (id) => this.#operationVisible(id),
       watchSent: (row, receipt) => this.#watch.sent(row, receipt),
-      noticeSent: (idem, subject, at) => confirmDelivered(this.#store, idem, subject, at),
+      noticeSent: (idem, subject, at) => idem.startsWith("workflow:") ? this.#workflows.runtime.delivered(idem) : confirmDelivered(this.#store, idem, subject, at),
       confirmGate: (idem) => this.#confirmGate(idem),
+      reviewReceipt: (key) => key.startsWith("pr_review_batch:")
+        ? import("./review-result").then(({ reviewResult }) => reviewResult(this.env, this.#store, key.slice("pr_review_batch:".length), {
+            charged: call => this.#runner.charged(call), request: task => this.#tasks.requestsHoldNow(task), worker: workerKnown,
+          }))
+        : reviewReceiptText(this.env, this.#store, key),
       noticeRedacted: (idem) => confirmRedact(this.#store, idem),
       noticeEnded: (idem, how) => confirmUndeliverable(this.#store, idem, how),
       watchFailed: (row, how) => this.#watch.failed(row, how),
@@ -283,13 +362,13 @@ export class BrainAgent extends DurableObject<Env> {
         if (record.tool !== HAND_OVER) return undefined;
         const session = this.#store.rows<{ session_key: string }>("SELECT session_key FROM sessions WHERE id = ?", record.session_id)[0];
         if (!session) return undefined;
-        const actor = { person: acting.person, connector: acting.connector, origin: acting.origin, ...(acting.shared ? { shared: true as const } : {}), said: acting.said.flatMap((each, at) => (basis[at] ? [{ ref: basis[at].id, text: each.text }] : [])), recent: [], pointed: this.#tools.pointedOf(basis).flatMap((each) => (basis[each.from] ? [{ ref: basis[each.from]!.id, text: each.text }] : [])), anchors: acting.anchors ?? [] , basis: record.id, ...(Object.keys(pinsOf(this.#store, record.id)).length ? { pins: pinsOf(this.#store, record.id) } : {}) };
+        const actor = { person: acting.person, connector: acting.connector, origin: acting.origin, ...(acting.shared ? { shared: true as const } : {}), said: acting.said.flatMap((each, at) => (basis[at] ? [{ ref: basis[at].id, text: each.text }] : [])), recent: [], pointed: (await this.#tools.pointedOf(basis)).flatMap((each) => (basis[each.from] ? [{ ref: basis[each.from]!.id, text: each.text }] : [])), anchors: acting.anchors ?? [] , basis: record.id, ...(Object.keys(pinsOf(this.#store, record.id)).length ? { pins: pinsOf(this.#store, record.id) } : {}) };
         const prepared = await this.#tasks.prepareAgain(session.session_key, { key: record.id, args: JSON.parse(record.args) as Record<string, unknown> }, actor);
         if (prepared === undefined || prepared instanceof Error) return undefined;
         return prepared.kind === "waiting" ? { waits: (prepared.waiting as { subject: string }).subject } : { goes: true };
       },
     });
-    this.#parts = [this.#timers, this.#requests, this.#outbox, this.#tasks, this.#marks, this.#side, this.#watch];
+    this.#parts = [this.#workflows.runtime, this.#timers, this.#requests, this.#outbox, this.#tasks, this.#marks, this.#side, this.#watch, this.#ci, this.#operationChat, this.#operations, this.#operationRunner];
     migrate(ctx.storage);
     // If an invocation died between committing work and scheduling the wake-up for it, nothing else
     // would ever schedule it. Any activation of this object repairs that.
@@ -329,6 +408,230 @@ export class BrainAgent extends DurableObject<Env> {
     } catch {
       // Not told this time.
     }
+  }
+
+  async githubPrepareOperation(r: OperationRequest, authUntil?: number) {
+    if (authUntil !== undefined && Date.now() >= authUntil) return false;
+    if (!await this.#operations.open(r)) return false;
+    const row = this.#operations.row(r.id);
+    if (!await this.env.BRAIN.getByName(r.origin.brain).githubShowOperation(r,row.expires,authUntil)) return false;
+    this.#operationRunner.track(r);
+    if (r.installation) await this.#operations.askGithub(r.id);
+    await this.#wakeBy(Date.now());
+    return true;
+  }
+
+  async githubOperationPhase(id: string): Promise<string> {
+    const row = this.#operations.row(id);
+    if (!row) return "unknown";
+    return row.expires <= Date.now() && ["pending","approved"].includes(row.phase) ? "expired" : row.phase;
+  }
+
+  async githubWordsPending(id:string):Promise<boolean>{
+    return this.#store.rows("SELECT 1 FROM github_operation_word_delivery WHERE request=? AND unthreaded>=0 LIMIT 1",id).length>0;
+  }
+
+  async githubBasisStands(r: OperationRequest, winner?: OperationDecision): Promise<boolean> {
+    if (r.op.kind === "review" && r.op.body) {
+      const sources = r.origin.run ? JSON.parse(this.#store.meta("sources:"+r.origin.run) ?? "[]") : [];
+      const visible = !!r.origin.run && reviewSourcesVisible(r.repo,sources);
+      this.ctx.waitUntil(shadow(() => observeDisclosure(r, sources, visible)));
+      if (!visible) return false;
+    }
+    return this.#operationChat.stands(r,winner);
+  }
+
+  async #operationVisible(id:string) {
+    const origin=this.#store.rows<{proposal:string;expires:number}>("SELECT proposal,expires FROM github_operation_origins WHERE id=?",id)[0];
+    return !!origin && origin.expires>Date.now() && await operationPlaceStands(this.env,JSON.parse(origin.proposal));
+  }
+
+  /** The worker cannot nominate a speaker, conversation or PR discussion as approval authority. */
+  async githubSignedOrigin(task: string) {
+    const t = this.#store.rows<{ run: string; session: string; person: string; target: string }>(
+      "SELECT tr.run_id AS run,t.session_key AS session,t.requested_by AS person,w.target FROM tasks t JOIN task_run tr ON tr.task_id=t.id JOIN task_where w ON w.task_id=t.id WHERE t.id=? AND t.status IN ('running','needs_input','dispatching') AND NOT EXISTS (SELECT 1 FROM task_delegation d WHERE d.task_id=t.id)",
+      task,
+    )[0];
+    if (!t?.person || !(await this.delegationLive(task, undefined, true))) return null;
+    const rows = this.#store.rows<InboxRow>(
+      "SELECT * FROM inbox WHERE run_id=? AND kind='message' ORDER BY id",
+      t.run,
+    );
+    if (
+      !rows.length ||
+      rows.length > 50 ||
+      rows.some(
+        (i) =>
+          i.source !== "feishu" ||
+          i.session_key !== t.session ||
+          JSON.parse(i.principal).id !== t.person ||
+          !i.data ||
+          !i.reply_to,
+      )
+    )
+      return null;
+    const { app_id: app, tenant_key: org } = JSON.parse(rows[0]!.data!).origin ?? {};
+    if (!app || !org || !rows.some((i) => i.reply_to === t.target)) return null;
+    return {
+      run: t.run,
+      session: t.session,
+      person: t.person,
+      app: String(app),
+      org: String(org),
+      brain: this.#store.scopeName(),
+      target: JSON.parse(t.target) as Target,
+      basis: rows.map((i) => "feishu:message:" + i.source_id),
+      task,
+    };
+  }
+
+  /** A sandbox has no Feishu address or OAuth card of its own. Keep the wait on its original human request. */
+  async githubWaitSigned(draft: OperationAuth): Promise<boolean> {
+    if (draft.asked.kind !== "signed" || !draft.origin.task || !draft.origin.run) return false;
+    const origin = await this.githubSignedOrigin(draft.origin.task);
+    if (!origin || JSON.stringify({ ...origin, call: draft.id }) !== JSON.stringify(draft.origin))
+      return false;
+    const existing = this.#requests.record(draft.id);
+    if (existing) return existing.status === "waiting" || existing.status === "resuming";
+    const run = this.#store.rows<RunRow>("SELECT * FROM runs WHERE id=?", origin.run)[0];
+    const basis = this.#requests.basis(origin.run);
+    const acting = this.#runner.actingFor(origin.run);
+    if (
+      !run ||
+      !acting ||
+      acting.connector !== "feishu" ||
+      acting.person !== origin.person ||
+      !basis.length
+    )
+      return false;
+    const invitation = await operationInvitation(
+      this.env,
+      this.#store.scope(),
+      draft,
+      acting.said.map((s) => s.text).join(" "),
+    );
+    if (!("waiting" in invitation)) return false;
+    if (!this.#requests.record(draft.id))
+      this.#requests.wait(
+        run,
+        {
+          connector: acting.connector,
+          origin: acting.origin,
+          person: acting.person,
+          events: { said: basis.map((i) => i.id), recent: [] },
+        },
+        draft.id,
+        "github_api",
+        invitation.waiting,
+        undefined,
+        basis,
+      );
+    await this.#wakeBy(Date.now());
+    return true;
+  }
+
+  async githubSignedResult(id: string): Promise<OperationReceipt | null> {
+    const job = this.#store.rows<{ result: string | null }>(
+      "SELECT j.result FROM github_operation_jobs j JOIN github_operations o USING(id) WHERE j.id=? AND json_extract(o.proposal,'$.op.kind')='signed'",
+      id,
+    )[0];
+    return job?.result ? JSON.parse(job.result) : null;
+  }
+
+  async githubRequestOrigin(run:string,session:string,person:string,app:string,org:string,ids:string[]) {
+    if(!ids.length || ids.length>50 || !this.#store.rows("SELECT 1 FROM runs r JOIN sessions s ON r.session_id=s.id WHERE r.id=? AND s.session_key=? AND r.status='running'",run,session).length)return null;
+    const rows=this.#store.rows<InboxRow>("SELECT * FROM inbox WHERE run_id=? AND kind='message' ORDER BY id",run);
+    if(rows.some(i=>i.source!=="feishu" || JSON.parse(i.principal).id!==person))return null;
+    const source=ids.map(id=>rows.find(i=>i.source_id===id));
+    if(source.some(i=>!i?.reply_to || !i.data || JSON.parse(i.data).origin?.app_id!==app || JSON.parse(i.data).origin?.tenant_key!==org))return null;
+    return {target:JSON.parse(source.at(-1)!.reply_to!) as Target,basis:ids.map(id=>"feishu:message:"+id)};
+  }
+
+  async githubOperationHeld(id:string,nonce:string): Promise<HeldOperation|null> { return this.#operationRunner.held(id,nonce); }
+
+  async githubOperationOutcome(r:OperationRequest,result:OperationReceipt) {
+    if(r.origin.brain!==this.#store.scopeName())return;
+    const visible=await operationPlaceStands(this.env,r);
+    const detail=result.state==="done"?"操作已完成":result.state==="reached"?"目标状态已达成，归属未确认":result.state==="refused"?"操作未执行":"操作结果未知";
+    const text=visible?[r.repo+(r.number ? " #"+r.number : ""),detail,result.status?"GitHub HTTP "+result.status:"",r.op.kind==="merge" && result.state==="done"?"合并无法撤销。":"",result.oid??"",result.signature ? "GitHub 签名核验："+result.signature : "",result.reviewId?"review #"+result.reviewId:""].filter(Boolean).join(" · "):"GitHub 操作已处理，当前对话无法核对详情。";
+    this.#sayFixed(r.id+":result",r.origin.target,text);
+    await this.#wakeBy(Date.now());
+  }
+
+  async githubShowOperation(r: OperationRequest, expires: number, authUntil?: number): Promise<boolean> {
+    if (!await this.githubBasisStands(r) || !await operationPlaceStands(this.env,r) || (authUntil !== undefined && Date.now() >= authUntil)) return false;
+    this.#store.sql.exec("INSERT OR IGNORE INTO github_operation_origins(id,proposal,expires) VALUES (?,?,?)",r.id,JSON.stringify(r),expires);
+    const shown = !r.personal || this.#operationChat.register(r,expires);
+    if (shown) await this.#wakeBy(Date.now());
+    return shown;
+  }
+
+  githubLowHolds(condition: string) { return lowHolds(this.#store, this.env, condition); }
+
+  async githubChatInput(input: VerifiedChatInput): Promise<string> {
+    if (githubWriteMode(this.env) === "github-write") {
+      const id = lowReply(this.#store, input);
+      if (id) {
+        await this.#requests.conditionReported("feishu", id, input.event);
+        return "filed";
+      }
+    }
+    const result = await this.#operationChat.input(input);
+    if (result !== "unrelated") await this.#wakeBy(Date.now());
+    return result;
+  }
+
+  async githubOperationDecision(input: OperationAnswer): Promise<string> {
+    const result = input.button ? await this.#operations.chat(input) : this.#operations.fileWords(input);
+    if (result === "approved" || result === "filed") await this.#wakeBy(Date.now());
+    return result;
+  }
+
+  async githubWordOutcome(request:string,event:string,result:string) {
+    await this.#operationChat.outcome(request,event,result,e => this.ingest(e));
+    await this.#wakeBy(Date.now());
+  }
+
+  async githubOperationComment(repo: number, number: number, installation: string, action: string, c: CiComment, author: boolean) {
+    await this.#operations.comment(repo,number,installation,action,c,author);
+    if (this.#operationRunner.nextWakeAt() !== null) await this.#wakeBy(Date.now());
+  }
+
+  async ciEnabled(id:number) {
+    if(this.#ci.start(id,Date.now()))await this.#wakeBy(Date.now());
+  }
+
+  async ciStopped(id:number,number:number) { return stopped(this.#store,id,number); }
+
+  async ciStatus(repo:number,epoch:string,number:number,head:string) {
+    return this.#store.rows<{state:string}>("SELECT state FROM ci_rounds WHERE repo_id=? AND epoch=? AND number=? AND head=?",repo,epoch,number,head)[0]?.state ?? null;
+  }
+
+  async ciChatVeto(id:string,words:string,message:string) {
+    const accepted=await this.#ciPush.chatVeto(id,words,message);
+    if(accepted)await this.#wakeBy(Date.now());
+    return accepted;
+  }
+
+  async ciPushComment(repoId:number,number:number,action:string,comment:CiComment,author:boolean) {
+    this.#ciPush.comment(repoId,number,action,comment,author);
+    if(await keepCiControl(this.#store,repoId,number,action,comment,author)) await this.#wakeBy(Date.now());
+  }
+
+  async ciPush(task:string,request:string,target:CiTask,patch:CiPatch,phase?: "prepare" | "claim") {
+    return this.#ciPush.hold(task,request,target,patch,phase);
+  }
+
+  async ciEvent(signal: CiSignal) {
+    const result = this.#ci.receive(signal,Date.now());
+    if (result.accepted && !result.duplicate) await this.#wakeBy(Date.now());
+    return result;
+  }
+
+  async ciPullChanged(repoId: number, number: number, head: string | null, ready: boolean) {
+    this.#ciPush.voidPull(repoId,number,head);
+    this.#ci.pull(repoId,number,head,ready,Date.now());
+    await this.#wakeBy(Date.now());
   }
 
   async ingest(event: InboundEvent): Promise<{ accepted: true; duplicate: boolean }> {
@@ -428,6 +731,10 @@ export class BrainAgent extends DurableObject<Env> {
     return { accepted: true, duplicate: !inserted };
   }
 
+
+  async budgetChanged(): Promise<void> {
+    if (this.#runner.unparkForBudget()) await this.#wakeBy(Date.now());
+  }
 
   // ------------------------------------------------------------------ listening in a group
 
@@ -582,18 +889,26 @@ export class BrainAgent extends DurableObject<Env> {
 
   // ------------------------------------------------------------------ the wake cycle
 
+  async workflowEventReady(repository:string) {
+    if (this.#workflows.runtime.eventReady(repository)) await this.#wakeBy(Date.now());
+  }
+
   async alarm(): Promise<void> {
     this.#listed();
     let failed = false;
     try {
       this.#runner.owed(Date.now());
-      this.#timers.fire(Date.now());
+      await this.#timers.fireDue(Date.now(), this.env);
       this.#requests.deadlines(Date.now());
       this.#reminderStrands(Date.now());
       this.#housekeeping(Date.now());
       this.#side.purge(Date.now());
       this.#watch.due(Date.now());
       await this.#watch.updatesDue(Date.now());
+      await this.#ci.settle(Date.now());
+      await this.#operations.settleWords(Date.now());
+      await this.#operationRunner.settle(Date.now());
+      await this.#operationChat.due(Date.now(),id=>this.#operationVisible(id));
       await this.#holdersOwed();
       await this.#outbox.flush();
       await this.#tasks.settle();
@@ -606,6 +921,10 @@ export class BrainAgent extends DurableObject<Env> {
         // Messages this run dealt with no longer show that they are being handled: at once, not after the runs that follow.
         await this.#marks.clear(Date.now());
         if (this.#store.meta("active_run")) break;
+      }
+      if (this.env.TEAM_WORKFLOWS === "dispatch") {
+        await this.#workflows.runtime.due(Date.now());
+        await this.#outbox.flush();
       }
       // And any whose removal is due again, also when no run was made.
       await this.#marks.clear(Date.now());
@@ -684,6 +1003,17 @@ export class BrainAgent extends DurableObject<Env> {
     this.#store.setMeta("housekeeping_at", String(now + 86_400_000));
     const old = now - RETAIN_RECORDS_MS;
     this.#store.transaction(() => {
+      this.#store.sql.exec("DELETE FROM github_low_questions WHERE expires<?",old);
+      this.#store.sql.exec("DELETE FROM github_operation_origins WHERE expires<?",old);
+      this.#store.sql.exec("DELETE FROM github_operation_locks WHERE expires<=?",now);
+      this.#store.sql.exec("DELETE FROM github_operation_jobs WHERE id IN (SELECT id FROM github_operations WHERE expires<?)",old);
+      this.#store.sql.exec("DELETE FROM github_operation_word_work WHERE request IN (SELECT id FROM github_operations WHERE expires<?)",old);
+      this.#store.sql.exec("DELETE FROM github_operation_chat_closed WHERE request IN (SELECT id FROM github_operation_chats WHERE expires<?)",old);
+      this.#store.sql.exec("DELETE FROM github_operation_word_delivery WHERE request IN (SELECT id FROM github_operation_chats WHERE expires<?)",old);
+      this.#store.sql.exec("DELETE FROM github_operation_inputs WHERE request IN (SELECT id FROM github_operations WHERE expires<?)", old);
+      this.#store.sql.exec("DELETE FROM github_operations WHERE expires<?", old);
+      this.#store.sql.exec("DELETE FROM github_operation_words WHERE request IN (SELECT id FROM github_operation_chats WHERE expires<?)", old);
+      this.#store.sql.exec("DELETE FROM github_operation_chats WHERE expires<?", old);
       // Old events lose their content but keep their identity for a year: the (source, source_id)
       // pair is what makes a replayed webhook a duplicate, and a signed webhook never expires.
       // (What the registry has it that this conversation holds by repositories taken as someone's is settled again once a
@@ -713,7 +1043,8 @@ export class BrainAgent extends DurableObject<Env> {
       this.#store.sql.exec("DELETE FROM continuations WHERE ended_at IS NOT NULL AND ended_at < ?", old);
       // (With what was kept beside each by its id: what it read under, what it read back, what was set aside or owed of it.)
       for (const gone of this.#store.rows<{ id: string }>("DELETE FROM runs WHERE status != 'running' AND ended_at < ? RETURNING id", old)) {
-        for (const prefix of ["sources:", "history:", "personal:", "run_owes:", "intent:", "anchor_try:", "writes:", "write_try:", "delegated_reads:"]) this.#store.sql.exec("DELETE FROM meta WHERE key = ?", `${prefix}${gone.id}`);
+        this.#store.sql.exec("DELETE FROM setup_disclosures WHERE run_id = ?", gone.id);
+        for (const prefix of ["sources:", "history:", "review_choices:", "personal:", "run_owes:", "intent:", "anchor_try:", "writes:", "write_try:", "delegated_reads:"]) this.#store.sql.exec("DELETE FROM meta WHERE key = ?", `${prefix}${gone.id}`);
         // (What each reminder it set was to write by was judged under, by the run and the call: with the run.)
         this.#store.sql.exec("DELETE FROM meta WHERE key LIKE ? OR key LIKE ?", `writes:${gone.id}:%`, `write_try:${gone.id}:%`);
         // What a run ended without its record being read had written stays set aside for as long as any of it is
@@ -769,6 +1100,7 @@ export class BrainAgent extends DurableObject<Env> {
       // The index of work is kept as long as what it points at: work that has ended, for the same time.
       this.#store.sql.exec("DELETE FROM work WHERE state != 'open' AND updated_at < ?", old);
       this.#store.sql.exec("DELETE FROM audit WHERE at < ?", now - RETAIN_AUDIT_MS);
+      this.#store.sql.exec("DELETE FROM meta WHERE key GLOB 'control_tokens:*' AND key < ?", "control_tokens:" + new Date(old).toISOString().slice(0, 10));
       this.#store.sql.exec("DELETE FROM meta WHERE key LIKE 'tokens:%' AND key < ?", `tokens:${new Date(old).toISOString().slice(0, 10)}`);
       // Old transcript, beyond what any future run would be shown. The cut lands on a user turn, as
       // the window does, so a kept transcript never opens mid-exchange.
@@ -799,29 +1131,69 @@ export class BrainAgent extends DurableObject<Env> {
   /**
    * Whether the messages a request that waited rests on stand on their platform now, asked of each one's connector
    * (RFC #257 §24.4): an edit the platform sends no event for, or a recall not heard of, is found here and recorded, so
-   * that every check after goes by it. "later" where a platform could not be asked; a connector that cannot say is
-   * gone by as its events say. Only bases that waited (held): a request acting at once goes by what it was sent.
+   * that every check after goes by it. "later" where a platform could not be asked; a connector that cannot verify the revision requires a fresh request. Only bases that waited (held): a request acting at once goes by what it was sent.
    */
   // (Positive answers, by message, for a short while: asked only where what was lent is used, which may be often.)
-  readonly #platformSeen = new Map<string, number>();
+  readonly #platformSeen = new Map<string, { key: string; at: number }>();
 
-  async #platformStands(ids: string[], cacheMs = 0): Promise<"yes" | "no" | "later"> {
-    const subjects = new Set<string>();
-    for (const id of ids) {
-      const basis = basisOf(this.#store, resolveBasis(this.#store, id));
-      if (!basis.held) continue;
-      for (const mark of basis.marks ?? []) subjects.add(mark.subject);
+  async #platformStands(ids: string[], cacheMs = 0, includeImmediate = false): Promise<PlatformStanding> {
+    const observations = new Map<string, { mark: Mark; bases: string[] }>();
+    const bases = new Set(ids.map((id) => resolveBasis(this.#store, id)));
+    for (const id of bases) {
+      const basis = basisOf(this.#store, id);
+      if (basis.unverifiable) return "unverifiable";
+      if (!basis.held && !includeImmediate) continue;
+      for (const mark of basis.marks ?? []) {
+        const key = JSON.stringify([mark.subject, mark.revision, mark.holder, mark.snapshot, mark.inboxRow]);
+        const existing = observations.get(key);
+        if (existing) existing.bases.push(id);
+        else observations.set(key, { mark, bases: [id] });
+      }
     }
     let later = false;
-    for (const subject of subjects) {
+    for (const [key, { mark, bases: owners }] of observations) {
+      const { subject, snapshot } = mark;
       const named = /^([A-Za-z0-9_-]+):message:(.+)$/.exec(subject);
-      if (!named) continue;
-      if (cacheMs > 0 && Date.now() - (this.#platformSeen.get(subject) ?? 0) < cacheMs) continue;
-      // (Asked through the conversation it came through: its own record, or the latest message of that connector here.
-      // None to ask through: the connector is asked with nothing, and one that can say answers that it cannot now.)
-      const row = this.#store.rows<InboxRow>("SELECT * FROM inbox WHERE source = ? AND source_id = ? LIMIT 1", named[1], named[2])[0] ?? this.#store.rows<InboxRow>("SELECT * FROM inbox WHERE source = ? ORDER BY id DESC LIMIT 1", named[1])[0];
-      const now = await currentRevision(this.env, named[1], this.#store.scope(), { data: JSON.parse(row?.data ?? "{}") as Record<string, unknown> }, subject);
-      if (now === "unsupported") continue;
+      if (!named) {
+        const connector = subject.split(":", 1)[0]!;
+        if (!canRevisit(connector)) return "unverifiable";
+        try {
+          const live = await standingOf(this.env, connector, this.#store.scope(), subject);
+          if (!live) return "unverifiable";
+          if (!Number.isSafeInteger(live.revision) || (!live.deleted && !live.holder)) return "later";
+          this.#revisions.revise(subject, live.revision, live.deleted, live.holder);
+          if (live.deleted || live.revision !== mark.revision || live.holder !== mark.holder) return "no";
+        } catch {
+          later = true;
+        }
+        continue;
+      }
+      const seen = this.#platformSeen.get(subject);
+      if (cacheMs > 0 && seen?.key === key && Date.now() - seen.at < cacheMs) continue;
+      // Without a frozen snapshot, an inbox row can route the check, but cannot supply an earlier version.
+      let data: Record<string, unknown>;
+      if (snapshot) {
+        data = { ...snapshot };
+      } else if (immutableInbox(named[1])) {
+        data = {};
+      } else {
+        const row = this.#store.rows<InboxRow>("SELECT * FROM inbox WHERE source = ? AND source_id = ? LIMIT 1", named[1], named[2])[0] ?? this.#store.rows<InboxRow>("SELECT * FROM inbox WHERE source = ? ORDER BY id DESC LIMIT 1", named[1])[0];
+        data = { origin: JSON.parse(row?.data ?? "{}").origin };
+      }
+      const now = await currentRevision(this.env, named[1], this.#store.scope(), { data }, subject, () => {
+        if (mark.inboxRow === undefined) return "no baseline";
+        const row = this.#store.rows<{ id: number }>("SELECT id FROM inbox WHERE source = ? AND source_id = ? AND kind = 'message' AND text IS NOT NULL", named[1], named[2])[0];
+        if (!row) return "no baseline";
+        return { edited: row.id !== mark.inboxRow, revision: row.id };
+      });
+      if (now === "unsupported") return "unverifiable";
+      if (now === "no baseline") {
+        for (const owner of owners) {
+          if (missingBaseline(this.#store, owner, Date.now()) === "unverifiable") return "unverifiable";
+        }
+        later = true;
+        continue;
+      }
       if (now === "unknown") {
         later = true;
         continue;
@@ -834,8 +1206,10 @@ export class BrainAgent extends DurableObject<Env> {
         this.#revisions.revise(subject, Math.max(1, now.revision), false, `edited:${now.revision}`);
         return "no";
       }
-      this.#platformSeen.set(subject, Date.now());
+      this.#platformSeen.set(subject, { key, at: Date.now() });
     }
+    // Another boundary may have ended this same request while the platform was being asked.
+    if ([...bases].some((id) => basisOf(this.#store, id).unverifiable)) return "unverifiable";
     return later ? "later" : "yes";
   }
 
@@ -850,6 +1224,30 @@ export class BrainAgent extends DurableObject<Env> {
    * kept of was made in the run of the person's own message, and goes.
    */
   async aboutToSend(call: string, attempt?: { attempt: string; grant: string }): Promise<"go" | "held" | "withdrawn"> {
+    if (call.startsWith("pr-undo:")) {
+      const id = call.slice("pr-undo:".length);
+      const saved = this.#store.meta("pr_undo:" + id);
+      if (!saved) return "withdrawn";
+      const undo = JSON.parse(saved) as { task: string; run: string; after: number };
+      const binding = taskReview(this.#store, undo.task);
+      if (!binding) return "withdrawn";
+      const held = await basisHolds(this.#store, id, () => this.#holdersOwed(), (subjects) => registry(this.env).recalledOf(subjects));
+      const platform = await this.#platformStands([id], 0, true);
+      if (held !== "yes" || platform !== "yes") return "withdrawn";
+      const newer = this.#store.rows("SELECT 1 FROM inbox i JOIN tasks t ON t.id = ? AND t.session_key = i.session_key WHERE i.id > ? AND i.source = 'feishu' AND i.kind = 'message' AND (json_extract(i.principal, '$.id') = ? OR i.run_id = ?) LIMIT 1", undo.task, undo.after, binding.who, undo.run);
+      return !newer.length && basisHoldsNow(this.#store, id) === "yes" ? "go" : "withdrawn";
+    }
+    if (call.startsWith("pr-review:")) {
+      const task = call.slice("pr-review:".length);
+      const binding = taskReview(this.#store, task);
+      if (!binding || binding.brain !== this.#store.scopeName()) return "withdrawn";
+      const held = await this.#tasks.requestsHoldNow(task);
+      if (held === "later") return "held";
+      const active = this.#store.rows("SELECT 1 FROM tasks WHERE id = ? AND status IN ('dispatching','running','needs_input','unconfirmed')", task).length > 0;
+      const resuming = guidanceEnabled(this.env) && binding.afterSetup === "post" && this.#store.rows(
+        "SELECT 1 FROM review_setup_waits w JOIN tasks t ON t.id=w.task_id WHERE t.id=? AND t.status='succeeded' AND w.expires>?",task,Date.now()).length > 0;
+      return (active || resuming) && held === "yes" && notSteered(this.#store, task, binding) && basisHoldsNow(this.#store, binding.basis) === "yes" ? "go" : "withdrawn";
+    }
     // The last check before anything is sent (RFC #257 §24.4): the request's one acting basis, by its id (the call;
     // what follows work, the hand-over's). Taken back or edited: nothing is sent; its hold not confirmed yet: put off.
     // (Asked first: it may wait. Everything after it is read afresh, as it stands once it has answered.)
@@ -867,6 +1265,11 @@ export class BrainAgent extends DurableObject<Env> {
     // read below with everything else. Not to be asked just now: put off.)
     const platform = await this.#platformStands([basisId]);
     if (platform === "later") return "held";
+    if (platform === "no") return "withdrawn";
+    if (platform === "unverifiable") {
+      this.#requests.originalUnverified(call);
+      return "withdrawn";
+    }
     // — From here on nothing is waited on. —
     const now = basisHoldsNow(this.#store, basisId);
     const holds = asked === "no" || now === "no" ? "no" : asked === "none" || now === "none" ? "none" : asked === "later" || now === "later" ? "later" : "yes";
@@ -900,11 +1303,9 @@ export class BrainAgent extends DurableObject<Env> {
   #reminderStrands(now: number): void {
     const { asks, ends } = strandedOf(this.#store, now);
     for (const last of asks) {
-      const note = this.#store.rows<{ note: string }>("SELECT note FROM timers WHERE id = ?", last.timer)[0]?.note ?? "";
       this.#store.transaction(() => {
-        const again = askConfirm(this.#store, { timer: last.timer, made: last.made, setter: last.setter, session_id: last.session_id, place: last.place, item: last.item, firing: last.firing });
         const why = (last as { perhaps_arrived?: boolean }).perhaps_arrived ? "it could not be verified that its earlier notice got there" : "its earlier notice did not get there";
-        this.#outbox.notify(confirmIdem(again.id), last.session_id, null, confirmText(/[\u4e00-\u9fff]/.test(note), note, last.item, why), undefined, last.place ? { target: last.place } : undefined);
+        queueNotice(this.#store, this.#outbox, { timer: last.timer, made: last.made, setter: last.setter, session_id: last.session_id, place: last.place, item: last.item, firing: last.firing }, why);
       });
     }
     for (const end of ends) {
@@ -918,7 +1319,7 @@ export class BrainAgent extends DurableObject<Env> {
   }
 
   /** See OutboxHost.confirmGate. */
-  async #confirmGate(idem: string): Promise<"send" | "plain" | "void"> {
+  async #confirmGate(idem: string): Promise<{ text: string } | "plain" | "void"> {
     // Whether the reminder and what it was set with still stand, as they are now (read again after any wait).
     const standing = (): ReturnType<typeof confirmPending> | undefined => {
       const pending = confirmPending(this.#store, idem);
@@ -934,11 +1335,11 @@ export class BrainAgent extends DurableObject<Env> {
     if (pending.state !== "asked") return "void";
     // (Waited too long to be delivered: given up, and asked again at the next firing.)
     if (!pending.delivered && Date.now() >= pending.at + UNDELIVERED_FOR_MS) return "void";
-    const show = await this.#noticeShowable(pending);
+    const item = await this.#showableItem(pending);
     // (As it stands after those waits: called off, answered or given up meanwhile, it does not go.)
     const after = standing();
     if (!after || (after.state !== "asked" && after.state !== "redacted")) return "void";
-    if (show && after.state === "asked") return "send";
+    if (item && after.state === "asked") return { text: confirmText(this.#store, after, item) };
     return "plain";
   }
 
@@ -949,12 +1350,12 @@ export class BrainAgent extends DurableObject<Env> {
    * organisation's own with them still in it, now); and what it shows (the item still read as it was shown). Anything not
    * to be found out: not shown.
    */
-  async #noticeShowable(pending: NonNullable<ReturnType<typeof confirmPending>>): Promise<boolean> {
+  async #showableItem(pending: NonNullable<ReturnType<typeof confirmPending>>) {
     const d = delegationOf(this.#store, pending.timer);
-    if (!d || !d.place || !pending.place) return false;
+    if (!d || !d.place || !pending.place) return undefined;
     const now = this.#store.scope().kind !== "chat" ? "yes" : d.connector === "feishu" && d.origin.app_id && d.origin.tenant_key ? await standsInChat(this.env, d.origin.app_id, this.#store.scope().id, d.person, d.origin.tenant_key).catch(() => "unknown" as const) : "unknown";
-    if (now !== "yes") return false;
-    return (await stillShowable(this.env, this.#store.scope(), d.origin, d.person, d.place, pending.item).catch(() => "unknown" as const)) === "yes";
+    if (now !== "yes") return undefined;
+    return showableReminderGrant(this.env, this.#store.scope(), d.origin, d.person, d.place, pending.item).catch(() => undefined);
   }
 
   /**
@@ -1037,6 +1438,23 @@ export class BrainAgent extends DurableObject<Env> {
   /** Called by the registry: something was opened in a repository this chat watches (see Watch.opened). */
   async watchOpened(dest: Dest, item: Opened): Promise<{ ok: true }> {
     this.#watch.opened(dest, item);
+    await this.#wakeBy(Date.now());
+    return { ok: true };
+  }
+
+  async discussionCurrent(subject: string, revision: number, holder: string): Promise<"current" | "changed" | "unknown"> {
+    if (!this.#store.rows("SELECT 1 FROM revisions WHERE subject = ?", subject).length) return "unknown";
+    return standingOfMark(this.#store, { subject, revision, holder }) === "stands" ? "current" : "changed";
+  }
+
+  async watchFromSetters(item: SetterEvent, versions: string[]): Promise<boolean> {
+    const done = await this.#watch.setters.accept(item, versions);
+    await this.#wakeBy(Date.now());
+    return done;
+  }
+
+  async watchMention(dest: Dest, item: Mentioned, version: string): Promise<{ ok: true }> {
+    this.#watch.mention(dest, item, version);
     await this.#wakeBy(Date.now());
     return { ok: true };
   }
@@ -1373,6 +1791,7 @@ export class BrainAgent extends DurableObject<Env> {
     };
     return {
       scope: this.#store.meta("scope"),
+      ...(scope.kind === "repo" ? { ci_rounds: this.#store.rows("SELECT repo_id,number,head,state,version FROM ci_rounds ORDER BY updated DESC LIMIT 50") } : {}),
       alarm_at: await this.ctx.storage.getAlarm(),
       active_run: this.#runner.activeRun() ?? null,
       inbox: { pending: count("inbox", "status = 'pending'"), claimed: count("inbox", "status = 'claimed'"), done: count("inbox", "status = 'done'"), dead: count("inbox", "status = 'dead'"), dropped: count("inbox", "status = 'dropped'") },
@@ -1422,6 +1841,7 @@ export class BrainAgent extends DurableObject<Env> {
         }
       })(),
       tokens_today: this.#runner.tokensToday(),
+      control_tokens_today: Number(this.#store.meta("control_tokens:" + new Date().toISOString().slice(0,10)) ?? 0),
       health: {
         oldest_pending_age_ms: (() => {
           const oldest = this.#store.rows<{ at: number }>("SELECT MIN(received_at) AS at FROM inbox WHERE status IN ('pending', 'claimed')")[0]?.at;

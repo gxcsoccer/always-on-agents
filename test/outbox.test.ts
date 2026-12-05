@@ -36,7 +36,7 @@ function bench(state: DurableObjectState) {
   const undelivered: [string, string][] = [];
   const outside = new Set<string>();
   /** What the channel does with a message, by its key: the default is to take it. */
-  const channel: Record<string, (message: OutboundMessage) => Receipt | void> = {};
+  const channel: Record<string, (message: OutboundMessage) => Promise<Receipt | void> | Receipt | void> = {};
   /** What the requests part says of a message before each attempt, by its key. */
   const gates: Record<string, "send" | "hold" | "wait" | "void" | "unasked"> = {};
   const settings = { sessionKey: 'private:feishu:[["app_id","cli_1"]]', reads: {} as Record<string, unknown[]>, acted: [] as string[] };
@@ -85,6 +85,44 @@ const fails = (err: Error) => () => {
 };
 
 describe("the outbox, by itself", () => {
+  it.each(["deliver", "withdraw", "hold"])("checks the queued GitHub message immediately before posting: %s", async mode => {
+    await within(async ({ outbox, channel, row, gates }) => {
+      outbox.enqueue("comment", SESSION, null, "reply", undefined, undefined, {
+        target: JSON.stringify({ connector: "github", address: { repo: "acme/demo", number: "7" } }),
+      });
+      let writes = 0;
+      channel.comment = async message => {
+        expect(row("comment").started).toBe(0);
+        if (mode === "withdraw") gates.comment = "void";
+        if (mode === "hold") gates.comment = "wait";
+        await message.claimGithubDelivery!();
+        expect(row("comment").started).toBe(1);
+        writes++;
+        return { subject: "github:comment:42", holder: "bot" };
+      };
+      await Promise.all([outbox.flush(), outbox.flush()]);
+      expect(writes).toBe(mode === "deliver" ? 1 : 0);
+      expect(row("comment").status).toBe(mode === "deliver" ? "sent" : mode === "withdraw" ? "void" : "pending");
+      if (mode === "deliver") expect(JSON.parse(row("comment").receipt).subject).toBe("github:comment:42");
+    });
+  });
+
+  it.each([["a".repeat(64), true], ["0".repeat(64), false], ["a".repeat(63), false]] as const)("checks the stored review commit at the GitHub claim: %s", async (commit, valid) => {
+    await within(async ({ outbox, channel, row }) => {
+      outbox.enqueue("review", SESSION, null, "review", undefined, { summary: "review", commit, comments: [] },
+        { target: JSON.stringify({ connector: "github", address: { repo: "acme/demo", number: "7" } }) });
+      let writes = 0;
+      channel.review = async message => {
+        await message.claimGithubDelivery!();
+        writes++;
+        return { subject: "github:review:42", holder: "bot" };
+      };
+      await outbox.flush();
+      expect(writes).toBe(valid ? 1 : 0);
+      expect(row("review").status).toBe(valid ? "sent" : "void");
+    });
+  });
+
   describe("keeping a message", () => {
     it("addresses it to where the conversation is answered, once per key", async () => {
       await within(({ outbox, row, store }) => {

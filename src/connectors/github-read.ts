@@ -1,3 +1,6 @@
+import { chatReadEntry, discloseGithubRead, discussionReadEntry, githubDispatch, githubDispatchMode, permitsGithubRead, permitsInstallationRead } from "./github-dispatch";
+import { approvedRoute, type RequestedWrite } from "./github-approved-write";
+import { proposeOperation, resumeOperation } from "./github-propose-operation";
 /**
  * Reading a repository's issues, pull requests and files for whoever asks (RFC #170).
  *
@@ -7,6 +10,7 @@
  * for a repository they named themselves. What is read is said where it was asked, and only while
  * what it was read under stands (see `identified`, and readHolds in github-grant.ts).
  */
+import { bindingVerdict, membershipVerdict, personalVerdict, repositoryVerdict, type AuthoritySource } from "./github-scheduled-authority";
 import { type CallMeta, githubFetch } from "./github-call";
 import { type Scope, scopeName } from "../events";
 import type { Env } from "../env";
@@ -14,13 +18,16 @@ import { registry } from "../registry";
 import { standsInChat } from "./feishu-docs";
 import { githubTokenFor, installationAllows, linkedNow } from "./github-app";
 import { chatLendCondition } from "./github-lend";
+import { discussionStands } from "./github";
 import { ciFacts } from "./github-ci";
 import { type Get, getWith, reviewerFacts } from "./github-reviewers";
+import { groupPublicBody, inlineReviewComments, publicContentPath, withoutIssueFields } from "./github-public";
 import { searchOf } from "./github-search";
+import { publicReader } from "./github-read-identity";
 import { classifyRest, type Place } from "./github-policy";
 import { labelPath } from "./github-edits";
-import { type GithubGrant, grantName, readAnswer, writeThrough, headersFor, READ_COMMENTS, readCondition, readPaths, type ReadAsked, redirectUri, reposIn, repositoryOf, setUp } from "./github-grant";
-import type { ConnectorTool, GrantBasis, ReminderGrant, ToolContext } from "./types";
+import { type GithubGrant, type ReadAnswer, grantHolds, grantName, readAnswer, writeThrough, headersFor, READ_COMMENTS, readCondition, readPaths, type ReadAsked, redirectUri, reposIn, repositoryOf, setUp } from "./github-grant";
+import type { ConnectorTool, GrantBasis, ProbeContext, ReminderGrant, ToolContext } from "./types";
 
 const API = "https://api.github.com";
 const LATER = "GitHub could not be asked just now; nothing was read. The person can ask again in a little while";
@@ -44,12 +51,16 @@ const clip = (text: unknown) => {
   const whole = typeof text === "string" ? text : "";
   return whole.length > MAX_TEXT ? `${whole.slice(0, MAX_TEXT)}\n…(cut; ${whole.length - MAX_TEXT} more characters)` : whole;
 };
+function rateLimited(answer: Pick<ReadAnswer, "retryAt">, step: string) {
+  const minutes = answer.retryAt ? Math.max(1, Math.ceil((answer.retryAt - Date.now()) / 60_000)) : undefined;
+  return { error: `GitHub rate limited this request. Try again in ${minutes ? `about ${minutes} minute${minutes === 1 ? "" : "s"}` : "a little while"}. No new authorisation is needed.`, [ENDED]: `later: ${step}` };
+}
 const ok = (status: number) => status >= 200 && status < 300;
 /** How a read ended, in a word of a fixed few, for the operator's audit (see `outcome`): kept off what the model is given. */
 const ENDED = Symbol("ended");
 /** Every way a read is said to have ended, whole (the steps and reasons below, and a status number GitHub answered with). */
 const OUTCOMES = new RegExp(
-  `^(?:read|error|exception|file content unavailable|waiting: authorisation|unreadable: (?:chat link elsewhere|place|not set up|chat app|not named|not the organisation's|no_access|unauthorised|name moved|withdrawn|paused|not granted)|later: (?:repository|chat app|public probe|public read|chat link|installation token|installation read|chat|authorisation|identity|invitation|grant later|grant unreachable|answer \\d{3} (?:anonymous|installation|person)(?: (?:cannot be searched|type required|other))?))$`,
+  `^(?:read|error|exception|refused: answer 403 (?:anonymous|person|installation)|file content unavailable|waiting: authorisation|unreadable: (?:chat link elsewhere|place|not set up|chat app|not named|not the organisation's|no_access|unauthorised|name moved|withdrawn|paused|not granted)|later: (?:repository|chat app|public probe|public read|chat link|installation token|installation read|chat|authorisation|identity|invitation|grant later|grant unreachable|answer \\d{3} (?:anonymous|installation|person)(?: (?:cannot be searched|type required|other|rate limited))?))$`,
 );
 /**
  * Not known just now. Which step it was is logged for whoever operates this (no words of what was asked or read), so
@@ -75,8 +86,13 @@ function whyRefused(body: unknown): string {
 }
 
 /** What GitHub answered, as given back to the model: the parts that say what is there, and plainly where something of it could not be had. */
-function shaped(repo: string, asked: ReadAsked, answers: { status: number; body: unknown; limited?: true }[], by: "anonymous" | "installation" | "person"): Record<string, unknown> {
+function shaped(repo: string, asked: ReadAsked, answers: ReadAnswer[], by: "anonymous" | "installation" | "person"): Record<string, unknown> {
   const [first, second] = answers;
+  const held = asked.what === "search" ? answers.find((each) => each.limited) : first.limited ? first : undefined;
+  if (held) return rateLimited(held, `answer ${held.status} ${by} rate limited`);
+  if (asked.what !== "api" && (asked.what === "search" ? answers : [first]).some((answer) => answer.status === 403)) {
+    return { error: "GitHub refused this read (403). It gave no rate-limit indication; nothing was read.", [ENDED]: `refused: answer 403 ${by}` };
+  }
   // (As GitHub answered it, within the answer's bounds: what it is, the model reads; how it is read is decided above.)
   if (asked.what === "api") {
     if (first.status === 404 || first.status === 410) return { error: "GitHub has nothing at that path, or it is not visible with what reads it here" };
@@ -141,7 +157,7 @@ function shaped(repo: string, asked: ReadAsked, answers: { status: number; body:
       body: clip(body?.body),
       ...(comments
         ? { comments: comments.map((each) => ({ author: each.user?.login, at: each.created_at, body: clip(each.body) })), ...(comments.length >= READ_COMMENTS ? { note: `only the first ${READ_COMMENTS} comments are given` } : {}) }
-        : { comments_error: "its comments could not be read just now; there may be some" }),
+        : { comments_error: second?.limited ? rateLimited(second, "").error : "its comments could not be read just now; there may be some" }),
     };
   }
   if (Array.isArray(body)) {
@@ -166,13 +182,15 @@ function bounded(answer: Record<string, unknown>): Record<string, unknown> {
 }
 
 /** Reads with a token GitHub is asked with as it is, or with none. */
-async function readWith(token: string | undefined, paths: string[], audit?: Pick<CallMeta, "credential" | "context">): Promise<{ status: number; body: unknown; limited?: true }[] | "unreachable"> {
-  const answers: { status: number; body: unknown; limited?: true }[] = [];
+async function readWith(token: string | undefined, paths: string[], audit?: Pick<CallMeta, "credential" | "context">): Promise<ReadAnswer[] | "unreachable"> {
+  const answers: ReadAnswer[] = [];
   for (const path of paths) {
     try {
       const answer = await githubFetch(`${API}${path}`, { redirect: "manual", headers: token ? headersFor(token) : { accept: "application/vnd.github+json", "user-agent": "always-on-agent", "x-github-api-version": "2022-11-28" }, signal: AbortSignal.timeout(20_000) }, { entry: "brain", ...(audit?.credential ? { credential: audit.credential } : {}), ...(audit?.context ? { context: audit.context } : {}) });
       // (Whether GitHub is holding it off, by its own headers: the one classifier both read paths share.)
-      answers.push(await readAnswer(answer));
+      const result = await readAnswer(answer);
+      answers.push(result);
+      if (result.limited) break;
     } catch {
       return "unreachable";
     }
@@ -258,11 +276,14 @@ export type ReadingIdentity =
   | { kind: "chat-bound"; repository: Exclude<Awaited<ReturnType<typeof repositoryOf>>, "unknown" | "not_connected">; link: { under: string; since: number; repo_id?: number; installation?: string } }
   | { kind: "chat-elsewhere"; repository: Awaited<ReturnType<typeof repositoryOf>> }
   | { kind: "personal"; repository: Exclude<Awaited<ReturnType<typeof repositoryOf>>, "unknown"> }
-  | { kind: "undetermined"; step: string };
+  | { kind: "undetermined"; step: string; limit?: Pick<ReadAnswer, "retryAt"> };
 
-export async function readingIdentity(env: Env, scope: Scope, repo: string): Promise<ReadingIdentity> {
-  // (Looked up with what only reads, where there is such a thing: reading does not rest on being let write.)
-  const repository = await repositoryOf(env, scope.tenant, repo, env.GITHUB_APP_ID || env.GITHUB_APP_PRIVATE_KEY ? "read" : "write").catch(() => "unknown" as const);
+function connectedRepository(env: Env, tenant: string, repo: string) {
+  return repositoryOf(env, tenant, repo, env.GITHUB_APP_ID || env.GITHUB_APP_PRIVATE_KEY ? "read" : "write").catch(() => "unknown" as const);
+}
+
+export async function readingIdentity(env: Env, scope: Scope, repo: string, connected?: Awaited<ReturnType<typeof repositoryOf>>): Promise<ReadingIdentity> {
+  const repository = connected ?? await connectedRepository(env, scope.tenant, repo);
   if (repository === "unknown") return { kind: "undetermined", step: "repository" };
   let probedId: number | undefined;
   // One anyone may read: read as anyone, whoever asks, wherever.
@@ -273,6 +294,7 @@ export async function readingIdentity(env: Env, scope: Scope, repo: string): Pro
           const probe = await readWith(undefined, [`/repos/${repo}`]);
           if (probe === "unreachable") return "later" as const;
           const [answer] = probe;
+          if (answer.limited) return { retryAt: answer.retryAt };
           if (answer.status === 200) {
             const body = answer.body as { private?: unknown; id?: unknown } | null;
             if (typeof body?.id === "number") probedId = body.id;
@@ -280,6 +302,7 @@ export async function readingIdentity(env: Env, scope: Scope, repo: string): Pro
           }
           return answer.status === 404 || answer.status === 401 ? false : ("later" as const);
         })();
+  if (typeof open === "object") return { kind: "undetermined", step: "public probe", limit: open };
   if (open === "later") return { kind: "undetermined", step: "public probe" };
   if (open) return { kind: "public", repository, ...(probedId !== undefined ? { id: probedId } : {}) };
   // Not public. A chat set up for it reads under that very link, and only where it stands; only one with no link at all goes on to the person's own.
@@ -317,20 +340,20 @@ export async function reminderGrant(env: Env, scope: Scope, origin: Record<strin
   if (app === "unreachable") return "later";
   if (!app || app.tenant !== scope.tenant || !origin.tenant_key) return "no";
   const grant = env.GITHUB_GRANTS.getByName(await grantName({ tenant: scope.tenant, chat_app_id: app.app_id, tenant_key: origin.tenant_key, open_id: setter }));
-  const sees = await grant.sees(repo, identity.repository.id).catch(() => "unreachable" as const);
+  const sees = await grant.sees(repo, identity.repository.id, true).catch(() => "unreachable" as const);
   if (sees === "later" || sees === "unreachable") return "later";
   if (typeof sees !== "object") return "no";
-  return item(identity.repository.id, { kind: "personal", account: sees.account, generation: sees.generation, mark: sees.mark });
+  return item(identity.repository.id, { kind: "personal", account: sees.account, login: sees.login, generation: sees.generation, mark: sees.mark });
 }
 
 // A linked chat needs only Pull requests and Checks to list checks. Ask for its read-only Actions
 // token once, and only if a failed check points to a job. Missing access keeps the check visible.
-function installationJobs(env: Env, tenant: string, repo: string, only?: string): Get {
+function installationJobs(env: Env, tenant: string, repo: string, only?: string, repoId?: number): Get {
   let credential: ReturnType<typeof githubTokenFor> | undefined;
   return async (path) => {
     // (Where the identity it is read with names its installation: a token of that one alone, and seen to be; none, and
     // the jobs are not read: the checks' summary is all there is.)
-    credential ??= githubTokenFor(env, tenant, repo, "actions", only);
+    credential ??= githubTokenFor(env, tenant, repo, "actions", only, repoId);
     const token = await credential.catch(() => "unreachable" as const);
     if (token === "unreachable") return token;
     if (token && only !== undefined && token.installation !== only) return { status: 403, body: null };
@@ -338,10 +361,36 @@ function installationJobs(env: Env, tenant: string, repo: string, only?: string)
   };
 }
 
+/** A repository conversation reads with its pinned installation. Diagnostic results contain check facts, never raw job logs. */
+type Discussion = { env: Env; scope: Scope; discussion: Record<string, string> };
+export function readDiscussion(env: Env, scope: Scope, address: Record<string, string>, args: Record<string, unknown>) {
+  return dispatchRead({ env, scope, discussion: address }, args);
+}
+async function nativeDiscussionRead(env: Env, scope: Scope, address: Record<string, string>, args: Record<string, unknown>) {
+  const repo = scope.id.toLowerCase();
+  if (scope.kind !== "repo" || String(args.repo).toLowerCase() !== repo || address.repo.toLowerCase() !== repo) return refuse("different repository");
+  const asked = askedOf(args);
+  if (typeof asked === "string" || asked.what === "api" || (asked.what === "search" && !searchOf(asked.query, repo))) return { error: "unsupported repository read" };
+  const bound = Number(address.repo_id);
+  const issued = await githubTokenFor(env, scope.tenant, repo, asked.what === "ci" ? "ci" : "read", address.installation, bound);
+  if (!issued?.installation) return refuse("installation");
+  if (githubDispatchMode(env) !== "off" && !await permitsInstallationRead(env, "github_read", discussionReadEntry(scope, address), String(bound), issued))
+    return refuse("installation");
+  const headers = { authorization: "Bearer " + issued.token, "user-agent": "always-on-agent" };
+  if (!await discussionStands(headers, address)) return { error: STEERED };
+  if (asked.what === "ci" || asked.what === "reviewers") {
+    const get = getWith(issued.token);
+    const facts = asked.what === "ci" ? await ciFacts(get, repo, asked.number, installationJobs(env, scope.tenant, repo, issued.installation, bound)) : await reviewerFacts(get, repo, asked.number);
+    return facts === "unreachable" ? later("repository read") : bounded(facts);
+  }
+  const answers = await readWith(issued.token, readPaths(repo, asked));
+  return answers === "unreachable" ? later("repository read") : bounded(shaped(repo, asked, answers, "installation"));
+}
+
 async function read(context: ToolContext, args: Record<string, unknown>): Promise<unknown> {
   const { env, scope, origin } = context;
   const repo = String(args.repo ?? "").trim().replace(/^https:\/\/github\.com\//i, "").replace(/(\.git|\/)+$/i, "").toLowerCase();
-  if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) return { error: "name the repository as owner/name" };
+  if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || repo.split("/").some((part) => part === "." || part === "..")) return { error: "name the repository as owner/name" };
   const asked = askedOf(args);
   if (typeof asked === "string") return { error: asked };
   if (asked.what === "search" && searchOf(asked.query, repo) === undefined) return { error: "this search is not a query once the repositories, organisations and users it names are taken out (it is a search of this repository only); nothing was searched" };
@@ -359,8 +408,28 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
   if (context.delegated) return readForReminder(context, repo, asked, paths, reminderOver);
 
   // How it would be read here: as anyone, under this chat's link, or as the person (see readingIdentity).
-  const identity = await readingIdentity(env, scope, repo);
-  if (identity.kind === "undetermined") return later(identity.step);
+  const publicContent = asked.what === "api" ? publicContentPath(asked.path) : ["file", "issue", "search"].includes(asked.what);
+  const connected = await connectedRepository(env, scope.tenant, repo);
+  const mayBePublic = connected === "not_connected" || (typeof connected === "object" && !connected.private);
+  const reader = publicContent && mayBePublic
+    ? await publicReader(env, scope, repo, connected, context, !(asked.what === "api" && inlineReviewComments(asked.path)), asked.what === "api" ? "github_api" : "github_read")
+    : undefined;
+  if (reader && "problem" in reader) {
+    switch (reader.problem) {
+      case "not_public": return refuse("not the organisation's");
+      case "moved": return { error: NOW_ANOTHER, [ENDED]: "unreadable: name moved" };
+      case "withdrawn": return { error: STEERED, [ENDED]: "unreadable: withdrawn" };
+      case "limited": return rateLimited(reader, "public probe");
+      default: return later(reader.problem);
+    }
+  }
+  if (reader?.use === "personal") {
+    if (context.pin?.(repo, reader.id) === "mismatch") return { error: NOW_ANOTHER, [ENDED]: "unreadable: name moved" };
+    return readAsPerson(context, reader.name, repo, reader.id, asked, true, reader.audit);
+  }
+  const tool = asked.what === "api" ? "github_api" : "github_read";
+  const identity = await readingIdentity(env, scope, repo, connected);
+  if (identity.kind === "undetermined") return identity.limit ? rateLimited(identity.limit, identity.step) : later(identity.step);
   // (The name pinned to its number for this request: the same name meaning another repository than earlier in it is not gone on with.)
   // (Of one no installation covers, by the number a stranger's look found: a public read too goes by the one repository.)
   const pinId = typeof identity.repository === "object" ? identity.repository.id : identity.kind === "public" ? identity.id : undefined;
@@ -368,18 +437,24 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
   if (pinned === "mismatch") return { error: NOW_ANOTHER, [ENDED]: "unreadable: name moved" };
   if (identity.kind === "public") {
     if (reminderOver()) return refuse("delegation over");
+    const by = reader?.use ?? "anonymous";
+    if (githubDispatchMode(env) !== "off" && by === "anonymous" &&
+        !await permitsGithubRead(env, tool, chatReadEntry(context), String(pinId ?? repo), { kind: "anonymous" })) return refuse("no_access");
     if (asked.what === "reviewers" || asked.what === "ci") {
       const facts = await pullFacts(getWith(undefined), repo, asked.number);
       return facts === "unreachable" ? later("public read") : bounded(facts);
     }
-    // (What the shadow log expects, from what is known for certain here: a public repository, read by a reminder or in a
-    // private chat. In a chat otherwise, whether it is the organisation's own and whether this repository is linked to
-    // it are not settled on this path: no context, so "unknown".)
-    // (A reminder's: unattended, and with no record of the credential chosen when it was set: expected "unknown" but for a search.)
-    const place: Place | undefined = context.delegated ? { kind: "unattended" } : scope.kind === "user" ? { kind: "dm" } : undefined;
-    const answers = await readWith(undefined, paths, { credential: "anonymous", ...(place ? { context: { place, facts: { visibility: "public" }, repo } } : {}) });
-    return answers === "unreachable" ? later("public read") : bounded(shaped(repo, asked, answers, "anonymous"));
+    const installed = typeof identity.repository === "object" ? identity.repository.installation : undefined;
+    const token = by === "installation" ? await githubTokenFor(env, scope.tenant, repo, "public", installed, pinId).catch(() => undefined) : undefined;
+    if (by === "installation" && !token) return later("installation token");
+    if (githubDispatchMode(env) !== "off" && token && !await permitsInstallationRead(env, tool, chatReadEntry(context), String(pinId ?? repo), token))
+      return refuse("no_access");
+    const answers = await readWith(token?.token, paths, { credential: by, context: reader?.audit });
+    if (answers === "unreachable") return later("public read");
+    if (token && asked.what === "api") for (const answer of answers) answer.body = withoutIssueFields(answer.body);
+    return bounded(shaped(repo, asked, answers, by));
   }
+  if (scope.kind === "user" && connected === "not_connected") return refuse("not the organisation's");
   if (identity.kind === "chat-elsewhere") return refuse("chat link elsewhere");
   if (identity.kind === "chat-bound") {
     const { link, repository } = identity;
@@ -396,6 +471,8 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
         return later("installation token");
       }
       if (reminderOver()) return refuse("delegation over");
+      if (githubDispatchMode(env) !== "off" && !await permitsInstallationRead(env, tool, chatReadEntry(context), String(repository.id), token, link.under))
+        return refuse("no_access");
       if (asked.what === "reviewers" || asked.what === "ci") {
         const get = getWith(token.token);
         const facts = asked.what === "ci"
@@ -490,9 +567,15 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
     if (own === "later") return later("identity");
     if (!own) return { error: STEERED, [ENDED]: "unreadable: withdrawn" };
   }
+  return readAsPerson(context, name, repo, repository.id, asked);
+}
+
+async function readAsPerson(context: ToolContext, name: string, repo: string, repoId: number, asked: ReadAsked, publicOnly = false, audit?: CallMeta["context"]) {
+  const grant = context.env.GITHUB_GRANTS.getByName(name);
+  const entry = githubDispatchMode(context.env) === "off" ? undefined : chatReadEntry(context);
   const request = asked.what === "reviewers" || asked.what === "ci"
-    ? grant.readPullFacts(repo, repository.id, asked)
-    : grant.read(repo, repository.id, asked);
+    ? grant.readPullFacts(repo, repoId, asked, undefined, entry)
+    : grant.read(repo, repoId, asked, undefined, publicOnly, audit, entry);
   // The RPC stub loses the shape of the facts and answers returned by the grant.
   const done = (await request.catch(() => "unreachable" as const)) as Awaited<ReturnType<GithubGrant["read" | "readPullFacts"]>>;
   if (done === "later" || done === "unreachable") return later(`grant ${done}`);
@@ -501,9 +584,26 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
     return { ...refuse(done), error: "Your GitHub authorisation is no longer active. Ask for this read again to receive an invitation to reconnect." };
   }
   if (done === "no_access" || done === "unauthorised" || done === "other_account") return refuse(done === "other_account" ? "unauthorised" : done);
+  if (publicOnly && "answers" in done) {
+    const held = asked.what === "search" ? done.answers.find((each) => each.limited) : done.answers[0]?.limited ? done.answers[0] : undefined;
+    if (held) return rateLimited(held, `answer ${held.status} person rate limited`);
+  }
+  if (publicOnly && "answers" in done && asked.what === "api") {
+    for (const answer of done.answers) {
+      if (context.scope.kind === "chat") answer.body = ok(answer.status) ? groupPublicBody(asked.path, answer.body) : null;
+      else if (ok(answer.status)) answer.body = withoutIssueFields(answer.body);
+    }
+  }
+  const condition = readCondition(name, repo, repoId, done.account, done.mark, publicOnly, publicOnly && context.scope.kind === "chat" ? context.scope.id : undefined);
+  if (publicOnly) {
+    const current = await grantHolds(context.env, context.scope, condition, done.generation).catch(() => undefined);
+    if (!current) return later("public probe");
+    const stands = current.state === "holds";
+    if (!(entry ? await discloseGithubRead(context.env, entry, String(repoId), condition, done.generation, stands) : stands)) return refuse("no_access");
+  }
   // Tied to what it was read under: said only while that still stands (the same giving, the same repository as the
   // organisation's, and where several people talk, a chat of the organisation's own with them still in it).
-  context.identified?.({ repo, ...asked }, `github:${repository.id}`, { condition: readCondition(name, repo, repository.id, done.account, done.mark), generation: done.generation });
+  context.identified?.({ repo, ...asked }, `github:${repoId}`, { condition, generation: done.generation });
   return bounded("facts" in done ? done.facts : shaped(repo, asked, done.answers, "person"));
 }
 
@@ -528,21 +628,28 @@ export async function personalProof(env: Env, scope: Scope, origin: Record<strin
  * (anyone may still read it; the chat's link to it still stands as it was; the setter can still read it with the same
  * account). "unknown" where that cannot be found out just now: then it is not shown.
  */
-export async function stillShowable(env: Env, scope: Scope, origin: Record<string, string>, setter: string, place: string | null, item: ReminderGrant): Promise<"yes" | "no" | "unknown"> {
+export async function showableReminderGrant(env: Env, scope: Scope, origin: Record<string, string>, setter: string, place: string | null, item: ReminderGrant): Promise<ReminderGrant | undefined> {
   const identity = await readingIdentity(env, scope, item.repo).catch(() => ({ kind: "undetermined" as const, step: "repository" }));
-  if (identity.kind === "undetermined") return "unknown";
+  if (identity.kind === "undetermined") return undefined;
   const now = await reminderGrant(env, scope, origin, setter, place, item.repo, identity).catch(() => "later" as const);
-  if (now === "later") return "unknown";
-  if (now === "no" || now.repo_id !== item.repo_id || now.basis.kind !== item.basis.kind) return "no";
-  if (now.basis.kind === "personal" && item.basis.kind === "personal") return now.basis.account === item.basis.account ? "yes" : "no";
-  if (now.basis.kind === "chat-bound" && item.basis.kind === "chat-bound") return now.basis.under === item.basis.under && now.basis.installation === item.basis.installation ? "yes" : "no";
-  return "yes";
+  if (now === "later") return undefined;
+  if (now === "no" || now.repo_id !== item.repo_id || now.basis.kind !== item.basis.kind) return undefined;
+  if (now.basis.kind === "personal" && item.basis.kind === "personal") return now.basis.account === item.basis.account ? now : undefined;
+  if (now.basis.kind === "chat-bound" && item.basis.kind === "chat-bound") return now.basis.under === item.basis.under && now.basis.installation === item.basis.installation ? now : undefined;
+  return now;
 }
 
 /** What a reminder's item that does not stand now is answered: paused, until whoever set it confirms it again (RFC #257 §24.5). */
-export const PAUSED = "This reminder is not reading this repository any more for now: it was set to read it in one way (as anyone, under this chat's link, or with the setter's own authorisation), and that no longer holds as it was set, so nothing was read. Whoever set it is asked to confirm it again; do not read it another way.";
+export const PAUSED = "This reminder is not reading this repository any more for now: it was set to read it in one way (as anyone, under this chat's link, or with the setter's own authorisation), and that no longer holds as it was set, so nothing was read. Do not read it another way.";
 /** A repository a reminder was not set to read. */
 export const NOT_GRANTED = "This reminder reads only the repositories confirmed when it was set, each in the one way it was set with, and this is not one of them; nothing was read. The system has said so where it was set: do not repeat it, and do not read it another way.";
+
+/** Read a declarative probe with the timer's own repository identity and policy. */
+export async function probeRead(context: ProbeContext, repo: string, path: string, project: (answer: ReadAnswer) => unknown) {
+  const asked = apiAsked(repo, path);
+  if (typeof asked === "string" || asked.what !== "api" || !context.delegated?.stands()) return;
+  return readForReminder(context, repo, asked, [asked.path], () => !context.delegated!.stands(), project);
+}
 
 /**
  * A reminder's reading of one repository (RFC #257 §24.5): only one of the items it was given, and only with that
@@ -550,9 +657,11 @@ export const NOT_GRANTED = "This reminder reads only the repositories confirmed 
  * whole for each repository, to be confirmed. What cannot be found out just now is skipped this time (never asked to be
  * confirmed again for that); what no longer holds as bound is paused.
  */
-async function readForReminder(context: ToolContext, repo: string, asked: ReadAsked, paths: string[], reminderOver: () => boolean): Promise<unknown> {
+async function readForReminder(context: ProbeContext, repo: string, asked: ReadAsked, paths: string[], reminderOver: () => boolean, project?: (answer: ReadAnswer) => unknown): Promise<unknown> {
+  const result = (answers: ReadAnswer[], by: "anonymous" | "installation" | "person") =>
+    project ? project(answers[0]) : bounded(shaped(repo, asked, answers, by));
   const { env, scope, origin } = context;
-  const paused = (why: string, item?: ReminderGrant) => ({ error: PAUSED, paused: { repo, ...(item ? { repo_id: item.repo_id, basis: item.basis.kind } : {}), why }, [ENDED]: `unreadable: paused` });
+  const paused = (why: string, item?: ReminderGrant, source?: AuthoritySource) => ({ error: PAUSED, paused: { repo, ...(item ? { repo_id: item.repo_id, basis: item.basis.kind } : {}), why, ...(source ? { source } : {}) }, [ENDED]: `unreadable: paused` });
   const grants = context.delegated!.grants;
   // (Set before items were kept: only a repository named on its own list then may be asked to be confirmed; any other is not its.)
   if (grants === undefined) return context.delegated!.names.includes(repo) ? paused("set before its items were kept") : { error: NOT_GRANTED, [ENDED]: "unreadable: not granted", scope: "outside" };
@@ -575,22 +684,23 @@ async function readForReminder(context: ToolContext, repo: string, asked: ReadAs
     if (probe === "unreachable") return later("public probe");
     const [seen] = probe;
     const body = seen.status === 200 ? (seen.body as { id?: unknown; private?: unknown } | null) : null;
-    if (seen.status === 404 || seen.status === 401 || body?.private === true) return paused("no longer public", item);
+    if (seen.status === 404 || seen.status === 401 || body?.private === true) return paused("no longer public", item, "repository");
     if (seen.status !== 200 || typeof body?.id !== "number") return later("public probe");
-    if (body.id !== item.repo_id) return paused("name moved", item);
+    const identity = repositoryVerdict(item.repo_id, body.id);
+    if (identity.state === "no") return paused(identity.why, item, identity.source);
     if (asked.what === "reviewers" || asked.what === "ci") {
       const facts = await pullFacts(getWith(undefined), repo, asked.number);
       return facts === "unreachable" ? later("public read") : bounded(facts);
     }
     const answers = await readWith(undefined, paths, { credential: "anonymous", context: { place, facts: { visibility: "public" }, repo } });
-    return answers === "unreachable" ? later("public read") : bounded(shaped(repo, asked, answers, "anonymous"));
+    return answers === "unreachable" ? later("public read") : result(answers, "anonymous");
   }
   if (basis.kind === "chat-bound") {
     // Under the chat's link: that very link (its version), of that installation, for that number, by the link's own record.
     const link = await linkedNow(env, scopeName(scope), repo).catch(() => "unknown" as const);
-    if (link === "unknown") return later("chat link");
-    if (link === "none" || link === "no") return paused("chat link gone", item);
-    if (link.under !== basis.under || link.installation !== basis.installation || link.repo_id !== item.repo_id) return paused("chat link changed", item);
+    const verdict = bindingVerdict(item.repo_id, basis, link);
+    if (verdict.state === "later") return later(verdict.source);
+    if (verdict.state === "no") return paused(verdict.why, item, verdict.source);
     // (A token of that installation alone, never of another found by the name.)
     const token = await githubTokenFor(env, scope.tenant, repo, asked.what === "ci" ? "ci" : "read", basis.installation).catch(() => "unreachable" as const);
     if (token === "unreachable") return later("installation token");
@@ -605,7 +715,7 @@ async function readForReminder(context: ToolContext, repo: string, asked: ReadAs
     const answers = await readWith(token.token, paths, { credential: "installation", context: { place, facts: { visibility: "private" }, repo } });
     if (answers === "unreachable") return later("installation read");
     context.identified?.({ repo, ...asked }, `github:${item.repo_id}`, { condition: chatLendCondition({ v: 1, kind: "github-chat", scope: scopeName(scope), repo, under: basis.under }), generation: 0 });
-    return bounded(shaped(repo, asked, answers, "installation"));
+    return result(answers, "installation");
   }
   // With the setter's own authorisation: the one account it was set with (a new authorisation of the same account
   // serves, by the user's decision; another account never), where they still are (a chat of the organisation's own,
@@ -618,12 +728,13 @@ async function readForReminder(context: ToolContext, repo: string, asked: ReadAs
   // (The number by what the organisation's installation says of the name now: another number, and it is another repository.)
   const repository = await repositoryOf(env, scope.tenant, repo, "read").catch(() => "unknown" as const);
   if (repository === "unknown") return later("repository");
-  if (repository === "not_connected") return paused("not the organisation's", item);
-  if (repository.id !== item.repo_id) return paused("name moved", item);
+  if (repository === "not_connected") return paused("not the organisation's", item, "installation");
+  const identity = repositoryVerdict(item.repo_id, repository.id);
+  if (identity.state === "no") return paused(identity.why, item, identity.source);
   if (scope.kind === "chat") {
-    const now = await standsInChat(env, app.app_id, scope.id, context.person, origin.tenant_key);
-    if (now === "unknown") return later("chat");
-    if (now !== "yes") return refuse("place");
+    const membership = membershipVerdict(await standsInChat(env, app.app_id, scope.id, context.person, origin.tenant_key));
+    if (membership.state === "later") return later(membership.source);
+    if (membership.state === "no") return refuse("place");
   }
   const grant = env.GITHUB_GRANTS.getByName(await grantName({ tenant: scope.tenant, chat_app_id: app.app_id, tenant_key: origin.tenant_key, open_id: context.person }));
   const standing = await grant.standing().catch(() => undefined);
@@ -632,20 +743,22 @@ async function readForReminder(context: ToolContext, repo: string, asked: ReadAs
   if (standing.authorised === false) return { error: "the GitHub authorisation of whoever set this reminder has lapsed; nothing was read", lapsed: "authorisation" };
   const done = (await (asked.what === "reviewers" || asked.what === "ci" ? grant.readPullFacts(repo, item.repo_id, asked, { account: basis.account }) : grant.read(repo, item.repo_id, asked, { account: basis.account })).catch(() => "unreachable" as const)) as Awaited<ReturnType<GithubGrant["read" | "readPullFacts"]>>;
   if (done === "later" || done === "unreachable") return later(`grant ${done}`);
-  if (done === "other_account") return paused("another account", item);
+
   if (done === "unauthorised" && (await grant.standing().catch(() => undefined))?.authorised === false) return { error: "the GitHub authorisation of whoever set this reminder has lapsed; nothing was read", lapsed: "authorisation" };
-  if (done === "no_access" || done === "unauthorised") return paused(done === "no_access" ? "cannot read it now" : "authorisation refused", item);
+  const verdict = personalVerdict({ account: basis.account }, done);
+  if (verdict.state === "no") return paused(verdict.why, item, verdict.source);
+  if (typeof done !== "object") return later("authorisation");
   context.delegated?.used?.();
   const name = await grantName({ tenant: scope.tenant, chat_app_id: app.app_id, tenant_key: origin.tenant_key, open_id: context.person });
   context.identified?.({ repo, ...asked }, `github:${item.repo_id}`, { condition: readCondition(name, repo, item.repo_id, done.account, done.mark), generation: done.generation });
-  return bounded("facts" in done ? done.facts : shaped(repo, asked, done.answers, "person"));
+  return "facts" in done ? bounded(done.facts) : result(done.answers, "person");
 }
 
 export const githubRead: ConnectorTool = {
   name: "github_read",
   outcomes: OUTCOMES,
   description:
-    "Reads a GitHub repository's issues, pull requests and files, as the asker: the way to read issues and pull requests (a list, or one), quicker than handing work over. `what` is `search` (issues and pull requests matching `query`, in that repository only), `issue` (one issue or pull request by `number`, with its comments), `file` (a file or directory at `path`, at `ref` if given), `ci` (CI checks on the current head of a pull request by `number`, including failed GitHub Actions jobs and step names when available; use this for CI diagnosis; only GitHub Check Runs are listed, excluding legacy Commit Statuses; complete_check_list covers check enumeration only. step_details_ref points to the earlier entry in checks that holds the same step details. A check with steps_retryable can be read again later for missing step details. An empty or partial list does not establish that CI passed), or `reviewers` (for a pull request by `number`: who owns its changed files by CODEOWNERS, who lately changed them, its author, who is already asked or has reviewed, and who may be asked; to choose reviewers from). `repo` is owner/name. A repository anyone may read is read as anyone. One that is not public is read where this conversation is set up for it, or else with the asker's own GitHub authorisation where it is theirs to name: written out in what they said, or in the message they replied to directly (whoever wrote it); or, where they leave it out (\"总结今天的 PR\"), one they wrote out here themselves lately that they plainly mean. Give the repository you take them to mean; where it cannot be taken as theirs you are told, and then ask them to write it out. They are asked to authorise first if they have not; the reading is then done by itself. What is read is said where it was asked. A search says `complete: true` only where every match was read: otherwise there may be more than is listed. Use this rather than handing work over to look at issues or a few files.",
+    "Reads a GitHub repository's issues, pull requests and files, as the asker: the way to read issues and pull requests (a list, or one), quicker than handing work over. `what` is `search` (issues and pull requests matching `query`, in that repository only), `issue` (one issue or pull request by `number`, with its comments), `file` (a file or directory at `path`, at `ref` if given), `ci` (CI checks on the current head of a pull request by `number`, including failed GitHub Actions jobs and step names when available; use this for CI diagnosis; only GitHub Check Runs are listed, excluding legacy Commit Statuses; complete_check_list covers check enumeration only. step_details_ref points to the earlier entry in checks that holds the same step details. A check with steps_retryable can be read again later for missing step details. An empty or partial list does not establish that CI passed), or `reviewers` (for a pull request by `number`: who owns its changed files by CODEOWNERS, who lately changed them, its author, who is already asked or has reviewed, and who may be asked; to choose reviewers from). `repo` is owner/name. Public content can be read without signing in. In a private chat the system uses the repository’s public installation credential or an existing authorisation of the requester when available. An unbound internal group can use its current requester’s existing grant for public content. A rate limit does not require authorising again. One that is not public is read where this conversation is set up for it, or else with the asker's own GitHub authorisation where it is theirs to name: written out in what they said, or in the message they replied to directly (whoever wrote it); or, where they leave it out (\"总结今天的 PR\"), one they wrote out here themselves lately that they plainly mean. Give the repository you take them to mean; where it cannot be taken as theirs you are told, and then ask them to write it out. They are asked to authorise first if they have not; the reading is then done by itself. What is read is said where it was asked. A search says `complete: true` only where every match was read: otherwise there may be more than is listed. Use this rather than handing work over to look at issues or a few files.",
   effect: "read",
   optional: true,
   // Also where several people talk: as the one who asked.
@@ -660,14 +773,36 @@ export const githubRead: ConnectorTool = {
     path: { type: "string" },
     ref: { type: "string" },
   },
-  async run(context, args) {
-    const result = (await read(context, args)) as Record<string | symbol, unknown>;
-    const ended = typeof result?.[ENDED] === "string" ? (result[ENDED] as string) : isWaitingFor(result) ? "waiting: authorisation" : typeof result?.error === "string" ? "error" : "read";
-    if (result && ENDED in result) delete result[ENDED];
-    context.outcome?.(ended);
-    return result;
-  },
+  run: dispatchRead,
 };
+
+async function dispatchRead(context: ToolContext | Discussion, args: Record<string, unknown>) {
+  if (githubDispatchMode(context.env) === "off" || ("delegated" in context && context.delegated)) return nativeGithubRead(context, args);
+  const run = await githubDispatch(context.env, "github_read", () => nativeGithubRead,
+    c => c.pins.github_read.nativeForOwner(c.binding(c.read("github_read").execute, "read.execute")));
+  return run(context, args);
+}
+
+export function nativeGithubRead(context: ToolContext | Discussion, args: Record<string, unknown>) {
+  if ("discussion" in context) return nativeDiscussionRead(context.env, context.scope, context.discussion, args);
+  return readResult(context, args);
+}
+async function readResult(context: ToolContext, args: Record<string, unknown>) {
+  const result = (await read(context, args)) as Record<string | symbol, unknown>;
+  const ended = typeof result?.[ENDED] === "string" ? result[ENDED] as string : isWaitingFor(result) ? "waiting: authorisation" : typeof result?.error === "string" ? "error" : "read";
+  if (result && ENDED in result) delete result[ENDED];
+  context.outcome?.(ended);
+  return result;
+}
+// The public facade renders invalid GETs and historically ignores their body. A
+// direct SDK invocation must already be the narrower repository-scoped read.
+const publicGet = Symbol("public GitHub API GET");
+export function nativeApiRead(context: ToolContext, args: Record<string, unknown>, facade?: typeof publicGet) {
+  const invalidSlot = facade !== publicGet && (args.body != null || typeof args.repo !== "string" || typeof apiAsked(args.repo, args.path) === "string");
+  if (invalidSlot || context.resuming?.githubOperation || String(args.method ?? "GET").toUpperCase() !== "GET")
+    throw new Error("expected a repository read");
+  return readResult(context, { repo: args.repo, what: "api", path: args.path });
+}
 
 const isWaitingFor = (result: unknown) => typeof result === "object" && result !== null && "waiting" in result;
 
@@ -675,17 +810,20 @@ const isWaitingFor = (result: unknown) => typeof result === "object" && result !
  * GitHub's API as `gh api` is (RFC #257 §8.1), step 2. Every request is classified by the one policy first (§4.1).
  * Reads of one repository go by the same rules as `github_read` (as anyone, under this chat's link, or as the person;
  * within what a reminder was given). Low-impact writes go through the one executor (§5), in the person's name, each by
- * the same path as its own tool: once for a call, a receipt, and how to take it back. High-impact writes wait for the
- * approval of §6 (a later step); anything the policy cannot classify is not sent.
+ * the same path as its own tool: once for a call, a receipt, and how to take it back. Supported high-impact writes go through the
+ * approval flow (§6) before the executor can send them.
  */
 export const githubApi: ConnectorTool = {
   name: "github_api",
   outcomes: OUTCOMES,
   description:
-    "Calls GitHub's REST API like `gh api`, for one repository: anything to read there as JSON (check runs, workflow runs and jobs with their steps, labels, milestones, commits, branches, releases, reviews, files at a ref, and the like), and low-impact writes in the person's own name: a comment (POST /repos/o/n/issues/N/comments {body}), an issue (POST /repos/o/n/issues {title, body}), labels (POST /repos/o/n/issues/N/labels {labels: [names]}; DELETE /repos/o/n/issues/N/labels/NAME, one at a time) and assignees (POST or DELETE /repos/o/n/issues/N/assignees {assignees: [logins]}). Writes only when the person asked for them. `method` is GET, POST, PATCH, PUT or DELETE; `path` the API path beginning with /repos/owner/name/ (with any query string, for reading); `repo` that owner/name; `body` the JSON body of a write as a JSON-encoded string, e.g. '{\"body\":\"...\"}' (null for a read). Merging, approving, closing and the like are not done here yet. Prefer github_read for searching, reading an issue or pull request with its comments, a file, or a pull request's checks.",
+    "Calls GitHub’s REST API for one repo (owner/name). Paths start with /repos/owner/name. GET reads JSON with body null. For writes, body is a JSON-encoded string. " +
+    "In the requester’s name, POST /issues {title, body} or /issues/N/comments {body}, add labels with POST /issues/N/labels {labels}, remove one with DELETE /issues/N/labels/NAME, or POST/DELETE /issues/N/assignees {assignees}. " +
+    'Propose closing an issue or PR (PATCH /issues/N or /pulls/N {state: "closed"}), merging a PR (PUT /pulls/N/merge with merge_method and optional sha), or a formal review in the requester’s own name (POST /pulls/N/reviews with event APPROVE or REQUEST_CHANGES, optional commit_id and a body required for REQUEST_CHANGES). ' +
+    "The system asks for confirmation by card or reply and sends the proposed change only after approval. Signed commits are proposed by the sandbox through createCommitOnBranch on its assigned work branch. " +
+    "Prefer github_read for search, an issue or PR with its comments, a file, or a PR’s checks.",
   effect: "act",
-  // (Writes only as the person who asked, with their own authorisation, checked again as it is used. Which it is, a read
-  // or a write, is told apart per call by its method: a read goes by github_read's rules, a write by the executor's.)
+  // The requester supplies the intent. For high-impact writes the approval binds the execution identity.
   asAsker: true,
   optional: true,
   shared: true,
@@ -699,13 +837,17 @@ export const githubApi: ConnectorTool = {
     body: { type: ["string", "null"] },
   },
   async run(context, args) {
+    if (context.resuming?.githubOperation) {
+      const result = await resumeOperation(context, context.resuming.githubOperation);
+      context.outcome?.(result.settled.say ? "error" : "waiting: operation approval");
+      return result;
+    }
     const method = String(args.method ?? "GET").toUpperCase();
     if (method === "GET") {
-      const result = (await read(context, { repo: args.repo, what: "api", path: args.path })) as Record<string | symbol, unknown>;
-      const ended = typeof result?.[ENDED] === "string" ? (result[ENDED] as string) : isWaitingFor(result) ? "waiting: authorisation" : typeof result?.error === "string" ? "error" : "read";
-      if (result && ENDED in result) delete result[ENDED];
-      context.outcome?.(ended);
-      return result;
+      if (context.delegated || githubDispatchMode(context.env) === "off") return nativeApiRead(context, args, publicGet);
+      const run = await githubDispatch(context.env, "github_api", () => nativeApiRead,
+        c => c.pins.github_api.nativeForOwner(c.binding(c.read("github_api").execute, "read.execute")));
+      return run(context, args, publicGet);
     }
     // (A reminder may be given this tool to read with, within what its setter named: never to write.)
     if (context.delegated) {
@@ -723,7 +865,12 @@ export const githubApi: ConnectorTool = {
       context.outcome?.("error");
       return { error: routed.error };
     }
-    const result = await writeThrough(routed.kind, context, routed.args);
+    if (routed.kind === "high") {
+      const result=await proposeOperation(context,routed.repo,routed.number,routed.asked);
+      context.outcome?.("error" in result ? "error" : isWaitingFor(result) ? "waiting: authorisation" : "waiting: operation approval");
+      return result;
+    }
+    const result = await writeThrough(routed.kind, context, routed.args, { method, repo: args.repo ?? null, path: args.path ?? null, body: body ?? null });
     // Waiting for the person to authorise: carried on, once they have, as this very call (the same call, so the same
     // record of the executor), with what it was asked as: the method, the path and the body, never a read in its place.
     if (isWaitingFor(result)) (result as { waiting: { request?: unknown } }).waiting.request = { method, repo: args.repo ?? null, path: args.path ?? null, body: body ?? null };
@@ -735,7 +882,7 @@ export const githubApi: ConnectorTool = {
 const INVALID = Symbol("invalid body");
 
 /** A write's body as the model gives it: a JSON-encoded string (null for none), or an object kept from before. */
-function bodyOf(given: unknown): unknown {
+export function bodyOf(given: unknown): unknown {
   if (given === undefined || given === null) return null;
   if (typeof given !== "string") return given;
   if (given.trim() === "") return null;
@@ -746,7 +893,7 @@ function bodyOf(given: unknown): unknown {
   }
 }
 
-type Routed = { kind: "issue" | "comment" | "labels" | "assignees"; args: Record<string, unknown> } | { error: string };
+type Routed = { kind:"high"; repo:string; number:number; asked:RequestedWrite } | { kind: "issue" | "comment" | "labels" | "assignees"; args: Record<string, unknown> } | { error: string };
 
 /** Where the dedicated tools are for what github_api does not make yet. */
 const ELSEWHERE: Record<string, string> = {
@@ -784,7 +931,9 @@ export function routeWrite(method: string, repoGiven: string, pathGiven: unknown
   if (!found.ok) return { error: `the system does not let this kind of request through (${found.why}); nothing was sent` };
   const op = found.op;
   if (op.repo !== repo) return { error: "the path has to be of the repository named; nothing was sent" };
-  if (op.tier === "high") return { error: `this is a high-impact write (${op.kind}), which needs an approval this cannot ask for yet; nothing was sent. Tell the person they can do it on GitHub themselves` };
+  const approved = op.tier === "high" ? approvedRoute(method,path,body) : undefined;
+  if (approved) return {kind:"high",repo,...approved};
+  if (op.tier === "high") return { error: `github_api does not support this high-impact request (${op.kind}) with the given method, path and body; nothing was sent` };
   if (op.tier !== "low") return { error: "this is not a write; nothing was sent" };
   // (The number of the issue or pull request as the route has it, right after the repository: never a part of the repository's own name.)
   const number = Number(/^\/repos\/[^/]+\/[^/]+\/(?:issues|pulls)\/(\d+)(?:\/|$)/.exec(path)?.[1]);

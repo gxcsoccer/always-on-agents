@@ -37,6 +37,8 @@ Feishu / GitHub / console / timers / worker reports
 | Permissions | see [Approvals](approvals.md) | Decided by code, not by the prompt. |
 | Outbox | the `outbox` table | Delivered in order among the messages still to be delivered, retried with back-off, one idempotency key per message. A message that has left the queue (sent, given up, or not to be sent) does not hold the rest. |
 
+GitHub channel replies look for their existing marker first. Before a new send, the connector checks its credential and the addressed discussion or review head. The outbox then checks the request and claims the queued message. A CI status notice uses its round version and queue reservation for the same final check.
+
 Three things are built on these. The reasoning for each is in the [design](design/agent-core.md) and its [contract](design/agent-core-step0.md); what a connector has to do is in [Connectors](connectors.md).
 
 **Requests that wait and are carried on.** A connector's tool can answer "not yet": something has to happen first that is not the agent's to do, such as a person authorising. The Brain keeps the request in the `continuations` table, with the call to make again as the tool itself put it and the person's own messages it rests on, and the run ends as usual. A report that the condition may hold, from the connector or from anything else, is only an event in the inbox and a reason to ask: the connector that owns the condition is asked afresh whether it holds and since when. If it held before the deadline, a run of its own makes that one call again and writes one answer. It has one hour. The same guard applies to any run that reads under a condition, carried on or not: before every model call after the read, and before every attempt to hand over a message the run wrote, the connector is asked whether the condition still holds. If it does not, what was read goes no further, and the person is told in fixed words that something written for them was not sent. A request can be called off or replaced by the person until its answer is first handed over; when more than one could be meant, the Brain itself asks which. A reply is about a request only if it replies to a message the tool said the request rests on, to the request's answer, or to its invitation. Approval questions are a different kind of wait and are kept as they were; an admin's view of a scope lists both in one shape.
@@ -67,6 +69,10 @@ Runs happen only inside `alarm()`. An alarm never re-enters, so a scope has at m
 
 **Why not Cloudflare Workflows.** A Brain run is short; the slow work is dispatched. A Workflow would add a second copy of durable state that has to agree with the one in the Durable Object, and the guarantee of one run at a time would break exactly where the two meet.
 
+## Read-only revision reviews
+
+For a Feishu request to review a GitHub PR, the GitHub connector fixes the repository, PR, base and head. The Brain can offer the job to a registered adapter that pins both revisions, confines the material it reads and can retrieve the result from its own trusted host records. The worker gets the frozen resource and its read path. Before publication the Brain looks up the adapter recorded for that task and matches the task ID, both revisions and exact report. A missing record or unknown material clearance prevents publication. The GitHub connector checks the destination and performs the write. The sandbox implements this contract using its existing checkout and egress checks. [Worker contract](../src/workers/types.ts)
+
 ## The sandbox worker
 
 Each task gets one `TaskSandbox` Durable Object and one container. The container runs a coding agent ([pi](https://pi.dev)) in headless mode.
@@ -80,6 +86,10 @@ Each task gets one `TaskSandbox` Durable Object and one container. The container
 **Pushes.** A task can push only to the repository it was started on. The proxy parses the push request into the refs that would move and the full commit ids; that list is what a person approves. Each held request has its own id and its answer can be collected once, by that request. The hold is limited on the Worker's side: when time runs out, or the holder goes quiet for a minute, the question is withdrawn and the Brain is told. See [Approvals](approvals.md).
 
 **Credentials.** A GitHub token is lent only to a task started from that repository's own scope, or from a group chat that an operator has linked to that repository. With a GitHub App the token is issued per installation and for that one repository, and the result is checked. The credential for a push is fetched at the moment the push is sent, not before the wait for approval.
+
+GitHub REST writes call `recheckAndClaim` before the executor marks an operation as sent. For a draft pull request, the sandbox verifies the original request, current credential, task lifetime and work branch again after planning. The executor stores one claim and uses the operation’s existing receipt to reconcile an interrupted send.
+
+A sandbox push keeps one held request ID from approval through forwarding. The task rechecks the current write credential, branch head and the approved old and new commits before consuming that approval. CI approval questions reserve their comment only after the PR and task checks pass. A lost comment receipt is recovered from its existing marker.
 
 **Reports.** Progress, requests for approval, results, failures and loss are numbered and delivered to the Brain at least once; the Brain deduplicates by number. Process exit is reported by a wrapper script, not by the model.
 

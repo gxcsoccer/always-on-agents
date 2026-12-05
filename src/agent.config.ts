@@ -11,6 +11,12 @@ import type { Connector } from "./connectors/types";
 import { sandboxWorker } from "./workers/sandbox/worker";
 import type { Worker } from "./workers/types";
 import guidance from "./workers.md";
+import { githubRegistration } from "./connectors/github-declarations";
+import { gitlabRegistration } from "./connectors/gitlab-declarations";
+import type { Registration } from "./connectors/declarations/compile";
+
+/** Reviewed declaration packages, compiled independently of the live connector registry. */
+export const declarationBundles: readonly Registration[] = [githubRegistration, gitlabRegistration];
 
 const config: { connectors: Connector[]; workers: Worker[]; retired?: Worker[]; first_worker?: string; guidance: string; trusted: string[] } = {
   connectors: [webConnector, consoleConnector, githubConnector, feishuConnector, doubaoConnector],

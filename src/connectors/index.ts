@@ -9,8 +9,9 @@ import config from "../agent.config";
 import { TOOLS } from "../brain/tools";
 import type { Env } from "../env";
 import type { InboundEvent, Principal, Scope, Target } from "../events";
-import type { ApprovalQuestion, Connector, ConnectorTool, Holds, OutboundMessage, Outcome, Picture, PictureRef, Pressed, Presser, Quoted, Receipt, Shows, Standing } from "./types";
+import type { CurrentRevision, ApprovalQuestion, Connector, ConnectorTool, Holds, OutboundMessage, Outcome, Picture, PictureRef, Pressed, Presser, Quoted, Receipt, Shows, Standing } from "./types";
 import { isOn } from "./off";
+import { isConnectorName } from "./connector-name";
 import { DeliveryVoid } from "./types";
 
 export { isOn };
@@ -18,11 +19,10 @@ export { isOn };
 export type * from "./types";
 export { DeliveryDeferred, DeliveryGone, DeliveryRejected, DeliveryVoid, isSettled, isWaiting, markOf } from "./types";
 
-const RESERVED = new Set(["admin", "worker", "timer", "system"]);
 const byName = new Map<string, Connector>();
 const toolNames = new Set<string>();
 for (const connector of config.connectors) {
-  if (!/^[a-z][a-z0-9-]{0,31}$/.test(connector.name) || RESERVED.has(connector.name)) throw new Error(`"${connector.name}" cannot be a connector's name`);
+  if (!isConnectorName(connector.name)) throw new Error(`"${connector.name}" cannot be a connector's name`);
   if (byName.has(connector.name)) throw new Error(`two connectors are named "${connector.name}"`);
   for (const tool of connector.tools ?? []) {
     if (toolNames.has(tool.name) || TOOLS.some((own) => own.name === tool.name)) throw new Error(`two tools are named "${tool.name}"`);
@@ -262,10 +262,16 @@ export async function quoted(env: Env, name: string, scope: Scope, event: { prin
   return ask(env, scope, event).catch(() => ({}));
 }
 
+/** The authenticated Console's append-only inbox is itself the authoritative message store. */
+export function immutableInbox(name: string): boolean {
+  return byName.get(name)?.channel?.currentRevision === "immutable-inbox";
+}
+
 /** How a message stands on its platform now (see Channel.currentRevision). "unsupported" where the connector cannot say. Never throws. */
-export async function currentRevision(env: Env, name: string, scope: Scope, event: { data?: Record<string, unknown> }, subject: string): Promise<{ edited: boolean; revision: number } | "gone" | "unknown" | "unsupported"> {
+export async function currentRevision(env: Env, name: string, scope: Scope, event: { data?: Record<string, unknown> }, subject: string, inbox?: () => CurrentRevision): Promise<CurrentRevision | "unsupported"> {
   const ask = byName.get(name)?.channel?.currentRevision;
   if (!ask) return "unsupported";
+  if (ask === "immutable-inbox") return inbox?.() ?? "no baseline";
   return ask(env, scope, event, subject).catch(() => "unknown" as const);
 }
 

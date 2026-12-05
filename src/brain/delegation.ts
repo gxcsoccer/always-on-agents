@@ -11,10 +11,10 @@ import type { BrainStore, InboxRow } from "./store";
 import { standingOfMark } from "./revisions";
 import { NOT_FOR_THE_AGENT } from "../events";
 import { reposIn } from "../connectors/repos-in";
-import type { ReminderGrant, WriteTuple } from "../connectors/types";
+import type { MessageSnapshot, ReminderGrant, WriteTuple } from "../connectors/types";
 
 /** One message a delegation was made from, by its revision's identifiers as its connector gave them. */
-export type Mark = { subject: string; revision: number; holder: string };
+export type Mark = { subject: string; revision: number; holder: string; snapshot?: MessageSnapshot; inboxRow?: number };
 
 export interface Delegation {
   connector: string;
@@ -182,6 +182,21 @@ export function anchorsStand(store: BrainStore, key: string, missing: "stands" |
  * (a guard). Also what was left by earlier passes. What a guard names stays, so that it is asked as it was taken.
  */
 export function collectAnchors(store: BrainStore): void {
+  // The group's receipt can outlive its task. Keep its disclosure basis until the outbox is done with it.
+  store.sql.exec(`DELETE FROM meta WHERE (key GLOB 'pr_review:*' OR key GLOB 'pr_review_after:*' OR key GLOB 'pr_review_receipt:*')
+    AND NOT EXISTS (SELECT 1 FROM tasks WHERE id = substr(meta.key, instr(meta.key, ':') + 1))
+    AND NOT EXISTS (SELECT 1 FROM outbox WHERE idem = 'pr_review_receipt:' || substr(meta.key, instr(meta.key, ':') + 1) AND status IN ('pending','draft'))
+    AND NOT EXISTS (SELECT 1 FROM outbox o JOIN meta batch ON batch.key=o.idem, json_each(batch.value) i
+      WHERE o.idem GLOB 'pr_review_batch:*' AND o.status IN ('pending','draft')
+      AND json_extract(i.value,'$.task')=substr(meta.key, instr(meta.key, ':') + 1))`);
+  store.sql.exec(`DELETE FROM meta WHERE key GLOB 'pr_review_batch:*'
+    AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.idem=meta.key AND (o.status IN ('pending','draft') OR o.created_at>?))`, Date.now() - 10 * 60_000);
+  store.sql.exec(`DELETE FROM meta WHERE (key GLOB 'pr_review_result:*' OR key GLOB 'pr_review_wire:*')
+    AND NOT EXISTS (SELECT 1 FROM outbox WHERE idem='pr_review_batch:' || substr(meta.key,instr(meta.key,':')+1)
+      AND status IN ('draft','pending'))`);
+  store.sql.exec(`DELETE FROM meta WHERE key GLOB 'pr_review_request:*'
+    AND NOT EXISTS (SELECT 1 FROM tasks WHERE id = meta.value)
+    AND NOT EXISTS (SELECT 1 FROM inbox WHERE id = CAST(substr(meta.key, instr(meta.key, ':') + 1) AS INTEGER))`);
   const named = new Set(
     store.rows<{ guard: string }>("SELECT guard FROM outbox WHERE status IN ('pending', 'draft') AND guard LIKE '%anchors|%'").flatMap((row) => (JSON.parse(row.guard) as { condition?: string }[]).flatMap((each) => /^anchors\|((?:anchors|task_anchors):.+)$/.exec(each.condition ?? "")?.[1] ?? [])),
   );
@@ -206,7 +221,8 @@ function requestGuardKeys(store: BrainStore): string[] {
  */
 export function requestsInUse(store: BrainStore): string[] {
   const keys = [...store.rows<{ key: string }>("SELECT m.key FROM meta m JOIN tasks t ON m.key = 'task_requests:' || t.id WHERE m.key LIKE 'task_requests:%'").map((row) => row.key), ...requestGuardKeys(store)];
-  return [...new Set(keys.flatMap((key) => JSON.parse(store.meta(key) ?? "[]") as string[]))];
+  const watches = store.rows<{ basis: string }>("SELECT basis FROM setter_watches WHERE ended = 0").map((row) => row.basis);
+  return [...new Set([...keys.flatMap((key) => JSON.parse(store.meta(key) ?? "[]") as string[]), ...watches])];
 }
 
 /**

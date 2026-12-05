@@ -10,7 +10,7 @@ export default {
             ".github/ci/**", ".github/workflows/ci.yml", "Dockerfile", "package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml",
             "tsconfig*.json", "vite.config.*", "vitest.config.*", "wrangler*.json*",
           ],
-          env: ["CI", "LANG", "TZ", "NODE_OPTIONS"],
+          env: ["CI", "CONNECTOR_DECLARATIONS", "TEAM_WORKFLOWS", "LANG", "TZ", "NODE_OPTIONS"],
           untrackedEnv: ["GITHUB_STEP_SUMMARY"],
           output: [],
         },

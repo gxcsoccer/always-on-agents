@@ -6,11 +6,17 @@
  * hearing so (unverified). The Brain builds this part on its own database; what it needs from the
  * rest of the Brain it is handed (OutboxHost).
  */
+import { isCommitId } from "../git-object-id";
 import { type ApprovalQuestion, type CodeReview, DeliveryDeferred, DeliveryGone, DeliveryRejected, DeliveryVoid, type OutboundMessage, type Receipt, dedupeWindow, placeKind, settled, under } from "../connectors";
+import { UNVERIFIABLE_REQUEST } from "./basis";
 import { type Target, isPrivateSession } from "../events";
 import { type Continuation, type Requests, toldOf } from "./requests";
+import { standingOfMark } from "./revisions";
 import type { BrainStore, Row, Wakes } from "./store";
 import { isWatchWords } from "./watch";
+import { placeOf } from "./reminders";
+import { releaseReviewReceipts, reviewItems } from "./pr-review";
+import { hex } from "../connectors/feishu-api";
 
 const OUTBOX_RETRY_DELAYS_MS = [2_000, 10_000, 60_000, 300_000, 900_000];
 /**
@@ -35,11 +41,14 @@ const NOTICES = {
   retired: { en: "I stopped before finishing: this rested on an earlier answer of mine that is no longer kept. Please ask again.", zh: "我在完成之前停下了：这件事依据的是我之前的一份答复，那份答复已经不再保存。请再问一次。" },
   notSent: { en: "I did not send what I had written for you: the authorisation for what I had read has ended, or too much time had passed. Please ask again.", zh: "我写好的内容没有发给你：读取所依据的授权已经结束，或者已经过了太久。请再问一次。" },
   undelivered: { en: "An answer could not be delivered. If it is still needed, please ask again where it was asked.", zh: "有一条答复未能送达；如仍需要，请在原会话重新询问。" },
+  originalUnverified: { en: UNVERIFIABLE_REQUEST, zh: "我没能核实原消息，请重新发一次请求。" },
   notAnswered: { en: "I could not finish what you asked for earlier. Please ask again.", zh: "你之前让我做的事我没能完成，请再问一次。" },
   limit: { en: "I have reached today's usage limit here and could not finish what you asked for earlier. Please ask again tomorrow.", zh: "我今天的用量已经用完，没能完成你之前让我做的事。请明天再问一次。" },
   which: { en: "More than one of your requests could be meant. Which one?", zh: "你指的可能不止一件事，是哪一件？" },
   unchecked: { en: "I did not send what I had written for you: I could not confirm that the authorisation for what I had read still stands. Please ask again.", zh: "我写好的内容没有发给你：我没能确认读取所依据的授权是否仍然有效。请再问一次。" },
   invite: { en: "I need you to authorise this before I can go on.", zh: "需要你先授权，我才能继续。" },
+  operationWrongAccount: { en: "That GitHub account could not be bound to the original requester. The operation was stopped before approval.", zh: "这个 GitHub 账号无法绑定给原提问人。这次操作已停止，未进入审批。" },
+  operationAuthChanged: { en: "The original request, its target or the access it needed could no longer be verified. I stopped before asking for approval. No GitHub change was made.", zh: "原请求、目标或所需权限已经无法核实。我已停止，未提交 GitHub 操作。" },
   notAuthorised: { en: "The authorisation did not go through, so what you asked for has not been done. If you still want it, ask me again.", zh: "授权没有完成，你要我做的事还没有做。还需要的话，请再跟我说一遍。" },
   underWayRefused: { en: "The new authorisation did not go through, so I have stopped waiting for what I handed over earlier. It may still be going on over there; you can look at it there.", zh: "重新授权没有完成，我不再等之前交出去处理的那件事了。它可能还在那边继续，你可以直接去那边看。" },
   underWayOver: { en: "What I handed over earlier was not finished in time, so I have stopped waiting for it. It may still be going on over there; you can look at it there, or ask me again.", zh: "之前交出去处理的那件事没有在时限内完成，我不再等了。那边可能还在继续，你可以直接去那边看结果，或者再让我做一次。" },
@@ -66,6 +75,9 @@ const NOTICES = {
   confirmUnknown: { en: "I need you to confirm this before I go on. I cannot tell whether the card I sent you in a direct message arrived; please look there first.", zh: "需要你先确认，我才会继续。我无法确认确认卡片是否送达，请先看看和我的私聊。" },
   externalChat: { en: "This chat includes people from outside the organisation, so I do not answer about documents here. Message me directly with the link.", zh: "这是外部群，文档内容不在这里回复，请私聊我发链接。" },
   chatUnknown: { en: "I cannot confirm right now whether document contents may be answered in this chat. Please try again later, or message me directly.", zh: "现在无法确认这个群能不能回复文档内容，请稍后再试，或私聊我。" },
+  controlStopped: { en: "Stopped the selected item.", zh: "已停止这项任务或追踪。" },
+  controlClarify: { en: "Which timer, task or watch should I stop? Give its name or the repository.", zh: "你要停止哪个定时器、任务或订阅？请告诉我名称或仓库。" },
+  controlUnavailable: { en: "That item is no longer available to stop here.", zh: "现在无法在这里停止这项任务或追踪。" },
   tomorrow: { en: "I have reached today's usage limit here and will pick this up tomorrow.", zh: "我今天的用量已经用完，明天接着处理。" },
   failed: { en: "Something went wrong on my side and I could not finish handling that. Please try again.", zh: "我这边出了问题，没能处理完。请再试一次。" },
   // What a timer could not do as whoever set it, and why: once for each timer and reason (see delegation.ts).
@@ -109,17 +121,19 @@ export interface OutboxHost {
   /** Questions' cards may have left the queue undelivered: what is owed of them is made out from what is kept (see Tasks.questionsEnded). */
   questionsEnded(): void;
   /** The system's words of a repository a chat watches (see Watch.gate): written afresh just before each attempt, or not sent. */
+  githubOperationVisible?(id:string):Promise<boolean>;
   watchGate(row: Row, window: number | undefined): Promise<"send" | "void" | { hold: number | null }>;
   /** One of those reached the chat: called in the step that keeps it sent (see Watch.sent). */
   watchSent(row: Row, receipt: { subject?: string } | undefined): void;
   /** A notice of the system's was sent (see reminder-confirm.ts): as delivered, with its own name. */
   noticeSent(idem: string, subject: string | undefined, at: number): void;
   /**
-   * Just before each attempt at a reminder's notice that shows details (see reminder-confirm.ts): "send" where it may be
-   * shown as written (still open, the setter still there, the chat the organisation's own); "plain" where only the
+   * Just before each attempt at a reminder's notice that shows details (see reminder-confirm.ts): its text where it may be
+   * shown (still open, the setter still there, the chat the organisation's own); "plain" where only the
    * detail-free fixed line may go, and nothing can be confirmed by it; "void" where it is no longer to go at all.
    */
-  confirmGate(idem: string): Promise<"send" | "plain" | "void">;
+  reviewReceipt(task: string): Promise<string | null>;
+  confirmGate(idem: string): Promise<{ text: string } | "plain" | "void">;
   /** Only the line without details goes for this notice (whatever the guard could find out): it confirms nothing. */
   noticeRedacted(idem: string): void;
   /**
@@ -142,9 +156,17 @@ export interface OutboxHost {
  */
 const WIRE = 4;
 
+class GithubDeliveryChanged extends Error {}
+
+export function noticeFor(which: NoticeKey, words: string) {
+  return NOTICES[which][/[\u4e00-\u9fff]/.test(words) ? "zh" : "en"];
+}
+
 export class Outbox implements Wakes {
   readonly #s: BrainStore;
   readonly #b: OutboxHost;
+  readonly #reviewDeliveries = new Map<number, Promise<boolean>>();
+  readonly #githubDeliveries = new Map<number, Promise<boolean>>();
 
   constructor(store: BrainStore, host: OutboxHost) {
     this.#s = store;
@@ -162,7 +184,7 @@ export class Outbox implements Wakes {
       if (about != null && aside.has(about)) continue;
       candidates.push(row.next_at);
       // (The system's words of a watched repository step aside too: what else is said here does not wait for them.)
-      if (isWatchWords(row.idem)) continue;
+      if (isWatchWords(row.idem) || /^workflow(?:-(?:preview|guidance))?:/.test(row.idem)) continue;
       if (row.interaction == null) break;
       aside.add(row.interaction);
     }
@@ -241,7 +263,7 @@ export class Outbox implements Wakes {
   /** One of the system's fixed notices, in the language the person last wrote in in this conversation. */
   notice(which: keyof typeof NOTICES, sessionId: string): string {
     const last = this.#s.rows<{ text: string | null }>("SELECT text FROM inbox WHERE kind = 'message' AND text IS NOT NULL AND session_key = (SELECT session_key FROM sessions WHERE id = ?) ORDER BY id DESC LIMIT 1", sessionId)[0]?.text ?? "";
-    return NOTICES[which][/[\u4e00-\u9fff]/.test(last) ? "zh" : "en"];
+    return noticeFor(which, last);
   }
 
   /**
@@ -283,6 +305,29 @@ export class Outbox implements Wakes {
     }
   }
 
+  /** A setup confirmation can still be in flight after its run ends. Wait for delivery to its original audience. */
+  #settleDisclosures(): void {
+    const due = this.#s.rows<{ idem: string; run_id: string; target: string | null; text: string }>(
+      "SELECT d.* FROM setup_disclosures d JOIN runs r ON r.id = d.run_id WHERE r.status != 'running'",
+    );
+    for (const row of due) {
+      const place = placeOf(row.target);
+      const replies = this.#s.rows<{ status: string; target: string }>(
+        "SELECT status, target FROM outbox WHERE run_id = ? AND authored = 1 AND ask IS NULL AND review IS NULL",
+        row.run_id,
+      ).filter(reply => row.target === reply.target || (place !== undefined && placeOf(reply.target) === place));
+      const sent = replies.some(reply => reply.status === "sent");
+      if (!sent && replies.some(reply => ["pending", "draft", "reconciling"].includes(reply.status))) continue;
+      this.#s.transaction(() => {
+        if (row.target && !sent) {
+          const now = Date.now();
+          this.#s.sql.exec("INSERT OR IGNORE INTO outbox (idem, target, text, private, next_at, created_at) VALUES (?, ?, ?, 1, ?, ?)", row.idem, row.target, row.text, now, now);
+        }
+        this.#s.sql.exec("DELETE FROM setup_disclosures WHERE idem = ?", row.idem);
+      });
+    }
+  }
+
   /** Delivers strictly in order: the oldest undelivered message goes first, even while it is backing off. */
   async flush(): Promise<void> {
     // Ways in that are still waited on and are backing off: they step aside for this flush, with whatever is said of
@@ -291,6 +336,8 @@ export class Outbox implements Wakes {
     const asideOf = new Set<string>();
     try {
       for (;;) {
+        releaseReviewReceipts(this.#s);
+        this.#settleDisclosures();
         const row = this.#s.rows<Row>(`SELECT * FROM outbox WHERE status = 'pending'${aside.size > 0 ? ` AND id NOT IN (${[...aside].join(",")})` : ""} ORDER BY id LIMIT 1`)[0];
         if (!row) return;
         // Said of a way in that has stepped aside (that it went, or did not): it keeps its place behind it.
@@ -309,7 +356,7 @@ export class Outbox implements Wakes {
         }
         // The system's words of a watched repository: looked at afresh and written just before each attempt, and never
         // holding up anything else here, whether they wait to be tried again or cannot be found out just now.
-        if (isWatchWords(row.idem)) {
+        if (isWatchWords(row.idem) || /^workflow(?:-(?:preview|guidance))?:/.test(row.idem)) {
           if (row.next_at > Date.now()) {
             aside.add(Number(row.id));
             continue;
@@ -362,6 +409,12 @@ export class Outbox implements Wakes {
         // drop a repeat: it may have arrived, and a second copy could not be told from the first.
         // A reminder's notice that shows details: who may see it, and whether it still stands, looked at again before
         // every attempt (it may wait, or be tried again). Otherwise only the fixed line without details, answering nothing.
+        if (/^pr_review_(receipt|resumed):/.test(String(row.idem))) {
+          const task = String(row.idem).slice(String(row.idem).indexOf(":") + 1);
+          const text = (await this.#b.reviewReceipt(task).catch(() => null)) ?? "已处理";
+          this.#s.sql.exec("UPDATE outbox SET text = ? WHERE id = ? AND status = 'pending'", text, row.id);
+          row.text = text;
+        }
         if (String(row.idem).startsWith("reminder_confirm:")) {
           const how = await this.#b.confirmGate(String(row.idem)).catch(() => "plain" as const);
           if (how === "void") {
@@ -376,11 +429,10 @@ export class Outbox implements Wakes {
           if (how === "plain") {
             // (Kept as such before anything is sent, whichever way this was decided: what goes now confirms nothing.)
             this.#b.noticeRedacted(String(row.idem));
-            // (Its name kept where an attempt was begun already: a repeat of it is still dropped as one.)
-            const text = this.notice("reminderNeedsSetter", String(row.session_id));
-            this.#s.sql.exec("UPDATE outbox SET text = ? WHERE id = ? AND status = 'pending'", text, row.id);
-            row.text = text;
           }
+          const text = how === "plain" ? this.notice("reminderNeedsSetter", String(row.session_id)) : how.text;
+          this.#s.sql.exec("UPDATE outbox SET text = ? WHERE id = ? AND status = 'pending'", text, row.id);
+          row.text = text;
         }
         const window = row.ask ? undefined : dedupeWindow(JSON.parse(row.target) as Target);
         const stale = Boolean(row.uncertain) && window !== undefined && row.first_attempt_at != null && Date.now() - row.first_attempt_at >= window;
@@ -443,6 +495,58 @@ export class Outbox implements Wakes {
 
   /** One attempt to deliver a row. Returns whether it was delivered. */
   async #attempt(row: Row, status: "pending" | "reconciling"): Promise<boolean> {
+    const target = JSON.parse(row.target) as Target;
+    if (target.connector === "feishu" && String(row.idem).startsWith("pr_review_batch:")) {
+      const existing = this.#reviewDeliveries.get(row.id);
+      if (existing) return existing;
+      const attempt = this.#sendReviewResult(row, target).finally(() => this.#reviewDeliveries.delete(row.id));
+      this.#reviewDeliveries.set(row.id, attempt);
+      return attempt;
+    }
+    const operation=/^(gh-op:[a-f0-9]{64})(?::|$)/.exec(row.idem);
+    if(operation && this.#b.githubOperationVisible && !await this.#b.githubOperationVisible(operation[1])){
+      if(String(row.idem).endsWith(":result")){
+        this.#s.sql.exec("UPDATE outbox SET text=? WHERE id=?","GitHub 操作已处理，当前对话无法核对详情。",row.id);
+        row={...row,text:"GitHub 操作已处理，当前对话无法核对详情。"};
+      }else{
+        this.#s.sql.exec("UPDATE outbox SET status='void',text='',ask=NULL WHERE id=? AND status=?",row.id,status);
+        return true;
+      }
+    }
+    if (target.connector !== "github") return this.#deliver(row, status, target);
+    // Concurrent flushes share the lookup, send and receipt for this row. After eviction the marker settles the outcome.
+    const existing = this.#githubDeliveries.get(row.id);
+    if (existing) return existing;
+    const attempt = this.#deliver(row, status, target).finally(() => this.#githubDeliveries.delete(row.id));
+    this.#githubDeliveries.set(row.id, attempt);
+    return attempt;
+  }
+
+  async #sendReviewResult(row: Row, target: Target): Promise<boolean> {
+    // Persist only the fingerprint of the actual wire text. A retry must still have authority
+    // for the identical payload if Feishu may have received the previous attempt.
+    const text = await this.#b.reviewReceipt(row.idem).catch(() => "已处理");
+    const key = "pr_review_wire:" + String(row.run_id);
+    const digest = text === null ? null : await hex(text);
+    const prior = this.#s.meta(key);
+    const gate = await this.#b.requests.gate(row);
+    if (gate !== "send" && gate !== "void") {
+      this.#s.sql.exec("UPDATE outbox SET next_at=? WHERE id=? AND status='pending'", Date.now() + HELD_LONG_MS, row.id);
+      return false;
+    }
+    if (gate === "void" || text === null || (row.uncertain && (prior ? digest !== prior : text !== row.text))) {
+      this.#s.sql.exec("UPDATE outbox SET status=?,text='',error=NULL WHERE id=? AND status='pending'", row.uncertain ? "unverified" : "void", row.id);
+      return true;
+    }
+    // A delivered, fixed repository clarification is matched when its requester answers it.
+    const items = reviewItems(this.#s, row.run_id);
+    const question = items.length > 0 && items.every(i => !i.task) && items.some(i => i.question && i.reason === text);
+    if (!this.#s.sql.exec("UPDATE outbox SET private=?,text=? WHERE id=? AND status='pending' AND next_at=? AND attempts=?", question ? row.private : 1, question ? text : "", row.id, row.next_at, row.attempts).rowsWritten) return true;
+    this.#s.setMeta(key, digest!);
+    return this.#deliver({ ...row, text }, "pending", target);
+  }
+
+  async #deliver(row: Row, status: "pending" | "reconciling", target: Target): Promise<boolean> {
     // Recorded before anything is sent: if this instance dies between the send and the receipt,
     // the row still says that an attempt was begun.
     // Likewise that its outcome is not known: it stays so unless the channel says, of this very
@@ -451,10 +555,34 @@ export class Outbox implements Wakes {
     // Its encoding is fixed now, before anything is sent: the current one for a first attempt, the
     // earlier one for a row whose sending began before there was a choice.
     const wire = typeof row.wire === "number" ? row.wire : row.started ? 0 : WIRE;
-    this.#s.sql.exec("UPDATE outbox SET started = 1, uncertain = 1, first_attempt_at = COALESCE(first_attempt_at, ?), wire = ? WHERE id = ?", Date.now(), wire, row.id);
+    let githubClaimed = false;
+    const markStarted = () => this.#s.rows(
+      `UPDATE outbox SET started=1, uncertain=1, first_attempt_at=COALESCE(first_attempt_at, ?), wire=?
+        WHERE id=? AND status=? AND closed IS ? AND target=? AND text=? AND attempts=? AND next_at=?
+          AND guard IS ? AND continuation IS ? AND interaction IS ? AND ask IS ? AND review IS ? RETURNING id`,
+      Date.now(), wire, row.id, status, row.closed, row.target, row.text, row.attempts, row.next_at,
+      row.guard, row.continuation, row.interaction, row.ask, row.review,
+    ).length > 0;
+    let review: CodeReview | undefined;
+    const claimGithubDelivery = async () => {
+      if (review?.commit != null && !isCommitId(review.commit)) throw new DeliveryVoid("the stored review commit is invalid");
+      const gate = status === "reconciling"
+        ? (row.guard ? await this.#b.requests.gate({ ...row, continuation: null, interaction: null } as Row) : "send")
+        : await this.#b.requests.gate(row);
+      if (gate === "void") throw new DeliveryVoid("the GitHub outbox request no longer stands");
+      if (gate !== "send") throw new DeliveryDeferred("the GitHub outbox request is held", Date.now() + (gate === "hold" ? HELD_MS : HELD_LONG_MS), true);
+      const { subject, holder, revision } = target.address;
+      if (subject && standingOfMark(this.#s, { subject, holder, revision: Number(revision) }) !== "stands") throw new DeliveryVoid("the request was edited or deleted");
+      if (status === "reconciling" && row.closed) throw new DeliveryVoid("the GitHub question has closed");
+      if (!markStarted()) throw new GithubDeliveryChanged();
+      githubClaimed = true;
+    };
+    if (target.connector !== "github") this.#s.sql.exec("UPDATE outbox SET started = 1, uncertain = 1, first_attempt_at = COALESCE(first_attempt_at, ?), wire = ? WHERE id = ?", Date.now(), wire, row.id);
     try {
       // The time it was written goes along, so a retry looks for an earlier attempt in the same place every time.
-      const receipt = await this.#b.deliver(JSON.parse(row.target) as Target, { id: row.id, idem: row.idem, text: row.text, authored: row.authored === 1, ...this.#reminds(String(row.idem)), encoding: wire, created_at: row.created_at, ...(row.ask ? { ask: JSON.parse(row.ask) as ApprovalQuestion } : {}), ...(row.review ? { review: JSON.parse(row.review) as CodeReview } : {}), ...(row.interaction ? { interaction: row.interaction as string } : {}) });
+      if (target.connector === "github" && target.address.subject && standingOfMark(this.#s, { subject: target.address.subject, holder: target.address.holder, revision: Number(target.address.revision) }) !== "stands") throw new DeliveryVoid("the request was edited or deleted");
+      review = row.review ? JSON.parse(row.review) as CodeReview : undefined;
+      const receipt = await this.#b.deliver(target, { ...(target.connector === "github" ? { claimGithubDelivery } : {}), id: row.id, idem: row.idem, text: row.text, authored: row.authored === 1, ...this.#reminds(String(row.idem)), encoding: wire, created_at: row.created_at, ...(row.ask ? { ask: JSON.parse(row.ask) as ApprovalQuestion } : {}), ...(review ? { review } : {}), ...(row.interaction ? { interaction: row.interaction as string } : {}) });
       // If an earlier attempt had in fact been posted, that is when people could first answer it.
       const sentAt = receipt?.posted_at ?? Date.now();
       this.#s.transaction(() => {
@@ -462,7 +590,7 @@ export class Outbox implements Wakes {
         // (The system's words of a watched repository: what they told is kept with the very step that keeps them sent.)
         if (sent && isWatchWords(row.idem)) this.#b.watchSent(row, receipt ?? undefined);
         // (A notice waiting to be answered: answerable from now, by the message as it was delivered.)
-        if (sent && String(row.idem).startsWith("reminder_confirm:")) this.#b.noticeSent(String(row.idem), receipt?.subject, sentAt);
+        if (sent && (String(row.idem).startsWith("reminder_confirm:") || String(row.idem).startsWith("workflow:"))) this.#b.noticeSent(String(row.idem), receipt?.subject, sentAt);
         // Archive the actual delivery and its audience together, before the outbox can be cleared.
         if (sent && this.#isConversationMessage(row)) {
           const known = row.id > Number(this.#s.meta("legacy_delivery_through") ?? 0);
@@ -499,6 +627,7 @@ export class Outbox implements Wakes {
       if (row.ask) this.#b.showClosed(row.idem);
       return true;
     } catch (err) {
+      if (err instanceof GithubDeliveryChanged) return false;
       // The connector found nothing left to send: nothing was posted, and it is not tried again.
       // That settles this attempt, not an earlier one whose outcome was never heard.
       if (err instanceof DeliveryVoid) {
@@ -509,7 +638,7 @@ export class Outbox implements Wakes {
       }
       // Whether this attempt can have reached anyone. Only the outside system saying no, or
       // saying not yet, settles that it did not.
-      const uncertain = Boolean(row.uncertain) || !(err instanceof DeliveryRejected || err instanceof DeliveryDeferred);
+      const uncertain = Boolean(row.uncertain) || ((target.connector !== "github" || githubClaimed) && !(err instanceof DeliveryRejected || err instanceof DeliveryDeferred));
       // (A sending only put off, for something about it to be found out, is not a try that failed: not counted.)
       const attempts = err instanceof DeliveryDeferred && err.uncounted ? row.attempts : row.attempts + 1;
       // The outside system may have said not to try again before a certain time. That time is

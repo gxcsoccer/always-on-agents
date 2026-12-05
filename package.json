@@ -12,7 +12,7 @@
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
-    "typecheck": "tsc --noEmit && pnpm --filter @aoa/console check",
+    "typecheck": "tsc --noEmit && node --test .github/ci/connector-imports.test.mjs && node .github/ci/github-adapter-digest.mjs && pnpm --filter @aoa/console check",
     "test": "vitest run",
     "tasks": "pnpm --package=vite-plus@1.8.0 dlx vp run",
     "check": "pnpm check:styles && pnpm typecheck && vitest run",
@@ -24,7 +24,8 @@
   },
   "dependencies": {
     "@cloudflare/sandbox": "1.0.3",
-    "jose": "^6.2.19"
+    "jose": "^6.2.19",
+    "yaml": "^2.9.1"
   },
   "devDependencies": {
     "@cloudflare/vitest-plugin": "^1.8.4",

@@ -348,6 +348,7 @@ export type Place =
   | { kind: "dm" }
   | { kind: "internal_group"; linked: string[] }
   | { kind: "external_group" }
+  | { kind: "public_only" } // No verified audience identity for this public read.
   | { kind: "repo_conversation"; repo: string }
   /** `chosen`: the credential chosen when it was set, where a record of that exists; none, where it does not. */
   | { kind: "unattended"; chosen?: CredentialKind };
@@ -357,6 +358,10 @@ export type CredentialFacts = {
   visibility?: "public" | "private";
   /** Whether the tenant's installation covers it (the personal path to a private repository needs it). */
   covered?: boolean;
+  /** A content read whose route is eligible for public-only authentication. */
+  publicContent?: boolean;
+  /** The requester was verified as a current member of this internal group. */
+  member?: boolean;
   /** Whether the requester has a live personal grant. */
   personal?: boolean;
   /** Whether the requester's identity may be used now (§4.2: the run was not steered). */
@@ -396,6 +401,8 @@ export function credentialFor(op: Operation, place: Place, facts: CredentialFact
   }
   const discovery = op.kind === "search" || op.kind === "discover";
   switch (place.kind) {
+    case "public_only":
+      return op.tier === "read" && facts.visibility === "public" ? { use: "anonymous" } : { refuse: "only verified public reads are available" };
     case "external_group":
       if (op.tier === "read" && (facts.visibility === "public" || (!anyRepo && op.kind === "search"))) return { use: "anonymous" };
       return { refuse: "nothing private and no writes in a chat with people from outside" };
@@ -416,9 +423,14 @@ export function credentialFor(op: Operation, place: Place, facts: CredentialFact
       return { use: place.chosen };
     case "internal_group":
       if (anyRepo && place.linked.map((each) => each.toLowerCase()).includes(repo) && op.tier === "read") return { use: "installation" };
+      if (anyRepo && op.tier === "read" && facts.visibility === "public" && facts.publicContent && facts.member && facts.personal && facts.unsteered) return { use: "personal" };
       if (op.tier === "read" && (facts.visibility === "public" || (!anyRepo && op.kind === "search"))) return { use: "anonymous" };
       return personal();
     case "dm":
+      if (op.tier === "read" && facts.visibility === "public" && facts.publicContent) {
+        if (facts.covered) return { use: "installation" };
+        if (facts.personal && facts.unsteered) return { use: "personal" };
+      }
       if (op.tier === "read" && (facts.visibility === "public" || (!anyRepo && op.kind === "search"))) return { use: "anonymous" };
       return personal();
   }

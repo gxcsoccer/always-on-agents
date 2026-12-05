@@ -11,6 +11,9 @@
  * what is said outright not to be so ends the watching (the chat, or the repository's being seen there) or drops the
  * one thing (it is no longer there).
  */
+import { acceptsGithubWatch, triggerMode } from "./github-trigger-dispatch";
+import { membershipVerdict, personalVerdict, type ItemVerdict } from "./github-scheduled-authority";
+import { WATCH_EVENTS as EVENT, guidanceEnabled, missing, readiness, watchRequirements, type Readiness } from "./github-capabilities";
 import { githubFetch } from "./github-call";
 import type { Env } from "../env";
 import { scopeName } from "../events";
@@ -18,9 +21,10 @@ import { MAX_WATCHED_REPOS, WATCH_ASPECTS, WATCH_DEADLINE_MS, type BaseKind, typ
 import { chatMembers } from "./feishu-api";
 import { chatFactsFor } from "./feishu-api";
 import { appSetup, covers as installationCovers, githubTokenFor, installAddress, installationOver, installationState, linkedNow } from "./github-app";
-import { personAs, retryAt } from "./github";
-import { reposIn } from "./github-grant";
-import type { ConnectorTool } from "./types";
+import { discussionStands, personAs, retryAt } from "./github";
+import { type GithubGrant, grantName } from "./github-grant";
+import { standsInChat } from "./feishu-docs";
+import type { ConnectorTool, ToolContext } from "./types";
 
 export { WATCH_PAGE } from "../registry";
 /** How many things are said one by one in an hour, for one repository a chat watches; the rest in one summary. */
@@ -213,7 +217,7 @@ async function present(env: Env, tenant: string, dest: Dest, tenantKey: string |
  * anyone (through the tenant's installation where there is one, else as anyone), then, for one that is not public,
  * with the tenant's credential to read it, where the chat's link to it stands and is for that very repository.
  */
-async function standing(env: Env, tenant: string, dest: Dest, repoId: number, name: string, tenantKey: string | null, botThere = false): Promise<Standing> {
+export async function standing(env: Env, tenant: string, dest: Dest, repoId: number, name: string, tenantKey: string | null, botThere = false): Promise<Standing> {
   // (`botThere`: found out just now by the caller, for several repositories at once: not asked again for each.)
   const here = botThere ? "yes" : await present(env, tenant, dest, tenantKey);
   if (here === "no") return { state: "ended", reason: GONE_FROM_CHAT };
@@ -666,11 +670,12 @@ export async function updateSummaryOf(env: Env, tenant: string, dest: Dest, repo
  * What a chat watches, as it may be told now: each repository it may see now, by name, with the kinds; of the rest
  * (ended, or not to be seen from here now) only how many, by no name.
  */
-export async function watchListOf(env: Env, tenant: string, dest: Dest): Promise<Notice> {
+export async function watchListOf(env: Env, tenant: string, dest: Dest, personal = 0): Promise<Notice> {
   // (Whether the bot is there is asked once, for every repository: where it is not, nothing is said.)
   // (Of a chat that never watched anything there is nothing to keep from it, and nothing to tell its organisation by.)
   const all = await registry(env).repoWatches(tenant, dest.chat);
-  if (all.length === 0) return { say: "这个群目前没有关注任何仓库。" };
+  const setters = personal > 0 ? [`本群有 ${personal} 项由设置人个人授权的关注。`] : [];
+  if (all.length === 0) return { say: setters[0] ?? "这个群目前没有关注任何仓库。" };
   const here = await present(env, tenant, dest, all.find((each) => each.tenant_key)?.tenant_key ?? null);
   if (here === "no") return { drop: true };
   if (here === "unknown") return { hold: true };
@@ -699,8 +704,8 @@ export async function watchListOf(env: Env, tenant: string, dest: Dest): Promise
     // (As on saying anything of it: one that may no longer be said here is ended, and no longer takes one of the places.)
     if (stand.state === "ended") await registry(env).endRepoWatch(tenant, dest.chat, id, stand.reason, every.map((each) => each.watch_id));
   }
-  if (shown.length === 0 && hidden === 0) return { say: "这个群目前没有关注任何仓库。" };
-  return { say: [shown.length > 0 ? `这个群关注的仓库：\n${shown.join("\n")}` : "这个群目前没有可以列出的关注。", ...(hidden > 0 ? [`另有 ${hidden} 项关注已失效，或此刻无法在这里查看。`] : [])].join("\n") };
+  if (shown.length === 0 && hidden === 0) return { say: setters[0] ?? "这个群目前没有关注任何仓库。" };
+  return { say: [shown.length > 0 ? `这个群关注的仓库：\n${shown.join("\n")}` : "这个群目前没有可以列出的关注。", ...(hidden > 0 ? [`另有 ${hidden} 项关注已失效，或此刻无法在这里查看。`] : []), ...setters].join("\n") };
 }
 
 /**
@@ -709,7 +714,7 @@ export async function watchListOf(env: Env, tenant: string, dest: Dest): Promise
  * answering just now): what is answered depends only on what the chat may know, so it tells none of these from another.
  */
 const UNSEEN =
-  "whether this chat watches that repository, or may, cannot be made out from here just now. Tell them only that, and that they may ask again in a little while, without guessing why: a repository that is not public is watched only in a group linked to it";
+  "whether this chat watches that repository, or may, cannot be made out from here just now. Tell them only that, and that they may ask again in a little while, without guessing why";
 
 const OUTSIDE_REASON = "the chat has people from outside the organisation in it";
 const GONE_FROM_CHAT = "the bot is no longer in the chat";
@@ -731,20 +736,6 @@ async function numberOf(env: Env, tenant: string, name: string): Promise<{ id: n
   return unknown ? "unknown" : "none";
 }
 
-/** What GitHub's events of each kind are called, and the permission reading them needs. */
-const EVENT: Record<WatchKind, { event: string; permission: string; tick: string }> = {
-  issue: { event: "issues", permission: "issues", tick: "Issues" },
-  pr: { event: "pull_request", permission: "pull_requests", tick: "Pull requests" },
-  // Kinds of update (RFC #231 §5): each by the event that brings it, and the permission reading it needs.
-  "issue.comment": { event: "issue_comment", permission: "issues", tick: "Issue comment" },
-  "issue.state": { event: "issues", permission: "issues", tick: "Issues" },
-  "pr.comment": { event: "issue_comment", permission: "pull_requests", tick: "Issue comment" },
-  "pr.state": { event: "pull_request", permission: "pull_requests", tick: "Pull requests" },
-  "pr.line": { event: "pull_request_review_comment", permission: "pull_requests", tick: "Pull request review comment" },
-  "pr.request": { event: "pull_request", permission: "pull_requests", tick: "Pull requests" },
-  "pr.review": { event: "pull_request_review", permission: "pull_requests", tick: "Pull request review" },
-};
-
 const TICKS: Record<string, string> = { issues: "Issues", pull_request: "Pull requests", issue_comment: "Issue comment", pull_request_review: "Pull request review", pull_request_review_comment: "Pull request review comment" };
 const ticks = (events: string[]) => [...new Set(events)].map((each) => TICKS[each] ?? each).join("、");
 
@@ -755,16 +746,16 @@ const ticks = (events: string[]) => [...new Set(events)].map((each) => TICKS[eac
  * missing otherwise, where nothing does or could.
  */
 /** Where GitHub's events of a repository arrive through its own webhook: by what its last ping said (never pinged is not a no). */
-async function hookFor(env: Env, tenant: string, name: string): Promise<{ linked: boolean; ping: { events: string[]; active: boolean; at: number } | null }> {
+export async function hookFor(env: Env, tenant: string, name: string): Promise<{ linked: boolean; ping: { events: string[]; active: boolean; at: number } | null }> {
   const linked = (await registry(env).githubRepo(name))?.tenant === tenant;
   return { linked, ping: linked ? await registry(env).repoPing(name) : null };
 }
-const hookTakes = (hook: { linked: boolean; ping: { events: string[]; active: boolean } | null }, kind: WatchKind) =>
+export const hookTakes = (hook: { linked: boolean; ping: { events: string[]; active: boolean } | null }, kind: WatchKind) =>
   hook.linked && (!hook.ping || (hook.ping.active && (hook.ping.events.includes(EVENT[kind].event) || hook.ping.events.includes("*"))));
 const grants = (permissions: Record<string, string>, kind: WatchKind) => ["read", "write"].includes(permissions[EVENT[kind].permission] ?? "");
 
 /** How a kind stands for a repository the App's installation covers: it reaches; something is missing, and whose it is to turn on; or not known. */
-export type KindState = { state: "reaches" } | { state: "missing"; who: "operator" | "installation_owner"; gap: string[] } | { state: "unknown" };
+export type KindState = { state: "reaches" } | { state: "missing"; who: "operator" | "installation_owner"; gap: string[]; setup?: Readiness } | { state: "unknown" };
 
 /**
  * How one kind of what is opened in a repository stands, the one rule for setting a watch and for starting a waiting
@@ -775,12 +766,25 @@ export type KindState = { state: "reaches" } | { state: "missing"; who: "operato
  * whoever runs the service; declared but not granted by this installation, its owner. Whatever could not be found out
  * (the installation, the App, a token GitHub did not issue just now) is not known: never a missing thing.
  */
-export async function kindState(env: Env, tenant: string, name: string, kind: WatchKind, hidden: boolean, installation: Awaited<ReturnType<typeof installationState>>, app: () => Promise<{ events: string[]; permissions: Record<string, string> } | undefined>): Promise<KindState> {
+export async function kindState(env: Env, tenant: string, name: string, kind: WatchKind, hidden: boolean, installation: Awaited<ReturnType<typeof installationState>>, app: () => Promise<{ events: string[]; permissions: Record<string, string> } | undefined>, installationOnly = false): Promise<KindState> {
   if (installation.state !== "ok") return { state: "unknown" };
   const event = installation.events.includes(EVENT[kind].event);
   const granted = grants(installation.permissions, kind);
-  const hook = await hookFor(env, tenant, name);
-  const arrives = (event && granted) || hookTakes(hook, kind);
+  const hook = async () => !installationOnly && hookTakes(await hookFor(env, tenant, name), kind);
+  let arrives = event && granted;
+  if (guidanceEnabled(env)) {
+    const needs = watchRequirements(kind, false, hidden);
+    const useHook = Boolean(missing(needs, installation)) && await hook();
+    const result = await readiness(useHook ? watchRequirements(kind, true, hidden) : needs, installation, app);
+    if (result.state === "unknown") return { state: "unknown" };
+    if (result.state !== "ready") {
+      // The #223 adapter preserves existing persisted event keys. The shared checker distinguishes propagation.
+      return { state: "missing", who: result.state === "operator" ? "operator" : "installation_owner", gap: [EVENT[kind].event], setup:result };
+    }
+    arrives = true;
+  } else {
+    arrives ||= await hook();
+  }
   if (arrives && (!hidden || granted)) {
     if (!hidden) return { state: "reaches" };
     // (Of one that is not public: a token for that kind is issued; refused or not answered, though granted, not known.)
@@ -803,6 +807,7 @@ const REACH_UNKNOWN = "it could not be found out from GitHub just now how GitHub
  * not sent them) is left out, with why, and the rest are set. Not known just now: nothing set.
  */
 async function reachesEach(env: Env, tenant: string, name: string, bases: WatchKind[], updates: WatchKind[], hidden: boolean): Promise<{ by: Partial<Record<WatchKind, WatchReach>>; note?: string; left: string[] } | { missing: string }> {
+  if (triggerMode(env) !== "off" && !await acceptsGithubWatch(env, name, [...bases, ...updates])) return { missing: REACH_UNKNOWN };
   const base = bases.length > 0 ? await reaches(env, tenant, name, bases, hidden) : { by: {} };
   if ("missing" in base) return base;
   const by = { ...base.by };
@@ -885,7 +890,7 @@ async function reaches(env: Env, tenant: string, name: string, kinds: WatchKind[
       }
       const page = state.state === "ok" ? state.html_url : undefined;
       const account = state.state === "ok" ? state.account : undefined;
-      by[kind] = { waiting: { installation: covered.installation, gap: now.gap, who: [now.who], ...(page ? { page } : {}), ...(account ? { account } : {}), settings: (await app())?.settings ?? "https://github.com/settings/apps" } };
+      by[kind] = { waiting: { installation: covered.installation, gap: now.gap, who: [now.who], setup: now.setup, ...(page ? { page } : {}), ...(account ? { account } : {}), settings: (await app())?.settings ?? "https://github.com/settings/apps" } };
     }
   } else {
     // Not through the App: only through the repository's own webhook, kind by kind; none waits (there is nothing to wait on).
@@ -919,7 +924,7 @@ export async function waitingNow(env: Env, tenant: string, dest: Dest, repoId: n
 
 const KIND_ENGLISH: Record<WatchKind, string> = { issue: "new issues", pr: "new pull requests", "issue.comment": "comments on issues", "issue.state": "issues closed or reopened", "pr.comment": "comments on pull requests", "pr.state": "pull requests closed, merged or reopened", "pr.line": "line comments on pull requests", "pr.request": "review requests", "pr.review": "reviews" };
 const KIND_WORDS: Record<string, string> = { issue: "issue", pr: "PR", "issue.comment": "issue 评论", "issue.state": "issue 状态变化", "pr.comment": "PR 评论", "pr.state": "PR 状态变化", "pr.line": "PR 行内评论", "pr.request": "PR review 请求", "pr.review": "PR review" };
-const kindWords = (kinds: unknown) => {
+export const kindWords = (kinds: unknown) => {
   const words = (Array.isArray(kinds) ? kinds : []).map((each) => KIND_WORDS[String(each)] ?? String(each));
   return words.length <= 1 ? words.join("") : `${words.slice(0, -1).join("、")} 和 ${words.at(-1)}`;
 };
@@ -962,8 +967,16 @@ export async function stateNoticeOf(env: Env, tenant: string, dest: Dest, notice
   const link = (url: unknown) => (typeof url === "string" && /^https:\/\/github\.com\/[\w./-]+$/.test(url) ? url : undefined);
   const which = kindWords(kinds);
   if (notice.what === "started") return { say: `已开始关注 ${named} 的 ${which}。` };
+  if (notice.what === "over" && guidanceEnabled(env)) return { say: `${named} 的 ${which} 等待已到期。` };
   if (notice.what === "over") return { say: d.plain || gap.length === 0 ? `${named} 的 ${which} 等待已到期，不再等了；需要的话再说一次就行。` : `等了 7 天，${named} 的 ${which} 仍然收不到（缺 ${ticks(gap)} 事件），已经不再等了；开通后再说一次就行。` };
   if (notice.what === "notset") return { say: d.why === "gone" ? `${named} 的 ${which} 关注没有设成：这个组织的 GitHub App 已经不在了。` : "这个群的一项关注没有设成：现在无法从这个群确认那个仓库。" };
+  if (guidanceEnabled(env)) {
+    const active = rows.filter(w => w.status === "active" && (d as {watching_ids?:string[]}).watching_ids?.includes(w.watch_id)).map(w=>w.kind);
+    const lead = active.length ? kindWords(active) + " 已在关注。" : "";
+    const reasons = { operator: "等待开通", installation_owner: "等待批准", syncing: "等待同步", unknown: "暂时查不到", ready: "正在确认" };
+    const pending = rows.filter(w => ids.has(w.watch_id) && w.status === "waiting").map(w => kindWords([w.kind]) + " " + (w.setup ? reasons[w.setup] : "等待开通"));
+    return { say: lead + named + " 的关注状态：" + pending.join("、") + "。生效后会在这里通知。" };
+  }
   const page = link(d.page);
   const ownerLines = (of: string[]) => [`${ticks(of)}：需要 ${plainLine(d.account ?? "这个组织", 60)} 的 GitHub 所有者在设置页检查并批准这个 App 的权限和事件。`, ...(page ? [page] : [])];
   if (notice.what === "more") return { say: [`部署方已经在 App 上改好了 ${named} 的 ${which} 需要的 ${ticks(gap)}，还需要一步：`, ...ownerLines(gap)].join("\n") };
@@ -1008,8 +1021,120 @@ export function setupCard(gap: string[], settings: string, how: { waiting: numbe
   };
 }
 
+export type SetterWatchSpec = {
+  dest: Dest; tenantKey: string; setter: string; repo: string; repoId: number; installation: string;
+  kinds: WatchKind[]; missing?: string[]; requested?:WatchKind[]; grant: { account: number; generation: number; mark: string };
+};
+
+const grantForWatch = async (env: Env, tenant: string, spec: Pick<SetterWatchSpec, "dest" | "setter" | "tenantKey">) =>
+  env.GITHUB_GRANTS.getByName(await grantName({ tenant, chat_app_id: spec.dest.app_id, tenant_key: spec.tenantKey, open_id: spec.setter }));
+
+/** Only metadata is looked up under the installation. The subscription can never select a replacement grant. */
+export async function setterAccess(env: Env, tenant: string, spec: SetterWatchSpec): Promise<ItemVerdict> {
+  const app = await registry(env).feishuApp(spec.dest.app_id).catch(() => "unknown" as const);
+  if (app === "unknown") return { state: "later", source: "chat app" };
+  if (app?.tenant !== tenant) return { state: "no", source: "chat app", why: "chat app changed" };
+  const installed = await registry(env).tenantForGithubInstallation(spec.installation).catch(() => undefined);
+  if (installed === undefined) return { state: "later", source: "installation" };
+  if (installed !== tenant) return { state: "no", source: "installation", why: "not the organisation's" };
+  const member = membershipVerdict(await standsInChat(env, spec.dest.app_id, spec.dest.chat, spec.setter, spec.tenantKey).catch(() => "unknown" as const));
+  if (member.state !== "yes") return member;
+  const covered = await installationCovers(env, spec.installation, spec.repo, spec.repoId).catch(() => null);
+  if (covered === false) return { state: "no", source: "installation", why: "not the organisation's" };
+  if (covered !== true) return { state: "later", source: "installation" };
+  const grant = await grantForWatch(env, tenant, spec);
+  const held = await grant.holds(spec.grant).catch(() => "unknown" as const);
+  if (held === "unknown") return { state: "later", source: "authorisation" };
+  if (!held) return { state: "no", source: "authorisation", why: "authorisation refused" };
+  return personalVerdict(spec.grant, await grant.sees(spec.repo, spec.repoId).catch(() => "unreachable" as const));
+}
+
+type SetterDelivery = { repo: string; repo_id: number; kind: BaseKind; number: number; installation: string; received_at: number; deadline: number };
+export type SetterEvent = SetterDelivery & (
+  { object_id: number; opened_at: number } | { event_key: string; watch: WatchKind; aspect: WatchAspect; at: number; material?: string }
+);
+
+/** Build every link locally. A title must come from the setter reading the same numbered object. */
+export async function setterSummary(env: Env, tenant: string, spec: SetterWatchSpec, event: SetterEvent): Promise<{ text: string } | "drop" | "no" | "later"> {
+  const grant = await grantForWatch(env, tenant, spec);
+  const api = `/repos/${spec.repo}`;
+  const read = async (path: string) => {
+    const result = await grant.read(spec.repo, spec.repoId, { what: "api", path }, { account: spec.grant.account, giving: spec.grant }) as Awaited<ReturnType<GithubGrant["read"]>>;
+    if (typeof result !== "object") return result === "unreachable" || result === "later" ? "later" as const : "no" as const;
+    const answer = result.answers[0];
+    if (!answer || answer.limited || answer.status >= 500) return "later" as const;
+    return answer.status === 200 && answer.body && typeof answer.body === "object" ? answer.body as Record<string, unknown> : "drop" as const;
+  };
+  const segment = event.kind === "pr" ? "pulls" : "issues";
+  const obj = await read(`${api}/${segment}/${event.number}`);
+  if (typeof obj === "string") return obj;
+  if (obj.number !== event.number || typeof obj.title !== "string" || ("object_id" in event && obj.id !== event.object_id)) return "drop";
+  if ("material" in event && event.material) {
+    const match = /^(issue_comment|review_comment|review):(\d+)$/.exec(event.material);
+    if (!match) return "drop";
+    const [, kind, id] = match;
+    const path = kind === "review" ? `pulls/${event.number}/reviews` : kind === "review_comment" ? "pulls/comments" : "issues/comments";
+    const material = await read(`${api}/${path}/${id}`);
+    if (typeof material === "string") return material;
+    if (material.id !== Number(id) || ["PENDING", "DISMISSED"].includes(String(material.state).toUpperCase())) return "drop";
+    if (kind === "issue_comment" && material.issue_url !== `https://api.github.com${api}/issues/${event.number}`) return "drop";
+    if (kind === "review_comment") {
+      if (material.pull_request_url !== `https://api.github.com${api}/pulls/${event.number}` || !Number.isSafeInteger(material.pull_request_review_id)) return "drop";
+      const review = await read(`${api}/pulls/${event.number}/reviews/${material.pull_request_review_id}`);
+      if (typeof review === "string") return review;
+      if (!review.submitted_at || ["PENDING", "DISMISSED"].includes(String(review.state).toUpperCase())) return "drop";
+    }
+  }
+  const label = event.kind === "pr" ? "PR" : "Issue";
+  const action = "aspect" in event ? ({ review: "有评审更新", state: "状态有更新", comment: "有新评论" } as const)[event.aspect] : "已创建";
+  return { text: `${label} #${event.number} ${action}：${plainLine(obj.title)}\nhttps://github.com/${spec.repo}/${event.kind === "pr" ? "pull" : "issues"}/${event.number}` };
+}
+
+async function setForMember(context: ToolContext, dest: Dest, name: string, id: number, bases: BaseKind[], aspects: WatchAspect[]) {
+  const { env, scope, origin } = context;
+  if (!context.setterWatches || !origin.tenant_key || !context.person || await context.unsteered?.(true) !== true) return { error: UNSEEN };
+  if (context.pin?.(name, id) !== "ok" || await standsInChat(env, dest.app_id, dest.chat, context.person, origin.tenant_key) !== "yes") return { error: UNSEEN };
+  const route = { dest, tenantKey: origin.tenant_key, setter: context.person };
+  const grant = await (await grantForWatch(env, scope.tenant, route)).sees(name, id);
+  if (typeof grant !== "object") return { error: UNSEEN };
+  const covered = await githubTokenFor(env, scope.tenant, name, "cover", undefined, id);
+  if (!covered?.installation) return { error: UNSEEN };
+  const state = await installationState(env, covered.installation);
+  let setup: Awaited<ReturnType<typeof appSetup>>;
+  const kinds: WatchKind[] = [];
+  const gaps = new Set<string>();
+  const missingEvents = new Set<string>();
+  const requested = [...bases, ...updateKinds(bases, aspects)];
+  if (triggerMode(env) !== "off" && !await acceptsGithubWatch(env, name, requested)) return { error: UNSEEN };
+  for (const kind of requested) {
+    const reach = await kindState(env, scope.tenant, name, kind, false, state, async () => setup ??= await appSetup(env, true), true);
+    if (reach.state === "unknown") return { error: REACH_UNKNOWN };
+    if (reach.state === "reaches") kinds.push(kind);
+    else {
+      gaps.add(`${KIND_ENGLISH[kind]} (${reach.gap.join(", ")})`);
+      for (const event of reach.gap) missingEvents.add(event);
+    }
+  }
+  const unavailable = gaps.size ? `Unavailable through this installation, not subscribed: ${[...gaps].join("; ")}.` : "";
+  const guided = guidanceEnabled(env) && gaps.size > 0;
+  if (!kinds.length && !guided) return { error: unavailable };
+  const spec = { ...route, repo: name, repoId: id, installation: covered.installation, grant: { account: grant.account, generation: grant.generation, mark: grant.mark }, kinds, ...(guided ? {requested} : {}), ...(missingEvents.size ? { missing: [...missingEvents] } : {}) };
+  if ((await setterAccess(env, scope.tenant, spec)).state !== "yes" || await context.unsteered?.(true) !== true || !context.setterWatches.set(spec)) return { error: UNSEEN };
+  if (guided) await registry(env).githubSetupFor({tenant:scope.tenant,repo:name,id,installation:covered.installation},requested.filter(k=>!kinds.includes(k)).map(k=>`setter:${k}` as const),
+    {scope:scopeName(scope), app:dest.app_id, person:context.person, org:origin.tenant_key});
+  return { ok: true, note: `The group audience notice is the setup confirmation. Do not send a second confirmation, even in the request thread. Reply only if you have a separate caveat or question. Updates start after that notice is delivered. Subscribed event kinds: ${kinds.join(", ")}. ${guided ? "Waiting for setup: "+[...gaps].join(", ") : unavailable}` };
+}
+
 /** The repository a watch call names, as owner/name in lower case: its GitHub address, a trailing .git and slashes taken off. */
 export const watchedName = (repository: unknown): string => String(repository ?? "").replace(/^https:\/\/github\.com\//i, "").replace(/(\.git|\/)+$/i, "").toLowerCase();
+/** Recheck current chat membership and repository identity before a control turn removes a subscription. */
+export async function mayStopWatch(env: Env, tenant: string, dest: Dest, org: string, person: string, repo: string, id: number, own: boolean) {
+  if (await present(env, tenant, dest, org) !== "yes" || await standsInChat(env, dest.app_id, dest.chat, person, org) !== "yes") return false;
+  const current = await numberOf(env, tenant, repo);
+  if (!current || typeof current !== "object" || current.id !== id) return false;
+  return own || (await standing(env, tenant, dest, id, repo, org, true))?.state === "open";
+}
+
 /**
  * Asked for in a group chat, outright, by someone there: that the chat watch a repository for new issues and pull
  * requests, or stop. An act: not where the run has read outside text. The repository is the one the person named
@@ -1018,7 +1143,7 @@ export const watchedName = (repository: unknown): string => String(repository ??
 export const githubWatchRepo: ConnectorTool = {
   name: "github_watch_repo",
   description:
-    "For a group chat: when someone here asks to be told of new issues or pull requests in a repository (owner/name), or of their updates, also as part of a larger request, sets this chat to be told by the system whenever a new issue or pull request is opened there (\"有新的 issue 或 PR 在这里提醒一下\"), and of their updates in working hours (new comments, state changes such as closed, merged or reopened, review requests and reviews), or stops it (\"别再提醒了\"). The system says each one here itself, as it happens: you do not, and you set no timer for it. This is for each new thing or update as it comes; a summary or digest at set times (\"每天早上汇总一下这个仓库的动态\") is a timer instead (set_timer). kinds: which of the two, null for both. updates: which kinds of update to be told of, of comment, state, review (\"评论不用提醒\" leaves comment out; [] for none); null keeps what is set, and a new watch is told of all three. Calling it again with only updates changes just that. To say what this chat watches, use list_repo_watches. An update names the people it asks something of, and the system tries, from what it can see, not to repeat what this chat was already told; it cannot be sure to know everything already talked about here. A newly opened one is told as it is opened, at any hour, in the system's own words, even where someone here already raised it. Where they asked for more than this does, set this part and say what it does not do; but where what it does not do is a condition they set (no repeats of what was already raised here, nothing at certain times), ask first, saying that limit: a notice once sent cannot be taken back by stopping the watch.",
+    "For a group chat: when someone here asks to be told of new issues or pull requests in a repository (owner/name), or of their updates, also as part of a larger request, sets this chat to be told by the system whenever a new issue or pull request is opened there (\"有新的 issue 或 PR 在这里提醒一下\"), and of their updates in working hours (new comments, state changes such as closed, merged or reopened, review requests and reviews), or stops it (\"别再提醒了\"). The system says each one here itself, as it happens: you do not, and you set no timer for it. This is for each new thing or update as it comes; a summary or digest at set times (\"每天早上汇总一下这个仓库的动态\") is a timer instead (set_timer). kinds: which of the two, null for both. updates: which kinds of update to be told of, of comment, state, review (\"评论不用提醒\" leaves comment out; [] for none); null keeps what is set, and a new watch is told of all three. For an unlinked private repository in an internal group the setter needs their own authorisation. Everyone in the group sees updates after the system delivers its audience notice. Calling it again with only updates changes just that. To say what this chat watches, use list_repo_watches. An update names the people it asks something of, and the system tries, from what it can see, not to repeat what this chat was already told; it cannot be sure to know everything already talked about here. A newly opened one is told as it is opened, at any hour, in the system's own words, even where someone here already raised it. Where they asked for more than this does, set this part and say what it does not do; but where what it does not do is a condition they set (no repeats of what was already raised here, nothing at certain times), ask first, saying that limit: a notice once sent cannot be taken back by stopping the watch.",
   effect: "act",
   optional: true,
   shared: true,
@@ -1048,6 +1173,16 @@ export const githubWatchRepo: ConnectorTool = {
     const stand = typeof found === "object" ? await standing(env, scope.tenant, dest, found.id, name, key, true) : undefined;
     // (One it may not see now is ended here as on saying anything of it, by the same rule; the answer is the same either way.)
     if (stand?.state === "ended" && typeof found === "object") await registry(env).endRepoWatch(scope.tenant, scope.id, found.id, stand.reason, before?.seen ?? []);
+    if (typeof found === "object" && args.action === "unwatch" && context.setterWatches && await context.unsteered?.(true) === true && context.setterWatches.cancel(found.id)) return { ok: true, note: "Stopped your own subscription." };
+    const bases: BaseKind[] = Array.isArray(args.kinds) && args.kinds.length > 0 ? [...new Set(args.kinds.filter((each): each is BaseKind => each === "issue" || each === "pr"))] : ["issue", "pr"];
+    if (typeof found === "object" && !found.public && stand?.state === "ended" && args.action === "watch" && bases.length && context.setterWatches &&
+        !(await registry(env).chatRepos(scope.tenant, scope.id)).some((link) => link.repo === name || link.repo_id === found.id)) {
+      const previous = context.setterWatches.kinds(found.id);
+      const aspects = Array.isArray(args.updates)
+        ? WATCH_ASPECTS.filter((aspect) => (args.updates as unknown[]).includes(aspect))
+        : previous ? WATCH_ASPECTS.filter((aspect) => previous.some((kind) => aspectOf(kind) === aspect)) : [...WATCH_ASPECTS];
+      return setForMember(context, dest, name, found.id, bases, aspects);
+    }
     if (typeof found !== "object" || stand?.state !== "open") return { error: UNSEEN };
     // (The name pinned to its number for this request: RFC #257 §2.2.)
     if (context.pin?.(name, found.id) === "mismatch") return { error: "that name now means a different repository than it did earlier in this request; nothing was set. Ask which repository is meant" };
@@ -1059,7 +1194,6 @@ export const githubWatchRepo: ConnectorTool = {
       return { ok: true, note: gone > 0 ? `This chat no longer watches ${stand.repo.full_name}: stopped now.` : `This chat was not watching ${stand.repo.full_name}; nothing was stopped. One that was renamed is stopped by its new name.` };
     }
     if (args.action !== "watch") return { error: "action is watch or unwatch; nothing was set" };
-    const bases: BaseKind[] = Array.isArray(args.kinds) && args.kinds.length > 0 ? [...new Set(args.kinds.filter((each): each is BaseKind => each === "issue" || each === "pr"))] : ["issue", "pr"];
     if (bases.length === 0) return { error: "kinds are issue and pr; nothing was set" };
     // Each kind of update is a watch of its own, set by the same rule (RFC #231 §5): as asked; where not asked, as it is
     // set now; for a new watch, all three (§8).
@@ -1086,3 +1220,26 @@ export const githubWatchRepo: ConnectorTool = {
     return { ok: true, note: `This chat now watches ${stand.repo.full_name} for ${words(kinds)} (updates in working hours): the system will say each one here itself. Tell them so in a word; do not set a timer for it.${reach.note ? ` ${reach.note}` : ""}${left}` };
   },
 };
+
+/** An explicit mention uses the same intake key as the watch event. Only its link can leave the repository. */
+export type Mentioned = (Opened | Update) & { mention: Record<string, string> };
+
+export async function mentionLink(env: Env, tenant: string, dest: Dest, item: Mentioned, version: string): Promise<"gone" | "unknown" | { url: string }> {
+  const scope = scopeName({ kind: "chat", tenant, id: dest.chat });
+  const link = await linkedNow(env, scope, item.repo);
+  if (link === "unknown") return "unknown";
+  if (typeof link !== "object" || link.under !== "link:" + version || link.repo_id !== item.repo_id || !link.installation || (item.mention.installation && link.installation !== item.mention.installation)) return "gone";
+  const issued = await githubTokenFor(env, tenant, item.repo, item.kind === "pr" ? "pulls" : "issues", link.installation, item.repo_id);
+  if (!issued) return "gone";
+  if (!await discussionStands({ authorization: "Bearer " + issued.token, "user-agent": "always-on-agent" }, item.mention)) return "gone";
+  const { subject, revision, holder } = item.mention;
+  const repoBrain = env.BRAIN.getByName(scopeName({ kind: "repo", tenant, id: item.mention.repo }));
+  const standing = await repoBrain.discussionCurrent(subject, Number(revision), holder);
+  if (standing !== "current") return standing === "changed" ? "gone" : "unknown";
+  const current = await linkedNow(env, scope, item.repo);
+  if (current === "unknown") return "unknown";
+  if (typeof current !== "object" || current.under !== link.under) return "gone";
+  const suffix = item.mention.subject.split(":");
+  const anchor = suffix[1] === "inline" ? "#discussion_r" + suffix[2] : suffix[1] === "comment" ? "#issuecomment-" + suffix[2] : "";
+  return { url: `https://github.com/${item.repo}/${item.kind === "pr" ? "pull" : "issues"}/${item.number}${anchor}` };
+}

@@ -5,6 +5,9 @@
  * Every tool must be safe to execute twice with the same call id: after a crash the Brain re-runs
  * any tool call that has no recorded output.
  */
+import type { WorkflowWords } from "./workflow-chat-view";
+import { isCommitId } from "../git-object-id";
+import type { TimerProbe } from "../connectors/types";
 import type { ToolDefinition } from "../model/openai";
 import { MAX_ATTACHED } from "./attached";
 
@@ -18,12 +21,13 @@ export interface ToolHost {
   /** A tool that is not one of the Brain's own: a connector's, if this run may use it. */
   connectorTool(callId: string, name: string, args: Record<string, unknown>): Promise<unknown>;
   sendMessage(callId: string, text: string, notify?: string[], proposal?: string): unknown;
-  sendReview(callId: string, summary: string, commit: string | null, comments: { path: string; line: number; body: string }[]): unknown;
+  sendReview(callId: string, summary: string, commit: string | null, comments: { path: string; line: number; body: string }[], work?: string, undoInline?: number): unknown;
   memoryList(): unknown;
   memoryRead(path: string): unknown;
   memoryWrite(path: string, content: string): unknown;
   memoryDelete(path: string): unknown;
-  setTimer(callId: string, delaySeconds: number, note: string, repeatEverySeconds: number | null, stopAfterReminding?: boolean, reads?: string[], acts?: { action: "request_reviewers"; repo: string }[]): unknown;
+  workflow?(call: string, words: WorkflowWords): Promise<unknown>;
+  setTimer(callId: string, delaySeconds: number, note: string, repeatEverySeconds: number | null, stopAfterReminding?: boolean, reads?: string[], acts?: { action: "request_reviewers"; repo: string }[], probe?: TimerProbe): unknown;
   listTimers(): unknown;
   cancelTimer(id: string): unknown;
   /** The setter's reply agreeing to a reminder's notice (RFC #257 §24.5.4): the system settles which notice, and grants exactly what it showed. */
@@ -41,6 +45,7 @@ export interface ToolHost {
   cancelRequest(callId: string, requestId: string, ask: string): unknown;
   /** What stands further back in this conversation than the run is shown: see History. */
   readHistory(ask: { query?: string; from?: string; before?: string; limit?: number }): unknown;
+  resolveReviewTargets(nearest?: number): unknown;
   readSideChat(callId: string, ask: { query?: string; before?: string; limit?: number }): unknown;
   /** The scope of proactive replies here, as the one who asked in this run would have it: see reply-scope.ts. */
   replyScopeSet(callId: string): Promise<unknown>;
@@ -101,12 +106,31 @@ export const REPLY_SCOPE_SET: ToolDefinition = tool(
   {},
 );
 
+export const RESOLVE_REVIEW_TARGETS: ToolDefinition = tool(
+  "resolve_review_targets",
+  "Find PR identifiers for a Feishu review in the requester's own words, exact reply parent or recent visible messages in this conversation. Returns only identifiers and any clarification needed. Does not publish. A reply to a message that names several PRs can select all of them.",
+  { nearest: { ...nullable("integer"), description: "Only for a definite selection by proximity, such as ‘the two above’ (2) or ‘the latest one’ (1). Null when no count is clear or the request or direct reply names the targets." } },
+);
+
+export const REVIEW_ACK_GUIDANCE = "After handing over all selected PRs, send one brief acknowledgement in your own words with send_message, then finish. The system sends the combined result separately.";
+export const FEISHU_REVIEW_GUIDANCE = "In Feishu a request to review a PR (review 下, 仔细 review, 在 PR 里 comment) means hand it to a worker offering review_pr and post the review. For a context-dependent target or short follow-up to a review request, call resolve_review_targets first, even if an older PR is the only one visible in your transcript. The tool can check newer messages from this conversation. Use hand_over with one of the workers listed for review_pr, repository and review_pr once per selected PR. A github_api skim cannot complete the review. A formal Approve or Request changes vote is proposed with github_api in the requester's own name. If the choice among nearby PRs is unclear ask which, and keep explicit private feedback in chat. An open, merged or closed PR is eligible. For a bare number or a repository supplied after a clarification, use only the targets resolve_review_targets verifies. If it asks for the repository, ask the requester once. If every handover is refused, explain it once. Keep individual failures out of the acknowledgement. " + REVIEW_ACK_GUIDANCE;
+
 export const LIST_REPO_WATCHES: ToolDefinition = tool(
   "list_repo_watches",
   "Say which GitHub repositories this group chat watches for new issues and pull requests (see github_watch_repo), when someone here asks. You give nothing: the system says the list here itself, as it stands when it is sent, so do not repeat it or guess at it.",
   {},
 );
 
+const workflowOps = ["list","create","edit","takeover","pause","resume","stop","delete","answer"];
+export const WORKFLOW_TOOL = tool("team_workflow",
+  "Manage persistent team playbooks in this conversation. Create, edit, takeover and resume produce an exact preview sent by the host. Finish that turn without sending another message. List to resolve a name. Ask about ambiguous targets or missing details. For a reply to a preview call answer: the host reads the person's actual message. Never supply their decision, identity, grants, quota or destination. Only request a schedule fallback after the person chooses it. Pause, stop or delete only the single workflow the person requests.",
+  { operation: {type:"string",enum:workflowOps}, workflowName: nullable("string"),
+    playbook: {type:["string","null"],enum:["prReview","ciFollowUp","issueTriage","releaseNotes",null]},
+    repository: nullable("string"), markdown: {...nullable("string"), description:"Exact requested playbook text. Null keeps the bundled or existing instructions."},
+    events:{type:["array","null"],items:{type:"string"},description:"Declared event keys, e.g. watch.pr, watch.pr.review, ci.check_run. Null keeps current triggers; [] explicitly removes them."},
+    schedule:{...nullable("string"),description:"Five-field cron, e.g. 0 9 * * 1-5. Empty string removes a schedule, null keeps it."},
+    timeZone:nullable("string"), tools:{type:["array","null"],items:{type:"string"},description:"Declared GitHub tool keys. Use only capabilities requested by the person."},
+    stopWhen:nullable("string"), language:{type:["string","null"],enum:["en","zh-CN",null]} });
 /** A connector's tool, as the model is told about it. */
 export function describeTool(name: string, description: string, properties: Record<string, unknown>): ToolDefinition {
   return tool(name, description, properties);
@@ -133,8 +157,10 @@ export const TOOLS: ToolDefinition[] = [
   ),
   tool(
     "send_review",
-    "Post a code review on the pull request this conversation is about: a summary, and comments attached to lines of the change. Use it instead of send_message when findings point at particular lines. It comments only; it neither approves nor requests changes. Where comments cannot be attached to lines, the same review is sent as one message.",
+    "In a GitHub PR conversation, post a COMMENT review with a summary and inline findings. In Feishu, use the existing review work_id to retrieve its verified receipt or remove a specified inline comment. For an initial Feishu review use hand_over with review_pr.",
     {
+      work_id: { ...nullable("string"), description: "For a Feishu PR review handed over with review_pr, its existing work ID to check the GitHub receipt. The frozen worker findings are used. Use null in a GitHub conversation." },
+      undo_inline: { type: ["integer", "null"], description: "Only when the requester explicitly asks to remove a particular inline review comment: its GitHub comment ID. Requires its work_id. Otherwise null." },
       summary: { type: "string", description: "The verdict and anything not tied to a line, including what was and was not checked." },
       commit: { ...nullable("string"), description: "The full SHA of the commit that was reviewed, or null if you do not know it. Without it no comment is attached to a line." },
       comments: {
@@ -168,6 +194,11 @@ export const TOOLS: ToolDefinition[] = [
       delay_seconds: { type: "integer", description: "Seconds from now until it first fires." },
       note: { type: "string", description: "What you should do when it fires. Write it for a future you with no other context." },
       repeat_every_seconds: { ...nullable("integer"), description: "Null for a one-off; otherwise the interval, at least 60." },
+      probe: {
+        description: "Optional on recurring timers. Skip unchanged firings by fingerprinting selected fields under a repository in reads. For GitHub use a /repos/owner/name REST path and dotted fields, e.g. pulls/N (updated_at, head.sha, state, merged) and pulls/N/reviews (last=true, id and state). A change, failed read, or periodic refresh wakes you.",
+        anyOf: [{ type: "null" }, { type: "object", properties: { connector: string, repository: string, resources: { type: "array", items: { type: "object", properties: { path: string, fields: { type: "array", items: string }, last: { type: "boolean" } }, required: ["path", "fields", "last"], additionalProperties: false } } },
+        required: ["connector", "repository", "resources"], additionalProperties: false }],
+      },
       stop_after_reminding: { ...nullable("boolean"), description: "For a repeating timer that checks for something and is to tell someone once, when it is so (\"check every ten minutes and tell me when it passes\"): true. It ends by itself with the first message from it that reminds someone, so they are told once. Null or false where each time it fires is to be told (\"remind me every hour\")." },
       reads: {
         type: "array",
@@ -215,12 +246,16 @@ export function workTools(workers: { name: string; description: string; acts_as:
   ];
   if (workers.length === 0) return standing;
   const options: Record<string, unknown> = {};
+  const schemas = new Map<string, unknown>();
   for (const each of workers) {
     for (const [key, schema] of Object.entries(each.options ?? {})) {
-      // One name, one meaning: two workers cannot both have an option of the same name.
+      // Adapters can explicitly share one schema object. Independent meanings still collide.
+      if (schemas.has(key) && schemas.get(key) === schema) continue;
       if (key in options || ["worker", "title", "brief", "continue_from", "replaces", "then", "attach"].includes(key)) throw new Error(`the option "${key}" of the worker "${each.name}" is already taken`);
+      schemas.set(key, schema);
+      const names = workers.filter(w => w.options?.[key] === schema).map(w => '"' + w.name + '"');
       const described = schema as { description?: string };
-      options[key] = { ...described, description: `Only for the worker "${each.name}"; null for any other. ${described.description ?? ""}`.trim() };
+      options[key] = { ...described, description: `Only for the worker${names.length > 1 ? "s" : ""} ${names.join(" or ")}; null for any other. ${described.description ?? ""}`.trim() };
     }
   }
   const listed = workers.map((each) => `- ${each.name}${each.acts_as === "person" ? " (does things as the person you are talking to, with their own account)" : ""}: ${each.description}`).join("\n");
@@ -303,9 +338,12 @@ function route(host: ToolHost, call: ToolCall, a: Record<string, any>): unknown 
         body: text(c?.body, `comments[${i}].body`, 2_000),
       }));
       if (comments.some((c) => c.line < 1 || !/^[^\s\\][^\n\\]*$/.test(c.path) || c.path.startsWith("/") || c.path.split("/").includes(".."))) throw new Error("each comment needs a path inside the repository and a line number of at least 1");
-      const commit = a.commit == null ? null : text(a.commit, "commit", 40);
-      if (commit !== null && !/^[0-9a-f]{40}$/.test(commit)) throw new Error("commit must be a full 40-character SHA, or null");
-      return host.sendReview(call.call_id, text(a.summary, "summary", 4_000), commit, comments);
+      const commit = a.commit ?? null;
+      if (commit !== null && !isCommitId(commit)) throw new Error("commit must be a full lowercase 40- or 64-character commit SHA, or null");
+      const work = a.work_id == null ? undefined : text(a.work_id, "work_id", 64);
+      const undo = a.undo_inline == null ? undefined : integer(a.undo_inline, "undo_inline");
+      if ((work && !/^[a-f0-9-]{36}$/i.test(work)) || (undo !== undefined && (!work || undo < 1))) throw new Error("undo_inline needs a review work ID and a positive inline comment ID");
+      return host.sendReview(call.call_id, work && !a.summary ? "" : text(a.summary, "summary", 4_000), commit, comments, work, undo);
     }
     case "memory_list":
       return host.memoryList();
@@ -315,12 +353,18 @@ function route(host: ToolHost, call: ToolCall, a: Record<string, any>): unknown 
       return host.memoryWrite(text(a.path, "path", 200), text(a.content, "content", 64_000, true));
     case "memory_delete":
       return host.memoryDelete(text(a.path, "path", 200));
+    case "team_workflow":
+      if (!host.workflow || !workflowOps.includes(a.operation) ||
+          ["workflowName","playbook","repository","markdown","schedule","timeZone","stopWhen","language"].some(k => a[k] != null && typeof a[k] !== "string") ||
+          ["events","tools"].some(k => a[k] != null && (!Array.isArray(a[k]) || !a[k].every((v: unknown) => typeof v === "string"))))
+        throw Error("invalid or unavailable workflow operation");
+      return host.workflow(call.call_id, { ...a, name: a.workflowName } as WorkflowWords);
     case "set_timer":
       // (A call made before reads was asked for, carried out again as it was made: it reads none.)
       if (a.reads === undefined) a.reads = [];
       if (!Array.isArray(a.reads) || a.reads.length > 10 || a.reads.some((each) => typeof each !== "string")) throw new Error("reads is a list of the repositories (owner/name) it is to read when it fires, [] for none; nothing was set");
       if (a.acts !== undefined && a.acts !== null && (!Array.isArray(a.acts) || a.acts.length > 10 || a.acts.some((each) => (each as { action?: unknown })?.action !== "request_reviewers" || typeof (each as { repo?: unknown })?.repo !== "string"))) throw new Error("acts is a list of { action: \"request_reviewers\", repo: owner/name }, [] for none; nothing was set");
-      return host.setTimer(call.call_id, integer(a.delay_seconds, "delay_seconds"), text(a.note, "note", 2_000), a.repeat_every_seconds == null ? null : integer(a.repeat_every_seconds, "repeat_every_seconds"), a.stop_after_reminding === true, [...new Set((a.reads as string[]).map((each) => each.trim().replace(/^https:\/\/github\.com\//i, "").replace(/(\.git|\/)+$/i, "").toLowerCase()))], [...new Map(((a.acts ?? []) as { action: "request_reviewers"; repo: string }[]).map((each) => ({ action: each.action, repo: each.repo.trim().replace(/^https:\/\/github\.com\//i, "").replace(/(\.git|\/)+$/i, "").toLowerCase() })).map((each) => [`${each.action} ${each.repo}`, each])).values()]);
+      return host.setTimer(call.call_id, integer(a.delay_seconds, "delay_seconds"), text(a.note, "note", 2_000), a.repeat_every_seconds == null ? null : integer(a.repeat_every_seconds, "repeat_every_seconds"), a.stop_after_reminding === true, [...new Set((a.reads as string[]).map((each) => each.trim().replace(/^https:\/\/github\.com\//i, "").replace(/(\.git|\/)+$/i, "").toLowerCase()))], [...new Map(((a.acts ?? []) as { action: "request_reviewers"; repo: string }[]).map((each) => ({ action: each.action, repo: each.repo.trim().replace(/^https:\/\/github\.com\//i, "").replace(/(\.git|\/)+$/i, "").toLowerCase() })).map((each) => [`${each.action} ${each.repo}`, each])).values()], a.probe == null ? undefined : a.probe as TimerProbe);
     case "list_timers":
       return host.listTimers();
     case "cancel_timer":
@@ -358,6 +402,11 @@ function route(host: ToolHost, call: ToolCall, a: Record<string, any>): unknown 
         ...(a.before == null || a.before === "" ? {} : { before: text(a.before, "before", 60) }),
         ...(a.limit == null ? {} : { limit: integer(a.limit, "limit") }),
       });
+    case "resolve_review_targets": {
+      const nearest = a.nearest == null ? undefined : integer(a.nearest, "nearest");
+      if (nearest !== undefined && (nearest < 1 || nearest > 12)) throw new Error("nearest must be between 1 and 12, or null");
+      return host.resolveReviewTargets(nearest);
+    }
     case "read_side_chat":
       return host.readSideChat(call.call_id, {
         ...(a.query == null || a.query === "" ? {} : { query: text(a.query, "query", 200) }),

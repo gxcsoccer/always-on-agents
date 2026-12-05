@@ -2,9 +2,22 @@
 
 **English** | [简体中文](connectors.zh-CN.md)
 
+New connector packages under `src/connectors/<connector>/` use the [v1 declaration SDK](../src/connectors/declarations/index.ts). Register the bundle, named slot bindings, packaged skill text and executable artifact digest in `declarationBundles` in `src/agent.config.ts`. The [compiler](../src/connectors/declarations/compile.ts) validates the references and produces a frozen, content-addressed catalogue independently of live dispatch. The [test adapter](../test/fixtures/connector-adapters/sample/adapter.ts) shows all five declaration kinds. Run `pnpm check` to check package imports and catalogue conformance.
+
 A connector joins the agent to one outside system. It does three things: verifies that an inbound request really came from that system and turns it into an event, says who caused the event and whether they were addressing the agent, and delivers the agent's messages.
 
 All examples assume `B` is the base URL of your deployment and `ADMIN_KEY` is the admin key. The admin API is described in [Operations](operations.md).
+
+## Checking a request after it has waited
+
+| Original channel | Evidence checked before a delayed write |
+| --- | --- |
+| Feishu | Rereads the original message through its app and compares the content and edit evidence with the saved snapshot. |
+| GitHub discussions | Rereads the issue comment, inline PR comment, issue body or PR body in the original repository. The revision timestamp and body fingerprint must still match. |
+| Console HTTP | Reads the original row in the conversation's append-only inbox. Reposting the same external ID leaves that row intact. A later row reusing a purged ID cannot authorise the earlier request. |
+| Doubao Work | Runs work requested through another channel. The original channel supplies the evidence for that request. |
+
+When the original version can no longer be verified, the person is asked to send the request again in the original conversation.
 
 ## Console
 
@@ -38,12 +51,16 @@ What it reacts to:
 - **A reply to an open approval question**, in the same pull request, quoting the question's code.
 - **Automatic events**: a pull request opened or updated, a failed check run. These inform the agent; they are nobody's request and cannot approve anything.
 
+In a direct chat, reading public issues, pull requests and files uses a metadata-only installation token for that public repository where the tenant has installed the App. Outside its installations, the requester's existing GitHub grant can read public content. The repository number and visibility are checked again before the answer is delivered. Without a grant, public content is read anonymously. A rate-limited read reports when GitHub allows another request if that time is known. It does not open an authorisation card.
+
+An internal group can use that public installation token when its current repository link identifies the same repository number and installation. In an unbound internal group, an unsteered request from a current member can use that member’s existing grant for public content, including repositories outside the tenant’s installation. Delivery rechecks the original group, membership, grant and public repository number. Other public reads use anonymous access. Draft reviews and viewer-specific fields are omitted from group results. Raw inline review comments use anonymous access because their records do not establish whether the review was submitted.
+
 ### As a GitHub App (recommended)
 
 1. Create a GitHub App.
    - Webhook URL: `$B/v1/github/webhook`, with a webhook secret.
    - Repository permissions: Contents (read and write), Pull requests (read and write), Issues (read and write), Checks (read), Metadata (read). To include failed step names from Actions in a linked private repository, grant Actions (read) on the installation. The chat uses a single-repository Pull requests and Checks read token to list checks, and requests a separate Actions read token when a failed check links to a run. It can still report the check when job details are unavailable. Failed checks that share an Actions link share one set of step details. Each read looks up at most eight distinct targets and uses the specified attempt for rerun links. This query covers GitHub Check Runs and Actions. External CI that publishes only legacy commit statuses is outside its results.
-   - Subscribe to: Pull request, Issue comment, Check run, Issues (for chats watching a repository, below).
+   - Subscribe to Issues, Pull request, Issue comment, Pull request review comment, and Check run.
 2. Set the secrets (see [Operations](operations.md)): `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY`, `GITHUB_WEBHOOK_SECRET`, `GITHUB_BOT_HANDLE` (the App's slug), `GITHUB_BOT_EMAIL` (`<bot user id>+<slug>[bot]@users.noreply.github.com`, so commits are credited to the bot).
 3. Install the App on the repositories it should work in, then link the installation to a tenant:
 
@@ -53,6 +70,8 @@ What it reacts to:
    ```
 
    Deliveries that arrive before the installation is linked are refused with 401; redeliver them from the App's Advanced page.
+
+Mention the configured App in a new issue or PR body, a conversation comment, or a published inline review comment. The App reads the same repository and replies in the original discussion after verifying the author can still write there. Edits withdraw the old request. A linked internal Feishu group can receive one link to the discussion.
 
 Tokens are issued per installation and narrowed to the one repository a task works on.
 
@@ -97,6 +116,8 @@ curl -X POST $B/v1/admin/tenants/acme/identities -H "authorization: Bearer $ADMI
 An unlinked account is still identified, but is not a member of the scope: it cannot approve anything. A `user_id` cannot contain `:`.
 
 ### Reviewing a pull request
+
+In Feishu, ask for a review with a PR link, a PR number in a known repository, or a direct reply to a message naming the PRs. This includes a reply to the agent’s own answer. If two teammates just shared PR links in the same conversation, “review both” starts a sandbox review for each. If the app did not receive the referenced group messages, reply to the relevant message or supply its PR number or link. When looking through recent chat history, the agent considers links it had already received when you asked. For messages timestamped in the same millisecond, receipt order breaks the tie. When several targets fit and your choice is unclear, the agent asks which you mean. Each completed review posts one GitHub App COMMENT and names the PR in its Feishu receipt. For private feedback, say so in your request.
 
 Ask in a comment on the pull request: `@your-bot-handle review this`. The agent gives the work to a sandboxed worker, which reads the change and reports back; the agent then posts one review.
 
@@ -159,6 +180,10 @@ In practice this route is not reliable for card callbacks: Feishu expects a butt
 
 An app is served through one transport only. Switching it re-registers the app with the other value and changes the subscription mode in the developer console.
 
+Set `GITHUB_CAPABILITY_GUIDANCE=1` to enable the [GitHub App setup checks](design/github-integration.zh-CN.md). It defaults to off. Installation, first repository use and periodic polling check the effective event subscriptions and permission levels. Watch, CI, review and branch publication requests check the capabilities they need. Existing watches retain their identifiers, deadlines and delivery receipts.
+
+Configure App registration contacts with `PUT /v1/admin/operator-contacts`. For an organization installation, linked members of the tenant are checked against GitHub. Before sending a card, the recipient’s own token must prove active owner membership in the same numeric organization. Personal installations require the same numeric GitHub owner. If no contact can be verified, the requester gets private forwarding instructions and the installation owner can use GitHub’s permission update notification. Private cards update in place. Requesters can see which capabilities are ready in their original conversation. [Deployment acceptance procedure](design/github-integration.zh-CN.md)
+
 ### Letting a group work on a repository
 
 Tasks started from a chat get no repository credential, because a chat can name any repository. An operator can link one group to one repository:
@@ -174,7 +199,7 @@ Tasks started in that group can then clone and push to that repository (pushes s
 
 - **One task can work on several repositories.** The first is `repository`, the others `repositories`, cloned to `/workspace/job/<owner>__<name>`. How each is read is fixed as the work is handed over, by one rule for the first and the others: the person's authorisation for each one it was lent for (asked for one repository at a time), and as anyone would for a public one. Such work is read only, except for the repositories the person asked to have changed (`publish` on the hand-over): those are pushed to with their own token, only while GitHub says they may write there, only to the work's one branch in that repository (`<prefix><task>-<title>`, the prefix `agent/` unless the tenant sets one; decided once and kept for the whole line of work), never deleting it. Every push is put to them alone to approve (in a group, shown to them alone there, or sent to them directly in a topic, where a press answers it in the chat it was asked in; nobody else can approve it; where it can be shown to them alone nowhere, that push is refused at once and the chat is told so in words, and the work goes on), in a private chat too, and nothing is approved for the rest of the task. Each push is written down as tried before it is sent, and that try alone is settled by GitHub's report of that ref: taken, refused, or, where the connection dropped or the answer was not GitHub's report, not known; a try not known stays so (a later refusal of the same commit does not end it) until GitHub is asked. Nothing done after a push may take a record for more than it is: before a pull request is opened on a branch, GitHub is asked for the repository, the full ref and the commit expected, whatever the record says (see [the draft PR design](design/draft-prs.zh-CN.md)). Work on several repositories is never lent a chat's link credential, nor anything else of the tenant's; in a chat it is started only on repositories the person named themselves.
 - **Going on from earlier work keeps every repository it had.** Whatever list is given again (the same, a shorter one, or none), the new piece is on all of the earlier piece's repositories, each read as it was, plus any newly asked for: a public one is read as anyone would; one that needs the person's authorisation makes the whole piece new work lent theirs, prepared as any new work (asked to authorise where they have not). The same holds for going on from work that read with their authorisation; where every repository is public by then, it starts fresh read as anyone would. Such a piece starts fresh, with none of the earlier files (work read with a person's authorisation keeps none), and the agent is told so. Each repository read with the person's authorisation has to be named in their own words (what they said, the message they replied to, or their words of the last day): that earlier work of theirs was on it is not enough. Work going on from work still under way is prepared at once, the same way, and started when that ends. A search shows that no such issue exists only for the repository it searched. How a repository is read only gets stricter as work goes on. Tasks from before this was recorded read everything as anyone would and push nothing.
-- **What the person's credential reads is limited at the way out, request by request.** The token itself is the person's and can do more; what the sandbox's traffic is let do with it is git (clone, fetch) and, on the API, only that repository's issues, pull requests, their comments and the search of them, in the plain ways. Anything else there (its files through the API, who works on it, its settings) is refused, not read. The tenant's own credentials keep their own rules.
+- **What the person's credential reads is limited at the way out, request by request.** The token itself is the person's and can do more; what the sandbox's traffic is let do with it is git (clone, fetch) and, on the API, the repository’s issues, pull requests, their comments and search results. For a particular pull request the sandbox can also page through reviews, comments on a review, changed files and commits. A review can also read a commit by SHA or ref, list commits by branch, file and date range, and compare two refs in the same repository. These endpoints return JSON. For a commit on a branch with slashes in its name, list commits with `sha=BRANCH&per_page=1`, then read the returned SHA. These personal reads use REST. GraphQL requires the organisation’s installation. The sandbox refuses other personal reads such as repository contents, collaborators and settings before contacting GitHub. The tenant's own credentials keep their own rules.
 - **Checked again at every token request and before what it comes to is said**: the same person, the same GitHub account, the same giving of the authorisation; each repository still the organisation's installation's, still the one it was, and still visible to the person themselves; the same conversation; the group still the organisation's own with the person in it. If any fails, no token is given and nothing of the result is said.
 - **External groups**: nothing of a person's is lent there; a repository anyone may read is read as anyone would, as before.
 

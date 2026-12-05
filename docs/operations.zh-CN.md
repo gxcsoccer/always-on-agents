@@ -4,6 +4,8 @@
 
 ## 部署
 
+已有 Worker 需要逐步切换开关时，按 [GitHub 声明和团队工作流上线手册](deploy/connector-workflow-rollout.zh-CN.md)操作、验收和回退。
+
 需要一个开通了 Workers Paid 套餐（用到 Durable Objects 和 Containers）并启用了 R2 的 Cloudflare 账号，以及部署所用机器上一个兼容 Docker 的运行时：`wrangler deploy` 会构建沙箱镜像。
 
 ```bash
@@ -21,7 +23,13 @@ Worker 的地址是 `https://always-on-agent.<你的子域>.workers.dev`。如�
 
 之后创建租户（见下文），再把外部系统接上来：见 [Connector](connectors.zh-CN.md)。
 
-部署会重启 Durable Object。进行中的 run 会依据对话记录继续，沙箱任务保留自己的容器，飞书长连接在几秒内重连。
+Cloudflare 默认允许活跃的 Durable Object 在部署后继续运行旧代码最多五分钟。进行中的 run 会依据对话记录继续，沙箱任务保留自己的容器。飞书长连接单独处理换版。[Cloudflare 代码更新机制](https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/)
+
+正向部署后，每分钟的 cron 会把当前 Worker 的版本告知各条已注册的长连接。读取 `GET /v1/admin/feishu-links/:app_id` 或注册该应用也会告知版本。旧连接收到新版提示后安排 100 毫秒后的交接，每 500 毫秒检查一次正在处理的帧、未收齐的分片和仍在后台处理的卡片操作。十秒后仍有未完成的工作，这次主动交接就会放弃，交由 Cloudflare 按默认策略换版。连接空闲时，先持久化一个 500 毫秒后唤醒的闹钟，再关闭连接并重启。实际断线时长还取决于平台调度、飞书服务发现和握手。部署后没有其他请求时，发现新版可能要等一个 cron 周期。验收时，对比状态中的 `version` 与 Wrangler 部署的版本 ID，并检查 `connected`。
+
+只有 ID 不同且上传时间更晚的版本才能触发交接。连接会持久化已见过的最新时间，重复通知不会反复断线。上传时间属于构建版本，灰度和回滚时实际分配哪个版本由 Cloudflare 决定。回滚到较早构建、缺少版本信息或首次从不支持交接的旧代码升级，都可能需要等平台默认的五分钟。[版本元数据](https://developers.cloudflare.com/workers/runtime-apis/bindings/version-metadata/)
+
+普通事件可以重投。卡片点击是同步回调，飞书要求三秒内响应，超时不会自动补推。处理超过两秒时，用户会看到正在处理的提示；如果对话里一直没有结果，可以再点一次。操作会在后台继续，主动换版会等它完成。Cloudflare 仍可能自行终止实例；如果这时打断了入库，用户可能需要再次点击。同一个审批回调被重复送达时，Brain 按原始事件 ID 去重。[飞书回调机制](https://open.feishu.cn/document/event-subscription-guide/callback-subscription/callback-overview)
 
 **升级到“请求会等待”的版本。** 在这之前，一个人授权读取飞书文档之后，会被要求把请求再发一次；从这个版本起，请求会被保留下来并接着处理（见 [Connector](connectors.zh-CN.md)）。部署这个版本时正好授权到一半的人，手里是旧版本发的卡片。这张卡片仍然能用，令牌也会被保存，但部署之前提的那个请求从来没有被保留过，所以不会被接着处理。他授权后看到的页面对各种情况都说得通：还在等待的请求会被接着处理；如果几分钟内没有收到结果，请把请求再发一次。旧版本发出、到部署这个版本时还没送达的邀请，不会再有任何东西去发送它：它在自己的十分钟内作废，这个人需要再问一次。不需要人工处理。部署那一刻正在重试的消息会被当作“可能已经送达”：它们不会重新获得一小时的重发时间。
 
@@ -38,6 +46,7 @@ Worker 的地址是 `https://always-on-agent.<你的子域>.workers.dev`。如�
 | `ADMIN_KEY` | 密钥，必填 | 保护管理接口 |
 | `GITHUB_APP_ID`、`GITHUB_APP_PRIVATE_KEY` | 密钥 | agent 所使用的 GitHub App。配置后，令牌按安装和仓库签发 |
 | `GITHUB_WEBHOOK_SECRET` | 密钥 | App 的 webhook secret |
+| `GITHUB_FEISHU_PR_REVIEWS` | 变量 | 设为 `1`，允许飞书用户明确请求 GitHub App 向指定 PR 发表一次 `COMMENT` 审阅。默认关闭。需要 `GITHUB_BOT_HANDLE` 和仓库级 Pull requests 写权限。 |
 | `GITHUB_AUTO_REVIEW` | 变量 | 设为 `on`：PR 新开或有新推送时自动评审（每次评审是一个沙箱任务，计入该 scope 的每日额度）。不设或其他值：只有人在 PR 里 @ agent 时才评审。**默认行为变了：以前总是自动评审，想恢复就设为 `on`。** 关掉后，已经在排队的 PR 通知会在下次要被处理时作废。设为 `on` 时目前已知的局限（见 #110）：GitHub 的时间只到秒，同一秒内关闭又重开、之后没有新推送的 PR，要到下一次推送才会评审；同一秒内的两次推送如果乱序到达，可能评的是较早的那次；升级到这个版本前后被重新投递的推送可能被再评一次。 |
 | `GITHUB_BOT_HANDLE` | 密钥 | agent 在 GitHub 上的账号名（App 的 slug），人们用它来 @ agent |
 | `GITHUB_BOT_EMAIL` | 密钥 | 沙箱里提交代码时使用的邮箱 |
@@ -50,6 +59,12 @@ Worker 的地址是 `https://always-on-agent.<你的子域>.workers.dev`。如�
 `FOLLOW_UPS` 已经不再读取：就保存的答复追问的做法已经下线。以前把它设成了 secret 的部署，可以用 `wrangler secret delete FOLLOW_UPS` 删掉。
 
 沙箱里用哪个 coding agent、哪个版本，写死在 `Dockerfile` 里。
+
+启用飞书 PR 审阅后，一次请求可以包含多个开放、已合并或已关闭的 PR。沙箱比较 GitHub 返回的 base 和 head，每个 PR 的审阅以 `COMMENT` 发表在该 head 上。助手可以先在飞书确认已开始审阅。结束后，飞书用一条消息汇总结果，并标明哪些意见供合并或关闭后跟进。
+
+审阅覆盖度按沙箱是否读完冻结差异中的每个文件、每段改动判断。无法运行的测试或构建写在摘要里。如果有改动未读，GitHub 审阅会在开头引用原因，并发表已经核实的意见。飞书回执会标注“部分覆盖”。
+
+只写 `#63` 时，系统会核对当前对话里最近可见的仓库线索、请求人一天内在这里提过的仓库，以及已验证的群仓库绑定。如果仍有歧义，请求人可以回复机器人的追问，或在十分钟内紧接着发一条 `owner/repo`。发表前会同时复核原请求和这条补充消息。
 
 ## 网页工作台试点
 
@@ -214,15 +229,18 @@ curl -X PUT -H "authorization: Bearer $ADMIN_KEY" -H "content-type: application/
   https://<你的域名>/v1/admin/tenants/<租户>/limits
 ```
 
-可改的项：`scope_daily_tokens`（每个作用域每天的 token）、`tenant_daily_tokens`（租户每天的 token）、`scope_active_tasks`（每个作用域同时进行的任务）、`tenant_sandboxes`（租户同时运行的沙箱）、`run_steps`（agent 一次运行最多调用模型几次，1–100）、`task_minutes`（一个沙箱任务最长运行多少分钟，5–480）、`task_model_calls`（一个沙箱任务最多调用模型几次，1–5000）。前四项是不小于 0 的整数；后三项有各自的范围，不能为 0（想不让任务运行，把同时进行的任务数设为 0）。`task_minutes` 和 `task_model_calls` 在任务交办时定下，已经在跑的任务按它开始时的值；`tenant_daily_tokens` 要么是 0，要么不小于 20000（每次调用模型前会先预留这么多，比它小就一次也调不了）。返回里的 `overrides` 是这个租户显式设过的项，`least` 和 `most` 是每项允许的最小值和最大值。租户不存在返回 404，写法不对返回 400。
+可改的项：`scope_daily_tokens`（每个作用域每天的 token）、`scope_control_daily_tokens`（每个作用域每天用于控制请求的 token）、`tenant_daily_tokens`（租户每天的 token）、`scope_active_tasks`（每个作用域同时进行的任务）、`tenant_sandboxes`（租户同时运行的沙箱）、`run_steps`（agent 一次运行最多调用模型几次，1–100）、`task_minutes`（一个沙箱任务最长运行多少分钟，5–480）、`task_model_calls`（一个沙箱任务最多调用模型几次，1–5000）。前五项是不小于 0 的整数；后三项有各自的范围，不能为 0（想不让任务运行，把同时进行的任务数设为 0）。`task_minutes` 和 `task_model_calls` 在任务交办时定下，已经在跑的任务按它开始时的值；`tenant_daily_tokens` 要么是 0，要么不小于 20000（每次调用模型前会先预留这么多，比它小就一次也调不了）。返回里的 `overrides` 是这个租户显式设过的项，`least` 和 `most` 是每项允许的最小值和最大值。租户不存在返回 404，写法不对返回 400。
 
-设为 0 的含义：`scope_daily_tokens` 为 0 时，该作用域里 agent 自己不再调用模型；已经在跑的沙箱任务会做完，它们的用量在结束时计入。`tenant_daily_tokens` 为 0 时，整个租户的 agent 和沙箱都不能再开始新的模型调用。两个并发上限为 0 时只是不再接新任务，已有的照常收尾。
+普通作用域或租户的每日 token 上限设为零时，对应层级停止接纳普通模型调用。已运行的沙箱任务会收尾并上报用量。并发上限设为零时停止接纳新任务。
 
-改动从该作用域下一次调用模型时起生效（在那之前已经发出的工具调用仍按旧值）；已经因为当天额度用完而暂停的作用域，要到次日（UTC）才会继续，调高额度不会把它提前叫醒。
+`scope_control_daily_tokens` 是普通额度耗尽后给直接发给助手的控制请求使用的独立额度。每个作用域每个 UTC 日默认十万 token，设为零会关闭控制轮的模型调用。控制轮最多调用一次模型，可以停止有权操作的定时器、任务或仓库订阅。其他请求继续排队。作用域检查接口通过 `control_tokens_today` 返回当天的控制用量。
+
+管理员提高每日额度时会唤醒正在等待的作用域，进入新 UTC 日时也会重新检查额度。
 
 | 项目 | 上限 |
 |---|---|
 | 每个作用域每天的 token | 2,000,000（可改） |
+| 每个作用域每天的控制 token | 100,000（可改） |
 | 每个租户每天的 token | 20,000,000（可改） |
 | 每次 run 的模型步数 | 16（可改） |
 | 一次 run 认领的事件数 | 40 |

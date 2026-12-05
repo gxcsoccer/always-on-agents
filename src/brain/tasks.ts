@@ -7,20 +7,27 @@
  * The Brain builds this part on its own database; what it needs from the rest of the Brain, and
  * from the systems outside it, it is handed (TasksHost).
  */
+import { ciRepairRollout } from "../connectors/github-ci-config";
+import type { CiTask } from "../connectors/github-ci-approval";
+import { repositoryNamed } from "../connectors/github-app";
+import { reposOf } from "../connectors/github-lend";
+import { reviewLayout, notSteered, postCheckedReview, recordReviewItem, reviewBatchKey, reviewItems, reviewRefusalKey, taskReview, type ReviewOutcome } from "./pr-review";
+import { reviewExecutorName } from "../connectors/github-review-executor";
+import { guidanceEnabled } from "../connectors/github-capabilities";
+import { freezeReview, reviewInput, ReviewRefusal, type ReviewBinding, type ReviewInput } from "../connectors/github-review-access";
 import { firingLive } from "./reminder-confirm";
 import { firingBasisOf, firingItemOf } from "./basis";
+import type { ItemChange } from "../connectors/github-scheduled-authority";
 import type { ReminderGrant } from "../connectors/types";
-import { standingOfMark } from "./revisions";
 import { anchorsStand, delegationOf, delegationStands, keptAnchorsHold, type Mark, usedWell } from "./delegation";
-import { basisHolds, basisOf, freeze, pinBasis, referThen, requestsHold, requireHeld, resolveBasis, taskRequests } from "./basis";
+import { type PlatformStanding, UNVERIFIABLE_REQUEST, basisHolds, basisOf, freeze, pinBasis, referThen, requestsHold, requireHeld, resolveBasis, taskRequests } from "./basis";
 import { type ApprovalQuestion, type Outcome, type Receipt, type Standing, isWaiting } from "../connectors";
 import type { Env } from "../env";
 import type { Principal, Target, WorkerEventKind } from "../events";
 import type { registry } from "../registry";
-import type { RefUpdate } from "../workers/questions";
 import { type QuestionFate, clipResult } from "../workers/result";
 import type { Started, Worker } from "../workers";
-import type { Actor, Handed, Prepared } from "../workers/types";
+import { pinnedReview, type Actor, type Handed, type Prepared } from "../workers/types";
 import { ATTACHED_GONE, Attached, LEFT_GONE } from "./attached";
 import { History } from "./history";
 import type { Outbox } from "./outbox";
@@ -88,7 +95,7 @@ export interface TasksHost {
   /** Settles with the registry which messages this conversation holds, as far as it can now (see basisHolds). */
   settleHolders(): Promise<void>;
   /** Whether the messages requests that waited rest on stand on their platform now (see BrainAgent). */
-  platformStands(ids: string[], cacheMs?: number): Promise<"yes" | "no" | "later">;
+  platformStands(ids: string[], cacheMs?: number): Promise<PlatformStanding>;
   /** Where something can be shown to one person alone, as their connector's channel says (see forAskerAlone). */
   aside(connector: string, origin: Record<string, string>, person: string, from: Target): Target | undefined;
   direct(connector: string, origin: Record<string, string>, person: string): Target | undefined;
@@ -100,7 +107,8 @@ export interface TasksHost {
   workers(): Worker[];
   /** The worker the tool from before there were several was for, if the deployment says which and still offers it. */
   firstWorker(): Worker | undefined;
-  /** That the authorisation of whoever set a timer that has ended lapsed, as work it handed over found: said once where it was set (see sayLapsed). */
+  pauseItem(run: Pick<RunRow, "id" | "session_id">, timer: string, change: ItemChange): Promise<string>;
+  /** A lapsed setter grant is announced once where the timer was set. */
   lapsed(sessionKey: string, timer: string): void;
   /** That work a timer handed over before what it reads was kept item by item no longer stands: said once where it was set (in fixed words: set it again). */
   unbound(sessionKey: string, timer: string): void;
@@ -245,7 +253,9 @@ export class Tasks implements Wakes {
 
   /** When the earliest set-aside question, or task whose start was not answered, is to be asked about again. */
   nextWakeAt(_now: number): number | null {
-    return this.#s.rows<{ next_at: number | null }>("SELECT MIN(next_at) AS next_at FROM (SELECT next_at FROM task_refusals UNION ALL SELECT next_at FROM unsettled UNION ALL SELECT next_at FROM unconfirmed UNION ALL SELECT next_at FROM task_queued UNION ALL SELECT next_at FROM task_releases)")[0]?.next_at ?? null;
+    const pending = this.#s.rows<{next_at:number|null}>("SELECT MIN(next_at) AS next_at FROM (SELECT next_at FROM task_refusals UNION ALL SELECT next_at FROM unsettled UNION ALL SELECT next_at FROM unconfirmed UNION ALL SELECT next_at FROM task_queued UNION ALL SELECT next_at FROM task_releases)")[0]?.next_at;
+    const review = this.#s.rows<{at:number|null}>("SELECT MIN(next_at) AS at FROM review_setup_waits")[0]?.at;
+    return pending == null ? review ?? null : review == null ? pending : Math.min(pending,review);
   }
 
   /**
@@ -412,7 +422,27 @@ export class Tasks implements Wakes {
     return found.every(([repo, id]) => pinBasis(this.#s, callId, repo, id) === "ok");
   }
 
-  #lendOf(taskId: string): { lend?: unknown; delegation?: { names: string[]; live: boolean; items?: { repo: string; repo_id: number; kind: "anonymous" | "chat-bound" | "personal"; under?: string }[] } } {
+  // A worker can discover a change after preparation. A later confirmation or replacement
+  // of this item must not be undone by a response to its old start.
+  async #pauseChangedItem(taskId: string, change: ItemChange): Promise<string | undefined> {
+    const basisId = this.#s.meta(`task_basis:${taskId}`);
+    if (!basisId) return;
+    const plan = firingBasisOf(this.#s, basisId);
+    const frozen = plan?.items.find((each) => each.repo === change.repo && !each.disclosure);
+    if (!plan || !frozen || delegationStands(this.#s, plan.timer, plan.made) !== "live") return;
+    const grant = delegationOf(this.#s, plan.timer)?.grants?.find((each) => each.repo === change.repo);
+    if (!grant) return;
+    const current = firingItemOf(grant);
+    if (current.repo_id !== frozen.repo_id || current.kind !== frozen.kind || current.under !== frozen.under || current.account !== frozen.account) return;
+    const confirmation = current.confirmed_by;
+    if (confirmation?.subject !== frozen.confirmed_by?.subject || confirmation?.revision !== frozen.confirmed_by?.revision || confirmation?.holder !== frozen.confirmed_by?.holder) return;
+    const run = this.#s.rows<Pick<RunRow, "id" | "session_id">>(
+      "SELECT t.run_id AS id, s.id AS session_id FROM task_run t JOIN tasks w ON w.id = t.task_id JOIN sessions s ON s.session_key = w.session_key WHERE t.task_id = ?", taskId
+    )[0];
+    if (run) return this.#b.pauseItem(run, plan.timer, change);
+  }
+
+  #lendOf(taskId: string): { ci?: CiTask; review?: ReviewInput; lend?: unknown; delegation?: { names: string[]; live: boolean; items?: { repo: string; repo_id: number; kind: "anonymous" | "chat-bound" | "personal"; under?: string }[] } } {
     const kept = this.#s.rows<{ record: string }>("SELECT record FROM task_lends WHERE task_id = ?", taskId)[0]?.record;
     // (Handed over by what a timer was given to do: the bounds of that, and whether it still stands, as of this start.)
     const by = this.#s.rows<{ timer_id: string; made: number }>("SELECT timer_id, made FROM task_delegation WHERE task_id = ?", taskId)[0];
@@ -425,7 +455,9 @@ export class Tasks implements Wakes {
     const runs = plan?.items.filter((each) => !each.disclosure);
     const unbound = this.#unbound(taskId);
     const delegation = by ? { names: runs ? runs.map((each) => each.repo) : basis || unbound ? [] : d?.repos ?? [], ...(runs ? { items: runs.map((each) => ({ repo: each.repo, repo_id: each.repo_id, kind: each.kind, ...(each.under !== undefined ? { under: each.under } : {}) })) } : {}), live: !unbound && delegationStands(this.#s, by.timer_id, by.made) === "live" && (basis === undefined || (plan !== undefined && firingLive(this.#s, basis))) } : undefined;
-    return { ...(kept === undefined ? {} : { lend: JSON.parse(kept) as unknown }), ...(delegation ? { delegation } : {}) };
+    const review = this.#s.meta(`pr_review:${taskId}`);
+    const ci=this.#s.meta("ci_task:"+taskId);
+    return { ...(ci?{ci:JSON.parse(ci) as CiTask}:{}), ...(review ? { review: reviewInput(JSON.parse(review) as ReviewBinding) } : {}), ...(kept === undefined ? {} : { lend: JSON.parse(kept) as unknown }), ...(delegation ? { delegation } : {}) };
   }
 
   /**
@@ -456,7 +488,7 @@ export class Tasks implements Wakes {
    * messages as they stand on their platform now. At a start, as its result comes in and before it goes out, asked
    * afresh; where what was lent is used, a short-lived answer will do (`cacheMs`). "later": withhold.
    */
-  async requestsHoldNow(taskId: string, options: { expected?: { timer: string; made: number }; cacheMs?: number } = {}): Promise<"yes" | "no" | "later"> {
+  async requestsHoldNow(taskId: string, options: { expected?: { timer: string; made: number }; cacheMs?: number } = {}): Promise<PlatformStanding> {
     const live = await this.liveNow(taskId, options.expected);
     if (live !== "yes") return live;
     const requests = taskRequests(this.#s, taskId);
@@ -468,7 +500,9 @@ export class Tasks implements Wakes {
   }
 
   /** liveNow, for a start: only work lent a person's own is asked (any other: "yes"); not to be had: "later". */
-  async #liveForStart(taskId: string): Promise<"yes" | "no" | "later"> {
+  async #liveForStart(taskId: string, worker?: Worker): Promise<PlatformStanding> {
+    // An already-written start may be retried after its adapter lost a capability.
+    if (worker && !pinnedReview(worker) && taskReview(this.#s, taskId)) return "unverifiable";
     if (taskRequests(this.#s, taskId) === undefined) return "yes";
     return this.requestsHoldNow(taskId).catch(() => "later" as const);
   }
@@ -537,6 +571,28 @@ export class Tasks implements Wakes {
     // Messages to be attached are looked at before anyone is asked anything, so that what cannot be
     // attached is said at once: only a worker that gives its agent such words apart from the brief
     // takes any, and every one named has to be attachable here now. (Looked at again as the task is written.)
+    if (!task && options.review_pr != null && !pinnedReview(offered)) throw new ReviewRefusal("这个执行器无法提供可核验的只读审阅。");
+    if (!task && pinnedReview(offered)) {
+      if (options.review_pr == null) {
+        const repos = reposOf(options);
+        const refused = reviewItems(this.#s, run.id).find(item => item.reason && (!item.repo || !repos.length || repos.includes(item.repo)));
+        if (refused) throw new Error(refused.reason + " Do not silently retry this request with review_pr: null.");
+        const notices = this.#s.rows<{ idem: string; text: string }>(
+          "SELECT idem, text FROM outbox WHERE run_id = ? AND idem GLOB ?", run.id, reviewRefusalKey(run.id, "*"),
+        );
+        const refusal = notices.find(row => !repos.length || repos.some(repo => row.idem === reviewRefusalKey(run.id, repo)));
+        if (refusal) throw new Error(refusal.text + " Do not silently retry this request with review_pr: null.");
+      } else if (attach.length) {
+        // These references are discarded. Only the requester's words in the verified request form the brief.
+        const owned = actor?.connector === "feishu" && !actor.delegated && this.#s.rows<{ n: number }>(
+          `SELECT count(*) n FROM inbox WHERE source='feishu' AND kind='message' AND session_key=?
+           AND json_extract(principal,'$.id')=? AND ('m' || id) IN (SELECT value FROM json_each(?))`,
+          sessionKey, actor.person, JSON.stringify(attach),
+        )[0].n === new Set(attach).size;
+        if (!owned) throw new ReviewRefusal("发到 PR 的审阅不能附带其他人的消息或来源无法确认的附件，这次没有发表审阅。");
+        attach = [];
+      }
+    }
     if (!task && attach.length > 0) {
       if (!offered?.start || !offered.takes_material) throw new Error(`messages cannot be attached to work handed to "${offered?.name ?? name}"; nothing was handed over. Put what the work needs in the brief`);
       this.#a.look(run, sessionKey, attach);
@@ -552,6 +608,37 @@ export class Tasks implements Wakes {
     let said: string | undefined;
     /** What the worker said to keep of it as it looked at it, for work that goes on from it (see #handed). */
     let handed: string | undefined;
+    const ciSignal = this.#s.rows(
+      "SELECT json_extract(data,'$.ci_target') target FROM inbox WHERE run_id=? AND source='github' AND kind='github.ci_failed' AND json_extract(data,'$.ci_round')=1",
+      run.id,
+    );
+    const ci: CiTask | undefined = ciSignal.length ? JSON.parse(ciSignal[0].target) : undefined;
+    if (
+      ci &&
+      (ciSignal.length !== 1 ||
+        scope.kind !== "repo" ||
+        scope.id !== ci.repo ||
+        sessionKey !== "pr:" + ci.number ||
+        name !== "sandbox" ||
+        from ||
+        attach.length ||
+        options.review_pr ||
+        options.link_chat ||
+        (Array.isArray(options.repositories) && options.repositories.length) ||
+        (Array.isArray(options.publish) && options.publish.length))
+    )
+      throw new Error("CI work is bound to one fresh task on the verified PR head.");
+    if (ciSignal.length && (!ci?.fix || ciRepairRollout(this.#b.env, scope.tenant, scope.id, ci.repoId)?.epoch !== ci.epoch)) {
+      throw new Error("CI repair is disabled for this diagnosis.");
+    }
+    if (ci) {
+      const repository = options.repository;
+      if (repository !== undefined && repository !== null && repositoryNamed(String(repository)) !== ci.repo)
+        throw new Error("A CI task reads its own repository.");
+      options = { ...options, repository: "https://github.com/" + ci.repo + ".git" };
+    }
+    if (from && this.#s.meta("ci_task:" + from)) throw new Error("Start a fresh CI task on the current PR head.");
+    let review: ReviewBinding | undefined;
     const answer = (row: Row) => (said ? { ...this.#told(row), note: said } : this.#told(row));
     if (!task && offered?.start && offered.prepareStart) {
       const mine = own(offered, options);
@@ -575,11 +662,20 @@ export class Tasks implements Wakes {
           throw new Error("it could not be confirmed just now that what the earlier work rested on still stands; nothing was handed over. The person can ask again in a little while");
         }
       }
+      if (mine.review_pr != null) {
+        if (!Number.isSafeInteger(mine.review_pr) || Number(mine.review_pr) < 1 || typeof mine.repository !== "string" || from || then?.tools.length || mine.link_chat || (Array.isArray(mine.repositories) && mine.repositories.length) || (Array.isArray(mine.publish) && mine.publish.length)) throw new ReviewRefusal("发表审阅需要单独的只读任务，只能指定一个仓库和一个 PR。");
+        const repo = mine.repository.replace(/^https:\/\/github\.com\//, "").replace(/\.git$/, "").toLowerCase();
+        review = { ...await freezeReview(this.#b.env, scope, actor, repo, Number(mine.review_pr)), requestRun: run.id };
+        if (pinBasis(this.#s, callId, repo, review.target.repoId) !== "ok")
+          throw new ReviewRefusal(repo + "#" + review.target.number + " 的仓库编号已变化，请重新确认要审阅的 PR 链接。");
+        const original = actor!.said[0]!.text;
+        if (!brief.includes(original)) brief = original + "\n\n" + brief;
+      }
       const who = asked();
       const by = who.length === 1 ? who[0] : null;
       let prepared: Prepared | Error;
       try {
-        prepared = await offered.prepareStart(this.#b.env, { scope, sessionKey, by, options: mine, continueFrom: from, ...(from !== null ? { earlier: this.#handed(from) } : {}), ...(actor ? { actor } : {}), call: callId });
+        prepared = await offered.prepareStart(this.#b.env, { scope, sessionKey, by, options: mine, ...(review ? { review: reviewInput(review) } : {}), continueFrom: from, ...(from !== null ? { earlier: this.#handed(from) } : {}), ...(actor ? { actor } : {}), call: callId });
       } catch (err) {
         prepared = err instanceof Error ? err : new Error(String(err));
       }
@@ -677,6 +773,20 @@ export class Tasks implements Wakes {
       options = own(offered, options);
       // (Only for something new: one already written was taken, and is not turned away by a check made again.)
       offered.accepts?.(options, scope);
+      // A repeated selection reuses the same task. Each distinct pull selected in one message has its own operation.
+      const requestKey = review && actor ? "pr_review_request:" + actor.said[0]!.ref : undefined;
+      const reviewRequest = review && requestKey ? requestKey + ":" + review.target.repoId + ":" + review.target.pullId : undefined;
+      if (review && requestKey && reviewRequest) {
+        const legacy = this.#s.meta(requestKey);
+        const prior = legacy ? taskReview(this.#s, legacy)?.target : undefined;
+        const existing = this.#s.meta(reviewRequest) ?? (prior?.repoId === review.target.repoId && prior.pullId === review.target.pullId ? legacy : undefined);
+        if (legacy && !prior) throw new Error("The earlier review for this message could not be verified. Ask again to start a new review.");
+        if (existing) {
+          const previous = this.#s.rows<Row>("SELECT * FROM tasks WHERE id = ? AND session_key = ?", existing, sessionKey)[0];
+          if (previous) return this.#told(previous);
+          throw new Error("This message already requested a review. Ask again to start a new one.");
+        }
+      }
       const WORKER = offered.name;
       const most = this.#limits().scope_active_tasks;
       // (One that waits is not one that is at it: it is counted when its turn comes.)
@@ -716,6 +826,7 @@ export class Tasks implements Wakes {
           now,
           now,
         );
+        if (ci) this.#s.setMeta("ci_task:" + id, JSON.stringify(ci));
         // Where it was asked for: the place of the run that hands it over (for one made again for a request that
         // waited, that is where the request came from). What comes of it is said there, wherever the conversation
         // has gone by then: its end, its questions, a word that it is overdue.
@@ -780,6 +891,15 @@ export class Tasks implements Wakes {
           }
           const anchors = [...((actor as { anchors?: { repo: string; ref: number; marks?: unknown[] }[] } | undefined)?.anchors?.filter((each) => Array.isArray(each.marks)) ?? []), ...(from !== null ? (JSON.parse(this.#s.meta(`task_anchors:${from}`) ?? "[]") as unknown[]) : [])];
           if (own && anchors.length > 0) this.#s.setMeta(`task_anchors:${id}`, JSON.stringify(anchors));
+        }
+        if (review && actor && reviewRequest) {
+          recordReviewItem(this.#s, (...args) => this.#b.enqueue(...args), run, { repo: review.target.repo, number: review.target.number, task: id, layout: reviewLayout(actor.said.map(m => m.text).join("\n")) });
+          this.#s.setMeta(reviewRequest, id);
+          const basis = resolveBasis(this.#s, review.basis);
+          requireHeld(this.#s, basis);
+          this.#s.setMeta(`task_requests:${id}`, JSON.stringify([basis]));
+          this.#s.setMeta(`pr_review:${id}`, JSON.stringify(review));
+          this.#s.setMeta(`pr_review_after:${id}`, String(Math.max(...actor.said.map((m) => m.ref))));
         }
         if (then && then.tools.length > 0 && requestedBy !== null) this.#s.sql.exec("INSERT OR IGNORE INTO task_then (task_id, request, tools, events, repository) VALUES (?, ?, ?, ?, ?)", id, run.id, JSON.stringify(then.tools), JSON.stringify(then.events), on);
         // (What follows the work goes by the hand-over call's acting basis (RFC #257 §24.4): frozen if it was not, and
@@ -883,10 +1003,10 @@ export class Tasks implements Wakes {
     // What is attached is read from the record as the worker is asked, each time it is asked: also for a
     // start made again, however long after the first. Where it no longer stands the worker is not asked.
     let withheld = false;
-    let basisNow: "no" | "later" | undefined;
+    let basisNow: Exclude<PlatformStanding, "yes"> | undefined;
     const start = async (): Promise<Started | undefined> => {
       // (Lent a person's own authorisation: the requests it rests on, as frozen, before each asking (RFC #257 §24.4).)
-      const live = await this.#liveForStart(String(task.id));
+      const live = await this.#liveForStart(String(task.id), worker);
       if (live !== "yes") return (basisNow = live), undefined;
       const given = this.#material(String(task.id));
       if (!given) return (withheld = true), Promise.resolve(undefined);
@@ -914,14 +1034,16 @@ export class Tasks implements Wakes {
     // Not asked, because a request it rests on no longer stands or cannot be told to just now, and never asked before:
     // nothing began. Ended as that, its place given back.
     if (basisNow && !started && !this.#asked(String(task.id)) && this.#s.rows("SELECT 1 FROM task_events WHERE task_id = ? LIMIT 1", task.id).length === 0) {
-      const why = basisNow === "no" ? WITHDRAWN_BEFORE_START : "it could not be confirmed just now that the request this work was asked in still stands, so it was not started; the person can ask again in a little while";
+      const why = basisNow === "unverifiable" ? UNVERIFIABLE_REQUEST : basisNow === "no" ? WITHDRAWN_BEFORE_START : "it could not be confirmed just now that the request this work was asked in still stands, so it was not started; the person can ask again in a little while";
       this.#set(task.id, "failed", { result: JSON.stringify({ error: why }) });
       await this.#b.registry().releaseTaskSlot(task.id).catch(() => undefined);
       throw new Error(why);
     }
     if (started?.state === "refused") {
       this.#set(task.id, "failed", { result: JSON.stringify({ error: started.error }) });
+      const paused = started.itemChange && await this.#pauseChangedItem(task.id, started.itemChange);
       await this.#b.registry().releaseTaskSlot(task.id);
+      if (paused && started.itemChange) throw new ItemPaused(started.error, started.itemChange, paused);
       throw new Error(`the worker did not start: ${this.#whyNot(task.id, started.error)}`);
     }
     // Answered, or heard from in the meantime: it began.
@@ -1152,10 +1274,10 @@ export class Tasks implements Wakes {
           await giveBack(row.task_id);
           continue;
         }
-        if (live === "no") {
+        if (live === "no" || live === "unverifiable") {
           owe(row.task_id);
           done();
-          await this.#ended(task, "failed", WITHDRAWN_BEFORE_START, false);
+          await this.#ended(task, "failed", live === "unverifiable" ? UNVERIFIABLE_REQUEST : WITHDRAWN_BEFORE_START, false);
           await giveBack(row.task_id);
           continue;
         }
@@ -1191,13 +1313,13 @@ export class Tasks implements Wakes {
       // may have been taken then, and is found out about as any start that was not answered.
       // (Asked again for one let through before: the requests it rests on, first, before anything is read or noted as given.
       // Not known just now: looked at again later, as it is. Taken back: as for what is attached no longer standing.)
-      const live = await this.#liveForStart(row.task_id);
+      const live = await this.#liveForStart(row.task_id, worker);
       if (live === "later") {
         later(QUEUED_AGAIN_MS);
         continue;
       }
       const asked = this.#asked(row.task_id);
-      if (live === "no") {
+      if (live === "no" || live === "unverifiable") {
         if (asked) {
           done();
           this.#unconfirmed(row.task_id);
@@ -1206,7 +1328,7 @@ export class Tasks implements Wakes {
         }
         owe(row.task_id);
         done();
-        await this.#ended(task, "failed", WITHDRAWN_BEFORE_START, false);
+        await this.#ended(task, "failed", live === "unverifiable" ? UNVERIFIABLE_REQUEST : WITHDRAWN_BEFORE_START, false);
         await giveBack(row.task_id);
         continue;
       }
@@ -1237,9 +1359,10 @@ export class Tasks implements Wakes {
         continue;
       }
       if (answer?.state === "refused") {
+        const feedback = answer.itemChange && await this.#pauseChangedItem(row.task_id, answer.itemChange);
         owe(row.task_id);
         done();
-        await this.#ended(task, "failed", `the worker did not start: ${this.#whyNot(String(task.id), answer.error)}`, false, `the worker did not start: ${answer.error}`);
+        await this.#ended(task, "failed", feedback ?? `the worker did not start: ${this.#whyNot(String(task.id), answer.error)}`, false, `the worker did not start: ${answer.error}`);
         await giveBack(row.task_id);
       } else if (answer || heard()) {
         this.#s.sql.exec("UPDATE tasks SET status = 'running', updated_at = ? WHERE id = ? AND status = 'dispatching'", Date.now(), row.task_id);
@@ -1399,11 +1522,6 @@ export class Tasks implements Wakes {
    * The question being answered is recorded before the worker is called. If the call's outcome is
    * lost and this tool call is replayed, it answers that same question again, never a newer one.
    */
-  /** The repository a task works on, as it was written down when the task was (lower-case owner/name); "" where none was. */
-  #repositoryOf(taskId: string): string {
-    return (this.#s.rows<{ repository: string }>("SELECT repository FROM task_on WHERE task_id = ?", taskId)[0]?.repository ?? "").replace(/^https:\/\/github\.com\//i, "").replace(/(\.git|\/)+$/i, "").toLowerCase();
-  }
-
   async answer(run: RunRow, sessionKey: string, callId: string, taskId: string, decision: "allow" | "deny", reason: string): Promise<unknown> {
     let task = this.#s.rows<Row>("SELECT * FROM tasks WHERE id = ?", taskId)[0];
     if (!task) throw new Error(`no task ${taskId} in this conversation's scope`);
@@ -1614,7 +1732,6 @@ export class Tasks implements Wakes {
         });
       };
       const deciding = judge();
-      const asksAbout = pending as { source?: string; refs?: RefUpdate[]; resource?: string };
       // Whoever approved is known as a person only by an account they connected themselves: asked,
       // before their word decides anything, whether they are that person still, by the same
       // binding. One given up since, or bound anew, is not the one that was known then.
@@ -1800,6 +1917,15 @@ export class Tasks implements Wakes {
   async event(taskId: string, seq: number, kind: WorkerEventKind, report: Record<string, unknown>): Promise<{ ok: boolean }> {
     let body = report;
     let gone = false;
+    let worker: Worker | undefined;
+    const review = taskReview(this.#s, taskId);
+    let reviewOutcome: ReviewOutcome | undefined;
+    if (review && kind === "progress") body = { text: "Review in progress." };
+    const reviewQuestion = review && kind === "needs_input";
+    if (reviewQuestion) {
+      kind = "failed";
+      body = { error: "The review needs further input and cannot be published." };
+    }
     let letGo: (() => void) | undefined;
     const bound = this.#lendOf(taskId).lend;
     // What work says that goes on into the conversation (its end, good or bad, and a question it
@@ -1812,24 +1938,24 @@ export class Tasks implements Wakes {
       if (task && !TERMINAL_TASK.has(task.status) && this.#s.rows("SELECT 1 FROM task_events WHERE task_id = ? AND seq = ?", taskId, seq).length === 0) {
         // Its worker as it is known here, also one no longer offered. One that is not known at all
         // cannot say that what the work was bound to stands. (One that has no such word to say is not asked.)
-        let worker: Worker | undefined;
         try {
           worker = this.#b.workerOf(task.worker);
         } catch {
           worker = undefined;
         }
+        if (reviewQuestion && worker?.cancel) this.#b.waitUntil(worker.cancel(this.#b.env, taskId).catch(() => undefined));
         // (Work that was bound to nothing is asked about too, of a worker that has such a word: what it was allowed
         // under may be the worker's own to know. A worker that is not known is no reason to drop such work.)
         // (And work handed over by what a timer was given to do in someone's name: only while that still stands.)
         // (As its result comes in: the requests it rests on, asked of their platform afresh too.)
         const live = await this.requestsHoldNow(taskId);
         if (live === "later") throw new Error("whether the request this work was lent on still stands could not be found out just now; the report is to come again");
-        if ((bound !== undefined && !worker) || live === "no" || (worker?.holds && (await worker.holds(this.#b.env, bound, { id: taskId })) !== "holds")) {
+        if ((bound !== undefined && !worker) || live !== "yes" || (worker?.holds && (await worker.holds(this.#b.env, bound, { id: taskId })) !== "holds")) {
           // (Work that asked something is still there, held on its question: it is stopped, since nobody will be asked.)
           if (kind === "needs_input" && worker?.cancel) this.#b.waitUntil(worker.cancel(this.#b.env, taskId).then(() => undefined, () => undefined));
           kind = "failed";
           gone = true;
-          report = { error: "what this work was allowed under no longer stands (a person's authorisation was given up or is no longer taken, or this conversation is no longer let work on that repository); what it came to was not taken in", ...(report.usage !== undefined ? { usage: report.usage } : {}), ...(report.model_calls !== undefined ? { model_calls: report.model_calls } : {}), ...(report.notes_not_read !== undefined ? { notes_not_read: report.notes_not_read } : {}) };
+          report = { error: live === "unverifiable" ? UNVERIFIABLE_REQUEST : "what this work was allowed under no longer stands (a person's authorisation was given up or is no longer taken, or this conversation is no longer let work on that repository); what it came to was not taken in", ...(report.usage !== undefined ? { usage: report.usage } : {}), ...(report.model_calls !== undefined ? { model_calls: report.model_calls } : {}), ...(report.notes_not_read !== undefined ? { notes_not_read: report.notes_not_read } : {}) };
           body = report;
         }
         // (Work handed over by what a timer was given to do in someone's name, ending: where their own authorisation was
@@ -1852,6 +1978,18 @@ export class Tasks implements Wakes {
     // work, and what goes into the conversation of it is only that it reported, in fixed words. A run
     // reads it by asking how the work stands, as text from outside read under that condition is.
     // (Found out before anything is written; where it cannot be, the report is not taken yet, and comes again.)
+    if (review && (kind === "result" || kind === "lost" || kind === "failed")) {
+      const existing = this.#s.meta(`pr_review_receipt:${taskId}`);
+      if (!existing) {
+        reviewOutcome = kind === "result" && !gone && notSteered(this.#s, taskId, review)
+          ? await postCheckedReview(this.#b.env, worker, taskId, review, body.text)
+          : { state: "incomplete", reason: kind === "failed" ? "审阅任务执行失败" : kind === "lost" ? "审阅任务已失联" : gone ? "审阅请求或读取权限已失效" : "原请求后收到了新的指示" };
+        // Leave the numbered report in the worker outbox until the unclaimed review can be checked again.
+        if (reviewOutcome.state === "retryable") throw new Error("Review was not claimed. Retry this report.");
+      }
+      // Raw findings are only for the authorized PR. The group's channel receives its independently guarded receipt.
+      body = { ...(body.usage ? { usage: body.usage } : {}), text: "Review processing finished." };
+    }
     const guards = gone ? [] : await this.guardsOf(taskId);
     const guard = guards[0];
     // Of notes that were not read, only which and when is kept and told: never their words, whatever a worker sends.
@@ -1985,6 +2123,14 @@ export class Tasks implements Wakes {
       }
 
       const spent = spend();
+      if (review && reviewOutcome) {
+        const where = this.#s.rows<{ target: string }>("SELECT target FROM task_where WHERE task_id = ?", taskId)[0]?.target;
+        const session = this.#s.rows<{ id: string }>("SELECT id FROM sessions WHERE session_key = ?", task.session_key)[0];
+        this.#s.setMeta(`pr_review_receipt:${taskId}`, JSON.stringify(reviewOutcome));
+        if (reviewOutcome.state === "waiting_setup") this.#s.sql.exec("INSERT OR IGNORE INTO review_setup_waits VALUES(?,?,?)",taskId,Date.now()+60_000,Number(task.created_at)+7*86_400_000);
+        if (!review?.requestRun && where && session) this.#b.enqueue(`pr_review_receipt:${taskId}`, session.id, null, "已处理", undefined, undefined, { target: where });
+        return { known: true, wake: true, terminal: true, spent };
+      }
       if (kind === "lost" || kind === "failed") this.#s.log(`task_${kind}`, { task: taskId, error: String(body.error ?? "").slice(0, 300) });
 
       this.#s.insertEvent({
@@ -2102,7 +2248,43 @@ export class Tasks implements Wakes {
     }
   }
 
+  async #resumeReviews() {
+    for (const row of this.#s.rows<{task_id:string;expires:number}>("SELECT task_id,expires FROM review_setup_waits WHERE next_at<=? ORDER BY next_at LIMIT 5",Date.now())) {
+      const id = row.task_id;
+      const binding = taskReview(this.#s,id);
+      const waiting = this.#s.meta("pr_review_receipt:"+id);
+      let result: ReviewOutcome;
+      if (!waiting || !binding) result = { state: "refused", reason: "找不到原先等待发表的任务记录" };
+      else if (!guidanceEnabled(this.#b.env)) result = { state: "refused", reason: "原先等待的 GitHub App 权限配置流程已关闭" };
+      else if (!notSteered(this.#s,id,binding)) result = { state: "refused", reason: "原请求后收到了新的指示" };
+      else if (Date.now() >= row.expires) result = {state:"expired"};
+      else {
+        this.#s.sql.exec("UPDATE review_setup_waits SET next_at=MIN(expires,?) WHERE task_id=?",Date.now()+5*60_000,id);
+        const held = await this.requestsHoldNow(id);
+        if (held === "later") continue;
+        const executor = this.#b.env.GITHUB_GRANTS.getByName(reviewExecutorName(binding));
+        if (held !== "yes") result = {state:"refused", reason: "原审阅请求或其授权已失效"};
+        else {
+          try { result = await executor.resumeAppReview(binding, id); }
+          catch { result = await executor.checkAppReview(binding, id).catch(() => ({ state: "pending" as const })); }
+        }
+        if (result.state === "waiting_setup" || result.state === "pending" || result.state === "retryable") continue;
+      }
+      this.#s.transaction(() => {
+        if (!this.#s.sql.exec("DELETE FROM review_setup_waits WHERE task_id=?",id).rowsWritten) return;
+        this.#s.setMeta("pr_review_receipt:"+id, JSON.stringify(result));
+        // If the first notice has never been attempted it will render the final state on delivery.
+        if (binding?.requestRun && reviewItems(this.#s, binding.requestRun).some(i => i.task === id && i.oneResult)) return;
+        const original = binding?.requestRun ? reviewBatchKey(binding.requestRun) : "pr_review_receipt:" + id;
+        if (this.#s.rows("SELECT 1 FROM outbox WHERE idem=? AND status IN ('draft','pending') AND started=0",original).length) return;
+        const dest = this.#s.rows<{target:string;session:string}>("SELECT w.target,s.id AS session FROM task_where w JOIN tasks t ON t.id=w.task_id JOIN sessions s ON s.session_key=t.session_key WHERE t.id=?",id)[0];
+        if (dest) this.#b.enqueue("pr_review_resumed:"+id,dest.session,null,"已处理",undefined,undefined,{target:dest.target});
+      });
+    }
+  }
+
   async settle(): Promise<void> {
+    await this.#resumeReviews();
     this.questionsEnded();
     await this.#refuseOwed();
     await this.#confirm();
@@ -2250,7 +2432,7 @@ export class NotKnownYet extends Error {}
 
 /** Work a reminder hands over refused because one of its items does not hold as it was granted: paused, as a read pauses it. */
 export class ItemPaused extends Error {
-  constructor(message: string, readonly paused: { repo: string; why: string }) {
+  constructor(message: string, readonly paused: { repo: string; why: string; source?: string }, readonly feedback?: string) {
     super(message);
   }
 }

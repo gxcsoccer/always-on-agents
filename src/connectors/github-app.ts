@@ -8,6 +8,8 @@
  * NOT YET VERIFIED AGAINST A REAL GITHUB APP. The JWT construction is tested (the signature
  * verifies against the public key); the token exchange follows GitHub's documented API.
  */
+import { TOKEN_PERMISSIONS, guidanceEnabled, type TokenUse } from "./github-capabilities";
+export type { TokenUse } from "./github-capabilities";
 import { githubFetch } from "./github-call";
 import type { Env } from "../env";
 import { type ChatRepoLink, registry } from "../registry";
@@ -23,7 +25,7 @@ const API = "https://api.github.com";
  * back to a broader credential. The deployment-wide GITHUB_TOKEN is used only when no App is
  * configured at all, which is the local-development setup.
  */
-export async function githubTokenFor(env: Env, tenant: string, repo: string, to: TokenUse = "write", only?: string): Promise<{ token: string; expires_at: number; installation?: string } | undefined> {
+export async function githubTokenFor(env: Env, tenant: string, repo: string, to: TokenUse = "write", only?: string, repoId?: number): Promise<{ token: string; expires_at: number; installation?: string } | undefined> {
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) return undefined;
   // One that can only read is never the deployment's own token, which can do whatever it was made for.
   if (!env.GITHUB_APP_ID && !env.GITHUB_APP_PRIVATE_KEY) return env.GITHUB_TOKEN && to === "write" ? { token: env.GITHUB_TOKEN, expires_at: Date.now() + 60 * 60_000 } : undefined;
@@ -45,16 +47,17 @@ export async function githubTokenFor(env: Env, tenant: string, repo: string, to:
       // Or "cover": the same as "public", for a repository of any kind, only ever to prove that the installation covers
       // it (which repository it is, by GitHub's number and name), never to read anything of it with.
       // Or "issues" / "pulls": to read only that kind of thing in it, and nothing else.
-      body: JSON.stringify({ repositories: [repo.split("/")[1]], permissions: PERMISSIONS[to] }),
+      body: JSON.stringify({ repositories: [repo.split("/")[1]], permissions: TOKEN_PERMISSIONS[to] }),
     });
     // 422 means this installation does not cover a repository of that name; another one might.
     if (response.status === 422 || response.status === 404) continue;
     if (!response.ok) throw new Error(`GitHub refused to issue a token: ${response.status}`);
-    const body = (await response.json()) as { token: string; expires_at: string; repositories?: { full_name?: string; private?: unknown; visibility?: unknown }[] };
+    const body = (await response.json()) as { token: string; expires_at: string; repositories?: { id?: number; full_name?: string; private?: unknown; visibility?: unknown }[] };
     // The request names the repository without its owner. Check the token is for the one we mean:
     // two owners can each have a repository of the same name.
     // and it must be for that repository alone.
     if (body.repositories?.length !== 1 || body.repositories[0].full_name?.toLowerCase() !== repo.toLowerCase()) continue;
+    if (repoId !== undefined && body.repositories[0].id !== repoId) continue;
     // One for what anyone may read is for a repository anyone may read: GitHub says with the token
     // whether it is. Of one that is not public it would be given nothing of the issues anyway, but
     // how it is turned away (and against which count) would tell a private repository that is
@@ -62,23 +65,13 @@ export async function githubTokenFor(env: Env, tenant: string, repo: string, to:
     // after this is no longer answered for by GitHub itself.)
     if (to === "public" && (body.repositories[0].private !== false || (body.repositories[0].visibility !== undefined && body.repositories[0].visibility !== "public"))) continue;
     // Which installation it came from is kept with it: that installation may be given to another tenant later.
+    if (guidanceEnabled(env) && Number.isSafeInteger(body.repositories[0].id)) {
+      await registry(env).firstGithubUse({ tenant, installation, repo: repo.toLowerCase(), id: body.repositories[0].id! }).catch(() => {});
+    }
     return { token: body.token, expires_at: Date.parse(body.expires_at), installation };
   }
   return undefined;
 }
-
-/** What each use of an installation's token is allowed, and no more. */
-export type TokenUse = "write" | "read" | "public" | "cover" | "issues" | "pulls" | "ci" | "actions";
-const PERMISSIONS: Record<TokenUse, Record<string, string>> = {
-  write: { contents: "write", pull_requests: "write", issues: "write" },
-  read: { contents: "read", pull_requests: "read", issues: "read" },
-  public: { metadata: "read" },
-  cover: { metadata: "read" },
-  issues: { issues: "read" },
-  pulls: { pull_requests: "read" },
-  ci: { pull_requests: "read", checks: "read" },
-  actions: { actions: "read" },
-};
 
 /**
  * Whether one installation covers a repository now, and the name still means the repository it
@@ -134,18 +127,22 @@ export async function installationOver(env: Env, repo: string): Promise<{ id: st
  * where on GitHub its settings are; or that it is certainly not there (404, 410); or not known (anything else). Only
  * the first two are answers: a server's trouble, a timeout, or the App's own credential refused, are not.
  */
+export type InstallationOwner = { id: number; login: string; type: "Organization" | "User" };
 export type InstallationState =
-  | { state: "ok" | "suspended"; events: string[]; permissions: Record<string, string>; html_url?: string; account?: string }
+  | { state: "ok" | "suspended"; events: string[]; permissions: Record<string, string>; html_url?: string; account?: string; owner?: InstallationOwner }
   | { state: "gone" }
   | { state: "unknown" };
 export async function installationState(env: Env, installation: string): Promise<InstallationState> {
   const found = await asApp(env, `/app/installations/${encodeURIComponent(installation)}`).catch(() => undefined);
   if (found && (found.status === 404 || found.status === 410)) return { state: "gone" };
-  const body = (found?.ok ? await found.json().catch(() => null) : null) as { events?: unknown; permissions?: unknown; suspended_at?: unknown; html_url?: unknown; account?: { login?: unknown } } | null;
+  const body = (found?.ok ? await found.json().catch(() => null) : null) as { events?: unknown; permissions?: unknown; suspended_at?: unknown; html_url?: unknown; account?: { login?: unknown; type?: unknown; id?: number } } | null;
   if (!Array.isArray(body?.events) || !body.events.every((each) => typeof each === "string") || typeof body.permissions !== "object" || body.permissions === null) return { state: "unknown" };
   const page = typeof body.html_url === "string" && /^https:\/\/github\.com\/[\w./-]+$/.test(body.html_url) ? body.html_url : undefined;
   const account = typeof body.account?.login === "string" && /^[A-Za-z0-9-]{1,100}$/.test(body.account.login) ? body.account.login : undefined;
-  return { state: body.suspended_at ? "suspended" : "ok", events: body.events, permissions: body.permissions as Record<string, string>, ...(page ? { html_url: page } : {}), ...(account ? { account } : {}) };
+  const accountType = body.account?.type, id = body.account?.id;
+  const owner = account && Number.isSafeInteger(id) && id! > 0 && (accountType === "User" || accountType === "Organization")
+    ? { id: id!, type: accountType, login: account } as InstallationOwner : undefined;
+  return { state: body.suspended_at ? "suspended" : "ok", events: body.events, permissions: body.permissions as Record<string, string>, ...(page ? { html_url: page } : {}), ...(account ? { account } : {}), ...(owner ? { owner } : {}) };
 }
 
 /** What the App's installation is sent and allowed, where it is installed and not suspended: nothing otherwise. */

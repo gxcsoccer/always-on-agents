@@ -4,10 +4,11 @@
  * hours, and said by the system, under the thing's first message, only as it still may be when it is sent. With the
  * real Registry and Brain, and stand-ins for GitHub, the chat service and the model.
  */
-import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
+import { reset, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { env, exports } from "cloudflare:workers";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { call, say } from "./helpers";
 import { githubWatchRepo, linksTo, updateOf } from "../src/connectors/github-watch";
 import { grantName } from "../src/connectors/github-grant";
 import type { ToolContext } from "../src/connectors";
@@ -40,10 +41,8 @@ const world = {
   installEvents: [] as string[],
   /** Run while the model is deciding updates (a call named "decision"), before it answers. */
   onModel: undefined as undefined | (() => Promise<void> | void),
-  /** Comments being read at this moment, and the most at once; and how long each read takes. */
-  reading: 0,
-  mostReading: 0,
-  readMs: 0,
+  /** Let a test hold comment responses until the whole batch has started reading. */
+  holdComment: undefined as undefined | ((id: number) => Promise<void>),
   /** Run as a comment is read, before it is answered: once. */
   onRead: undefined as undefined | (() => Promise<void>),
 };
@@ -67,9 +66,7 @@ function install() {
   world.asked.length = 0;
   world.busy = false;
   world.onModel = undefined;
-  world.reading = 0;
-  world.mostReading = 0;
-  world.readMs = 0;
+  world.holdComment = undefined;
   world.onRead = undefined;
   siteName = "acme/site";
   world.appEvents = [...ALL_EVENTS];
@@ -138,9 +135,7 @@ function install() {
       const hook = world.onRead;
       world.onRead = undefined;
       await hook?.();
-      world.mostReading = Math.max(world.mostReading, ++world.reading);
-      if (world.readMs > 0) await new Promise((done) => setTimeout(done, world.readMs));
-      world.reading--;
+      await world.holdComment?.(Number(comment[2]));
       const found = world.comments.get(Number(comment[2]));
       return !found || found.deleted ? Response.json({ message: "Not Found" }, { status: 404 }) : Response.json({ id: Number(comment[2]), body: found.body });
     }
@@ -237,6 +232,8 @@ async function bindGithub(account: number, open_id: string, at: { app_id?: strin
 const unbindGithub = (account: number) => registry().githubPersonGrant(TENANT, String(account)).then((noted: any) => noted && registry().releaseGithubPerson(noted.grant, String(account)));
 
 beforeEach(async () => {
+  // Each webhook should fan out only to watches created by this test.
+  await reset();
   install();
   Object.assign(env as any, { GITHUB_APP_ID: "4343", GITHUB_APP_PRIVATE_KEY: key });
   await registry().createTenant(TENANT, TENANT);
@@ -1029,7 +1026,10 @@ describe("The third review: a removed watch, the attempted cover set, the window
 describe("an update in a private repository counts only from when the chat's link to it began (updateStandsHere, §10.1)", () => {
   const SECRET = { id: 703, full_name: "acme/secret", private: true };
   const link = (chat: string) => registry().linkChatRepo(TENANT, chat, "acme/secret", { repo_id: 703, installation: INSTALLATION, app_id: APP, tenant_key: ORG });
-  const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  // Webhook dates have second precision. Keep all three sides of the relink in the same budget hour.
+  beforeEach(() => { vi.useFakeTimers({ now: Math.floor(Date.now() / HOUR) * HOUR + HOUR / 2, toFake: ["Date"] }); });
+  afterEach(() => { vi.useRealTimers(); });
+  const nextSecond = () => vi.setSystemTime(Date.now() + 1000);
   const comment = (made: Thing, at: number, body = "一条评论") => {
     const id = ++commentIds;
     world.comments.set(id, { body });
@@ -1046,18 +1046,17 @@ describe("an update in a private repository counts only from when the chat's lin
     world.things.set(number, made);
     await signed("issues", { action: "opened", repository: SECRET, sender: sender(), installation: { id: Number(INSTALLATION) }, issue: { id: made.id, number, title: made.title, user: { id: 11, login: "alice" }, created_at: made.created_at, updated_at: made.created_at } });
     await settle(chat);
-    await pause(1100);
+    nextSecond();
     const between = Date.now();
-    await pause(1100);
+    nextSecond();
     await registry().unlinkChatRepo(TENANT, chat, "acme/secret");
     await link(chat);
     const T = Date.now();
-    await pause(1100);
+    nextSecond();
     return { chat, made, between, T };
   }
 
-  // (Slow by nature: many model turns and stubbed services in one test. On CI's shared runners it took 2.7–7s against the 5s default, while every file ran ~1.4x slower than on main's run; this test gets room, the default stays.)
-  it("in judging: one from before T is not even judged; one from after T is", { timeout: 20_000 }, async () => {
+  it("in judging: one from before T is not even judged; one from after T is", async () => {
     const { chat, made, between } = await linkedAnew();
     await signed("issue_comment", comment(made, between));
     await settle(chat);
@@ -1079,13 +1078,13 @@ describe("an update in a private repository counts only from when the chat's lin
     world.things.set(number, made);
     await signed("issues", { action: "opened", repository: SECRET, sender: sender(), installation: { id: Number(INSTALLATION) }, issue: { id: made.id, number, title: made.title, user: { id: 11, login: "alice" }, created_at: made.created_at, updated_at: made.created_at } });
     await settle(chat);
-    await pause(1100);
+    nextSecond();
     world.decisions.push({ send: true, text: "新评论", remind: [], covers: ["e1"] });
     world.busy = true;
     await signed("issue_comment", comment(made, Date.now()));
     await settle(chat);
     expect(decisions()).toHaveLength(1);
-    await pause(1100);
+    nextSecond();
     await registry().unlinkChatRepo(TENANT, chat, "acme/secret");
     await link(chat);
     world.busy = false;
@@ -1105,15 +1104,15 @@ describe("an update in a private repository counts only from when the chat's lin
       await o.inspect();
       for (let i = 0; i < WATCH_UPDATE_SINGLES; i++) state.storage.sql.exec("INSERT INTO watch_sent (idem, hour, repo_id, kind) VALUES (?, ?, 703, 'update')", `before${i}`, Math.floor(Date.now() / HOUR));
     });
-    await pause(1100);
+    nextSecond();
     const before = Date.now();
     world.decisions.push({ send: true, text: "一条", remind: [], covers: ["e1"] });
     await signed("issue_comment", comment(made, before));
     await settle(chat);
-    await pause(1100);
+    nextSecond();
     await registry().unlinkChatRepo(TENANT, chat, "acme/secret");
     await link(chat);
-    await pause(1100);
+    nextSecond();
     world.decisions.push({ send: true, text: "两条", remind: [], covers: ["e1"] });
     await signed("issue_comment", comment(made, Date.now()));
     await settle(chat);
@@ -1299,21 +1298,26 @@ describe("second outside review of #232 (against de3d979)", () => {
     }
   });
 
-  it("reads a batch's comments at once, not one after another", async () => {
+  it("reads a batch's comments at once, not one after another", async ({ onTestFinished }) => {
     const chat = newChat();
     await watch(chat);
-    const { made, opened } = thing("pr");
-    await signed(opened.event, opened.payload);
-    await settle(chat);
-    world.readMs = 30;
+    const { made } = thing("pr");
+    const comments = Array.from({ length: 4 }, (_, i) => commented(made, `comment ${i}`));
+    const waiting = new Set(comments.map(comment => comment.id));
+    const gate = Promise.withResolvers<void>();
+    onTestFinished(() => gate.resolve());
+    world.holdComment = id => {
+      waiting.delete(id);
+      if (waiting.size === 0) gate.resolve();
+      return gate.promise;
+    };
     world.decisions.push({ send: false, text: "", remind: [], covers: [] });
-    // (Handed to the chat's Brain as one batch, so that only how they are read is in question: none is ripe until all
-    // four are in, so a wake-up of its own in between judges nothing; then the batch's minute is made to have passed.)
-    for (let i = 0; i < 4; i++) await brainOf(chat).watchUpdate({ connector: "feishu", app_id: APP, chat }, { ...updateOf("issue_comment", commented(made, `comment ${i}`, sender("bob", 12), Date.now() + i).payload)!, received_at: Date.now() });
+    // Queue one batch directly. No read can finish until all four distinct comments are requested.
+    for (const comment of comments) await brainOf(chat).watchUpdate({ connector: "feishu", app_id: APP, chat }, { ...updateOf("issue_comment", comment.payload)!, received_at: Date.now() });
     await runInDurableObject(brainOf(chat), async (_o, state) => state.storage.sql.exec("UPDATE watch_events SET received_at = received_at - 61000 WHERE status = 'pending'"));
     await runDurableObjectAlarm(brainOf(chat));
+    expect(waiting.size).toBe(0);
     expect(decisions()).toHaveLength(1);
-    expect(world.mostReading).toBeGreaterThan(1);
   });
 
   it("is not robbed of its decision by another conversation's model call made meanwhile (the stand-in hands decisions to judging alone)", async () => {
@@ -1665,4 +1669,94 @@ describe("what counts as a link to a thing (follow-up of #232)", () => {
   ];
   it.each(counted)("counts: %s", (_name, text) => expect(linksTo(text, "acme/site", 12)).toBe(true));
   it.each(notCounted)("does not count: %s", (_name, text) => expect(linksTo(text, "acme/site", 12)).toBe(false));
+});
+
+describe("signed GitHub mentions in a repository discussion", () => {
+  it.each(["issue body", "PR body", "PR comment", "inline", "non-writer", "withdrawn", "edited first", "missing thread", "unpublished", "cross-repo", "other author", "external group"] as const)("keeps the original audience, repository and reply location: %s", async (mode) => {
+    const group = "oc_mention_" + ++numbers;
+    const repo = "discussion" + numbers + "/site";
+    siteName = repo;
+    const commentId = ++commentIds;
+    const rootId = ++commentIds;
+    const watched = mode === "PR body" || mode === "inline";
+    if (watched) await registry().setRepoWatch(TENANT, group, { connector: "feishu", app_id: APP, tenant_key: ORG }, { id: REPO.id, name: repo }, ["pr", "pr.line"], "ou_amy");
+    await registry().linkChatRepo(TENANT, group, repo, { repo_id: REPO.id, app_id: APP, tenant_key: ORG, installation: INSTALLATION });
+    const at = iso(Date.now() + 1000);
+    const { made, opened } = thing(mode === "issue body" ? "issue" : "pr", { created_at: at });
+    const inBody = mode.endsWith("body");
+    const inline = mode === "inline" || mode === "missing thread" || mode === "unpublished";
+    const author = sender();
+    const ref = "/repos/" + repo;
+    const api = "https://api.github.com" + ref;
+    const object = { id: inBody ? made.id : commentId, number: made.number, user: author, body: "@always-on-agent help with this change", author_association: "MEMBER", updated_at: at, created_at: at,
+      ...(inline ? { in_reply_to_id: rootId, pull_request_review_id: 19, pull_request_url: api + "/pulls/" + made.number } : { issue_url: api + "/issues/" + made.number }) };
+    const type = inBody ? opened.event : inline ? "pull_request_review_comment" : "issue_comment";
+    const payload = { ...opened.payload, repository: { ...REPO, full_name: repo }, action: inBody ? "opened" : "created", ...(inBody ? { [made.kind === "pr" ? "pull_request" : "issue"]: object } :
+      { comment: object, ...(inline ? { pull_request: { number: made.number } } : { issue: { number: made.number, pull_request: {} } }) }) };
+    const detail = inBody ? (made.kind === "pr" ? "/pulls/" : "/issues/") + made.number : (inline ? "/pulls/comments/" + commentId : "/issues/comments/" + commentId);
+    const expected = inline ? "/pulls/" + made.number + "/comments/" + rootId + "/replies" : "/issues/" + made.number + "/comments";
+    const seen: string[] = [];
+    const posted: string[] = [];
+    const offered: string[][] = [];
+    const previous = globalThis.fetch;
+    let step = 0;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.pathname.endsWith("/responses")) {
+        const req = JSON.parse(String(init?.body));
+        if (!req.tools?.some((t: any) => t.name === "github_read")) return Response.json({ status: "completed", output: [say("")], usage: { input_tokens: 1, output_tokens: 1 } });
+        if (mode === "other author") expect(JSON.stringify(req.input)).not.toContain("other-author-instruction");
+        offered.push(req.tools.map((t: any) => t.name).sort());
+        const output = step++ === 0 ? [call("github_read", { repo: mode === "cross-repo" ? "acme/secret" : repo, what: "issue", number: made.number })]
+          : step === 2 ? [call("send_message", { text: "Result in place" }), call("send_message", { text: "Duplicate" })] : [say("")];
+        return Response.json({ status: "completed", output, usage: { input_tokens: 5, output_tokens: 5 } });
+      }
+      if (mode === "external group" && url.pathname.endsWith("/chats/" + group)) return Response.json({ code: 0, data: { external: true, tenant_key: ORG, chat_mode: "group" } });
+      if (mode === "cross-repo") expect(url.pathname).not.toMatch(/^\/repos\/acme\/secret/);
+      const path = url.pathname.slice(ref.length);
+      if (!url.pathname.startsWith(ref + "/")) return previous(input, init);
+      expect(new Headers(init?.headers).get("authorization")).toBe("Bearer ghs_77");
+      seen.push(path);
+      if (init?.method === "POST") {
+        posted.push(path);
+        return Response.json({ id: 987 });
+      }
+      if (path === "/pulls/" + made.number + "/reviews/19") return Response.json({ id: 19, state: mode === "unpublished" ? "PENDING" : "COMMENTED" });
+      if (path === detail) return Response.json(object);
+      if (path === "/pulls/comments/" + rootId) return mode === "missing thread" ? new Response(null, { status: 404 }) : Response.json({ id: rootId, pull_request_url: object.pull_request_url });
+      if (path === "/collaborators/alice/permission") return Response.json({ user: author, permission: mode === "non-writer" ? "read" : "write" });
+      if (path.endsWith("/comments")) return Response.json([]);
+      if (path === "/issues/" + made.number) return Response.json({ number: made.number, title: "Original issue" });
+      return previous(input, init);
+    });
+    const brain = (env as any).BRAIN.getByName(TENANT + ":repo:" + repo);
+    if (mode === "other author") {
+      const bystander = { id: 713, login: "another", type: "User" };
+      const heard = await signed(type, { ...payload, sender: bystander, comment: { ...object, id: ++commentIds, user: bystander, body: "other-author-instruction" } });
+      expect(await heard.json()).toHaveProperty("ignored");
+    }
+    if (mode === "edited first") await signed(type, { ...payload, action: "edited", comment: { ...object, body: "changed" } });
+    if (mode === "withdrawn") await signed(type, { ...payload, action: "deleted" });
+    expect(await (await signed(type, payload)).json()).toMatchObject({ accepted: true, duplicate: false });
+    expect(await (await signed(type, payload)).json()).toMatchObject({ duplicate: true });
+    for (let i = 0; i < 5; i++) await runDurableObjectAlarm(brain);
+    await settle(group);
+    if (["withdrawn", "edited first", "missing thread", "unpublished", "non-writer"].includes(mode)) {
+      expect(posted).toEqual([]);
+      if (mode !== "non-writer") expect(textsTo(group)).toEqual([]);
+      return;
+    }
+    expect(offered[0]).toEqual(["github_read", "send_message"]);
+    expect(posted).toEqual([expected]);
+    expect(seen).toContain("/collaborators/alice/permission");
+    if (mode === "external group") {
+      expect(textsTo(group)).toEqual([]);
+      return;
+    }
+    const anchor = inBody ? "" : inline ? "#discussion_r" + commentId : "#issuecomment-" + commentId;
+    const link = "https://github.com/" + repo + "/" + (made.kind === "pr" ? "pull/" : "issues/") + made.number + anchor;
+    expect(textsTo(group).map(m => m.text)).toContainEqual(link);
+    expect(textsTo(group).filter(m => m.text.includes(link))).toHaveLength(1);
+    expect(world.sent.some(m => m.text.includes("Result in place"))).toBe(false);
+  });
 });

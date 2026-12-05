@@ -1,5 +1,6 @@
 import { DeliveryRejected } from "../src/connectors";
-import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
+import { reset, runInDurableObject } from "cloudflare:test";
+import { alarmRPC, storageRPC } from "./do-timing";
 import { env, exports } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -300,7 +301,7 @@ function installFakeFeishu() {
 let people = 0;
 const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
 /** Rows of a Brain's own records, for looking at what it kept. */
-const rowsOf = (stub: any, query: string, ...args: unknown[]): Promise<any[]> => runInDurableObject(stub, (_i: unknown, state: DurableObjectState) => state.storage.sql.exec(query, ...(args as any[])).toArray());
+const rowsOf = (stub: any, query: string, ...args: unknown[]): Promise<any[]> => storageRPC(stub, (_i: unknown, state: DurableObjectState) => state.storage.sql.exec(query, ...(args as any[])).toArray());
 /** A person, their scope's Brain, and their direct chat with the bot. */
 /** Messages the bot was never sent, which Feishu hands over when asked for one by its id. */
 const quotable = new Map<string, { chat_id: string; open_id: string; text: string; parent?: string; at?: number }>();
@@ -414,10 +415,10 @@ function someone() {
     });
   };
   /** What the grant still owes the Brain: word of a token it has not yet been told of. */
-  const owed = async () => (await runInDurableObject(await grant(), (_i: unknown, state: DurableObjectState) => state.storage.get<any>("grant")))?.owed?.[0] as { event: string; attempts: number } | undefined;
+  const owed = async () => (await storageRPC(await grant(), (_i: unknown, state: DurableObjectState) => state.storage.get<any>("grant")))?.owed?.[0] as { event: string; attempts: number } | undefined;
   /** Lets everything that is due happen: the grant telling the Brain, the Brain carrying on and sending. */
   const settle = async () => {
-    await runDurableObjectAlarm(await grant());
+    await alarmRPC(await grant());
     // The alarm may have gone off by itself a moment ago and still be on its way to the Brain.
     if (!cut) await vi.waitFor(async () => expect(await owed()).toBeUndefined(), { interval: 5 });
     await quiet();
@@ -490,6 +491,7 @@ async function authorised(person: ReturnType<typeof someone>, doc: string, kind 
 }
 
 beforeEach(async () => {
+  await reset(); // Each example starts with its own grants, invitations and delivered messages.
   installFakeModel();
   installFakeFeishu();
   const registry = (env as any).REGISTRY.getByName("global");
@@ -1637,7 +1639,7 @@ describe("a request that waits and is carried on", () => {
     // The token is kept, and the Brain cannot be reached just then.
     await dee.cutOff();
     expect((await consent(invitation(dee.openId), dee)).status).toBe(200);
-    await runDurableObjectAlarm(await dee.grant());
+    await alarmRPC(await dee.grant());
     await dee.quiet();
     expect((await dee.owed())?.attempts).toBeGreaterThan(0);
     expect((await dee.requests()).map((each) => each.status)).toEqual(["waiting"]);
@@ -2612,11 +2614,11 @@ describe("a request that waits and is carried on", () => {
     await gil.says("算了", undefined, `om_${gil.openId}_1`);
     expect(toolOutputs()[0].error).toMatch(/no request that this could be about/);
     expect(await gil.requests()).toMatchObject([{ id, status: "waiting" }]);
+  });
 
-    // Something else, then a link, then "总结", each in its own turn. The request rests on the
-    // link and on the message that asked: a reply to either can call it off, a reply to the
-    // earlier message cannot.
-    for (const [repliesTo, cancels] of [[1, false], [2, true], [3, true]] as const) {
+  it.each([[1, false], [2, true], [3, true]] as const)(
+    "ties a request split across turns to its source messages: reply to message %i",
+    async (repliesTo, cancels) => {
       const hui = owner("DocHui000000000000001");
       model.replies([call("send_message", { text: "晴" })], [say("")]);
       await hui.says("今天天气怎么样");
@@ -2632,8 +2634,8 @@ describe("a request that waits and is carried on", () => {
       if (cancels) expect(toolOutputs()[0], `a reply to message ${repliesTo}`).toMatchObject({ ok: true, cancelled: kept });
       else expect(toolOutputs()[0].error, `a reply to message ${repliesTo}`).toMatch(/no request that this could be about/);
       expect(await hui.requests(), `a reply to message ${repliesTo}`).toMatchObject([{ id: kept, status: cancels ? "cancelled" : "waiting" }]);
-    }
-  });
+    },
+  );
 
   it("takes only a single message, written after the system's own question, as the answer to it", async () => {
     const ian = owner("DocIanA00000000000001", "DocIanB00000000000001");

@@ -1,6 +1,7 @@
 // First: it adds a connector to the configuration, which the modules below read as they load.
 import "./notes";
 import { withPlan } from "./plan-input";
+import { restrictedSource, type ReviewRead } from "../src/connectors/github-review-source";
 import { TaskSandbox } from "../src/workers/sandbox/task";
 import { DurableObject } from "cloudflare:workers";
 
@@ -17,6 +18,29 @@ export { Outbound } from "../src/workers/sandbox/outbound";
 
 /** Stands in for the sandbox worker: records what the Brain asked of it and answers as told. */
 export class FakeTask extends DurableObject {
+  // Signed-publication integration tests run the real sandbox object with the recorded handoff.
+  async prepareSigned(envelope: unknown) {
+    return (this.env as any).GATE_TASKS.getByName(this.ctx.id.name).prepareSigned(envelope);
+  }
+  async resumeSignedOperation(...args: Parameters<import("../src/workers/sandbox/task").TaskSandbox["resumeSignedOperation"]>) {
+    return (this.env as any).GATE_TASKS.getByName(this.ctx.id.name).resumeSignedOperation(...args);
+  }
+  async approvedSignedInput(r: import("../src/connectors/github-operation").OperationRequest) {
+    return (this.env as any).GATE_TASKS.getByName(this.ctx.id.name).approvedSignedInput(r);
+  }
+  async noteSignedCommit(
+    r: import("../src/connectors/github-operation").OperationRequest,
+    oid: string,
+  ) {
+    return (this.env as any).GATE_TASKS.getByName(this.ctx.id.name).noteSignedCommit(r, oid);
+  }
+
+  async noteSignedSource(path: string, source?: ReviewRead) {
+    this.#record("signed_source", { path, source });
+  }
+
+  async checkedReview() { return this.ctx.storage.kv.get("checked_review") ?? null; }
+
   async start(input: unknown) {
     this.#record("start", input);
     this.ctx.storage.kv.put("started", true);
@@ -69,6 +93,13 @@ export class FakeTask extends DurableObject {
   async claimed() {
     return this.ctx.storage.kv.get("started") === true ? "there" : "none";
   }
+  #answerGate?: ReturnType<typeof Promise.withResolvers<void>>;
+  holdAnswer() { this.#answerGate = Promise.withResolvers<void>(); }
+  releaseAnswer() {
+    this.#answerGate?.resolve();
+    this.#answerGate = undefined;
+  }
+
   async answer(decision: string, reason: string, questionId?: string, standing = false) {
     this.#record("answer", { decision, reason, questionId, standing });
     // Like the real task: the first answer to a question stands, with the reach it was given.
@@ -76,8 +107,7 @@ export class FakeTask extends DurableObject {
     answers[questionId ?? ""] ??= { decision, standing: decision === "allow" && standing };
     this.ctx.storage.kv.put("answers", answers);
     // A test can have the answer take a while to be confirmed once it has taken effect, so that other things happen meanwhile.
-    const delay = (this.#policy() as { answerDelayMs?: number }).answerDelayMs;
-    if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+    if (this.#answerGate) await this.#answerGate.promise;
     // A test can have the answer take effect and the word of it never get back.
     if ((this.#policy() as { answerUnheard?: boolean }).answerUnheard) throw new Error("connection lost");
     return { ok: true, ...answers[questionId ?? ""] };
@@ -99,7 +129,7 @@ export class FakeTask extends DurableObject {
     return { ok: true };
   }
   // --- the side the outbound proxy talks to; answers are whatever the test configured ---
-  async configure(policy: { pushTokens?: Record<string, string>; pushWithdrawn?: boolean; branch?: string; answerDelayMs?: number; answerUnheard?: boolean; forgotten?: boolean; repository?: string; verdicts?: { state: string; reason: string }[]; modelCalls?: number; ended?: boolean; running?: boolean; tokenWithdrawnAfter?: number; unlent?: boolean; lendingFails?: boolean; endsWhileLending?: boolean; noPublicToken?: boolean; others?: string[]; pullAnswer?: { status: number; body: unknown } }) {
+  async configure(policy: { pushTokens?: Record<string, string>; pushWithdrawn?: boolean; branch?: string; answerUnheard?: boolean; forgotten?: boolean; repository?: string; verdicts?: { state: string; reason: string }[]; modelCalls?: number; ended?: boolean; running?: boolean; tokenWithdrawnAfter?: number; unlent?: boolean; lendingFails?: boolean; endsWhileLending?: boolean; noPublicToken?: boolean; others?: string[]; pullAnswer?: { status: number; body: unknown } }) {
     this.ctx.storage.kv.put("policy", policy);
   }
   #policy() {
@@ -108,6 +138,14 @@ export class FakeTask extends DurableObject {
   async callback(kind: string, token: string, body: unknown) {
     this.#record("callback", { kind, token, body });
     return { ok: token === "good" };
+  }
+  async outboundMode() {
+    if (!await this.isActive()) return false;
+    return (this.#policy() as { review?: boolean }).review ? "review" : "work";
+  }
+  async noteReviewSource(path: string, proof?: ReviewRead) {
+    this.#record("review_source", path);
+    this.#record("audience", restrictedSource(this.#policy().repository ?? "", path, proof) ?? "shared");
   }
   async isActive() {
     return this.#policy().ended !== true;
@@ -137,6 +175,12 @@ export class FakeTask extends DurableObject {
     return repo === policy.repository || policy.pushTokens?.[repo] !== undefined ? { branch: policy.branch ?? "main" } : undefined;
   }
   /** As the real task: a push to its branch about to be sent, and what became of it as GitHub's report said, kept to be looked at. */
+  async claimPush(requestId: string, repo: string, ref: { new: string }) {
+    const token = await this.pushToken(repo);
+    if (!await this.isActive()) return { not: "this task has ended" };
+    if (!token) return { not: "this task is no longer allowed a credential for " + repo };
+    return { ok: { token, attempt: await this.pushing(repo, ref.new) } };
+  }
   async pushing(repo: string, sha: string) {
     this.#record("pushing", { repo, sha });
     return `try-${sha.slice(0, 4)}`;
@@ -273,6 +317,7 @@ export class GateTask extends TaskSandbox {
 export class FakeFeishu extends DurableObject {
   #server?: WebSocket;
   #received: number[][] = [];
+  #closeCodes: number[] = [];
   async fetch(_request: Request): Promise<Response> {
     const pair = new WebSocketPair();
     const server = pair[1];
@@ -280,6 +325,9 @@ export class FakeFeishu extends DurableObject {
     server.accept();
     server.addEventListener("message", (event) => {
       this.#received.push([...new Uint8Array(event.data as ArrayBuffer)]);
+    });
+    server.addEventListener("close", event => {
+      this.#closeCodes.push(event.code);
     });
     this.#server = server;
     return new Response(null, { status: 101, webSocket: pair[0] });
@@ -289,6 +337,9 @@ export class FakeFeishu extends DurableObject {
   }
   async received(): Promise<number[][]> {
     return this.#received;
+  }
+  async closeCodes(): Promise<number[]> {
+    return this.#closeCodes;
   }
   async connected(): Promise<boolean> {
     return this.#server !== undefined;

@@ -1,4 +1,4 @@
-import { runInDurableObject } from "cloudflare:test";
+import { reset, runInDurableObject } from "cloudflare:test";
 import { exports as workerExports } from "cloudflare:workers";
 import { env } from "cloudflare:workers";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -136,6 +136,102 @@ describe("inbox and runs", () => {
       runInDurableObject(stub, (_instance: unknown, state: DurableObjectState) => {
         state.storage.sql.exec("UPDATE runs SET retry_at = ? WHERE status = 'running'", Date.now() - 1);
       });
+
+    it.each(["stop parked tracking", "ordinary request", "out of range", "unoffered tool", "reserve exhausted"] as const)("handles a bounded human control turn: %s", async mode => {
+      const { stub } = brain();
+      model.replies([call("set_timer", { delay_seconds: 60, repeat_every_seconds: 600, note: "追踪 PR 审批", reads: [], acts: [] })], [say("")]);
+      await stub.ingest(message("每十分钟追踪一下"));
+      await wake(stub);
+      await spent(stub, 99_999_999);
+      const day = new Date().toISOString().slice(0,10);
+      if (mode === "stop parked tracking") {
+        await runInDurableObject(stub, (_, state) => state.storage.sql.exec("UPDATE timers SET due_at=? WHERE status='active'", Date.now()-1));
+        await wake(stub);
+        expect((await stub.inspect()).active_run.retry_at).toBeGreaterThan(Date.now());
+      }
+      if (mode === "reserve exhausted") await runInDurableObject(stub, (_, state) => state.storage.sql.exec("INSERT INTO meta(key,value) VALUES (?, '100000')", "control_tokens:" + day));
+      const before = modelCalls.length;
+      if (mode !== "reserve exhausted") {
+        const answer = mode === "ordinary request" ? call("budget_reply", {})
+          : mode === "unoffered tool" ? call("set_timer", { delay_seconds: 60 })
+          : call("stop", { target: mode === "out of range" ? "2" : "1" });
+        model.replies([answer]);
+      }
+      await stub.ingest(message(mode === "ordinary request" ? "写一份周报" : "停止追踪"));
+      await wake(stub);
+      const s = await stub.inspect();
+      expect(modelCalls.length-before).toBe(mode === "reserve exhausted" ? 0 : 1);
+      expect(s.control_tokens_today).toBe(mode === "reserve exhausted" ? 100000 : 15);
+      expect(s.timers).toHaveLength(1);
+      expect(s.timers[0].status).toBe(mode === "stop parked tracking" ? "cancelled" : "active");
+      if (mode === "stop parked tracking") {
+        expect(s.outbox.map((v:any) => v.text)).toContain("已停止这项任务或追踪。");
+        const request = modelCalls.at(-1);
+        expect(request.tools.map((t:any) => t.name).sort()).toEqual(["budget_reply", "clarify", "stop"]);
+        expect(request.max_output_tokens).toBe(256);
+        expect(request.input).toHaveLength(1);
+      } else {
+        expect(s.outbox.map((v:any) => v.text)).toContain("我今天的用量已经用完，明天接着处理。");
+        expect(s.active_run).toBeTruthy();
+      }
+    });
+
+    it("cancels a running worker task under the separate control allowance when the tenant budget is exhausted", async () => {
+      const { stub, name } = brain();
+      const reg = (env as any).REGISTRY.getByName("global");
+      const tenant = name.split(":")[0];
+      await reg.createTenant(tenant, tenant);
+      model.replies([call("hand_over", { worker: "sandbox", title: "Track checks", brief: "List the current checks", repository: null, continue_from: null })], [say("")]);
+      await stub.ingest(message("Track checks in a worker"));
+      await wake(stub);
+      expect((await stub.inspect()).tasks[0].status).toBe("running");
+      await reg.setLimits(tenant, { tenant_daily_tokens: 0 });
+      const before = modelCalls.length;
+      model.replies([call("stop", { target: "1" })]);
+      await stub.ingest(message("Call off the worker"));
+      await wake(stub);
+      expect(modelCalls.length - before).toBe(1);
+      expect(JSON.parse(modelCalls.at(-1).input[0].content).targets).toEqual([{ target: "1", kind: "task", label: "Track checks" }]);
+      expect((await stub.inspect()).tasks[0].status).toBe("cancelled");
+    });
+
+    it("retries a pending stop after just the control allowance is raised", async () => {
+      const { stub, name } = brain(), tenant = name.split(":")[0];
+      const reg = (env as any).REGISTRY.getByName("global");
+      await reg.createTenant(tenant, tenant);
+      model.replies([call("set_timer", { delay_seconds: 60, repeat_every_seconds: 600, note: "watch CI", reads: [] })], [say("")]);
+      await stub.ingest(message("Track CI"));
+      await wake(stub);
+      await reg.setLimits(tenant, { scope_daily_tokens: 0, scope_control_daily_tokens: 0 });
+      await runInDurableObject(stub, (_, state) => state.storage.sql.exec("UPDATE timers SET due_at=?", Date.now()-1));
+      await wake(stub);
+      const before = modelCalls.length;
+      await stub.ingest(message("Stop tracking"));
+      await wake(stub);
+      expect(modelCalls.length).toBe(before);
+      expect((await stub.inspect()).timers[0].status).toBe("active");
+      await reg.setLimits(tenant, { scope_control_daily_tokens: 100000 });
+      model.replies([call("stop", { target: "1" })]);
+      await wake(stub);
+      expect(modelCalls.length - before).toBe(1);
+      expect((await stub.inspect()).timers[0].status).toBe("cancelled");
+    });
+
+    it("retries a parked run immediately on a tenant limit raise without another message", async () => {
+      const { stub, name } = brain(), tenant = name.split(":")[0];
+      const reg = (env as any).REGISTRY.getByName("global");
+      await reg.createTenant(tenant, tenant);
+      await reg.setLimits(tenant, { scope_daily_tokens: 0 });
+      await stub.ingest(message("Summarise this"));
+      await wake(stub);
+      const first = (await stub.inspect()).active_run;
+      expect(first.retry_at).toBeGreaterThan(Date.now());
+      await reg.setLimits(tenant, { scope_daily_tokens: 100000 });
+      expect((await stub.inspect()).active_run.retry_at).toBeLessThanOrEqual(Date.now());
+      model.replies([say("")]);
+      await wake(stub);
+      expect((await stub.inspect()).active_run).toBeNull();
+    });
 
     it("waits minutes, not until midnight, and goes on once there is room again, saying it waits only once", async () => {
       const { stub } = brain();
@@ -437,7 +533,7 @@ describe("timers and memory", () => {
     // The console has no worker that acts as a person: one worker, its own option, no way to replace a request.
     const tool = modelCalls[0].tools.find((t: any) => t.name === "hand_over");
     expect(tool.parameters.properties.worker.enum).toEqual(["sandbox"]);
-    expect(Object.keys(tool.parameters.properties)).toEqual(["worker", "title", "brief", "continue_from", "repository", "repositories", "publish", "link_chat"]);
+    expect(Object.keys(tool.parameters.properties)).toEqual(["worker", "title", "brief", "continue_from", "review_pr", "repository", "repositories", "publish", "link_chat"]);
     // Beside each worker's own description in the tool: the deployment's guidance on choosing between them, as it is written.
     expect(modelCalls[0].instructions).toContain("Where to hand work (this deployment's guidance)\nWhich worker for what");
     expect(modelCalls[0].instructions.indexOf("Where to hand work")).toBeLessThan(modelCalls[0].instructions.indexOf("Standing instructions from the people here"));
@@ -685,6 +781,7 @@ describe("timers and memory", () => {
     const after = await runInDurableObject(stub, async (_instance: unknown, state: DurableObjectState) => {
       const sql = state.storage.sql;
       // Put the store back to version 18: what a deployment of main has, with its rows in place.
+      sql.exec("DROP TRIGGER withheld_one_shot_notice");
       sql.exec("DROP INDEX continuations_open");
       sql.exec("DROP TABLE continuations");
       for (const column of ["continuation", "interaction", "first_attempt_at", "uncertain", "unasked", "source", "guard"]) sql.exec(`ALTER TABLE outbox DROP COLUMN ${column}`);
@@ -1377,12 +1474,13 @@ describe("tasks and approvals", () => {
 
   it("does not approve when the question cannot be found where it was shown and could have been changed there", async () => {
     const { stub, id, code } = await taskAwaitingApproval();
+    const subject = `test:note:question-${id}`;
     await runInDurableObject(stub, (_instance: unknown, state: DurableObjectState) => {
       // As if the question had been posted somewhere others can edit it, and that place does not know it.
       state.storage.sql.exec(
         "UPDATE outbox SET target = ?, receipt = ? WHERE ask IS NOT NULL",
         JSON.stringify({ connector: "notes", address: {} }),
-        JSON.stringify({ subject: "test:note:unknown-question", holder: "q" }),
+        JSON.stringify({ subject, holder: "q" }),
       );
     });
     expect((await reply(stub, id, "bob", `approve ${code}`)).error).toMatch(/cannot be found where it was shown/);
@@ -1394,10 +1492,10 @@ describe("tasks and approvals", () => {
     expect((await reply(stub, id, "bob", `approve ${code}`)).error).toMatch(/cannot be identified there/);
     expect(await answersSent(id)).toHaveLength(0);
     await runInDurableObject(stub, (_instance: unknown, state: DurableObjectState) => {
-      state.storage.sql.exec("UPDATE outbox SET receipt = ? WHERE ask IS NOT NULL", JSON.stringify({ subject: "test:note:unknown-question", holder: "q" }));
+      state.storage.sql.exec("UPDATE outbox SET receipt = ? WHERE ask IS NOT NULL", JSON.stringify({ subject, holder: "q" }));
     });
     // Where it is known and unchanged, the same approval goes through.
-    notes.set("test:note:unknown-question", { revision: 1, holder: "q", deleted: false, edited: false });
+    notes.set(subject, { revision: 1, holder: "q", deleted: false, edited: false });
     expect(await reply(stub, id, "bob", `approve ${code}`)).toMatchObject({ ok: true, decision: "allow" });
   });
 
@@ -1643,6 +1741,7 @@ describe("tasks and approvals", () => {
     const rows = await runInDurableObject(scope.stub, (_instance: unknown, state: DurableObjectState) => {
       const sql = state.storage.sql;
       // Put the store back to how version 9 left it, with two questions waiting to go out.
+      sql.exec("DROP TRIGGER withheld_one_shot_notice");
       sql.exec("ALTER TABLE outbox DROP COLUMN started");
       sql.exec("DROP TABLE unsettled");
       sql.exec("ALTER TABLE outbox DROP COLUMN review");
@@ -1903,18 +2002,22 @@ describe("tasks and approvals", () => {
 
   it("shows what was decided on a question that a newer one replaced before the answer was confirmed", async () => {
     const { stub, id, code } = await taskAwaitingApproval();
-    await task(id).configure({ answerDelayMs: 1_500 });
+    await task(id).holdAnswer();
     // One run passes the answer on; another wakes for the second question and has nothing to add.
     model.replies([call("answer_task", { task_id: id, decision: "allow", reason: "ok" })], [say("")], [say("")]);
     const callsBefore = modelCalls.length;
-    // Left to its own alarm this time, so that something else can reach the Brain while it works.
     await stub.ingest(message(`approve ${code}`, { user: "bob", session_key: "chat" }));
-    // The worker has the answer, and puts its next question before the Brain hears that it landed.
-    await vi.waitFor(async () => expect(await answersSent(id)).toHaveLength(1), { timeout: 8_000, interval: 50 });
-    await stub.taskEvent(id, 2, "needs_input", { ...ask, id: "q-2" });
-    // Nothing is said about the first question until it is known how it ended.
-    expect(await closures(stub)).toEqual([null, null]);
-
+    const answering = wake(stub);
+    try {
+      // The worker recorded the answer. It holds its acknowledgement until the new question arrives.
+      await vi.waitFor(async () => expect(await answersSent(id)).toHaveLength(1), { timeout: 8_000, interval: 10 });
+      await stub.taskEvent(id, 2, "needs_input", { ...ask, id: "q-2" });
+      expect(await closures(stub)).toEqual([null, null]);
+    } finally {
+      await task(id).releaseAnswer();
+      await answering;
+    }
+    await wake(stub);
     // Then the first card says what happened to it. The second question is still open.
     await vi.waitFor(async () => expect((await closures(stub))[0]).toMatchObject({ state: "approved" }), { timeout: 8_000, interval: 50 });
     expect((await closures(stub))[1]).toBeNull();
@@ -2038,11 +2141,11 @@ describe("tasks and approvals", () => {
     expect(outputs.at(-1).error).toMatch(/too long|at most|8000|8,000/);
   });
 
-  it("queues a review with its parts, and with the same review in words for where lines cannot carry comments", async () => {
+  it.each([null, "a".repeat(64)])("queues a review with its parts and fallback text (commit %s)", async (commit) => {
     const { stub } = brain("chat");
     const comments = [{ path: "src/a.ts", line: 12, body: "off by one" }];
     model.replies(
-      [call("send_review", { summary: "One problem.", commit: null, comments })],
+      [call("send_review", { summary: "One problem.", commit, comments })],
       [call("send_review", { summary: "x", commit: "abc", comments: [] })],
       [call("send_review", { summary: "x", commit: null, comments: [{ path: "../etc/passwd", line: 1, body: "b" }] })],
       [call("send_review", { summary: "x".repeat(4_000), commit: null, comments: Array.from({ length: 5 }, () => ({ path: "a", line: 1, body: "y".repeat(1_000) })) })],
@@ -2052,13 +2155,13 @@ describe("tasks and approvals", () => {
     await wake(stub);
     const outputs = toolOutputs();
     expect(outputs[0]).toMatchObject({ ok: true });
-    expect(outputs[1].error).toMatch(/40-character SHA/);
+    expect(outputs[1].error).toMatch(/40- or 64-character commit SHA/);
     expect(outputs[2].error).toMatch(/path inside the repository/);
     expect(outputs[3].error).toMatch(/too long/);
     const rows = await runInDurableObject(stub, (_instance: unknown, state: DurableObjectState) => state.storage.sql.exec("SELECT text, review FROM outbox WHERE review IS NOT NULL").toArray());
     expect(rows).toHaveLength(1);
     expect(rows[0].text).toBe("One problem.\n\nsrc/a.ts:12\noff by one");
-    expect(JSON.parse(String(rows[0].review))).toEqual({ summary: "One problem.", comments });
+    expect(JSON.parse(String(rows[0].review))).toEqual({ summary: "One problem.", comments, ...(commit ? { commit } : {}) });
   });
 
   it("waits at least as long as the outside system asked before delivering again, however long", async () => {
@@ -2299,6 +2402,7 @@ describe("records and limits", () => {
   });
 
   it("goes by the limits the operator set for the tenant: read and set by figure, back to the default by null, and nothing that is not a limit", async () => {
+    await reset(); // This scenario checks globally keyed task slots and usage counters.
     const { stub, name } = brain();
     const tenant = name.split(":")[0];
     const registry = (env as any).REGISTRY.getByName("global");
@@ -2308,7 +2412,7 @@ describe("records and limits", () => {
       return { status: response.status, ...((await response.json()) as { limits?: Record<string, number>; overrides?: Record<string, number>; defaults?: Record<string, number>; least?: Record<string, number>; most?: Record<string, number>; error?: string }) };
     };
     // Nothing set: the defaults.
-    const defaults = { scope_daily_tokens: 2_000_000, tenant_daily_tokens: 20_000_000, scope_active_tasks: 3, tenant_sandboxes: 5, run_steps: 16, task_minutes: 120, task_model_calls: 400 };
+    const defaults = { scope_daily_tokens: 2_000_000, scope_control_daily_tokens: 100_000, tenant_daily_tokens: 20_000_000, scope_active_tasks: 3, tenant_sandboxes: 5, run_steps: 16, task_minutes: 120, task_model_calls: 400 };
     expect(await admin("GET")).toMatchObject({ status: 200, limits: defaults, overrides: {}, defaults, least: { run_steps: 1, task_minutes: 5, task_model_calls: 1, scope_active_tasks: 0 }, most: { scope_active_tasks: 50, task_minutes: 480 } });
     // Set by figure; those not named stay as they are.
     expect((await admin("PUT", { scope_active_tasks: 1, tenant_daily_tokens: 30_000_000 })).limits).toEqual({ ...defaults, scope_active_tasks: 1, tenant_daily_tokens: 30_000_000 });
@@ -2350,8 +2454,8 @@ describe("records and limits", () => {
     expect(String(toolOutputs().at(-1).error)).toContain("the limit set for this place is none");
     await admin("PUT", { scope_active_tasks: 1 });
 
-    // And what it may spend in a day: set to nothing, the next run waits for tomorrow without asking the model.
-    await admin("PUT", { scope_daily_tokens: 0 });
+    // With both daily allowances disabled, even an addressed request with an active task waits without a model call.
+    await admin("PUT", { scope_daily_tokens: 0, scope_control_daily_tokens: 0 });
     const asked = modelCalls.length;
     await stub.ingest(message("and another"));
     await wake(stub);
@@ -2360,7 +2464,7 @@ describe("records and limits", () => {
     expect((await stub.inspect()).limits.scope_daily_tokens).toBe(0);
 
     // Back to the default by null; with nothing left set, as if never set.
-    expect((await admin("PUT", { scope_daily_tokens: null, scope_active_tasks: null, tenant_daily_tokens: null })).limits).toEqual(defaults);
+    expect((await admin("PUT", { scope_daily_tokens: null, scope_control_daily_tokens: null, scope_active_tasks: null, tenant_daily_tokens: null })).limits).toEqual(defaults);
     expect((await registry.recordUsage(tenant, 0)).allowed).toBe(false);
     // How far one run may go: with a single step, a run that would have gone on to a second is ended as it stands.
     const third = `${tenant}-steps`;

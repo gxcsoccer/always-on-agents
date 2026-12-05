@@ -11,6 +11,7 @@
  * apart by a moment, and someone who changes it just then can still be written over. That is accepted (see the design);
  * what is read back after is told where it is not what was written.
  */
+import { isCommitId } from "../git-object-id";
 import { githubFetch } from "./github-call";
 
 const API = "https://api.github.com";
@@ -58,6 +59,10 @@ export interface Ours {
   mark: string;
 }
 
+function ownsHead(heads: string[], sha: string): boolean {
+  return heads.includes(sha) && heads.every(head => isCommitId(head, sha.length));
+}
+
 /** Why one is not ours, or why something is not done to it. */
 export type Why = "author" | "mark" | "branch" | "base" | "merged" | "closed" | "moved" | "taken" | "changed" | "not_accepted";
 
@@ -68,7 +73,7 @@ export function whyNot(pull: PullFacts, ours: Ours): Why | undefined {
   if (pull.base !== ours.base) return "base";
   if (pull.merged) return "merged";
   if (pull.state !== "open") return "closed";
-  if (!ours.heads.includes(pull.head.sha)) return "moved";
+  if (!ownsHead(ours.heads, pull.head.sha)) return "moved";
   return undefined;
 }
 
@@ -108,15 +113,16 @@ export function owned(pull: PullFacts, ours: Ours): Why | undefined {
   if (pull.author !== ours.account) return "author";
   if (!pull.body.trimEnd().endsWith(ours.mark)) return "mark";
   if (pull.head.repo !== ours.repo || pull.head.ref !== ours.branch) return "branch";
-  if (!ours.heads.includes(pull.head.sha)) return "moved";
+  if (!ownsHead(ours.heads, pull.head.sha)) return "moved";
   return undefined;
 }
 
 /** What a write came to, before anything is read back: taken (GitHub answered that it was), refused outright, or not known (it may have been). */
 export type Wrote = { state: "accepted"; pull?: PullFacts } | { state: "refused"; why: Why; detail?: string } | { state: "unauthorised" } | { state: "no_access" } | { state: "failed" } | { state: "unknown" };
 
-const api = (held: Held, path: string, init: RequestInit = {}) =>
-  githubFetch(`${API}${path}`, { ...init, redirect: "manual", headers: { authorization: `Bearer ${held.token}`, accept: "application/vnd.github+json", "user-agent": "always-on-agent", "x-github-api-version": "2022-11-28", ...(init.body ? { "content-type": "application/json" } : {}) }, signal: AbortSignal.timeout(WRITE_TIMEOUT_MS) }, { entry: "grant", credential: "personal" });
+type ReadCredential = { token: string; credential?: "personal" | "installation" | "token" };
+const api = (held: ReadCredential, path: string, init: RequestInit = {}) =>
+  githubFetch(`${API}${path}`, { ...init, redirect: "manual", headers: { authorization: `Bearer ${held.token}`, accept: "application/vnd.github+json", "user-agent": "always-on-agent", "x-github-api-version": "2022-11-28", ...(init.body ? { "content-type": "application/json" } : {}) }, signal: AbortSignal.timeout(WRITE_TIMEOUT_MS) }, { entry: "grant", credential: held.credential ?? "personal" });
 
 /** How long any one request to GitHub is waited on. */
 export const WRITE_TIMEOUT_MS = 20_000;
@@ -148,10 +154,11 @@ export function factsOf(value: unknown): PullFacts | undefined {
     body?: unknown;
     user?: { id?: unknown };
     head?: { ref?: unknown; sha?: unknown; repo?: { full_name?: unknown } | null };
-    base?: { ref?: unknown };
+    base?: { ref?: unknown; sha?: unknown };
   } | null;
   if (!it || typeof it.number !== "number" || typeof it.html_url !== "string" || typeof it.title !== "string" || typeof it.user?.id !== "number") return undefined;
-  if (typeof it.head?.ref !== "string" || typeof it.head.sha !== "string" || typeof it.base?.ref !== "string") return undefined;
+  if (typeof it.head?.ref !== "string" || !isCommitId(it.head.sha) || typeof it.base?.ref !== "string") return undefined;
+  if (it.base.sha !== undefined && !isCommitId(it.base.sha, it.head.sha.length)) return undefined;
   return {
     number: it.number,
     url: it.html_url,
@@ -185,13 +192,13 @@ export async function readPull(held: Held, repo: string, number: number): Promis
 }
 
 /** The commit a branch is at now: null where there is no such branch; undefined where that cannot be found out. */
-export async function branchHead(held: Held, repo: string, branch: string): Promise<string | null | undefined> {
+export async function branchHead(held: ReadCredential, repo: string, branch: string): Promise<string | null | undefined> {
   try {
     const answer = await api(held, `/repos/${repo}/git/ref/heads/${branch.split("/").map(encodeURIComponent).join("/")}`);
     if (answer.status === 404) return null;
     if (!answer.ok) return undefined;
     const ref = (await answer.json().catch(() => null)) as { ref?: unknown; object?: { sha?: unknown } } | null;
-    return ref?.ref === `refs/heads/${branch}` && typeof ref.object?.sha === "string" ? ref.object.sha : undefined;
+    return ref?.ref === `refs/heads/${branch}` && isCommitId(ref.object?.sha) ? ref.object.sha : undefined;
   } catch {
     return undefined;
   }

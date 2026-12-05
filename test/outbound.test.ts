@@ -49,6 +49,27 @@ describe("reading a push", () => {
     ]);
   });
 
+  it("reads SHA-256 create and delete packets using full-width zero IDs", () => {
+    const zero = "0".repeat(64), head = "a".repeat(64);
+    const refs = parseReceivePack(pushBody(`${zero} ${head} refs/heads/new`, `${head} ${zero} refs/heads/old`))!;
+    expect(refs).toEqual([{ old: zero, new: head, ref: "refs/heads/new" }, { old: head, new: zero, ref: "refs/heads/old" }]);
+    expect(describePush("acme/demo", refs)).toContain("create branch new");
+    expect(describePush("acme/demo", refs)).toContain("delete branch old");
+  });
+
+  it("checks both ends, every command, shallow boundary and advertised object format", () => {
+    const head = "a".repeat(64), next = "b".repeat(64);
+    for (const [from, to] of [[head, A], [A, head], [head, next.toUpperCase()], [head, next.slice(1)]]) {
+      expect(parseReceivePack(pushBody(`${from} ${to} refs/heads/main`))).toBeUndefined();
+    }
+    expect(parseReceivePack(pushBody(`${head} ${next} refs/heads/new`, `${A} ${B} refs/heads/old`))).toBeUndefined();
+    const wire = (boundary: string, format: string) => new TextEncoder().encode(pkt(`shallow ${boundary}\n`) +
+      pkt(`${head} ${next} refs/heads/main\0report-status object-format=${format}\n`) + "0000");
+    expect(parseReceivePack(wire(head, "sha256"))).toEqual([{ old: head, new: next, ref: "refs/heads/main" }]);
+    for (const boundary of [A, "0".repeat(64), head.slice(1)]) expect(parseReceivePack(wire(boundary, "sha256"))).toBeUndefined();
+    expect(parseReceivePack(wire(head, "sha1"))).toBeUndefined();
+  });
+
   it("reads a push from a shallow clone, which lists its shallow boundary first", () => {
     // Captured from `git push` in a --depth 1 clone (git 2.54).
     const body = new TextEncoder().encode(pkt(`shallow ${A}\n`) + pkt(`${A} ${B} refs/heads/main\0 report-status-v2 side-band-64k quiet object-format=sha1 agent=git/2.54.0\n`) + "0000PACK....");
@@ -250,7 +271,7 @@ describe("git over the proxy", () => {
       expect(forwarded.at(-1)!.headers.get("authorization"), path).toBe("Bearer token-for-infra");
     }
     const before = forwarded.length;
-    for (const path of ["contents/README.md", "collaborators", "", "commits", "issues/7/timeline", "pulls/3/files", "actions/secrets"]) {
+    for (const path of ["contents/README.md", "collaborators", "", "commits/main/status", "issues/7/timeline", "pulls/3/requested_reviewers", "actions/secrets"]) {
       const answered = await send(`https://api.github.com/repos/acme/infra${path ? `/${path}` : ""}`);
       expect(answered.status, path).toBe(403);
     }
@@ -258,6 +279,81 @@ describe("git over the proxy", () => {
     // (Git, what cloning needs, is as ever.)
     await send("https://github.com/acme/infra.git/info/refs?service=git-upload-pack");
     expect(forwarded.at(-1)!.headers.get("authorization")).toBe(`Basic ${btoa("x-access-token:token-for-infra")}`);
+  });
+
+  it("reads PR reviews and files with the person's token, with pagination confined to the assigned repository", async () => {
+    const { send, recorded } = await proxyFor({ repository: "acme/demo", others: ["acme/infra"], otherTokens: { "acme/infra": "infra-read" }, personal: ["acme/infra"] });
+    const pull = "https://api.github.com/repos/acme/infra/pulls/46";
+    for (const detail of ["reviews", "reviews/12", "reviews/12/comments", "comments", "files", "commits"]) {
+      const url = `${pull}/${detail}?per_page=20&page=2`;
+      const next = `<${pull}/${detail}?per_page=20&page=3>; rel="next"`;
+      answers.push(() => Response.json([{ id: 12 }], { headers: { link: next } }));
+      const response = await send(url);
+      expect(response.status, detail).toBe(200);
+      expect(await response.json()).toEqual([{ id: 12 }]);
+      expect(response.headers.get("link")).toBe(next);
+      expect(forwarded.at(-1)).toMatchObject({ method: "GET", url });
+      expect(forwarded.at(-1)!.headers.get("authorization")).toBe("Bearer infra-read");
+    }
+
+    const before = forwarded.length;
+    for (const [path, init] of [
+      ["reviews/12/events", {}],
+      ["files?custom=1", {}],
+      ["reviews", { headers: { accept: "text/html" } }],
+    ] as const) {
+      const response = await send(`${pull}/${path}`, init);
+      expect(response.status, path).toBe(403);
+      expect(await response.json()).toMatchObject({ message: expect.stringContaining("Sandbox egress refused this request before contacting GitHub") });
+      expect((await recorded("noteGithubRead")).at(-1)).toMatchObject({ kind: "other", rejected: true });
+    }
+    expect((await send(`${pull}/commits`, { method: "HEAD" })).status).toBe(403);
+    expect((await send("https://api.github.com/repos/acme/ungiven/pulls/46/files")).status).toBe(403);
+    expect(forwarded).toHaveLength(before);
+
+    answers.push(() => Response.json({ message: "Resource not accessible by integration" }, { status: 403 }));
+    const upstream = await send(`${pull}/files`);
+    expect(upstream.status).toBe(403);
+    expect(await upstream.json()).toEqual({ message: "Resource not accessible by integration" });
+    expect(forwarded).toHaveLength(before + 1);
+  });
+
+  it("forwards personal commit reads as JSON for the repository lent to the task", async () => {
+    const { send } = await proxyFor({ repository: "acme/demo", others: ["acme/infra"], otherTokens: { "acme/infra": "infra-read" }, personal: ["acme/infra"] });
+    for (const path of [
+      `commits/${A}`, `commits/${"f".repeat(64)}`, "commits/v1.2.0?page=2",
+      "commits", "commits?sha=fix%2Fone&path=src%2Findex.ts&since=2026-01-01&until=2026-02-01&per_page=10&page=2",
+      "compare/main...fix/one?per_page=5&page=2", "pulls/46/commits",
+    ]) {
+      const url = `https://api.github.com/repos/acme/infra/${path}`;
+      const body = path.startsWith("commits?") || path === "commits" || path.startsWith("pulls/") ? [{ sha: A }] : { sha: A };
+      answers.push(() => Response.json(body));
+      const response = await send(url, { headers: { accept: "application/vnd.github+json" } });
+      expect(response.status, path).toBe(200);
+      expect(await response.json()).toEqual(body);
+      expect(forwarded.at(-1)).toMatchObject({ method: "GET", url });
+      expect(forwarded.at(-1)!.headers.get("authorization")).toBe("Bearer infra-read");
+    }
+  });
+
+  it("refuses personal commit reads locally outside the JSON routes and their supported filters", async () => {
+    const { send } = await proxyFor({ repository: "acme/demo", others: ["acme/infra"], otherTokens: { "acme/infra": "infra-read" }, personal: ["acme/infra"] });
+    const repo = "https://api.github.com/repos/acme/infra";
+    for (const [path, init] of [
+      ["commits/main", { headers: { accept: "application/vnd.github.diff" } }],
+      ["compare/main...topic", { headers: { accept: "application/json, application/vnd.github.patch" } }],
+      ["commits", { headers: { accept: "application/vnd.github.diff+json" } }],
+      ["commits?author=someone", {}], ["commits/main?path=src", {}],
+      ["compare/main...topic?sha=other", {}], ["commits/main/status", {}], ["commits/main/pulls", {}],
+      ["compare/main", {}], ["compare/main...other...third", {}], ["compare/main...someone:topic", {}],
+    ] as const) {
+      const response = await send(`${repo}/${path}`, init);
+      expect(response.status, path).toBe(403);
+      expect(await response.json()).toMatchObject({ message: expect.stringContaining("Sandbox egress refused this request before contacting GitHub.") });
+    }
+    expect((await send(`${repo}/commits`, { method: "HEAD" })).status).toBe(403);
+    expect((await send("https://api.github.com/repos/acme/ungiven/commits/main")).status).toBe(403);
+    expect(forwarded).toHaveLength(0);
   });
 
   it("reads nothing on the API with a person's credential that is no longer to be had: not as anyone, nor with the one that is allowed nothing", async () => {
@@ -481,7 +577,7 @@ describe("GitHub's API over the proxy", () => {
     expect(await read("https://api.github.com/search/issues?q=dst")).toBe("Bearer test-public-token");
     for (const path of ["issues?state=all", "issues/7", "issues/7/comments", "issues/comments", "issues/comments/55", "pulls", "pulls/3", "pulls/3/comments", "pulls/comments", "Issues/7"]) expect(await read(`https://api.github.com/repos/acme/demo/${path}`), path).toBe("Bearer test-public-token");
     // Its files, who works on it, what it is: only by right. As anyone would see them.
-    for (const path of ["contents/README.md", "collaborators", "", "commits", "issuesx", "pulls-and-more"]) expect(await read(`https://api.github.com/repos/acme/demo${path ? `/${path}` : ""}`), path).toBeNull();
+    for (const path of ["contents/README.md", "collaborators", "", "commits", "commits/main", "compare/main...topic", "issuesx", "pulls-and-more"]) expect(await read(`https://api.github.com/repos/acme/demo${path ? `/${path}` : ""}`), path).toBeNull();
     // Nor anything else under them: only what is named. Nor a listing narrowed by anything but the plain ways.
     for (const path of ["issues/7/timeline", "issues/7/events", "issues/events", "issues/7/issue-field-values", "issues/7/labels", "issues/7/reactions", "issues/7/comments/9", "pulls/3/files", "pulls/3/reviews", "pulls/3/commits", "issues/x", "issues?state=open&field=priority", "pulls?custom=1"]) expect(await read(`https://api.github.com/repos/acme/demo/${path}`), path).toBeNull();
     answers.push(() => Response.json({ total_count: 0, incomplete_results: false, items: [] }));
@@ -684,7 +780,12 @@ describe("GitHub's API over the proxy", () => {
     // Only to the one endpoint, as it is: nothing added to its address.
     expect((await send("https://api.github.com/graphql?x=1", { method: "POST", body: JSON.stringify({ query: "{ viewer { login } }" }) })).status).toBe(403);
     const personal = await proxyFor({ repository: "acme/demo", personal: ["acme/demo"] } as any);
-    expect((await personal.send("https://api.github.com/graphql", { method: "POST", body: JSON.stringify({ query: "{ viewer { login } }" }) })).status).toBe(403);
+    const local = await personal.send("https://api.github.com/graphql", { method: "POST", body: JSON.stringify({ query: "{ viewer { login } }" }) });
+    expect(local.status).toBe(403);
+    const error = await local.json() as { message: string };
+    expect(error.message).toContain("Sandbox egress refused this request before contacting GitHub");
+    expect(error.message).toContain("gh api repos/OWNER/REPO/pulls/N/reviews --paginate");
+    expect(error.message).toContain("gh api repos/OWNER/REPO/pulls/N/files --paginate");
     expect(forwarded.length).toBe(before);
   });
 
@@ -941,4 +1042,81 @@ describe("a draft pull request asked for over the proxy (docs/design/draft-prs.z
     expect(answer.status).toBe(409);
     expect(await answer.json()).toEqual({ message: expect.stringContaining("someone else has pushed") });
   });
+});
+
+describe("the source of review evidence", () => {
+  it.each([
+    ["issues/4", { issue_field_values: ["private field"] }, "shared"],
+    ["issues/4/comments", [], "shared"], ["pulls/22", {}, "shared"],
+    ["pulls/22/reviews", [{ state: "APPROVED", submitted_at: "2025-01-01" }], "shared"],
+    ["pulls/22/reviews", [{ state: "PENDING", submitted_at: null }], "draft_review"],
+    ["check-runs/42/annotations", [], "shared"], ["check-suites/7/check-runs", [], "shared"],
+    ["commits/abc/statuses", [], "shared"], ["actions/runs/3/jobs", {}, "shared"], ["actions/jobs/3/logs", {}, "shared"],
+    ["labels", [], "shared"], ["milestones", [], "shared"], ["contents/docs/secrets", {}, "shared"],
+    ["releases/latest", { draft: false, published_at: "2025-01-01" }, "shared"],
+    ["releases", [{ draft: false, published_at: "2025-01-01" }, { draft: true }], "draft_release"],
+    ["releases/7", { draft: true }, "draft_release"], ["releases/assets/1", {}, "draft_release"],
+    ["security-advisories", [], "advisory"], ["private-vulnerability-reporting", {}, "advisory"],
+    ["actions/secrets", {}, "secret"], ["actions/variables", {}, "secret"], ["environments/staging", {}, "environment"],
+    ["deployments/123/statuses", {}, "environment"], ["hooks", {}, "unverified"],
+  ] as const)("classifies %s from the successful response", async (path, payload, category) => {
+    const { send, recorded } = await proxyFor({ review: true, repository: "acme/demo" });
+    answers.push(() => Response.json(payload));
+    const response = await send("https://api.github.com/repos/acme/demo/" + path);
+    expect(response.status).toBe(200);
+    expect(await response.text()).not.toContain("private field");
+    expect(await recorded("audience")).toEqual([category]);
+  });
+
+  it.each([true,false])("checks the parent of each inline comment (submitted=%s)", async submitted => {
+    const { send, recorded } = await proxyFor({ review: true, repository: "acme/demo" });
+    answers.push(() => Response.json([{ pull_request_url: "https://api.github.com/repos/acme/demo/pulls/22", pull_request_review_id: 37 }]),
+      () => Response.json(submitted ? { id: 37, state: "COMMENTED", submitted_at: "2025-01-01" } : { id: 37, state: "PENDING" }));
+    await send("https://api.github.com/repos/acme/demo/pulls/22/comments");
+    expect(await recorded("audience")).toEqual([submitted ? "shared" : "draft_review"]);
+    expect(forwarded.at(-1)?.url).toBe("https://api.github.com/repos/acme/demo/pulls/22/reviews/37");
+  });
+
+  it.each([true,false])("uses the actual cross-repository response (public=%s)", async open => {
+    const { send, recorded } = await proxyFor({ review: true, repository: "acme/demo", others: ["other/src"], otherTokens: { "other/src": "lent" } });
+    answers.push(() => open ? Response.json({ title: "public bytes" }) : new Response(null, { status: 404 }), () => Response.json({ title: "authorised bytes" }));
+    const response = await send("https://api.github.com/repos/other/src/issues/1");
+    expect(await response.json()).toEqual({ title: open ? "public bytes" : "authorised bytes" });
+    expect(forwarded.map(r => r.headers.has("authorization"))).toEqual(open ? [false] : [false,true]);
+    expect(await recorded("audience")).toEqual([open ? "shared" : "other_repo"]);
+  });
+
+  it("keeps the private base of the reviewed PR and strips a narrower fork and viewer fields", async () => {
+    const { send, recorded } = await proxyFor({ review: true, repository: "acme/demo" });
+    answers.push(() => Response.json({ base: { repo: { full_name: "acme/demo", private: true }, sha: A },
+      head: { repo: { full_name: "other/fork", private: true }, ref: "narrow" }, permissions: { admin: true } }));
+    expect(await (await send("https://api.github.com/repos/acme/demo/pulls/12")).json()).toEqual({
+      base: { repo: { full_name: "acme/demo", private: true }, sha: A }, head: null,
+    });
+    expect(await recorded("audience")).toEqual(["shared"]);
+  });
+
+  it("attributes search after repository filtering and removing private issue fields", async () => {
+    const { send, recorded } = await proxyFor({ review: true, repository: "acme/demo" });
+    answers.push(() => Response.json({ items: [{ repository_url: "https://api.github.com/repos/acme/demo", issue_field_values: ["private field"] },
+      { repository_url: "https://api.github.com/repos/other/hidden", title: "different repo" }], total_count: 2 }));
+    const response = await send("https://api.github.com/search/issues?q=repo%3Aacme%2Fdemo");
+    expect(response.ok).toBe(true);
+    expect(await response.text()).not.toMatch(/private field|different repo/);
+    expect(await recorded("audience")).toEqual(["shared"]);
+  });
+});
+
+it("serves the review worker's normal Git and repository reads and rejects pushes and API writes", async () => {
+  const { send, recorded } = await proxyFor({ review: true, repository: "acme/demo" });
+  const remote = "https://github.com/acme/demo.git";
+  expect((await send(remote + "/info/refs?service=git-upload-pack")).status).toBe(200);
+  const path = "/repos/acme/demo/contents/context.ts";
+  answers.push(() => Response.json({ name: "context.ts" }));
+  expect((await send("https://api.github.com" + path)).status).toBe(200);
+  expect(await recorded("review_source")).toEqual([path]);
+  const reads = forwarded.length;
+  expect((await send(remote + "/info/refs?service=git-receive-pack")).status).toBe(403);
+  expect((await send("https://api.github.com/repos/acme/demo/pulls", { method: "POST", body: "{}" })).status).toBe(403);
+  expect(forwarded).toHaveLength(reads);
 });

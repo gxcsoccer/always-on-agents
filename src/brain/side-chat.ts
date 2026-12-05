@@ -14,7 +14,7 @@
  * reading goes by that time itself, so nothing older is read back while it waits to be emptied.
  */
 import type { InboundEvent, Target } from "../events";
-import type { BrainStore, Wakes } from "./store";
+import type { BrainStore, InboxRow, Wakes } from "./store";
 
 /** As the connector last told it. `place`: where the chat itself is answered, for the system's own lines about listening. */
 export interface Listening {
@@ -93,8 +93,11 @@ export class SideChat implements Wakes {
   /** Keeps one message heard here, under the generation it was heard under. Says whether it was new. */
   keep(event: InboundEvent, gen: number, at = Date.now()): boolean {
     const written = Number(event.data?.written_at);
+    // The two tables have separate IDs. Capture the last assigned inbox ID in the same insert,
+    // so an addressed request can tell which messages it had already heard, even in one millisecond.
     const kept = this.#s.rows(
-      "INSERT OR IGNORE INTO side_chat (source, source_id, session_key, person, text, written_at, received_at, gen) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+      `INSERT OR IGNORE INTO side_chat (source, source_id, session_key, person, text, written_at, received_at, gen, after_inbox)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'inbox'), 0)) RETURNING id`,
       event.source,
       event.source_id,
       event.session_key,
@@ -133,6 +136,38 @@ export class SideChat implements Wakes {
     for (const person of people) this.#s.sql.exec("INSERT INTO side_chat_members (person, joined_at, left_at) VALUES (?, 0, ?) ON CONFLICT(person) DO UPDATE SET left_at = MAX(COALESCE(left_at, 0), excluded.left_at)", person, at);
   }
 
+  /** Both history pagination and review lookup enforce the same membership, retention and withdrawal rules. */
+  #visible(person: string, sessionKey: string, now: number, condition: string, bindings: (string | number)[], order: "received_at" | "written_at", limit: number) {
+    const state = this.state();
+    if (!state?.on) throw new Error("listening is not on in this chat, so there is nothing heard here to read");
+    // In the chat, as far as is known: came in, and not left since, by word of both. Or, where that word is
+    // missing (missed), taken to be here from when they were first found writing here since they last left:
+    // kept apart from what word says, so that word of their coming in, come later, still counts as it says.
+    const row = this.#s.rows<{ joined_at: number; left_at: number | null; guessed_at: number | null }>("SELECT joined_at, left_at, guessed_at FROM side_chat_members WHERE person = ?", person)[0];
+    const since = !row ? undefined : row.left_at === null || row.joined_at > row.left_at ? row.joined_at : row.guessed_at !== null && row.guessed_at > row.left_at ? row.guessed_at : undefined;
+    if (since === undefined) {
+      this.#s.sql.exec("INSERT INTO side_chat_members (person, joined_at, left_at, guessed_at) VALUES (?, 0, 0, ?) ON CONFLICT(person) DO UPDATE SET guessed_at = excluded.guessed_at", person, now);
+      return;
+    }
+    return this.#s.rows<{ id: number; person: string; text: string; received_at: number; written_at: number; after_inbox: number | null }>(
+      `SELECT id, person, text, received_at, written_at, after_inbox FROM side_chat
+       WHERE session_key = ? AND text IS NOT NULL AND recalled = 0 AND gen = ?
+         AND received_at > ? AND written_at >= ? AND ${condition}
+       ORDER BY ${order} DESC, id DESC LIMIT ?`,
+      sessionKey, state.gen, now - state.retention_ms, since, ...bindings, limit,
+    );
+  }
+
+  /** Messages already present when the requester spoke. Older rows only establish precedence by a strictly earlier receipt time. */
+  beforeRequest(person: string, event: InboxRow, since: number, askedAt: number, limit: number) {
+    const rows = this.#visible(person, event.session_key, Date.now(),
+      "written_at BETWEEN ? AND ? AND (after_inbox < ? OR (after_inbox IS NULL AND received_at < ?))",
+      [since, askedAt, event.id, event.received_at], "written_at", limit);
+    return (rows ?? []).map(row => ({
+      at: row.written_at, inbox: row.after_inbox ?? 0, heard: row.id, text: row.text.slice(0, MAX_SIDE_READ_TEXT),
+    }));
+  }
+
   /**
    * What was heard in one conversation here, for one person: only what was said while they were in
    * the chat as far as that is known, within the chat's retention, not taken back, and under the
@@ -141,18 +176,6 @@ export class SideChat implements Wakes {
    * nothing earlier. Latest first in what is looked through, oldest first in what is given.
    */
   read(person: string, sessionKey: string, ask: { query?: string; before?: string; limit?: number }, now = Date.now()): { messages: { at: string; by: string; text: string }[]; earlier?: string; note: string } {
-    const state = this.state();
-    if (!state?.on) throw new Error("listening is not on in this chat, so there is nothing heard here to read");
-    // In the chat, as far as is known: came in, and not left since, by word of both. Or, where that word is
-    // missing (missed), taken to be here from when they were first found writing here since they last left:
-    // kept apart from what word says, so that word of their coming in, come later, still counts as it says.
-    const row = this.#s.rows<{ joined_at: number; left_at: number | null; guessed_at: number | null }>("SELECT joined_at, left_at, guessed_at FROM side_chat_members WHERE person = ?", person)[0];
-    const since = !row ? undefined : row.left_at === null || row.joined_at > row.left_at ? row.joined_at : row.guessed_at !== null && row.guessed_at > row.left_at ? row.guessed_at : undefined;
-    const known = since === undefined ? undefined : { joined_at: since };
-    if (!known) {
-      this.#s.sql.exec("INSERT INTO side_chat_members (person, joined_at, left_at, guessed_at) VALUES (?, 0, 0, ?) ON CONFLICT(person) DO UPDATE SET guessed_at = excluded.guessed_at", person, now);
-      return { messages: [], note: "It is not known since when the person who asked is in this chat, so nothing heard before now is read back to them." };
-    }
     // Before a time, or before the very message an earlier call stopped at (`earlier`: its time and
     // its place, so that messages of the same millisecond are neither skipped nor given twice).
     const cursor = /^c(\d+)\.(\d+)$/.exec(ask.before ?? "");
@@ -164,26 +187,14 @@ export class SideChat implements Wakes {
     const words = (ask.query ?? "").split(/\s+/).filter((each) => each !== "").slice(0, 10);
     const like = words.map(() => " AND instr(lower(text), lower(?)) > 0").join("");
     const until = Number.isFinite(before) ? before : Number.MAX_SAFE_INTEGER;
-    const rows = this.#s.rows<{ id: number; person: string; text: string; received_at: number; written_at: number | null }>(
-      `SELECT id, person, text, received_at, written_at FROM side_chat
-        WHERE session_key = ? AND text IS NOT NULL AND recalled = 0 AND gen = ? AND received_at > ? AND written_at IS NOT NULL AND written_at >= ? AND (received_at < ? OR (received_at = ? AND id < ?))${like}
-        ORDER BY received_at DESC, id DESC LIMIT ?`,
-      sessionKey,
-      state.gen,
-      now - state.retention_ms,
-      // (Whether it was said while they were here goes by when it was written, as the chat service says: a message
-      // can reach the agent later than people came and went. One whose writing time is not known is not shown to be.)
-      known.joined_at,
-      until,
-      until,
-      beforeId,
-      ...words,
-      limit + 1,
-    );
+    const rows = this.#visible(person, sessionKey, now,
+      `(received_at < ? OR (received_at = ? AND id < ?))${like}`,
+      [until, until, beforeId, ...words], "received_at", limit + 1);
+    if (!rows) return { messages: [], note: "It is not known since when the person who asked is in this chat, so nothing heard before now is read back to them." };
     const more = rows.length > limit;
     const given = rows.slice(0, limit).reverse();
     return {
-      messages: given.map((each) => ({ at: new Date(each.written_at ?? each.received_at).toISOString(), by: each.person, text: each.text.slice(0, MAX_SIDE_READ_TEXT) })),
+      messages: given.map((each) => ({ at: new Date(each.written_at).toISOString(), by: each.person, text: each.text.slice(0, MAX_SIDE_READ_TEXT) })),
       ...(more && given.length > 0 ? { earlier: `c${rows[limit - 1].received_at}.${rows[limit - 1].id}` } : {}),
       note: READ_NOTE,
     };

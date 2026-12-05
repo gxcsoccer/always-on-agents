@@ -14,7 +14,7 @@ export interface Env {
   REGISTRY: DurableObjectNamespace<Registry>;
   FEISHU_LINKS: DurableObjectNamespace<FeishuLink>;
   /** Which version of the Worker this code is, where the platform says: see wrangler.jsonc. */
-  VERSION?: { id: string };
+  VERSION?: { id: string; timestamp?: string };
   FEISHU_GRANTS: DurableObjectNamespace<FeishuGrant>;
   DOUBAO_GRANTS: DurableObjectNamespace<DoubaoGrant>;
   GITHUB_GRANTS: DurableObjectNamespace<GithubGrant>;
@@ -23,6 +23,8 @@ export interface Env {
   /** Where model calls go. The Brain calls it directly; the sandbox proxy adds the key for this host. */
   OPENAI_BASE_URL: string;
   OPENAI_API_KEY: string;
+  /** "shadow" owns passive definitions; "dispatch" also admits verified events and ticks. */
+  TEAM_WORKFLOWS?: string;
   BRAIN_MODEL: string;
   /** Optional: a cheap model that first filters updates of watched repositories before they are judged (RFC #231); unset, none is filtered first. */
   WATCH_FILTER_MODEL?: string;
@@ -35,6 +37,10 @@ export interface Env {
   /** Guards the admin API: creating tenants and inspecting state. */
   ADMIN_KEY: string;
   GITHUB_WEBHOOK_SECRET?: string;
+  /** Enables App COMMENT reviews requested from Feishu. */
+  GITHUB_FEISHU_PR_REVIEWS?: string;
+  /** Enable self-service GitHub App capability guidance only on explicitly enabled deployments. */
+  GITHUB_CAPABILITY_GUIDANCE?: string;
   /** The GitHub App the agent acts as. With these set, tokens are issued per installation and per repository. */
   GITHUB_APP_ID?: string;
   GITHUB_APP_PRIVATE_KEY?: string;
@@ -45,6 +51,10 @@ export interface Env {
   GITHUB_BOT_HANDLE?: string;
   /** "on": a pull request that is opened or pushed to is brought before the agent by itself. Anything else: only when someone asks it there. */
   GITHUB_AUTO_REVIEW?: string;
+  /** JSON rollout entries pinned to a tenant, numeric repository id and activation epoch. */
+  GITHUB_CI_FOLLOWUP?: string;
+  /** Independently opt a repository and intake epoch into repair preparation or approved pushes. */
+  GITHUB_CI_REPAIR?: string;
   /** The address commits are made under; for an App, `<bot user id>+<app-slug>[bot]@users.noreply.github.com`. */
   GITHUB_BOT_EMAIL?: string;
   /** Optional: a regular expression for shell commands inside the sandbox that a person must approve. Default: none. */
@@ -62,6 +72,9 @@ export interface Env {
    * nor does its own upkeep. Unset: every connector is on. What was already under way is left to end as it ends.
    */
   CONNECTORS_OFF?: string;
+  /** Comma-separated github-read, github-write and github-triggers modes, optionally suffixed with -shadow.
+   * An unset or invalid list serves all native handlers. An invalid list logs one error per isolate. */
+  CONNECTOR_DECLARATIONS?: string;
   /** A single deployment-wide token, used only when no App is configured. For local development. */
   GITHUB_TOKEN?: string;
 }

@@ -16,18 +16,20 @@
  * Outbound: replies as the bot, using the app's tenant_access_token. An approval question goes out
  * as a card, and is replaced by a closed card once it is decided or withdrawn.
  */
+import { isZeroObjectId } from "../git-object-id";
+import { contentDigest } from "./feishu-content";
 import { mentionsOf, emphasised, mentionToken } from "./markdown";
 import type { Env } from "../env";
 import { type InboundEvent, type Scope, type Target, privateSessionKey, scopeName } from "../events";
 import { AMBIENT_GOAL_MAX, type FeishuApp, registry } from "../registry";
-import { API, chatFactsFor, hex, tenantAccessToken, forgetTenantAccessToken } from "./feishu-api";
+import { API, chatFactsFor, hex, personInChat, tenantAccessToken, forgetTenantAccessToken } from "./feishu-api";
 export { type ChatFacts, chatFacts } from "./feishu-api";
 import { type DocumentRef, authorisationHolds, documentOf, documentsIn, handleOauthCallback, invitationFor, linksIn, readDocument } from "./feishu-docs";
 import { grantOf } from "./feishu-grant";
 import { allowListening, chatEvent, listenedChats, turnOff, turnOn } from "./feishu-ambient";
 import { listeningCommand } from "../brain/side-chat";
 import { MAX_OWN_TEXT } from "../brain/reply-scope";
-import { type PlaceKind, markOf, type ApprovalQuestion, type Connector, type Ended, type Invitation, DeliveryDeferred, DeliveryGone, DeliveryRejected, DeliveryVoid, type OutboundMessage, type Outcome, type Picture, type PictureRef, type Pressed, type Presser, type Quoted, type Receipt, type Shows } from "./types";
+import { type CurrentRevision, type PlaceKind, markOf, type ApprovalQuestion, type Connector, type Ended, type Invitation, DeliveryDeferred, DeliveryGone, DeliveryRejected, DeliveryVoid, type OutboundMessage, type Outcome, type Picture, type PictureRef, type Pressed, type Presser, type Quoted, type Receipt, type Shows } from "./types";
 
 /**
  * A choice pressed on a card a plugged-in connector had shown, put to those connectors. Reached
@@ -45,7 +47,7 @@ export const feishuConnector: Connector = {
     return json({ error: "not found" }, 404);
   },
   async admin({ method, path, url, body }, env) {
-    if (path[0] === "feishu-links" && path[1] && method === "GET") return json(await env.FEISHU_LINKS.getByName(path[1]).status());
+    if (path[0] === "feishu-links" && path[1] && method === "GET") return json(await env.FEISHU_LINKS.getByName(path[1]).status(env.VERSION));
     // How this one app's authorisations are obtained: which token endpoint, and whether they can be renewed.
     if (path[0] === "feishu-apps" && path[1] && path[2] === "oauth" && path.length === 3 && method === "POST") {
       const { token_endpoint: endpoint, offline_access: offline, group_documents: shared } = await body();
@@ -140,7 +142,7 @@ export const feishuConnector: Connector = {
     });
     // Over the long connection there is nothing for Feishu to call; we connect to it instead.
     if (app.transport === "long_connection") {
-      return json({ ok: true, transport: "long_connection", link: await env.FEISHU_LINKS.getByName(String(app.app_id)).ensure(String(app.app_id), true) });
+      return json({ ok: true, transport: "long_connection", link: await env.FEISHU_LINKS.getByName(String(app.app_id)).ensure(String(app.app_id), true, env.VERSION) });
     }
     return json({ ok: true, webhook: `${url.origin}/v1/feishu/events/${app.app_id}` });
   },
@@ -150,7 +152,7 @@ export const feishuConnector: Connector = {
    */
   async scheduled(env) {
     for (const appId of await registry(env).feishuLongConnectionApps()) {
-      await env.FEISHU_LINKS.getByName(appId).ensure(appId).catch((err) => console.log(JSON.stringify({ feishu_link_not_ensured: String(err).slice(0, 300), app: appId })));
+      await env.FEISHU_LINKS.getByName(appId).ensure(appId, false, env.VERSION).catch((err) => console.log(JSON.stringify({ feishu_link_not_ensured: String(err).slice(0, 300), app: appId })));
     }
   },
   // A bot's messages cannot be changed by anyone else, and a person's are read once: no `standing`.
@@ -245,12 +247,33 @@ export async function receiveFeishu(env: Env, app: FeishuApp, body: any, defer?:
         () => {
           // Nothing of the error is logged: it can quote what was to be decided on.
           console.log(JSON.stringify({ feishu_press_not_decided: true, app: app.app_id }));
+          if (app.transport === "long_connection") throw new Error("card decision unavailable");
           return { type: "error", content: "没能处理你的选择，请再点一次" };
         },
       );
       const toast = defer ? await Promise.race([deciding, new Promise<"slow">((resolve) => setTimeout(() => resolve("slow"), PRESS_FILING_BUDGET_MS))]) : await deciding;
       if (toast === "slow") defer?.(deciding);
       return { toast: toast === "slow" ? { type: "warning", content: "正在处理你的选择。如果一直没有回应，请再点一次；卡片上有链接的，也可以改用链接" } : toast };
+    }
+    if (body.event?.action?.value?.aoa === "github_operation") {
+      const { operator, action, context } = body.event;
+      const value = action.value;
+      if (!operator?.tenant_key || operator.tenant_key !== body.header.tenant_key ||
+          !/^[\w-]{1,100}$/.test(operator.open_id ?? "") || !/^[\w-]{1,100}$/.test(context?.open_chat_id ?? "") ||
+          !/^[\w-]{1,100}$/.test(context.open_message_id ?? "") || !/^[\w-]{1,120}$/.test(body.header.event_id ?? "") ||
+          !/^gh-op:[a-f0-9]{64}$/.test(value.q ?? "") || !["approve","deny"].includes(value.decision) || !["chat","user"].includes(value.to))
+        return {toast:{type:"error",content:"无法核对这次操作"}};
+      const scope = {tenant:app.tenant, kind:value.to as "chat" | "user", id:value.to === "chat" ? context.open_chat_id : operator.open_id};
+      const filing = env.BRAIN.getByName(scopeName(scope)).githubChatInput({
+        id:value.q, event:"card:" + body.header.event_id, parent:"feishu:message:" + context.open_message_id, chat:context.open_chat_id,
+        app:app.app_id,org:operator.tenant_key,person:operator.open_id,button:value.decision,
+      }).then(answer => {
+        const content = answer === "approved" ? "已记录同意" : answer === "refused" ? "已记录拒绝" : answer === "late" ? "操作已被认领，这次决定来晚了" : "这次决定没有生效";
+        return {type:"info",content};
+      }, () => ({type:"warning",content:"没能确认你的选择，请再点一次"}));
+      const toast = defer ? await Promise.race([filing, new Promise<"slow">(resolve => setTimeout(() => resolve("slow"), PRESS_FILING_BUDGET_MS))]) : await filing;
+      if (toast === "slow") defer?.(filing);
+      return {toast:toast === "slow" ? {type:"warning",content:"正在记录你的选择。若一直没有回复，请再点一次"} : toast};
     }
     const pressed = normalizeCardAction(app, body);
     if (!pressed) return { toast: { type: "error", content: "这个操作无法处理" } };
@@ -268,6 +291,7 @@ export async function receiveFeishu(env: Env, app: FeishuApp, body: any, defer?:
           // Nothing of the error itself is logged: its text can quote what the person sent.
           void err;
           console.log(JSON.stringify({ feishu_press_not_filed: true, app: app.app_id }));
+          if (app.transport === "long_connection") throw new Error("card filing unavailable");
           return "failed" as const;
         },
       );
@@ -281,8 +305,75 @@ export async function receiveFeishu(env: Env, app: FeishuApp, body: any, defer?:
   // What happened in a chat that bears on listening there (a message taken back, people coming and going, the bot taken out).
   const happened = await chatEvent(env, app, body);
   if (happened !== undefined) return happened;
+  if (env.GITHUB_CI_FOLLOWUP && body.header?.event_type === "im.message.receive_v1") {
+    const msg = body.event?.message,
+      sender = body.event?.sender;
+    const who = sender?.sender_id?.open_id,
+      org = sender?.tenant_key;
+    if (
+      msg?.message_type === "text" &&
+      sender?.sender_type === "user" &&
+      typeof who === "string" &&
+      org &&
+      org === body.header.tenant_key &&
+      typeof msg.parent_id === "string" &&
+      /^[\w-]{1,100}$/.test(msg.parent_id)
+    ) {
+      const ref = await registry(env).ciCardQuestion(app.tenant, app.app_id, "feishu:message:" + msg.parent_id);
+      const kind = msg.chat_type === "group" ? "chat" : msg.chat_type === "p2p" ? "user" : null;
+      if (
+        ref?.proposal &&
+        kind &&
+        ref.org === org &&
+        ref.scope === scopeName({ tenant: app.tenant, kind, id: kind === "chat" ? msg.chat_id : who }) &&
+        (kind === "chat" ? (await personInChat(env, app.app_id, msg.chat_id, who)) === true : ref.person === who)
+      ) {
+        let words: unknown;
+        try {
+          words = JSON.parse(msg.content).text;
+        } catch {}
+        if (typeof words === "string" && (await env.BRAIN.getByName(ref.brain).ciChatVeto(ref.proposal, words, String(msg.message_id)))) {
+          const token = await tenantAccessToken(env, app.app_id);
+          const answer = await fetch(API + "/im/v1/messages/" + encodeURIComponent(msg.parent_id), {
+            method: "PATCH",
+            headers: { authorization: "Bearer " + token, "content-type": "application/json" },
+            body: JSON.stringify({ content: JSON.stringify(plainCard({ title: "CI 跟进", text: "已受理否决。" })) }),
+          });
+          if (!answer.ok || ((await answer.json()) as { code?: number }).code !== 0)
+            throw new Error("CI veto accepted; receipt delivery is pending.");
+          return { accepted: true };
+        }
+      }
+    }
+  }
+  if (body.header?.event_type === "im.message.receive_v1") {
+    const msg = body.event?.message, sender = body.event?.sender, person = sender?.sender_id?.open_id, org = sender?.tenant_key;
+    const kind = msg?.chat_type === "p2p" ? "user" : msg?.chat_type === "group" ? "chat" : undefined;
+    if (kind && msg.message_type === "text" && sender?.sender_type === "user" && !!org && org === body.header.tenant_key &&
+        /^[\w-]{1,100}$/.test(person ?? "") && /^[\w-]{1,100}$/.test(msg.chat_id ?? "") && /^[\w-]{1,100}$/.test(msg.message_id ?? "") &&
+        (kind === "user" || msg.parent_id || msg.mentions?.some((m: any) => m.id?.open_id === app.bot_open_id))) {
+      const brain = env.BRAIN.getByName(scopeName({tenant:app.tenant,kind,id:kind === "chat" ? msg.chat_id : person}));
+      const session = kind === "user" ? privateSessionKey("feishu",{app_id:app.app_id,tenant_key:org}) : msg.thread_id ? "thread:" + msg.thread_id : "chat";
+      // No names supplied by other people are ever interpreted as the speaker's own assent.
+      let words: unknown;
+      try { words = JSON.parse(msg.content).text; } catch {}
+      if (typeof words === "string" && (msg.mentions ?? []).every((m: any) => m.id?.open_id === app.bot_open_id)) {
+        const result = await brain.githubChatInput({event:msg.message_id, person,org,app:app.app_id,session,chat:msg.chat_id,
+          parent:msg.parent_id ? "feishu:message:" + msg.parent_id : undefined,words,at:Number(msg.create_time),
+          digest:await contentDigest(app,"text",msg.content,msg.mentions),ordinary:msg.parent_id ? undefined : normalize(app,body)?.event});
+        if (result !== "unrelated") return {accepted:true, decision:result};
+      }
+    }
+  }
   const normalized = normalize(app, body, body.header?.event_type === "im.message.receive_v1" ? await listenedChats(env, app) : undefined);
   if (!normalized) return { ignored: true };
+  // An overheard reply can become an addressed message. Only its addressed form keeps this evidence.
+  const data = normalized.hear ? normalized.event.data?.if_addressed : normalized.event.data;
+  if (data && typeof data === "object") {
+    const message = body.event.message;
+    const digest = await contentDigest(app, message.message_type, message.content, message.mentions);
+    if (digest) (data as Record<string, unknown>).content_digest = digest;
+  }
   const brain = env.BRAIN.getByName(scopeName(normalized.scope));
   // Heard where listening is on: the chat's Brain keeps it apart, unless it replies to one of its own answers.
   if (normalized.hear) return { ...(await brain.hear(normalized.event)), scope: scopeName(normalized.scope) };
@@ -569,18 +660,8 @@ export function directFeishu(origin: Record<string, string>, person: string): Ta
   return ok(origin.app_id) && ok(person) ? { connector: "feishu", address: { app_id: origin.app_id, open_id: person } } : undefined;
 }
 
-/**
- * How long after a message is written Feishu's own updates to it (link previews, mentions) may land. An edit made within
- * this window is not told apart from them (RFC #257 §24.7): a request's waits are longer than this.
- */
-export const EDIT_GRACE_MS = 120_000;
-
-/**
- * How a message stands on Feishu now, asked as the app it came through (RFC #257 §24.4): taken back ("gone"), or
- * edited since it was written (Feishu says `updated`, with its update_time as the revision). Feishu sends no event for
- * an edit, so this is how one made while a request waited is found.
- */
-export async function currentRevisionFeishu(env: Env, scope: Scope, event: { data?: Record<string, unknown> }, subject: string): Promise<{ edited: boolean; revision: number } | "gone" | "unknown"> {
+/** Fetch the exact message through its original tenant and app, including on token renewal. */
+async function heldMessage(env: Env, scope: Scope, event: { data?: Record<string, unknown> }, subject: string) {
   const origin = event.data?.origin as { app_id?: unknown } | undefined;
   const messageId = /^feishu:message:([A-Za-z0-9_-]{1,100})$/.exec(subject)?.[1];
   if (!messageId || typeof origin?.app_id !== "string") return "unknown";
@@ -603,14 +684,55 @@ export async function currentRevisionFeishu(env: Env, scope: Scope, event: { dat
   const found = got.result.data?.items?.find((each) => each?.message_id === messageId);
   if (!found) return "unknown";
   if (found.deleted === true) return "gone";
-  // (Only by its times: Feishu sets `updated` on messages nobody edited, as it fills in link previews and mentions just
-  // after they are sent, so that flag alone says nothing. An update well after the message was written is an edit;
-  // one within EDIT_GRACE_MS of it is Feishu's own. Without both times there is no answer, not "unedited".)
-  const updated = Number(found.update_time);
-  const created = Number(found.create_time);
-  const stated = (value: unknown) => (typeof value === "string" && /^\d+$/.test(value)) || (typeof value === "number" && Number.isFinite(value));
-  if (!(stated(found.update_time) && stated(found.create_time))) return "unknown";
-  const edited = updated - created > EDIT_GRACE_MS;
+  return { found, app, messageId };
+}
+
+function messageTimes(found: any) {
+  const timestamp = (v: unknown) => (typeof v === "number" || (typeof v === "string" && /^\d+$/.test(v))) ? Number(v) : NaN;
+  const updated = timestamp(found.update_time);
+  const created = timestamp(found.create_time);
+  const validTimes = Number.isSafeInteger(created) && created > 0 && Number.isSafeInteger(updated) && updated >= created;
+  return { updated, created, validTimes };
+}
+
+/** Only called for a confirmed delivery to the reply's exact place. The caller extracts
+ * identifiers from the actual text, including a watch message whose outbox body was scrubbed. */
+export async function deliveredReplyText(env: Env, scope: Scope, event: { data?: Record<string, unknown> }, subject: string, visibleText: string | null) {
+  const got = await heldMessage(env, scope, event, subject);
+  if (typeof got === "string") return;
+  const { found } = got;
+  const { updated, created, validTimes } = messageTimes(found);
+  if (!validTimes || found.updated !== false || updated !== created) return;
+  if (scope.kind === "chat" && found.chat_id !== undefined && found.chat_id !== scope.id) return;
+  // An unchanged unrestricted delivery already has its exact visible text in the receipt ledger.
+  if (visibleText !== null) return visibleText;
+  if (scope.kind === "chat" && found.chat_id !== scope.id) return;
+  const content = JSON.parse(found.body?.content ?? "{}");
+  return found.msg_type === "text" && typeof content.text === "string" ? content.text as string
+    : found.msg_type === "post" ? flat(content) : undefined;
+}
+
+/** Re-read the held message through its original app. Only comparable evidence can settle a reported update. */
+export async function currentRevisionFeishu(env: Env, scope: Scope, event: { data?: Record<string, unknown> }, subject: string): Promise<CurrentRevision> {
+  const got = await heldMessage(env, scope, event, subject);
+  if (typeof got === "string") return got;
+  const { found, app, messageId } = got;
+  const { updated, created, validTimes } = messageTimes(found);
+  const original = event.data?.message_id === messageId ? event.data.content_digest : undefined;
+  if (typeof original !== "string") {
+    // Older inbox rows and unfetched reply anchors have no content baseline. Never adopt today's body as yesterday's.
+    return validTimes && found.updated === false && updated === created ? { edited: false, revision: updated } : "no baseline";
+  }
+  if (!validTimes) return "unknown";
+  const current = await contentDigest(app, found.msg_type, found.body?.content, found.mentions);
+  if (current === undefined) return "unknown";
+  const edited = current !== original;
+  if (edited) console.log(JSON.stringify({
+    event: "feishu_content_mismatch",
+    type: ["text", "post", "image"].includes(found.msg_type) ? found.msg_type : "other",
+    updated: typeof found.updated === "boolean" ? found.updated : null,
+    delta_ms: updated - created,
+  }));
   return { edited, revision: updated };
 }
 
@@ -631,7 +753,7 @@ export async function quotedFeishu(env: Env, scope: Scope, event: { principal: {
   const who = { open_id: event.principal.id, tenant_key: origin.tenant_key };
   const bearer = await tenantAccessToken(env, app.app_id, event.signal);
   // Whether the message named is the one this was written in reply to itself, as the event said.
-  const directly = event.data?.replied_directly === true;
+  const directly = event.data?.replied_directly === true ? true : event.data?.ancestor === true ? "ancestor" : false;
   const found = await quotedBy(bearer, app, scope.id, parent, who, event.signal, directly);
   if (found !== "lapsed") return found;
   // The app's token lapsed before its time: forgotten, and the message asked for once more.
@@ -650,7 +772,7 @@ export async function quotedFeishu(env: Env, scope: Scope, event: { principal: {
  * at it by replying. A bot's, or someone's from outside the organisation, is not handed on.
  * Whatever is not given is still reported as there, so the model knows something was pointed at.
  */
-export async function quotedBy(bearer: string, app: FeishuApp, chatId: string, messageId: string, asker: { open_id: string; tenant_key: string }, signal?: AbortSignal, directly = false): Promise<Quoted | "lapsed"> {
+export async function quotedBy(bearer: string, app: FeishuApp, chatId: string, messageId: string, asker: { open_id: string; tenant_key: string }, signal?: AbortSignal, directly: boolean | "ancestor" = false): Promise<Quoted | "lapsed"> {
   if (!/^[A-Za-z0-9_-]{1,100}$/.test(messageId)) return {};
   try {
     const response = await fetch(`${API}/im/v1/messages/${messageId}?user_id_type=open_id`, { headers: { authorization: `Bearer ${bearer}` }, signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(2_000)]) : AbortSignal.timeout(2_000) });
@@ -677,7 +799,7 @@ export async function quotedBy(bearer: string, app: FeishuApp, chatId: string, m
     // Only where it is certain that this is the very message replied to, in the same conversation:
     // the event named it as its parent (not merely as where the exchange began), and it does not
     // stand in a topic, which is a conversation of its own that a reply from outside it is not part of.
-    if (other && (!directly || found.thread_id)) return further;
+    if (other && (directly !== true || found.thread_id)) return further;
     // Their own, with nothing that can be read in it: the chain still goes on from it.
     if (typeof found.body?.content !== "string") return further;
     let content: any;
@@ -697,7 +819,10 @@ export async function quotedBy(bearer: string, app: FeishuApp, chatId: string, m
     // Nothing could be made of it: not something read.
     // When it was written, as Feishu says (milliseconds): what it links is something they linked then, not now.
     const at = Number(found.create_time);
-    return text === "" ? further : { text: text.slice(0, MAX_QUOTED), ...(other ? { other: true as const } : {}), ...(documents.length > 0 ? { documents } : {}), ...(pictures.length > 0 ? { pictures } : {}), ...(Number.isFinite(at) && at > 0 ? { at } : {}), ...further };
+    if (text === "") return further;
+    const digest = directly ? await contentDigest(app, found.msg_type, found.body.content, found.mentions) : undefined;
+    const snapshot = digest ? { message_id: messageId, origin: { app_id: app.app_id, tenant_key: asker.tenant_key }, content_digest: digest } : undefined;
+    return { text: text.slice(0, MAX_QUOTED), ...(snapshot ? { snapshot } : {}), ...(other ? { other: true as const } : {}), ...(documents.length > 0 ? { documents } : {}), ...(pictures.length > 0 ? { pictures } : {}), ...(Number.isFinite(at) && at > 0 ? { at } : {}), ...further };
   } catch {
     return {};
   }
@@ -1076,7 +1201,7 @@ export async function deliverFeishu(env: Env, scope: Scope, target: Target, mess
  * text (another way to the same end, for whoever the buttons are not for). Never two buttons that
  * do the same.
  */
-function plainCard(invitation: Invitation): unknown {
+export function plainCard(invitation: Invitation): unknown {
   const plain = (content: string) => ({ tag: "plain_text", content: content.slice(0, 1_000) });
   // What is put before the person to decide on is shown whole or not at all: never cut.
   const whole = (content: string) => ({ tag: "plain_text", content });
@@ -1246,7 +1371,7 @@ export async function closeInvitationFeishu(env: Env, target: Target, receipt: R
 }
 
 /** Replaces a question's card with one that says how it ended and has no buttons. */
-export async function amendFeishu(env: Env, target: Target, receipt: Receipt, ask: ApprovalQuestion, outcome: Outcome): Promise<void> {
+export async function amendFeishu(env: Env, target: Target, receipt: Receipt, ask: ApprovalQuestion, outcome?: Outcome, to: "chat" | "user" = "chat"): Promise<void> {
   const messageId = /^feishu:message:([A-Za-z0-9_-]{1,100})$/.exec(receipt.subject)?.[1];
   const appId = target.address.app_id;
   if (!messageId || !appId) return;
@@ -1254,7 +1379,7 @@ export async function amendFeishu(env: Env, target: Target, receipt: Receipt, as
   const response = await fetch(`${API}/im/v1/messages/${encodeURIComponent(messageId)}`, {
     method: "PATCH",
     headers: { authorization: `Bearer ${token}`, "content-type": "application/json; charset=utf-8" },
-    body: JSON.stringify({ content: JSON.stringify(approvalCard(ask, "chat", outcome)) }),
+    body: JSON.stringify({ content: JSON.stringify(approvalCard(ask, to, outcome)) }),
   });
   const result = (await response.json().catch(() => ({}))) as { code?: number; msg?: string };
   if (!response.ok || result.code !== 0) throw new Error(`Feishu returned ${response.status} code ${result.code}: ${String(result.msg).slice(0, 200)}`);
@@ -1274,19 +1399,21 @@ export function approvalCard(ask: NonNullable<OutboundMessage["ask"]>, to: "chat
     // happened to get the same code cannot answer a later one.
     // (Shown somewhere else than it was asked, its own chat and conversation go with it: a press is the asker's answer
     // there, whoever's chat it is pressed in.)
-    value: { aoa: "answer", decision, code: ask.code, q: ask.id, to, ...(ask.home ? { home: ask.home } : {}) },
+    value: { aoa: ask.kind === "github" ? "github_operation" : "answer", decision, code: ask.code, q: ask.id, to, ...(ask.home ? { home: ask.home } : {}) },
   });
   // First what would happen, in a sentence. Then the exact thing, in full, for anyone who wants
   // to check it: that is what the approval is for.
-  const zero = /^0+$/;
   const moves = (ask.refs ?? []).map((r) => {
     const name = r.ref.replace(/^refs\/heads\//, "分支 ").replace(/^refs\/tags\//, "标签 ");
-    if (zero.test(r.new)) return `删除${name}`;
-    if (zero.test(r.old)) return `新建${name}（${r.new.slice(0, 7)}）`;
+    if (isZeroObjectId(r.new)) return `删除${name}`;
+    if (isZeroObjectId(r.old)) return `新建${name}（${r.new.slice(0, 7)}）`;
     return `更新${name}（${r.old.slice(0, 7)} → ${r.new.slice(0, 7)}）`;
   });
   const summary = ask.kind === "push" ? `把代码推送到 ${ask.resource || "仓库"}${moves.length ? `：${moves.join("；")}` : ""}` : "在沙箱里执行一条命令";
-  const about = [
+  const about = ask.kind === "github" ? [
+    { tag: "div", text: plain(ask.detail) },
+    ...(ask.reminder ? [{ tag: "note", elements: [plain(ask.reminder)] }] : []),
+  ] : [
     { tag: "div", text: plain(`任务“${ask.title}”想要${summary}。`) },
     { tag: "note", elements: [plain(ask.kind === "push" ? `完整内容：${ask.detail}` : `命令：${ask.detail}`)] },
   ];
@@ -1314,7 +1441,7 @@ export function approvalCard(ask: NonNullable<OutboundMessage["ask"]>, to: "chat
       ...(ask.can_approve && ask.standing_offered ? [{ tag: "note", elements: [plain("“这个任务不再问”：这个任务之后再推送这些分支时不再询问，包括可能改写分支历史的推送；删除分支、其他分支和标签仍会询问。")] }] : []),
       // The words that always work, wherever in the chat they are typed. In a group the bot only
       // hears what mentions it, so the card says so.
-      { tag: "note", elements: [plain(`${to === "chat" ? "也可以先 @我，再输入" : "也可以输入"}${ask.can_approve ? `「批准 ${ask.code}」或` : ""}「拒绝 ${ask.code}」`)] },
+      { tag: "note", elements: [plain(ask.kind === "github" ? "也可以直接回复这张卡片，说同意或拒绝。" : `${to === "chat" ? "也可以先 @我，再输入" : "也可以输入"}${ask.can_approve ? `「批准 ${ask.code}」或` : ""}「拒绝 ${ask.code}」`)] },
     ],
   };
 }

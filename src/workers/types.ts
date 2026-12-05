@@ -1,3 +1,4 @@
+import type { AuthoritySource, ItemChange } from "../connectors/github-scheduled-authority";
 import type { ReminderGrant } from "../connectors/types";
 /**
  * A worker: somewhere the agent can hand a piece of work to, that takes a while and gives a
@@ -32,6 +33,8 @@ export interface Actor {
   recent: { ref: number; text: string }[];
   /** The messages the ones this was asked in are a direct reply to, each by the message of theirs that replies to it. */
   pointed?: { ref: number; text: string }[];
+  /** Identifiers verified in the requester’s conversation for this review only. */
+  reviewSelection?: import("../connectors/github-review-targets").ReviewSelection;
   /** Repositories they did not write out, taken as theirs (RFC #236), each by the message it rests on: exactly as decided, never read again out of words. */
   anchors?: { repo: string; ref: number; marks?: { subject: string; revision: number; holder: string }[] }[];
   /** Set where they ask by what a timer was given to do in their name (RFC #228): the only things named by them, and which delegation. */
@@ -51,7 +54,7 @@ export interface Actor {
  */
 export type Prepared =
   | { kind: "ordinary"; note?: string; handed?: unknown; /** Numbers found for its repositories, to be pinned with the request (RFC #257 §24.4). */ pins?: Record<string, number>; /** Work a reminder hands over: its one plan, each repository (named or carried on) by its item as granted (RFC #257 §24.5). */ reminderPlan?: ReminderGrant[] }
-  | { kind: "refused"; reason: string; /** A reminder's item found not to hold as it was granted: to be paused, as a read pauses it (RFC #257 §24.5). */ paused?: { repo: string; why: string }; /** The repository the refusal is of, as the comparison that found it says (where one is). */ repo?: string }
+  | { kind: "refused"; reason: string; /** A reminder's item found not to hold as it was granted: to be paused, as a read pauses it (RFC #257 §24.5). */ paused?: { repo: string; why: string; source?: AuthoritySource }; /** The repository the refusal is of, as the comparison that found it says (where one is). */ repo?: string }
   /**
    * `shared`: what the work is bound to is the conversation's, not something lent to the one who
    * asked. Such work need not have one person who asked for it (a timer's run may hand it over).
@@ -70,6 +73,8 @@ export type Prepared =
 
 /** One piece of work, as the Brain hands it over. `id` is the Brain's, kept before the worker is asked: the same id is the same piece of work. */
 export interface Work {
+  ci?: import("../connectors/github-ci-approval").CiTask;
+  review?: import("../connectors/github-review-access").ReviewInput;
   id: string;
   /** Everything the worker needs: it knows nothing of the conversation. */
   brief: string;
@@ -132,7 +137,7 @@ export interface Work {
  * How starting went. Throwing means it is not known whether the worker took the work: the Brain
  * keeps it as not confirmed, and finds out (see `standing`).
  */
-export type Started = { state: "started" } | { state: "refused"; error: string };
+export type Started = { state: "started" } | { state: "refused"; error: string; itemChange?: ItemChange };
 
 /**
  * What the Brain kept of a piece of work as it was handed over: what its worker said to keep, and what it was bound to
@@ -144,7 +149,34 @@ export interface Handed {
   lend?: unknown;
 }
 
+/** Host-observed result for a read-only review. Each adapter obtains this from its own trusted
+ * records, independently of the guest report. Only an explicitly unrestricted result may leave. */
+export interface ReviewEvidence {
+  task: string;
+  base: string;
+  head: string;
+  text: string;
+  restricted: boolean;
+  /** Optional host category for a withheld source. The connector renders approved codes only. */
+  source?: string;
+}
+
+/** A host-started worker that can pin both revisions, confine material and verify its result. */
+export function pinnedReview(worker: Worker | undefined) {
+  const review = worker?.revisionReview;
+  if (worker?.start && worker.prepareStart && !worker.tool && review?.pinsRevisions === true && review.confinesMaterial === true && typeof review.readEvidence === "function") return review;
+}
+
 export interface Worker {
+  /** Declaring this capability commits start to the connector's pinned, read-only input and to
+   * controlling material egress. Read from host records for this work ID. Return null if the
+   * revisions or the result cannot be verified, and mark every uncleared material source restricted.
+   * A guest's own claim about what it inspected never supplies evidence. */
+  revisionReview?: {
+    pinsRevisions: boolean;
+    confinesMaterial: boolean;
+    readEvidence(env: Env, task: string): Promise<ReviewEvidence | null>;
+  };
   /** Short and lowercase; what a piece of work is recorded under. */
   name: string;
   /** For the model: what this worker is good at, and what it cannot do. */
@@ -170,7 +202,7 @@ export interface Worker {
    * they wrote, each with a reference to the message): for the worker to check, never to store whole.
    * `call`: which hand-over this is, the same however often it is made again (also after a wait).
    */
-  prepareStart?(env: Env, about: { scope: Scope; sessionKey: string; by: string | null; options: Record<string, unknown>; continueFrom: string | null; earlier?: Handed; actor?: Actor; call: string; look?: true }): Promise<Prepared>;
+  prepareStart?(env: Env, about: { scope: Scope; sessionKey: string; by: string | null; options: Record<string, unknown>; continueFrom: string | null; earlier?: Handed; review?: Work["review"]; actor?: Actor; call: string; look?: true }): Promise<Prepared>;
   /**
    * Whether what a piece of work was allowed under still stands: by the record kept with it where
    * the worker bound it (see `prepareStart`), and otherwise by whatever the worker itself keeps of

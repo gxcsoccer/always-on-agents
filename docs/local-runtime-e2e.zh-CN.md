@@ -30,6 +30,7 @@ pnpm exec wrangler dev --local --ip 127.0.0.1 --port 8798 --persist-to "$E2E_STA
 | 场景 | 走过的路径 | 通过的证据 |
 | --- | --- | --- |
 | `feishu-group-reply` | 群里 @ 机器人，加密签名的 webhook，真实模型作答 | 答复回复在她那条消息下面，带着她给的标记 |
+| `github-mention-ci` | 在模拟 PR 上 @ 助手查 CI，同时重投同一个签名事件 | 真实模型查到随机生成的失败检查名，只在原 PR 回一次，已绑定群只收到一条讨论链接 |
 | `github-issue` | 私聊里要以本人名义建 issue：授权卡片、GitHub 授权页（PKCE）、确认页；授权后直接建，不再弹确认卡 | 替身 GitHub 上以她的账号建了一条，只有一条；链接回到对话里；没有发过确认卡 |
 | `github-two-issues` | 群里一句话要两个 issue（#166）：两个仓库各建一条，都直接建 | 两个仓库各以她的账号建了一条，只有一条；两条链接都回到她提问的那条消息下；没有发过确认卡 |
 
@@ -50,6 +51,12 @@ docker run --rm -p 127.0.0.1:18880:8080 \
 ```sh
 RYSTIC_PORT=18880 pnpm e2e rystic-ci-triage
 ```
+
+同一镜像的独立新实例还能运行 `RYSTIC_PORT=18880 pnpm e2e rystic-mentions`。它创建 issue、PR、普通评论和行内评论，重投每条签名事件，并分别读回原处的答复及群里的链接。CI 在这个场景使用固定模型答复。Rystic 0.0.32 的协作者权限接口返回 501，测试适配器为已知维护者提供权限响应。写权限被拒以及群可见性变更由 Workers 测试另行验证。单独运行 `pnpm e2e github-mention-ci` 使用真实模型和本地替身验证 CI 诊断。
+
+用 `RYSTIC_PORT=18880 E2E_SCRIPTED_MODEL=1 pnpm e2e rystic-guidance` 检查开通前后的点名。这个场景只在本地替身打开配置引导，使用 Rystic 仓库及固定模型回复，App 设置、安装权限和飞书投递由替身控制。它保留一条从未投递的旧点名，并在新订阅生效后核对旧消息的评论数和四种新点名的答复。
+
+`RYSTIC_PORT=8080 E2E_SCRIPTED_MODEL=1 pnpm e2e rystic-setter-watch` 验证未绑定私库的个人关注。通过模拟飞书和 GitHub OAuth 为设置人授权，群收到披露提示后再在 Rystic 创建 PR。重复提交同一份签名事件，核对只发一条带标题和链接的摘要。适配器按设置人凭据限制 PR 的读取；撤权、退群、工作时间延迟及仓库 ID 被替换的验收由 Workers 测试覆盖。
 
 通过需要同时满足三项条件。Agent 从 Actions 读到失败 job 的步骤，以授权用户身份在失败 PR 发出恰好一条含正确检查名和步骤名的评论，成功 PR 的评论保持原样。脚本等待本轮对话、委派和发送结束，直接从模拟 GitHub 读回结果；缺少证据会以非零状态退出。此场景使用真实模型、无沙箱的聊天 Worker 和本地模拟 GitHub。PR 上的 `Rystic GitHub webhook` 检查另行验证签名、路由和重复投递，全程无需模型密钥。
 
@@ -89,3 +96,9 @@ RYSTIC_PORT=18880 pnpm e2e rystic-ci-triage
 3. **#144，接续任务首次启动。** 在本地同一项任务上控制绑定核验结果，先暂时不可用，再恢复有效；检查任务 ID 一致且只启动一次。另测绑定确已失效时停止。记录重试次数和实际启动次数。这项属于受控故障回归，可在没有测试应用时先做。[Issue #144](https://github.com/gxcsoccer/always-on-agents/issues/144)
 
 验收记录保留提交号、场景、哪些服务是真实的、断言和结果。公开结果使用代号；聊天应用名称、标识、成员和消息正文留在本地。等待平台配置的场景标为待验。
+
+## 跨系统契约测试
+
+`pnpm check` 检查 Brain 实际发给脚本模型的整张工具表，覆盖不同会话和功能开关。导出 `OPENAI_API_KEY` 后，运行 `node e2e/live-tool-contract.mjs` 可使用 `wrangler.jsonc` 配置的真实模型复验。脚本对每种工具表发送一次固定的合成请求，并确认当初触发 400 的开放对象会被拒绝。命令后可追加 Vitest 文件名或用例过滤条件。
+
+启动使用 `github-pulls_open_queue` 场景的 Rystic GitHub 模拟器后，运行 `RYSTIC_PORT=8080 node e2e/rystic-feishu-review.mjs`。飞书引用 PR 链接的「review 下」和沙盒结果由测试构造，Brain 负责发表。测试从模拟器读回 review 和行内评论，重复投递完成事件，并核对另一条 PR 的 review 列表。

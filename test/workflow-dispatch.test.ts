@@ -1,0 +1,491 @@
+import { runInDurableObject } from "cloudflare:test";
+import { env } from "cloudflare:workers";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { teamWorkflowDispatcher, teamWorkflowOwner } from "../src/brain/team-workflows";
+import type { DispatchHost, WorkflowSignal } from "../src/brain/workflow-dispatch";
+import type { PlaybookClass, WorkLimits, WorkPlan, WorkflowActor } from "../src/brain/workflow-definition";
+import { compileCatalog } from "../src/connectors/declarations/compile";
+import { githubRegistration } from "../src/connectors/github-declarations";
+import { grantName } from "../src/connectors/github-grant";
+import { GitHubOperations } from "../src/brain/github-operations";
+import { BrainStore } from "../src/brain/store";
+import type { OperationRequest } from "../src/connectors/github-operation";
+import { WorkflowQueue } from "../src/brain/workflow-queue";
+import { reserveWorkflowCall } from "../src/brain/workflow-budget";
+import type { Env } from "../src/env";
+import type { Item } from "../src/model/openai";
+
+const scope = { kind: "repo", ref: "fixture/repo" } as const;
+const classes: Record<string, PlaybookClass> = {
+  "pr-review": "prReview",
+  "ci-follow-up": "ciFollowUp",
+  "issue-triage": "issueTriage",
+  "release-notes": "releaseNotes",
+};
+afterEach(() => vi.unstubAllGlobals());
+
+async function fixture(storage: DurableObjectStorage) {
+  const catalog = await compileCatalog([githubRegistration]);
+  const tenant = "fixture",
+    actor: WorkflowActor = {
+      tenant,
+      place: JSON.stringify(["fixture:chat:room", "thread"]),
+      entry: { issuer: "feishu", realm: JSON.stringify(["app", "org"]), subject: "member" },
+    };
+  const config: Env = {
+    ...env,
+    TEAM_WORKFLOWS: "dispatch",
+    CONNECTOR_DECLARATIONS: "github-read,github-write",
+    OPENAI_BASE_URL: "https://model.test",
+  };
+  const pin = (key: string) => ({ key, revision: 1, connector: "github", digest: catalog.bundles[0].digest });
+  const eventNames = ["watch.pr.review", "ci.check_run", "watch.issue"];
+  const triggers: WorkPlan["triggers"] = eventNames.map((key) => ({
+    definition: pin(key),
+    args: { input: { repository: scope.ref } },
+  }));
+  triggers.push({
+    definition: pin("schedule.recurring"),
+    args: {
+      input: { connector: "github", repository: scope.ref, resources: [] },
+      schedule: { expression: "0 9 * * 1", timeZone: "UTC" },
+    },
+  });
+  const plan: WorkPlan = {
+    allowedTools: [pin("github_read")],
+    triggers,
+    destination: { channel: { ...pin("repository"), kind: "resourceThread" }, place: actor.place },
+    stopWhen: "Until paused",
+  };
+  const signals = new Map<string, WorkflowSignal>(),
+    replies = new Map<string, { message: string; at: number; ref: string; hash: string }>();
+  const grants = [
+    {
+      entry: actor.entry,
+      kind: "personalOAuth" as const,
+      generation: JSON.stringify([1, "current"]),
+      grant: await grantName({ tenant, chat_app_id: "app", tenant_key: "org", open_id: "member" }),
+      connector: "github",
+      account: "7",
+      place: actor.place,
+      resource: "7",
+      basisRevision: "current",
+    },
+  ];
+  let allowed = true,
+    visible = true,
+    remaining = 100_000,
+    delivered = true,
+    reads = 0;
+  const requests: { input: Item[]; tools: { name: string }[]; instructions: string }[] = [],
+    sent: string[] = [];
+  const outputs: Item[][] = [];
+  vi.stubGlobal("fetch", async (url: RequestInfo | URL, init?: RequestInit) => {
+    if (String(url) !== config.OPENAI_BASE_URL + "/responses") throw Error("Unexpected network in fixture");
+    requests.push(JSON.parse(String(init?.body)));
+    return Response.json({
+      status: "completed",
+      output: outputs.shift() ?? [
+        { type: "message", role: "assistant", content: [{ type: "output_text", text: "draft" }] },
+      ],
+      usage: { input_tokens: 11, output_tokens: 2, total_tokens: 13 },
+    });
+  });
+  const host: DispatchHost = {
+    catalog,
+    bundledClass: (p) => classes[p.key],
+    access: async () => true,
+    evidence: async () => ({ grants, estimate: { turnsPerDay: 1, basis: "fixture" } }),
+    resource: () => "7",
+    validProbe: () => false,
+    stands: async () => allowed,
+    canControl: async () => true,
+    shown: async (ref, hash) => {
+      const r = replies.get(ref);
+      return r?.hash === hash ? { message: r.message, place: actor.place, at: r.at } : undefined;
+    },
+    reply: async (event) => {
+      const r = replies.get(event);
+      return r && { actor, parent: r.message, text: "同意", at: r.at };
+    },
+    signal: async (ref) => signals.get(ref),
+    matches: () => true,
+    project: async (_, e) => (visible ? { text: e.evidence, boundary: "after-" + e.evidence } : undefined),
+    workerCeiling: () => ({ key: "fixture-worker", tokens: remaining }),
+    context: async () => undefined,
+    available: async () => true,
+    mayShowResult: async () => true,
+    toolReceipt: async () => undefined,
+    wake: async () => {},
+    deliver: async (_s, key) => {
+      sent.push(key);
+      return delivered ? { state: "delivered", receipt: "receipt-" + key } : { state: "unknown" };
+    },
+    readDelivery: async (_s, key) => {
+      reads++;
+      return delivered ? { state: "delivered", receipt: "receipt-" + key } : { state: "unknown" };
+    },
+  };
+  const owner = teamWorkflowOwner(config, storage, tenant, host),
+    open = () => teamWorkflowDispatcher(config, storage, tenant, host)!;
+  async function activate(key: string, limits?: Partial<WorkLimits>, tools = plan.allowedTools) {
+    let candidate = (await owner.publish(actor, scope, pin(key), "en"))!;
+    if (limits) candidate = (await owner.setLimits(actor, candidate, limits))!;
+    const preview = (await owner.preview(actor, candidate, null, { ...plan, allowedTools: tools }))!;
+    const msg = { message: "shown-" + candidate.id, at: Date.now(), ref: preview.ref, hash: preview.digest };
+    replies.set(preview.ref, msg);
+    replies.set(candidate.id, msg);
+    expect(await owner.confirm(preview.ref, preview.digest, candidate.id)).toEqual({
+      generation: 1,
+      state: "active",
+    });
+    return candidate;
+  }
+  function event(id: string, kind = 0, cause?: WorkflowSignal["cause"]) {
+    const key = eventNames[kind];
+    const decl = catalog.bundles[0].bundle.declarations.find((d) => d.key === key);
+    if (decl?.kind !== "trigger" || decl.source !== "event") throw Error("missing event");
+    signals.set(id, {
+      source: {
+        kind: "event",
+        logical: id,
+        matches: [{ connector: "github", channel: "repository", resource: "7", trigger: key, event: decl.event }],
+      },
+      resource: "7",
+      evidence: id,
+      cause,
+    });
+    return id;
+  }
+  const tick = (id: string) => {
+    signals.set(id, {
+      resource: "7",
+      evidence: id,
+      source: { kind: "schedule", pin: pin("schedule.recurring"), due: 1700000000000, index: 3 },
+    });
+    return id;
+  };
+  const due = (id: string) => storage.sql.exec("UPDATE workflow_batches SET due=0 WHERE binding=?", id);
+  const queue = (id: string) => new WorkflowQueue(storage, tenant, id);
+  return {
+    storage,
+    actor,
+    config,
+    tenant,
+    host,
+    pin,
+    grants,
+    open,
+    owner,
+    activate,
+    event,
+    tick,
+    due,
+    queue,
+    requests,
+    sent,
+    outputs,
+    reads: () => reads,
+    revoke: () => (allowed = false),
+    hide: () => (visible = false),
+    worker: (n: number) => (remaining = n),
+    delivery: (v: boolean) => (delivered = v),
+  };
+}
+async function within(test: (f: Awaited<ReturnType<typeof fixture>>) => Promise<void>) {
+  await runInDurableObject(env.BRAIN.getByName("fixture:repo:" + crypto.randomUUID()), async (_brain, state) =>
+    test(await fixture(state.storage)),
+  );
+}
+describe("opt-in workflow dispatch", () => {
+  it("off and shadow introduce no dispatch schema or model turns", () =>
+    within(async (f) => {
+      for (const flag of ["", "shadow", "on"])
+        expect(
+          teamWorkflowDispatcher({ ...f.config, TEAM_WORKFLOWS: flag }, f.storage, f.tenant, f.host),
+        ).toBeUndefined();
+      expect(f.storage.sql.exec("SELECT name FROM sqlite_master WHERE name='workflow_batches'").toArray()).toEqual(
+        [],
+      );
+      expect(f.requests).toHaveLength(0);
+    }));
+  it("runs the four pinned playbooks on ordered event/tick fixtures with their own windows", () =>
+    within(async (f) => {
+      for (const [key, kind] of Object.entries(classes)) {
+        const pin = await f.activate(key),
+          port = f.open();
+        const before = Date.now(),
+          ref = kind === "releaseNotes" ? f.tick(key) : f.event(key);
+        expect(await port.receive(pin.id, 1, ref)).toBe("accepted");
+        const row = f.storage.sql
+          .exec<{ due: number }>("SELECT due FROM workflow_batches WHERE binding=?", pin.id)
+          .one();
+        const window = kind === "prReview" || kind === "ciFollowUp" ? 10_000 : 1000;
+        expect(row.due).toBeGreaterThanOrEqual(before + window);
+        expect(row.due).toBeLessThanOrEqual(Date.now() + window);
+        expect(await port.dispatch(pin.id, 1)).toBeUndefined();
+        f.due(pin.id);
+        expect(await port.dispatch(pin.id, 1)).toBe("delivered");
+        const req = f.requests.at(-1)!;
+        expect(req.instructions).toContain((await f.owner.read(f.actor, pin))!.revision.markdown);
+        expect(req.tools.map((t) => t.name)).toEqual(["tool_0"]);
+        expect(f.queue(pin.id).mark("usage", new Date().toISOString().slice(0, 10))).toBe(13);
+      }
+      expect(f.requests).toHaveLength(4);
+      expect(f.sent).toHaveLength(4);
+    }));
+  it("coalesces two logical events across four trigger bindings; concurrent dispatch and restart produce one send", () =>
+    within(async (f) => {
+      const { id } = await f.activate("pr-review", { windowMs: 30_000 }),
+        p = f.open();
+      const first = f.event("review"),
+        second = f.event("failure", 1);
+      expect(await p.receive(id, 1, first)).toBe("accepted");
+      expect(await p.receive(id, 1, first)).toBe("duplicate");
+      expect(await p.receive(id, 1, second)).toBe("accepted");
+      const row = f.storage.sql
+        .exec<{ due: number }>("SELECT due FROM workflow_batches WHERE binding=?", id)
+        .one();
+      expect(row.due - Date.now()).toBeGreaterThan(29_000);
+      f.due(id);
+      await Promise.all([p.dispatch(id, 1), f.open().dispatch(id, 1)]);
+      await f.open().receive(id, 1, second);
+      await f.open().dispatch(id, 1);
+      expect(f.requests).toHaveLength(1);
+      expect(JSON.parse(f.requests[0].input[0].content).envelopes).toEqual(["review", "failure"]);
+      expect(f.sent).toHaveLength(1);
+    }));
+  it("seals on the 32nd arrival, bounds the queue at 256 and persists an overflow gap", () =>
+    within(async (f) => {
+      const { id } = await f.activate("pr-review"),
+        p = f.open();
+      for (let i = 0; i < 256; i++) expect(await p.receive(id, 1, f.event("e" + i))).toBe("accepted");
+      expect(await p.receive(id, 1, f.event("overflow"))).toBe("gap");
+      expect(f.storage.sql.exec("SELECT id FROM workflow_batches WHERE state='sealed'").toArray()).toHaveLength(8);
+      await p.dispatch(id, 1);
+      expect(JSON.parse(f.requests[0].input[0].content)).toMatchObject({ gap: true });
+      expect(f.queue(id).mark("gap", "1")).toBeDefined();
+    }));
+  it("pause before dispatch or loss of authority/audience yields no model call; a fourth downstream hop pauses", () =>
+    within(async (f) => {
+      const first = await f.activate("pr-review"),
+        p = f.open();
+      await p.receive(first.id, 1, f.event("review"));
+      f.due(first.id);
+      await f.owner.control(f.actor, first.id, 1, "pause");
+      await p.dispatch(first.id, 1);
+      const second = await f.activate("issue-triage");
+      await p.receive(
+        second.id,
+        1,
+        f.event("hop", 2, { origin: "upstream", receipt: "verified", hops: 3, exactEcho: false }),
+      );
+      expect((await f.owner.read(f.actor, second))?.active?.state).toBe("paused");
+      const third = await f.activate("issue-triage");
+      await p.receive(third.id, 1, f.event("private"));
+      f.due(third.id);
+      f.hide();
+      await p.dispatch(third.id, 1);
+      f.revoke();
+      await p.receive(third.id, 1, f.event("revoked"));
+      expect((await f.owner.read(f.actor, third))?.active?.state).toBe("paused");
+      expect(f.requests).toHaveLength(0);
+    }));
+  it("updates the release cursor only on evidenced delivery and suppresses only a receipted echo", () =>
+    within(async (f) => {
+      const { id } = await f.activate("release-notes"),
+        p = f.open();
+      f.delivery(false);
+      await p.receive(id, 1, f.tick("week"));
+      f.due(id);
+      expect(await p.dispatch(id, 1)).toBe("awaiting_receipt");
+      expect(f.queue(id).mark("cursor", "last")).toBeUndefined();
+      f.delivery(true);
+      expect(await f.open().dispatch(id, 1)).toBe("delivered");
+      expect(f.sent).toHaveLength(1);
+      expect(f.requests).toHaveLength(1);
+      expect(f.reads()).toBe(1);
+      expect(f.queue(id).mark("cursor", "last")).toBe("after-week");
+      const cause = { origin: id, receipt: "receipt-" + f.sent[0], hops: 0, exactEcho: true };
+      expect(await p.receive(id, 1, f.event("own", 0, cause))).toBe("echo");
+      expect(await p.receive(id, 1, f.event("new-head", 1, { ...cause, exactEcho: false }))).toBe("accepted");
+      expect(await p.receive(id, 1, f.event("unrelated", 1, { ...cause, receipt: "unconfirmed" }))).toBe(
+        "accepted",
+      );
+    }));
+  it("parks sealed work at the narrowest ceiling and resumes after a quota change", () =>
+    within(async (f) => {
+      const { id } = await f.activate("ci-follow-up"),
+        p = f.open();
+      f.worker(1);
+      await p.receive(id, 1, f.event("failed", 1));
+      f.due(id);
+      await p.dispatch(id, 1);
+      expect(f.requests).toHaveLength(0);
+      f.worker(100_000);
+      expect(await f.open().dispatch(id, 1)).toBe("delivered");
+      const other = await f.activate("pr-review", { dailyTokens: 1 });
+      await p.receive(other.id, 1, f.event("another"));
+      f.due(other.id);
+      await p.dispatch(other.id, 1);
+      expect(f.requests).toHaveLength(1);
+    }));
+  it("shares scope reservations across bindings and settles the original UTC day exactly once", () =>
+    within(async (f) => {
+      const first = await f.activate("issue-triage");
+      const shown = JSON.parse(
+        f.storage.sql
+          .exec<{ value: string }>("SELECT value FROM team_workflows WHERE kind='definition' AND id=?", first.id)
+          .one().value,
+      ).active.spec;
+      let day = "2026-01-01",
+        allowed = true;
+      const account = {
+        recordUsage: async () => ({ allowed, day, limits: { scope_daily_tokens: 100 } }),
+        adjustUsage: vi.fn(async () => {}),
+      };
+      const q = f.queue(first.id),
+        other = f.queue("other");
+      const settle = await reserveWorkflowCall(q, account, shown, 75, undefined, () => true);
+      expect(settle).toBeTypeOf("function");
+      expect(await reserveWorkflowCall(other, account, shown, 26, undefined, () => true)).toBeUndefined();
+      day = "2026-01-02";
+      await settle!(10);
+      await settle!(10);
+      expect(q.mark("usage", "2026-01-01")).toBe(10);
+      expect(q.mark("usage", day)).toBeUndefined();
+      expect(account.adjustUsage.mock.calls).toEqual([
+        [f.tenant, -26, "2026-01-01"],
+        [f.tenant, -65, "2026-01-01"],
+      ]);
+      allowed = false;
+      expect(await reserveWorkflowCall(q, account, shown, 1, undefined, () => true)).toBeUndefined();
+    }));
+  it("two model repair attempts yield one pending 2B proposal; only an eligible approval can claim it", () =>
+    within(async (f) => {
+      const { id } = await f.activate("ci-follow-up", undefined, [f.pin("commit.signed")]);
+      const args = {
+        branch: { repositoryNameWithOwner: scope.ref, branchName: "feature" },
+        expectedHeadOid: "a".repeat(40),
+        message: { headline: "Correct the example" },
+        fileChanges: { additions: [{ path: "example.txt", contents: "b2s=" }], deletions: [] },
+      };
+      const failure = f.event("run-attempt", 1);
+      const opid = "gh-op:" + crypto.randomUUID().replaceAll("-", "").repeat(2);
+      const origin = { brain: "fixture:chat:room", session: "thread", org: "org", app: "app", person: "member" };
+      const personal = { grant: f.grants[0].grant, account: 7, generation: 1, mark: "current" };
+      const proofEnv = {
+        ...f.config,
+        BRAIN: { getByName: () => ({ githubBasisStands: async () => true }) },
+        GITHUB_GRANTS: { getByName: () => ({ sees: async () => ({ ...personal, push: true }) }) },
+      } as unknown as Env;
+      const repo = env.BRAIN.getByName("fixture:repo:" + scope.ref);
+      let offers = 0;
+      const operation = (call: string): OperationRequest => ({
+        id: opid,
+        repo: scope.ref,
+        repoId: 7,
+        number: 1,
+        personal,
+        op: {
+          kind: "signed",
+          ref: "refs/heads/feature",
+          head: args.expectedHeadOid,
+          title: args.message.headline,
+          message: "",
+          files: [{ path: "example.txt", action: "modify", digest: "a".repeat(64) }],
+        },
+        origin: {
+          ...origin,
+          call,
+          task: "prepared-patch",
+          basis: ["feishu:message:setup"],
+          target: { connector: "feishu", address: { app_id: "app", chat_id: "room" } },
+        },
+      });
+      const toolEnv = {
+        ...f.config,
+        BRAIN: {
+          getByName: (name: string) => {
+            expect(name).toBe("fixture:repo:" + scope.ref);
+            return {
+              githubPrepareOperation: async (r: OperationRequest) => {
+                offers++;
+                return runInDurableObject(repo, async (_brain, state) =>
+                  new GitHubOperations(new BrainStore(state), proofEnv).open(r),
+                );
+              },
+            };
+          },
+        },
+      } as unknown as Env;
+      f.host.preparedRepair = async (use) => ({ failure, testedInput: args, request: operation(use.call) });
+      f.host.context = async (use) => ({
+        grant: f.grants[0],
+        context: {
+          env: toolEnv,
+          scope: { tenant: f.tenant, kind: "chat", id: "room" },
+          person: "member",
+          origin: { app_id: "app", tenant_key: "org" },
+          said: [],
+          recent: [],
+          sessionKey: "thread",
+          callId: use.call,
+        },
+      });
+      f.outputs.push(
+        ["first", "second"].map((call_id) => ({
+          type: "function_call",
+          call_id,
+          name: "tool_0",
+          arguments: JSON.stringify(args),
+        })),
+      );
+      const p = f.open();
+      await p.receive(id, 1, failure);
+      f.due(id);
+      expect(await p.dispatch(id, 1)).toBe("delivered");
+      expect(offers).toBe(1);
+      expect(f.requests).toHaveLength(2);
+      const recorded = f.requests[1].input
+        .filter((i) => i.type === "function_call_output")
+        .map((i) => JSON.parse(i.output));
+      expect(recorded).toEqual([{ state: "pending", proposal: opid }, { error: "unavailable" }]);
+      await runInDurableObject(repo, async (_brain, state) => {
+        const native = new GitHubOperations(new BrainStore(state), proofEnv);
+        expect(native.row(opid).phase).toBe("pending");
+        expect(
+          await native.chat({ ...origin, id: opid, event: "wrong", button: "approve", person: "another" }),
+        ).toBe("ineligible");
+        expect(await native.chat({ ...origin, id: opid, event: "eligible", button: "approve" })).toBe("approved");
+        const claims = await Promise.all([
+          native.claim(opid, async () => ({ ok: "fixture-ticket" })),
+          native.claim(opid, async () => ({ ok: "fixture-ticket" })),
+        ]);
+        expect(claims.filter((c) => "ok" in c)).toHaveLength(1);
+      });
+      await f.open().dispatch(id, 1);
+      expect(offers).toBe(1);
+    }));
+  it("rejects a write hidden behind a read and a forged tool before any provider call", () =>
+    within(async (f) => {
+      const { id } = await f.activate("issue-triage", undefined, [f.pin("github_api")]);
+      const p = f.open();
+      await p.receive(id, 1, f.event("issue", 2));
+      f.due(id);
+      f.outputs.push(
+        ["tool_0", "unexpected"].map((name, i) => ({
+          type: "function_call",
+          name,
+          call_id: String(i),
+          arguments: JSON.stringify({ repo: scope.ref, method: "DELETE", path: "/unselected", body: "{}" }),
+        })),
+      );
+      const context = vi.spyOn(f.host, "context");
+      expect(await p.dispatch(id, 1)).toBe("delivered");
+      expect(context).not.toHaveBeenCalled();
+      expect(
+        f.requests[1].input.filter((i) => i.type === "function_call_output").map((i) => JSON.parse(i.output)),
+      ).toEqual(Array(2).fill({ error: "unavailable" }));
+    }));
+});

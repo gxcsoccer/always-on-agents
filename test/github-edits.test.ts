@@ -1,3 +1,4 @@
+import { assertConnectorParity } from "./assert-connector-parity";
 /**
  * The one test of whether an event is an op's own (RFC #257 §5, github-edits.ts linkEvent): used by forward changes,
  * takings back and recovery after a lost answer alike.
@@ -10,6 +11,8 @@ const APP = "client-of-this-service";
 const at = 1_000_000;
 const ev = (id: number, more: Partial<Read["events"][number]> = {}) => ({ id, event: "labeled", by: ME, at, item: "p1", via: APP, ...more });
 const want = (more: Partial<Parameters<typeof linkEvent>[3]> = {}) => ({ event: "labeled", account: ME, client: APP, window: { from: at - 500, to: at + 500 }, claimed: new Set<number>(), ...more });
+
+assertConnectorParity();
 
 describe("linkEvent: one test of an event being an op's own", () => {
   it("links exactly one event of its kind, by the account, through this service, unclaimed", () => {

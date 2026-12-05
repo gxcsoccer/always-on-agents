@@ -1,0 +1,1 @@
+Read the selected project and merge request IID with `mergeRequest.read`. Summarise the title and description at the returned revision. Say which details the material leaves open. Share the summary only where the host permits the source to be shown.

@@ -1042,6 +1042,29 @@ describe("the run loop, by itself", () => {
       });
     });
 
+    it("resumes the same queued run at UTC midnight without another inbound event", async () => {
+      await within(async ({ runner, store, model, event, run, asked }) => {
+        vi.useFakeTimers({ toFake: ["Date"] });
+        try {
+          vi.setSystemTime(new Date("2026-12-04T23:59:58Z"));
+          store.setMeta("tokens:2026-12-04", "2000000");
+          event("continue in the morning");
+          const id = (await runner.next())!;
+          await runner.execute(id);
+          expect(run(id).retry_at).toBe(Date.parse("2026-12-05T00:00:00Z"));
+          expect(await runner.next()).toBeUndefined();
+          vi.setSystemTime(new Date("2026-12-05T00:00:00Z"));
+          expect(await runner.next()).toBe(id);
+          model.push(answer([says("done")]));
+          await runner.execute(id);
+          expect(asked).toHaveLength(1);
+          expect(run(id).status).toBe("done");
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+    });
+
     it("pauses until tomorrow when the day's budget is spent, without counting that as a failure", async () => {
       await within(async ({ runner, event, store, model, asked, run, of, tenant }) => {
         store.setMeta(`tokens:${new Date().toISOString().slice(0, 10)}`, "2000000");
@@ -1435,6 +1458,22 @@ describe("the run loop, by itself", () => {
       const bare = (b: ReturnType<typeof bench>, text = "", over: Record<string, unknown> = {}) => b.event(text, { data: { direct: true, origin: ORIGIN, replies_to: UNSEEN }, ...over } as never);
       const NOTE = "(written as a reply to an earlier message of their own that you were not sent, shown just before this)";
       const CHAIN = "(that stands in a chain of replies: what it leads back to is shown just before this, oldest first)";
+
+      it("keeps a fetched ancestor's text beside its same-read snapshot as context only", async () => {
+        await within(async b => {
+          const subject = "feishu:message:ancestor";
+          const snapshot = { message_id: "ancestor", origin: ORIGIN, content_digest: "a".repeat(64) };
+          fetches(b, { [UNSEEN]: { text: "parent", replies_to: subject }, [subject]: { text: "quoted ancestor", snapshot } });
+          bare(b);
+          const id = (await b.runner.next())!;
+          const [row] = b.store.rows<{ data: string }>("SELECT data FROM inbox WHERE run_id = ?", id);
+          expect(JSON.parse(row!.data).chain).toEqual([{ subject, text: "quoted ancestor", snapshot }]);
+          await b.runner.execute(id);
+          const prompt = JSON.stringify(b.asked[0].input);
+          expect(prompt).toContain("quoted ancestor");
+          expect(prompt).not.toContain(snapshot.content_digest);
+        });
+      });
 
       it("shows what the message replied to was itself written in reply to: an answer of the agent's, or an earlier message of their own, each from where it is kept", async () => {
         await within(async (b) => {

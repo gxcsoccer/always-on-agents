@@ -23,10 +23,20 @@
  * that misstates where its events came from. Review a connector as you would any code that holds
  * the deployment's secrets.
  */
+import type { OperationAuth } from "./github-operation";
 import type { Env } from "../env";
-import type { InboundEvent, Principal, Scope, Target } from "../events";
+import type { InboundEvent, MessageSnapshot, Principal, Scope, Target } from "../events";
+
+export type TimerProbe = { connector: string; repository: string; resources: { path: string; fields: string[]; last: boolean }[] };
+export type ProbeContext = Pick<ToolContext, "env" | "scope" | "origin" | "person" | "delegated" | "identified">;
 
 export interface Connector {
+  /** A bounded observation made under the timer's original read grant. Undefined wakes an ordinary turn. */
+  timerProbe?: {
+    readTool: string;
+    validate(resource: TimerProbe): boolean;
+    fingerprint(context: ProbeContext, resource: TimerProbe): Promise<string | undefined>;
+  };
   /** Lowercase; also the first path segment of its routes and the `source` of its events. */
   name: string;
   /**
@@ -152,7 +162,7 @@ export interface Ended {
  * `refused`: with "gone", the person went the way they were shown and it did not go through, so
  * what they asked for was not done. They are told so, once for each way in.
  */
-export type Holds = { state: "holds"; since: number } | { state: "not_yet"; again_in_ms?: number } | { state: "gone"; refused?: true };
+export type Holds = { state: "holds"; since: number } | { state: "not_yet"; again_in_ms?: number } | { state: "gone"; refused?: true; anotherAccount?: true };
 
 /**
  * A few characters that stand for one way in: said where a person is told that it was sent to
@@ -225,6 +235,9 @@ export interface Waiting {
      * is certain that nothing was handed over yet.
      */
     handed?: true;
+    /** Connector-owned evidence, kept out of the model's tool arguments. */
+    githubOperation?: OperationAuth;
+    githubLowApproval?: true;
     request: Record<string, unknown>;
     /**
      * The way in is for the person alone. The tool only says so; where it goes is the Brain's, the
@@ -295,7 +308,7 @@ export function isWaiting(result: unknown): result is Waiting {
 export type GrantBasis =
   | { kind: "anonymous" }
   | { kind: "chat-bound"; under: string; installation: string }
-  | { kind: "personal"; account: number; generation: number; mark: string };
+  | { kind: "personal"; account: number; login?: string; generation: number; mark: string };
 export type ReminderGrant = { repo: string; repo_id: number; basis: GrantBasis; setter: string; place: string | null; actions: ["read"]; /** Made by a confirmation: that message's revision, a part of what it rests on. */ confirmed_by?: { subject: string; revision: number; holder: string }; /** That confirmation taken back or changed since (set as it is handed to a run). */ withdrawn?: true; /** Paused, until confirmed again (set as it is handed to a run). */ paused?: true };
 
 export type WriteTuple = { action: "request_reviewers"; repo: string; /** For a reminder's: the setter's own authorisation it is done with, as proved when it was set (RFC #257 §24.5); the account is what is compared. */ basis?: Extract<GrantBasis, { kind: "personal" }>; /** The repository's GitHub id, frozen where it is known (a proposal; a reminder set). */ repo_id?: number; prs: number[] | "all_open"; condition: "none" | "no_reviewer"; people: { users: string[]; teams: string[] } | null; per_pr_max: number; /** What the person excluded in so many words (RFC #257 §24.3 condition 4): never done on these pull requests, nor asked of these people. */ exclude?: { prs: number[]; users: string[]; teams: string[] }; /** A proposal accepted: exactly these people, no fewer; which proposal, and which item of it as it was shown. */ exact?: true; from?: string; item?: number };
@@ -484,7 +497,11 @@ export interface ToolContext {
    * moved past that generation, or the time is up, the tool must do nothing and say so. It must
    * not start the request over under a newer generation.
    */
-  resuming?: { generation: number; notAfter: number };
+  /** Host-owned continuation and approval port for a compiled once-policy low write. */
+  lowApproval?: string;
+  githubLowPolicy?(scope: import("../brain/once-approvals").ApprovalScope, tool: import("./github-write-dispatch").LowDeclaration,
+    repo: string, request: Record<string, unknown>): Promise<import("../brain/github-low-approvals").LowPolicyAnswer>;
+  resuming?: { generation: number; notAfter: number; githubOperation?: OperationAuth };
   /**
    * Set when the call is made after a piece of work the person's request handed over has ended
    * well, as that request said it might be: what it acts on may be what the work found, not only
@@ -519,6 +536,12 @@ export interface ToolContext {
    * timer was given to do, or for nobody: such a run has no live words to go by.
    */
   unsteered?(forWrite?: boolean): Promise<boolean | "later" | "no basis">;
+  /** Own personal subscriptions in the current group, tied to this request by the Brain. */
+  setterWatches?: {
+    set(spec: import("./github-watch").SetterWatchSpec): boolean;
+    cancel(repoId: number): boolean;
+    kinds(repoId: number): import("../registry").WatchKind[] | undefined;
+  };
   /**
    * Pins a repository's name to its number for this request (RFC #257 §2.2, §24): the first use pins it, atomically;
    * every later use, in this run or any run carrying the request on (a retry, after authorising, from a new run), must
@@ -687,10 +710,10 @@ export interface Channel {
    * How a message stands on the platform now, asked afresh (RFC #257 §24.4): before a request that waited is let do
    * anything in a person's name, so that an edit the platform does not report as an event still stops it. `event` is a
    * message of the same conversation, saying through what to ask. "gone": taken back; `edited`: changed since it was
-   * written, with the platform's revision; "unknown": could not be asked just now. A connector without this goes by
-   * the recalls and edits it reports.
+   * written, with the platform's revision; "no baseline": the message was found but there is no original to compare;
+   * "unknown": could not be checked just now. A deferred write requires comparable evidence from the platform.
    */
-  currentRevision?(env: Env, scope: Scope, event: { data?: Record<string, unknown> }, subject: string): Promise<{ edited: boolean; revision: number } | "gone" | "unknown">;
+  currentRevision?: "immutable-inbox" | ((env: Env, scope: Scope, event: { data?: Record<string, unknown> }, subject: string) => Promise<CurrentRevision>);
   /**
    * Fetches pictures people sent, by the names this connector itself put in a message's
    * `data.pictures` (or a quoted message's `pictures`). `event` is the message the run acts on:
@@ -763,6 +786,8 @@ export class DeliveryVoid extends Error {
 export type Standing = { revision: number; holder: string; deleted: boolean; edited: boolean };
 
 export interface OutboundMessage {
+  /** A GitHub outbox delivery calls this after its network checks, immediately before each accepted send attempt. */
+  claimGithubDelivery?: () => Promise<void>;
   id: number;
   /** Stable across retries, so a connector can avoid sending the same message twice. */
   idem: string;
@@ -834,7 +859,9 @@ export interface ApprovalQuestion {
   code: string;
   /** The task's title. */
   title: string;
-  kind: "command" | "push";
+  kind: "command" | "push" | "github";
+  /** When the same open GitHub approval is shown again. */
+  reminder?: string;
   /** The command, or what would be pushed where. Shown literally. */
   detail: string;
   /** False when the action is too long to show in full: it can then only be refused. */
@@ -880,12 +907,18 @@ export interface Picture {
   data: string;
 }
 
+export type CurrentRevision = { edited: boolean; revision: number } | "gone" | "unknown" | "no baseline";
+
+/** Evidence captured with the original words, so a later check can use the same connector identity. */
+export type { MessageSnapshot } from "../events";
+
 /**
  * A message another was written in reply to: its words where they could be read and are the
  * person's own, or another member's of the same organisation (`other`); empty when there was one
  * that is not shown.
  */
 export interface Quoted {
+  snapshot?: MessageSnapshot;
   text?: string;
   /**
    * Set where the words are not the person's own but another member's, of the same organisation,

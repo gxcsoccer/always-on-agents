@@ -11,14 +11,32 @@ on:
     paths:
       - '.github/workflows/rystic-github.yml'
       - 'e2e/rystic-*.mjs'
+      - 'e2e/review-checkout.test.mjs'
+      - 'container/prepare-review.sh'
       - 'e2e/standins.mjs'
       - 'src/connectors/github*.ts'
       - 'src/connectors/index.ts'
       - 'src/index.ts'
       - 'src/events.ts'
       - 'src/registry.ts'
+      - 'src/connectors/feishu*.ts'
+      - 'src/connectors/markdown.ts'
+      - 'src/brain/runner.ts'
+      - 'src/brain/run-tools.ts'
+      - 'src/brain/tools.ts'
+      - 'src/brain/*review*.ts'
+      - 'src/workers/sandbox/**'
+      - 'test/github-issue.test.ts'
+      - 'test/github-frozen-review.test.ts'
+      - 'test/github-world.ts'
+      - 'test/helpers.ts'
+      - 'test/strict-tool-schemas.ts'
+      - 'vitest.config.ts'
       - 'src/brain/agent.ts'
+      - 'src/brain/setter-watch.ts'
+      - 'src/brain/watch.ts'
       - 'src/brain/store.ts'
+      - 'src/brain/ci-*.ts'
       - 'src/brain/schema.ts'
       - 'test/entry.ts'
       - 'test/wrangler.jsonc'
@@ -42,8 +60,8 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
 
-      - name: Verify pagination through the local GitHub adapter
-        run: node --test e2e/rystic-proxy.test.mjs
+      - name: Verify pagination and the frozen Git checkout
+        run: node --test e2e/rystic-proxy.test.mjs e2e/review-checkout.test.mjs
 
       - name: Start the GitHub simulator
         env:
@@ -75,6 +93,27 @@ jobs:
             curl --fail --silent --show-error --retry 30 --retry-connrefused --retry-delay 1 --max-time 3 "$url" >/dev/null
           done
           node e2e/rystic-github.mjs
+          node e2e/rystic-ci-events.mjs
+
+      - name: Verify a Feishu reply publishes one inline GitHub review
+        env:
+          RYSTIC_PORT: '8080'
+        run: |
+          node e2e/rystic-feishu-review.mjs
+          node e2e/rystic-feishu-review.mjs --merged
+
+      - name: Verify four discussion reply locations with the simulator
+        env:
+          RYSTIC_PORT: '8080'
+          E2E_SCRIPTED_MODEL: '1'
+          WRANGLER_SEND_METRICS: 'false'
+        run: |
+          set -euo pipefail
+          trap 'rm -f .dev.vars' EXIT
+          printf '%s\n' 'OPENAI_API_KEY=fixture-model' 'ADMIN_KEY=fixture-admin' >.dev.vars
+          pnpm e2e rystic-mentions
+          pnpm e2e rystic-setter-watch
+          pnpm e2e rystic-guidance
 
       - name: Show recent runtime logs on failure
         if: failure()

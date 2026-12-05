@@ -1,0 +1,368 @@
+import type { Env } from "../env";
+import { hex } from "../connectors/github-grant";
+import { scopeName } from "../events";
+import { operationKey } from "../connectors/github-authority-shadow";
+import type { OperationRequest } from "../connectors/github-operation";
+import { registry } from "../registry";
+import type { BindingReceipt } from "../connectors/declarations";
+import type { ReminderGrant, ToolContext } from "../connectors/types";
+import { activeWorkflow, teamWorkflowDispatcher } from "./team-workflows";
+import type { DispatchHost, WorkflowSignal } from "./workflow-dispatch";
+import type { WorkflowHost } from "./workflow-definition";
+import type { ChatSource } from "./workflow-chat-github";
+import type { ChatDraft } from "./workflow-chat-view";
+import type { BrainStore, Row } from "./store";
+import { placeOf } from "./reminders";
+
+type Job = {
+  id: string;
+  generation: number;
+  source: string;
+  config: string;
+  started: number;
+  cursor: number;
+  poll: number | null;
+  tick: number | null;
+  drain: number | null;
+};
+type Host = {
+  build(source: ChatSource, draft: ChatDraft): Promise<WorkflowHost>;
+  enqueue(key: string, source: ChatSource, text: string): void;
+};
+const heartbeat = 120_000;
+
+export function nextWorkflowTick(expression: string, timeZone: string, after: number) {
+  const [minute, hour, , , day] = expression.trim().split(/\s+/);
+  const calendar = new Intl.DateTimeFormat("en-GB", {
+    timeZone,
+    weekday: "short",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  });
+  const fits = (part: string, n: number) =>
+    part === "*" || (part.startsWith("*/") ? n % Number(part.slice(2)) === 0 : Number(part) === n);
+  let at = (Math.floor(after / 60_000) + 1) * 60_000;
+  while (at - after < 9 * 86_400_000) {
+    const fields = Object.fromEntries(calendar.formatToParts(at).map((p) => [p.type, p.value]));
+    const d = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].indexOf(fields.weekday);
+    const m = Number(fields.minute),
+      h = Number(fields.hour);
+    const dayOK = day === "*" || (day === "1-5" ? d >= 1 && d <= 5 : Number(day) === d);
+    if (dayOK && fits(hour, h) && fits(minute, m)) return at;
+    at += (dayOK && fits(hour, h) ? 1 : Math.min(15, 60 - m)) * 60_000;
+  }
+  throw Error("No matching workflow tick");
+}
+
+export class WorkflowRuntime {
+  constructor(
+    private env: Env,
+    private storage: DurableObjectStorage,
+    private store: BrainStore,
+    private ports: Host,
+  ) {}
+
+  private tables() {
+    this.store.sql.exec(
+      "CREATE TABLE IF NOT EXISTS workflow_jobs(id TEXT PRIMARY KEY,generation INTEGER NOT NULL,source TEXT NOT NULL,config TEXT NOT NULL,started INTEGER NOT NULL,cursor INTEGER NOT NULL DEFAULT 0,poll INTEGER,tick INTEGER,drain INTEGER)",
+    );
+    this.store.sql.exec(
+      "CREATE TABLE IF NOT EXISTS workflow_output(key TEXT PRIMARY KEY,job TEXT NOT NULL,generation INTEGER NOT NULL)",
+    );
+  }
+  changed(id: string, receipt: BindingReceipt, source: ChatSource, draft: ChatDraft) {
+    if (this.env.TEAM_WORKFLOWS !== "dispatch") return;
+    this.tables();
+    this.store.sql.exec("DELETE FROM workflow_jobs WHERE id=?", id);
+    this.store.sql.exec("DELETE FROM workflow_output WHERE job=?", id);
+    if (receipt.state !== "active") return;
+    const now = Date.now(),
+      tick = draft.schedule ? nextWorkflowTick(draft.schedule, draft.timeZone!, now) : null;
+    // Markdown and grants stay with the definition owner. Reconstruct them from the active revision.
+    this.store.sql.exec(
+      "INSERT INTO workflow_jobs(id,generation,source,config,started,poll,tick) VALUES(?,?,?,?,?,?,?)",
+      id,
+      receipt.generation,
+      JSON.stringify(source),
+      JSON.stringify({ ...draft, markdown: "" }),
+      now,
+      draft.events.length ? now : null,
+      tick,
+    );
+  }
+  nextWakeAt() {
+    if (this.env.TEAM_WORKFLOWS !== "dispatch") return null;
+    this.tables();
+    return this.store.rows<{ at: number | null }>(
+      "SELECT MIN(at) AS at FROM (SELECT MIN(poll) AS at FROM workflow_jobs UNION ALL SELECT MIN(tick) FROM workflow_jobs UNION ALL SELECT MIN(drain) FROM workflow_jobs)",
+    )[0].at;
+  }
+  eventReady(repository: string) {
+    if (this.env.TEAM_WORKFLOWS !== "dispatch") return false;
+    this.tables();
+    return (
+      this.store.sql.exec(
+        "UPDATE workflow_jobs SET poll=? WHERE poll IS NOT NULL AND poll>? AND json_extract(config,'$.repository')=?",
+        Date.now(),
+        Date.now(),
+        repository,
+      ).rowsWritten > 0
+    );
+  }
+  private live(job: Job) {
+    return (
+      this.store.rows("SELECT 1 FROM workflow_jobs WHERE id=? AND generation=?", job.id, job.generation).length > 0
+    );
+  }
+
+  delivered(key: string) {
+    if (this.env.TEAM_WORKFLOWS !== "dispatch") return;
+    this.store.sql.exec(
+      "UPDATE workflow_jobs SET drain=? WHERE (id,generation) IN (SELECT job,generation FROM workflow_output WHERE key=?)",
+      Date.now(),
+      key,
+    );
+  }
+
+  async outputStands(key: string, target: string) {
+    if (this.env.TEAM_WORKFLOWS !== "dispatch") return false;
+    this.tables();
+    const job = this.store.rows<Job>(
+      "SELECT j.* FROM workflow_jobs j JOIN workflow_output o ON j.id=o.job AND j.generation=o.generation WHERE o.key=?",
+      key,
+    )[0];
+    if (!job) return false;
+    const source: ChatSource = JSON.parse(job.source);
+    if (placeOf(source.target) !== placeOf(target)) return false;
+    const spec = activeWorkflow(this.storage, source.actor.tenant, job.id)?.spec;
+    return !!spec && (await (await this.ports.build(source, JSON.parse(job.config))).stands(spec)) && this.live(job);
+  }
+
+  async due(now: number) {
+    if (this.env.TEAM_WORKFLOWS !== "dispatch") return;
+    this.tables();
+    for (const job of this.store.rows<Job>(
+      "SELECT * FROM workflow_jobs WHERE poll<=? OR tick<=? OR drain<=? ORDER BY min(coalesce(poll,1e16),coalesce(tick,1e16),coalesce(drain,1e16)) LIMIT 4",
+      now,
+      now,
+      now,
+    )) {
+      await this.run(job, now);
+    }
+  }
+  private async run(job: Job, now: number) {
+    const source: ChatSource = JSON.parse(job.source),
+      draft: ChatDraft = JSON.parse(job.config);
+    const active = activeWorkflow(this.storage, source.actor.tenant, job.id);
+    if (!active || active.generation !== job.generation) {
+      this.store.sql.exec("DELETE FROM workflow_jobs WHERE id=? AND generation=?", job.id, job.generation);
+      return;
+    }
+    const spec = active.spec,
+      base = await this.ports.build(source, draft);
+    const grant = spec.grants[0],
+      repoId = Number(grant.resource);
+    const installation = JSON.parse(grant.basisRevision)[1];
+    const update = (field: "tick" | "drain" | "poll" | "cursor", value: number | null) =>
+      this.store.sql.exec(
+        "UPDATE workflow_jobs SET " + field + "=? WHERE id=? AND generation=?",
+        value,
+        job.id,
+        job.generation,
+      );
+    const delivery = async (key: string) => {
+      const row = this.store.rows<Row>("SELECT status,receipt FROM outbox WHERE idem=?", key)[0];
+      if (row?.status === "sent" && row.receipt)
+        return { state: "delivered" as const, receipt: String(JSON.parse(row.receipt).subject) };
+      return {
+        state: row && ["dead", "void", "gone"].includes(row.status) ? ("refused" as const) : ("unknown" as const),
+      };
+    };
+    let admitted: WorkflowSignal | undefined;
+    const host: DispatchHost = {
+      ...base,
+      wake: async (_id, _generation, at) => {
+        this.store.sql.exec(
+          "UPDATE workflow_jobs SET drain=min(coalesce(drain,?),?) WHERE id=? AND generation=?",
+          at,
+          at,
+          job.id,
+          job.generation,
+        );
+      },
+      signal: async (ref) => (admitted?.evidence === ref ? admitted : undefined),
+      matches: (s, _index, fact) =>
+        s.setter.tenant === source.scope.tenant && fact.resource === grant.resource && this.live(job),
+      project: async (_spec, envelope) => {
+        if (!this.live(job) || envelope.resource !== grant.resource) return;
+        return { text: envelope.evidence, boundary: envelope.key };
+      },
+      workerCeiling: (s) =>
+        s.revision.playbook === "ciFollowUp"
+          ? { key: "ci:" + grant.resource, tokens: s.revision.limits.dailyTokens }
+          : undefined,
+      available: async (_s, pin) => this.live(job) && spec.plan.allowedTools.some((t) => t.key === pin.key),
+      mayShowResult: async (s) => this.live(job) && (await base.stands(s)),
+      context: async ({ args, call, pin }) => {
+        if (
+          typeof args.repo !== "string" ||
+          args.repo.toLowerCase() !== draft.repository ||
+          !this.live(job) ||
+          !(await base.stands(spec))
+        )
+          return;
+        const context: ToolContext = {
+          env: this.env,
+          scope: source.scope,
+          origin: source.origin,
+          person: spec.setter.entry.subject,
+          said: [],
+          recent: [],
+          sessionKey: source.session,
+          callId: call,
+          place: source.target,
+          writesStand: () => this.live(job),
+          proposeScope: (repo) => (repo === draft.repository ? undefined : "Outside the confirmed repository"),
+        };
+        const basis: ReminderGrant["basis"] =
+          grant.kind === "anonymous"
+            ? { kind: "anonymous" }
+            : grant.kind === "installation"
+              ? { kind: "chat-bound", under: grant.grant, installation: grant.account }
+              : {
+                  kind: "personal",
+                  account: Number(grant.account),
+                  generation: JSON.parse(grant.generation)[0],
+                  mark: JSON.parse(grant.generation)[1],
+                };
+        if (["github_read", "github_api"].includes(pin.key))
+          context.delegated = {
+            names: [draft.repository],
+            timer: job.id,
+            stands: () => this.live(job),
+            grants: [
+              {
+                repo: draft.repository,
+                repo_id: repoId,
+                setter: spec.setter.entry.subject,
+                place: source.target,
+                actions: ["read"],
+                basis,
+              },
+            ],
+          };
+        return { context, grant };
+      },
+      deliver: async (_s, key, text) => {
+        if (!this.live(job)) return { state: "refused" };
+        this.store.transaction(() => {
+          this.store.sql.exec("INSERT OR IGNORE INTO workflow_output VALUES(?,?,?)", key, job.id, job.generation);
+          this.ports.enqueue(key, source, text);
+        });
+        return delivery(key);
+      },
+      readDelivery: async (_s, key) => delivery(key),
+      toolReceipt: async (_spec, pin, call) => {
+        const id = "gh-op:" + (await hex(JSON.stringify([this.store.scopeName(), call])));
+        const row = this.store.rows<{ proposal: string }>(
+          "SELECT proposal FROM github_operation_origins WHERE id=?",
+          id,
+        )[0];
+        if (!row || !this.live(job)) return;
+        const request: OperationRequest = JSON.parse(row.proposal);
+        if (
+          request.repoId !== repoId ||
+          request.repo !== draft.repository ||
+          request.origin.call !== call ||
+          request.origin.person !== spec.setter.entry.subject ||
+          operationKey(request.op) !== pin.key ||
+          !(await base.stands(spec))
+        )
+          return;
+        const owner = this.env.BRAIN.getByName(
+          scopeName({ tenant: source.scope.tenant, kind: "repo", id: draft.repository }),
+        );
+        const phase = await owner.githubOperationPhase(id);
+        return phase === "unknown" ? undefined : { output: { state: phase, request: id } };
+      },
+    };
+    const dispatcher = teamWorkflowDispatcher(this.env, this.storage, source.scope.tenant, host)!;
+    if (job.poll !== null && job.poll <= now && installation) {
+      const events = await registry(this.env).readWorkflowEvents(
+        source.scope.tenant,
+        repoId,
+        installation,
+        this.store.scopeName(),
+        draft.events,
+        job.started,
+        job.cursor,
+      );
+      for (const { seq, fact } of events) {
+        if (!this.live(job)) return;
+        if (
+          fact.repository === draft.repository &&
+          fact.repositoryId === repoId &&
+          fact.installation === installation
+        ) {
+          const evidence = JSON.stringify({
+            repository: fact.repository,
+            event: fact.event,
+            trigger: fact.trigger,
+            number: fact.number,
+            head: fact.head,
+            revision: fact.key,
+            at: fact.occurred,
+          });
+          admitted = {
+            resource: grant.resource,
+            evidence,
+            source: {
+              kind: "event",
+              logical: fact.key,
+              matches: [
+                {
+                  connector: "github",
+                  channel: "repository",
+                  event: fact.event,
+                  trigger: fact.trigger,
+                  resource: grant.resource,
+                },
+              ],
+            },
+          };
+          await dispatcher.receive(job.id, job.generation, evidence);
+        }
+        update("cursor", seq);
+      }
+      update("poll", events.length === 32 ? now : now + heartbeat);
+    }
+    if (job.tick !== null && job.tick <= now && draft.schedule) {
+      const index = spec.bindings.findIndex((b) => b.source === "schedule");
+      if (index >= 0) {
+        const evidence = JSON.stringify({
+          repository: draft.repository,
+          scheduled: new Date(job.tick).toISOString(),
+          timeZone: draft.timeZone,
+        });
+        admitted = {
+          resource: grant.resource,
+          evidence,
+          source: { kind: "schedule", due: job.tick, index, pin: spec.bindings[index].definition },
+        };
+        await dispatcher.receive(job.id, job.generation, evidence);
+      }
+      update("tick", nextWorkflowTick(draft.schedule, draft.timeZone!, now));
+    }
+    if (job.drain !== null && job.drain <= now) {
+      // Keep a crash recovery alarm until the queue owner has durably finished or parked this batch.
+      update("drain", null);
+      try {
+        await dispatcher.dispatch(job.id, job.generation);
+      } catch (error) {
+        if (this.live(job)) update("drain", now + 30_000);
+        throw error;
+      }
+    }
+  }
+}

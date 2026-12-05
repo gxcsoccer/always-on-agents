@@ -1,3 +1,12 @@
+import { freezeOperation, recheckOperation, readOperation } from "./github-high-dispatch";
+import { runLowWrite, type LowKey } from "./github-write-dispatch";
+import { permitsGithubRead, type ReadEntry } from "./github-dispatch";
+import { shadow } from "../connector-shadow";
+import { signedPayload } from "./github-signed-commit";
+import { observeOrdinary } from "./github-authority-shadow";
+import { sendApprovedWrite, type OperationReceipt, type RequestedWrite, type WriteTicket } from "./github-approved-write";
+import type { OperationRequest, PersonalRoute } from "./github-operation";
+import { recheckAndClaim } from "./github-prewrite";
 /**
  * GitHub as the person: what the agent does on GitHub in a person's own name, where they ask for
  * it in a chat, under an authorisation they gave the deployment's GitHub App themselves.
@@ -12,22 +21,27 @@
  * grant object, sealed, and is used there and nowhere else. See
  * docs/design/github-as-the-person.zh-CN.md.
  */
-import { githubFetch } from "./github-call";
+import { isCommitId } from "../git-object-id";
+import { publishedFindings, publishReview, reconcileAppReview, removeReviewComment, resumeReview, reviewExecutorName, type InstallationClaim } from "./github-review-executor";
+import type { ReviewBinding } from "./github-review-access";
+import type { Findings, ReviewReceipt } from "./github-pr-review";
+import { githubFetch, type CallMeta } from "./github-call";
 import { DurableObject } from "cloudflare:workers";
 
 import { within } from "../brain/repo-intent";
 
 import type { Env } from "../env";
-import { type InboundEvent, type Scope, scopeName } from "../events";
+import { type InboundEvent, type Scope, parseScope, scopeName } from "../events";
 import { registry } from "../registry";
 import { chatFactsFor, personInChat } from "./feishu-api";
-import { chatIs } from "./feishu-docs";
+import { chatIs, standsInChat } from "./feishu-docs";
 import { searchOf } from "./github-search";
 import { attributeMembers, editEventsSince, type EditKind, eventOf, labelPath, linkEvent, type MemberState, membersOf, normal, revertibleOne } from "./github-edits";
 import { WRITE_TIMEOUT_MS } from "./github-pulls";
 import { type Ours, type PullFacts, type PullState, type Why, type Wrote, bodyWith, differences, draftPull, fromBranch, judge, owned, patchPull, postPull, readPull, stateOf, whyNot } from "./github-pulls";
 import { challengeOf, grantsKey, lifetime, open, random, seal } from "./feishu-grant";
 import { inert, retryAt } from "./github";
+import { publicRepoId } from "./github-public";
 import { githubTokenFor } from "./github-app";
 import { ciFacts } from "./github-ci";
 import { type Attributed, type Get, type Standing, type Targets, MAX_TARGETS, SKEW_MS, attribute, eventsSince, getWith, lower, presentOf, pullOf, reviewerFacts, sendReviewers, standingOf, takeBack } from "./github-reviewers";
@@ -133,6 +147,7 @@ export type UndoAnswer = { state: "undone" | "already" | "none" | "nothing_left"
  * person was lent their authorisation for (its own checks govern it: the hand-over's basis, and the lend's giving).
  */
 export type Recheck = () => Promise<"yes" | "no" | "later">;
+type WorkCheck = { work: Recheck };
 
 /** An attempt at a step the Brain gave its "go" to, by its id: claimed here (when), or given up (see GithubGrant.attempt). */
 const ATTEMPT = "attempt:";
@@ -409,7 +424,7 @@ export function undoStopped(code: string): string | undefined {
 }
 
 /** One answer of a read, as both ways of reading give it (see github-read.ts shaped): its status, its body, and whether GitHub was holding it off. */
-export type ReadAnswer = { status: number; body: unknown; limited?: true };
+export type ReadAnswer = { status: number; body: unknown; pagination?: { more: boolean; last?: number }; limited?: true; retryAt?: number };
 
 /**
  * Whether GitHub is holding a request off (the one classifier of every read path, and of an undo's look at its
@@ -428,7 +443,19 @@ export function heldOff(response: Response, body?: unknown): boolean {
 /** One answer of a read, read once: its status, its JSON body, and whether it was held off. */
 export async function readAnswer(response: Response): Promise<ReadAnswer> {
   const body = await response.json().catch(() => null);
-  return { status: response.status, body, ...(heldOff(response, body) ? { limited: true as const } : {}) };
+  if (!heldOff(response, body)) {
+    const link = response.headers.get("link");
+    if (!link) return { status: response.status, body };
+    const more = /;\s*rel=["']?next\b/i.test(link);
+    const last = /<([^>]+)>;\s*rel=["']?last\b/i.exec(link);
+    let page: number | undefined;
+    if (last) {
+      try { page = Number(new URL(last[1]).searchParams.get("page")); } catch { /* unknown page */ }
+    }
+    return { status: response.status, body, pagination: { more, ...(page && Number.isSafeInteger(page) && page > 1 ? { last: page } : {}) } };
+  }
+  const until = retryAt(response, "");
+  return { status: response.status, body, limited: true, ...(until ? { retryAt: until } : {}) };
 }
 
 /** Until when GitHub's answer holds it off (a rate limit, by GitHub's own word), whatever its status; undefined where it does not. */
@@ -441,17 +468,29 @@ async function limited(response: Response): Promise<number | undefined> {
 interface Stored {
   who: Who;
   generation: number;
-  pending: { nonce: string; verifier: string; redirect: string; expires_at: number; state?: "taken" | "done" | "refused"; at?: number; brain?: string; call?: string; what?: { text: string; where: "private" | "chat"; action?: string }; held?: Held }[];
+  pending: { nonce: string; verifier: string; redirect: string; expires_at: number; state?: "taken" | "done" | "refused"; anotherAccount?: true; at?: number; brain?: string; call?: string; what?: { text: string; where: "private" | "chat"; action?: string }; held?: Held }[];
   /** `refresh`: absent where the App's tokens do not run out. `account`: whose it is on GitHub, by number. */
   /** `mark`: which giving of the authorisation this is. Made as it is given, kept through every renewal, and never the same for one given anew. */
   grant?: { access: string; refresh?: string; version: string; expires_at: number; refresh_expires_at?: number; since: number; account: number; login: string; mark?: string };
   /** The GitHub account that is this person's in the tenant, by number: from when they first authorised as it until they give it up, whatever becomes of the tokens meanwhile. */
   bound?: number;
+  linkedAt?: number;
   /** Which binding of that account to this person it is, as the registry's note of it says (see Registry.claimGithubPerson). */
   binding?: string;
   /** Word owed of a change, to each conversation that waits on this person's authorisation, until each has heard. */
   owed?: { event: string; attempts: number; to: string[] };
 }
+
+const CONSOLE_USE_INTERVAL_MS = 5 * 60_000;
+type ConsoleUse = { generation: number; stamp: string | number; at: number };
+type ConsoleBinding = { account: string; binding: string };
+type RevokeRequest = { id: string; key: string; version: string; who: Who; link?: ConsoleBinding };
+type FormerGrant = Pick<Stored, "who" | "bound" | "binding" | "generation">;
+type RevokeReceipt = { id: string; version: string; former: FormerGrant };
+type RevokeOutcome = "revoked" | "missing" | "changed" | "key_conflict";
+const matchesBinding = (s: Stored | undefined, link: ConsoleBinding | undefined): s is Stored =>
+  !!s && !!link && s.bound !== undefined && String(s.bound) === link.account && (s.binding ?? "") === link.binding;
+const consoleVersion = (id: string, s: Stored) => hex(JSON.stringify([id, s.generation, s.binding, s.grant?.mark ?? s.grant?.version ?? null]));
 
 /** What GitHub gave for an invitation someone came back through, kept until that someone has said the account is to be used: `confirm` is known to their browser alone. */
 type Held = Pick<NonNullable<Stored["grant"]>, "access" | "refresh" | "version" | "expires_at" | "refresh_expires_at" | "account" | "login"> & { confirm: string; until: number };
@@ -463,7 +502,7 @@ const same = (a: Who, b: Who) => a.tenant === b.tenant && a.chat_app_id === b.ch
 export const headersFor = (token: string) => ({ authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "user-agent": "always-on-agent", "x-github-api-version": "2022-11-28" });
 /** One call to GitHub's API. A redirect is not followed: the token goes to the address asked and no other. */
 /** (Used with a person's token and with installation tokens alike: the kind is not said here, so the log says "token".) */
-export const github = (token: string, path: string, init: RequestInit = {}) => githubFetch(`${API}${path}`, { ...init, redirect: "manual", headers: { ...headersFor(token), ...(init.body ? { "content-type": "application/json" } : {}) }, signal: AbortSignal.timeout(20_000) }, { entry: "grant" });
+export const github = (token: string, path: string, init: RequestInit = {}, audit?: CallMeta["context"]) => githubFetch(`${API}${path}`, { ...init, redirect: "manual", headers: { ...headersFor(token), ...(init.body ? { "content-type": "application/json" } : {}) }, signal: AbortSignal.timeout(20_000) }, { entry: "grant", ...(audit ? { credential: "personal", context: audit } : {}) });
 
 function tokensOf(issued: Issued, now: number) {
   // An App whose tokens do not run out gives no lifetime and nothing to renew with.
@@ -583,6 +622,8 @@ export class GithubGrant extends DurableObject<Env> {
       through.at = now;
       stored.grant = { ...grant, since: now, mark: random(16) };
       stored.bound = grant.account;
+      stored.linkedAt = now;
+      void this.ctx.storage.delete("console-use");
       stored.binding = claimed.binding;
       stored.owed = this.#owed(stored, grant.version);
       void this.ctx.storage.put("grant", stored);
@@ -602,11 +643,12 @@ export class GithubGrant extends DurableObject<Env> {
   }
 
   /** An invitation someone came back through came to nothing. Says how it stands after this. */
-  async refuse(nonce: string): Promise<"done" | "refused" | undefined> {
+  async refuse(nonce: string, anotherAccount?: true): Promise<"done" | "refused" | undefined> {
     const stored = await this.#load();
     const through = stored?.pending.find((each) => each.nonce === nonce);
     if (!stored || !through || through.state !== "taken") return through?.state === "done" || through?.state === "refused" ? through.state : undefined;
     through.state = "refused";
+    if (anotherAccount) through.anotherAccount = true;
     delete through.held;
     stored.owed = this.#owed(stored, `refused:${nonce}`);
     void this.ctx.storage.put("grant", stored);
@@ -620,7 +662,7 @@ export class GithubGrant extends DurableObject<Env> {
     if ((stored?.generation ?? 1) !== generation) return { state: "gone" };
     const shown = stored?.pending.find((each) => each.nonce === nonce);
     if (!shown) return { state: "gone" };
-    if (shown.state === "refused") return { state: "gone", refused: true };
+    if (shown.state === "refused") return { state: "gone", refused: true, ...(shown.anotherAccount ? { anotherAccount: true } : {}) };
     if (shown.state === "taken") return { state: "not_yet", again_in_ms: 3_000 };
     if (!stored?.grant || !this.#usable(stored.grant)) return { state: "not_yet" };
     return { state: "holds", since: shown.state === "done" && shown.at ? Math.min(shown.at, stored.grant.since) : stored.grant.since };
@@ -629,29 +671,66 @@ export class GithubGrant extends DurableObject<Env> {
   /** Which generation this is, and whether there is a token to act with now (renewed, if it had run out): "later" where that cannot be told just now. */
   async standing(): Promise<{ generation: number; authorised: boolean | "later" }> {
     const stored = await this.#load();
-    const held = await this.#token();
+    const held = await this.#currentToken();
     return { generation: stored?.generation ?? 1, authorised: held === "later" ? "later" : held !== undefined };
   }
 
-  /** Forgets the tokens and closes every open invitation, and the account is no longer this person's here. Only here: GitHub's own record of the authorisation is the person's to remove. */
-  /** `only`: where the reason is about one GitHub account (it was revoked there), and the person may hold another by now. */
-  async drop(only?: number): Promise<void> {
-    let was: { who: Who; bound?: number; binding?: string; generation: number } | undefined;
-    await this.#withdraw((stored) => {
-      if (!stored || (only !== undefined && stored.bound !== only)) return false;
-      was = { who: stored.who, bound: stored.bound, binding: stored.binding, generation: stored.generation };
+  /** Only a verified owner gets the version used for conditional revocation.
+   * The workbench checks tenant admin membership before reading and again before returning the response. */
+  async authorizationView(tenant: string, id: string, link: ConsoleBinding, viewer?: Who, tenantAdmin = false) {
+    const [stored, use] = await Promise.all([this.#load(), this.ctx.storage.get<ConsoleUse>("console-use")]);
+    if (!matchesBinding(stored, link) || stored.who.tenant !== tenant || (viewer && !same(stored.who, viewer))) return null;
+    const grant = stored.grant;
+    const lastUsedAt = use && use.generation === stored.generation && (!grant || use.stamp === (grant.mark ?? grant.since)) ? use.at : null;
+    const summary = { kind: "personalOAuth" as const, state: grant && this.#usable(grant) ? "active" as const : "reauthorization_required" as const,
+      entryType: "feishu" as const, linkedAt: stored.linkedAt ?? grant?.since ?? null, lastUsedAt };
+    if (!viewer && !tenantAdmin) return summary;
+    const { chat_app_id, tenant_key, open_id } = stored.who;
+    return {
+      ...summary,
+      ...(tenantAdmin ? { member: { issuer: "feishu", realm: JSON.stringify([chat_app_id, tenant_key]), subject: open_id } } : {}),
+      providerLogin: grant?.login ?? null,
+      ...(viewer ? { version: await consoleVersion(id, stored) } : {}),
+    };
+  }
+
+  /** Both the console and the existing chat/provider revocation end the same local grant. */
+  async drop(only?: number): Promise<void> { await this.#drop(only); }
+
+  async revokeAuthorization(request: RevokeRequest): Promise<RevokeOutcome> { return this.#drop(undefined, request); }
+
+  async #drop(only?: number, request?: RevokeRequest): Promise<RevokeOutcome> {
+    const outcome = await this.ctx.storage.transaction(async tx => {
+      const key = request && "console-revoke:" + request.key;
+      if (request && key) {
+        const previous = await tx.get<RevokeReceipt>(key);
+        if (previous && same(previous.former.who, request.who)) {
+          if (previous.id === request.id && previous.version === request.version) return { state: "revoked" as const, former: previous.former };
+          return { state: request.link || previous.id === request.id ? "key_conflict" as const : "missing" as const };
+        }
+      }
+      const stored = await tx.get<Stored>("grant");
+      if (!stored || (only !== undefined && stored.bound !== only)) return { state: "missing" as const };
+      if (request) {
+        if (!same(stored.who, request.who) || !matchesBinding(stored, request.link)) return { state: "missing" as const };
+        if (await consoleVersion(request.id, stored) !== request.version) return { state: "changed" as const };
+      }
+      const former: FormerGrant = { who: stored.who, bound: stored.bound, binding: stored.binding, generation: stored.generation };
       const owed = this.#owed(stored, `dropped:${stored.generation + 1}`);
-      void this.ctx.storage.put("grant", { ...stored, generation: stored.generation + 1, pending: [], grant: undefined, bound: undefined, binding: undefined, owed });
-      return true;
+      await tx.put("grant", { ...stored, generation: stored.generation + 1, pending: [], grant: undefined, bound: undefined, binding: undefined, linkedAt: undefined, owed });
+      await tx.delete("console-use");
+      this.#queueStops(tx, await tx.list<number>({ prefix: "lent:" }));
+      if (request && key) await tx.put(key, { id: request.id, version: request.version, former } satisfies RevokeReceipt);
+      await tx.setAlarm(Date.now());
+      return { state: "revoked" as const, former };
     });
-    if (!was) return;
-    void this.ctx.storage.setAlarm(Date.now());
-    // That account, and no other they may have come to hold since.
-    // (Given up outright, whatever is noted as theirs goes: also what a binding that was interrupted half-way left behind.)
-    // (By that account where there was one, so that a note made anew meanwhile, of their authorising again, is not taken away with the old one.
-    // Where none was bound, whatever is noted as theirs goes: what a binding interrupted half-way left behind.)
-    // And by which binding it was: a note of the same account made since, of their binding it again, is another, and stays.
-    if (only === undefined || was.bound !== undefined) await registry(this.env).releaseGithubPerson(await grantName(was.who), was.bound === undefined ? undefined : String(was.bound), was.bound === undefined ? undefined : was.binding, was.generation);
+    if (outcome.former) {
+      // A retry after an interrupted Registry call repeats only this conditional cleanup.
+      const was = outcome.former;
+      await registry(this.env).releaseGithubPerson(await grantName(was.who), was.bound === undefined ? undefined : String(was.bound),
+        was.bound === undefined ? undefined : was.binding, was.generation);
+    }
+    return outcome.state;
   }
 
   /**
@@ -665,6 +744,23 @@ export class GithubGrant extends DurableObject<Env> {
     if (!stored || stored.bound !== account) return null;
     if (at && (stored.who.chat_app_id !== at.app_id || stored.who.tenant_key !== at.tenant_key)) return null;
     return { person: stored.who.open_id, binding: stored.binding ?? "" };
+  }
+
+  /** Only a bound GitHub account can receive installation approvals in its verified private chat. */
+  async installationOwnerContact(tenant: string, account: number, binding: string, owner: import("./github-app").InstallationOwner) {
+    const stored = await this.#load();
+    if (!stored || stored.who.tenant !== tenant || stored.bound !== account || stored.binding !== binding) return;
+    const held = await this.#token();
+    if (!held || held === "later" || held.account !== account) return;
+    if (owner.type === "User") {
+      if (owner.id !== account) return;
+    } else {
+      const res = await github(held.token, "/user/memberships/orgs/" + encodeURIComponent(owner.login)).catch(() => undefined);
+      const membership = res?.ok ? await res.json() as { organization?: {id?: number}; user?: {id?: number}; role?: string; state?: string } : undefined;
+      if (membership?.organization?.id !== owner.id || membership.user?.id !== account || membership.role !== "admin" || membership.state !== "active") return;
+    }
+    const now = await this.#load();
+    if (now?.bound === account && now.binding === binding && now.grant?.version === held.version) return { app: now.who.chat_app_id, person: now.who.open_id };
   }
 
   /**
@@ -846,7 +942,8 @@ export class GithubGrant extends DurableObject<Env> {
    * One line of work (`line`) opens one: each try is a record of its own (`<line>#<n>`), and once any try may have been
    * sent the line is only ever settled and looked at again, never sent again. Done holding the line (see #onLine).
    */
-  async pullOpen(of: { generation: number; mark: string; account: number; task: string }, line: string, what: { repo: string; repo_id: number; branch: string; base: string; title: string; text: string; head: string; brain: string; session?: string }): Promise<PullAnswer> {
+  async pullOpen(of: { generation: number; mark: string; account: number; task: string }, line: string, what: { repo: string; repo_id: number; branch: string; base: string; title: string; text: string; head: string; brain: string; session?: string }, recheck: Recheck = async () => "later"): Promise<PullAnswer> {
+    if (!isCommitId(what.head)) return { state: "unknown" };
     return this.#onLine(line, { state: "unknown" }, async () => {
       const acting = await this.#acting(of);
       if (typeof acting === "string") return { state: acting };
@@ -858,7 +955,9 @@ export class GithubGrant extends DurableObject<Env> {
       if ((await this.#reconcile(line, acting)) !== "clear") return { state: "unknown" };
       const settled = await this.#triesOf(line);
       const mark = await pullMark(this.ctx.id.toString(), line);
-      const heads = [...new Set([...settled.flatMap(([, each]) => each.heads ?? []), what.head])].slice(-MAX_HEADS);
+      const previous = settled.flatMap(([, each]) => each.heads ?? []);
+      if (!previous.every(id => isCommitId(id, what.head.length))) return { state: "changed" };
+      const heads = [...new Set([...previous, what.head])].slice(-MAX_HEADS);
       // Opened by this line already: that one, as it is now.
       const opened = settled.find(([, each]) => (each.log === "confirmed" || each.log === "differs") && each.pull);
       if (opened) {
@@ -880,7 +979,7 @@ export class GithubGrant extends DurableObject<Env> {
       const now = Date.now();
       const after: PullState = { title: what.title, body: bodyWith(what.text, mark), draft: true, state: "open", base: what.base };
       await this.ctx.storage.put(key, { seq: await this.#nextSeq(), kind: "pull", line, repo: what.repo, repo_id: what.repo_id, private: false, title: what.title, body: what.text, branch: what.branch, base: what.base, heads, after, log: "planned", stage: "asked", created_at: now, deadline: now + LIMIT_MS, generation: of.generation, account: of.account, mark: of.mark, brain: what.brain, ...(what.session ? { session: what.session } : {}), task: of.task, v: 2 } satisfies Op);
-      await this.#write(key, of, ours, "work", () => postPull(acting, ours, after));
+      if (await this.#write(key, of, ours, { work: recheck }, () => postPull(acting, ours, after)) === "not_yet") return { state: "not_yet" };
       return this.#answerOf(key);
     });
   }
@@ -890,7 +989,7 @@ export class GithubGrant extends DurableObject<Env> {
    * only that one, and only while it is ours. `call`: this one request's own, never its words. What it was is read just
    * before, and planned from: a change that changes nothing is done, and nothing of it is kept to take back.
    */
-  async pullEdit(of: { generation: number; mark: string; account: number; task: string }, call: string, what: { repo: string; repo_id: number; number: number; title: string; text: string; brain: string; session?: string }): Promise<PullAnswer> {
+  async pullEdit(of: { generation: number; mark: string; account: number; task: string }, call: string, what: { repo: string; repo_id: number; number: number; title: string; text: string; brain: string; session?: string }, recheck: Recheck = async () => "later"): Promise<PullAnswer> {
     const known = await this.#openingOf(what.repo, what.number);
     if (!known?.[1].line) return { state: "refused", why: "mark" };
     if (!sameGiving(known[1], of)) return { state: "changed" };
@@ -910,7 +1009,7 @@ export class GithubGrant extends DurableObject<Env> {
       if (opening?.log !== "confirmed" && opening?.log !== "differs") return { state: "unknown" };
       const ours = await this.#oursOf(known[0]);
       if (!ours) return { state: "refused", why: "mark" };
-      return this.#change(key, kept, of, acting, ours, "work", { kind: "pull_edit", opened: known[0], line: known[1].line, what, plan: (before) => ({ ...before, title: what.title, body: bodyWith(what.text, ours.mark) }), write: (pull, after) => patchPull(acting, what.repo, pull.number, { ...(after.title !== pull.title ? { title: after.title } : {}), ...(after.body.trimEnd() !== pull.body.trimEnd() ? { body: after.body } : {}) }) });
+      return this.#change(key, kept, of, acting, ours, { work: recheck }, { kind: "pull_edit", opened: known[0], line: known[1].line, what, plan: (before) => ({ ...before, title: what.title, body: bodyWith(what.text, ours.mark) }), write: (pull, after) => patchPull(acting, what.repo, pull.number, { ...(after.title !== pull.title ? { title: after.title } : {}), ...(after.body.trimEnd() !== pull.body.trimEnd() ? { body: after.body } : {}) }) });
     }));
   }
 
@@ -953,7 +1052,7 @@ export class GithubGrant extends DurableObject<Env> {
    * A change of a pull request the line opened (an update, or marking it ready): read now; not done where it is not
    * ours as the work left it (see whyNot); planned from what it is, and done only where that changes something.
    */
-  async #change(key: string, kept: Op | undefined, of: { generation: number; mark: string; account: number }, acting: { token: string; account: number; version: string }, ours: Ours, recheck: Recheck | "work", step: { kind: "pull_edit" | "pull_ready"; opened: string; line?: string; what: { repo: string; repo_id: number; number: number; title: string; text: string; brain: string; session?: string }; plan: (before: PullState) => PullState; write: (pull: PullFacts, after: PullState) => Promise<Wrote> }): Promise<PullAnswer> {
+  async #change(key: string, kept: Op | undefined, of: { generation: number; mark: string; account: number }, acting: { token: string; account: number; version: string }, ours: Ours, recheck: Recheck | WorkCheck, step: { kind: "pull_edit" | "pull_ready"; opened: string; line?: string; what: { repo: string; repo_id: number; number: number; title: string; text: string; brain: string; session?: string }; plan: (before: PullState) => PullState; write: (pull: PullFacts, after: PullState) => Promise<Wrote> }): Promise<PullAnswer> {
     const { what } = step;
     if (!kept && !(await this.#room())) return { state: "full" };
     const now = Date.now();
@@ -969,7 +1068,13 @@ export class GithubGrant extends DurableObject<Env> {
     await this.#advance(key, { before, after, pull: { number: pull.number, url: pull.url } });
     // Already so: done, and nothing of it to take back.
     if (differences(before, after).length === 0) return await this.#advance(key, { log: "confirmed" }), this.#answerOf(key);
-    if ((await this.#write(key, of, ours, recheck, () => step.write(pull, after))) === "not_yet") return { state: "not_yet" };
+    const samePull: Recheck = async () => {
+      const current = await readPull(acting, what.repo, what.number);
+      if (typeof current === "string") return current === "unknown" ? "later" : "no";
+      return !whyNot(current, ours) && current.node_id === pull.node_id && current.head.sha === pull.head.sha &&
+        differences(before, stateOf(current)).length === 0 ? "yes" : "no";
+    };
+    if ((await this.#write(key, of, ours, recheck, () => step.write(pull, after), samePull)) === "not_yet") return { state: "not_yet" };
     return this.#answerOf(key);
   }
 
@@ -1954,8 +2059,13 @@ export class GithubGrant extends DurableObject<Env> {
     }
   }
 
+  #permitsRead(entry: ReadEntry, tool: "github_read" | "github_api", repoId: number, held: { account: number; generation: number; mark: string }) {
+    return permitsGithubRead(this.env, tool, entry, String(repoId), { kind: "personalOAuth", account: String(held.account),
+      grant: this.ctx.id.toString(), generation: JSON.stringify([held.generation, held.mark]) });
+  }
+
   /** Pull request facts read as this person (see github-read.ts). */
-  async readPullFacts(repo: string, repoId: number, asked: { what: "ci" | "reviewers"; number: number }, expect?: { account: number }): Promise<{ facts: Record<string, unknown> | { error: string }; account: number; generation: number; mark: string } | "unauthorised" | "later" | "no_access" | "unreachable" | "other_account"> {
+  async readPullFacts(repo: string, repoId: number, asked: { what: "ci" | "reviewers"; number: number }, expect?: { account: number }, entry?: ReadEntry): Promise<{ facts: Record<string, unknown> | { error: string }; account: number; generation: number; mark: string } | "unauthorised" | "later" | "no_access" | "unreachable" | "other_account"> {
     const sees = await this.sees(repo, repoId);
     // (Where it is read for a reminder, by the one account it was set with: another account's is never used for it.)
     if (typeof sees === "object" && expect && sees.account !== expect.account) return "other_account";
@@ -1964,6 +2074,7 @@ export class GithubGrant extends DurableObject<Env> {
     if (!held || held === "later") return held ?? "unauthorised";
     // (The token it is read with, as it is about to be used: of the very account expected, or nothing is asked.)
     if (expect && held.account !== expect.account) return "other_account";
+    if (entry && !await this.#permitsRead(entry, "github_read", repoId, sees)) return "no_access";
     const fetchWithToken = getWith(held.token);
     let refused = false;
     const get: Get = async (path) => {
@@ -1989,7 +2100,7 @@ export class GithubGrant extends DurableObject<Env> {
    * sent); maybe_sent written down, with when, before it is sent; then refused where GitHub turned it away outright,
    * unconfirmed where nothing says whether it was taken, and otherwise judged by reading it back (see #judged).
    */
-  async #write(key: string, of: { generation: number; mark: string; account: number }, ours: Ours, recheck: Recheck | "work", send: () => Promise<Wrote>): Promise<"not_yet" | void> {
+  async #write(key: string, of: { generation: number; mark: string; account: number }, ours: Ours, recheck: Recheck | WorkCheck, send: () => Promise<Wrote>, target?: Recheck): Promise<"not_yet" | void> {
     // Claimed by this call, at once (one transaction): planned → maybe_sent, or nothing. Let go meanwhile (settled as
     // never done), or moved on by anything else: never sent.
     const claim = (txn: DurableObjectTransaction, at: number) => claimPlanned(txn, key, at);
@@ -1998,8 +2109,8 @@ export class GithubGrant extends DurableObject<Env> {
     // asked for, is sent when the work asks for it (however long the work ran, and asked again the same way after a
     // pause), and is bound by the work's own lend, its giving checked at the claim; dropping it as late would silently
     // lose a draft pull request they asked for.
-    const deadline = recheck === "work" ? { none: "a step of the work the person asked for, bound by the work's lend and its giving, not by when its record was first written" } : { of: key };
-    const out = await this.#claimAndSend({ recheck, of, deadline, brain: null, claim }, send);
+    const deadline = typeof recheck !== "function" ? { none: "a step of the work the person asked for, bound by the work's lend and its giving, not by when its record was first written" } : { of: key };
+    const out = await this.#claimAndSend({ recheck: typeof recheck === "function" ? recheck : recheck.work, target, of, deadline, brain: null, claim }, send);
     // (Not confirmable just now: left planned, nothing claimed; the same call asked again goes on from there.)
     if ("not" in out) return out.not === "not_yet" ? "not_yet" : out.not === "claimed" || out.not === "held" || out.not === "late" ? undefined : void (await this.#end(key, out.not));
     const wrote = out.sent;
@@ -2123,8 +2234,7 @@ export class GithubGrant extends DurableObject<Env> {
    * The one way a step of the executor is claimed and sent (RFC #257 §4.3), called once every read for the step is done:
    * nothing else marks a step as being sent. Every part is required (the type leaves none out):
    *
-   * - `recheck`: the last check bound to the request (sandbox work's own steps: "work", governed by the hand-over and
-   *   the lend);
+   * - `recheck`: the current request or sandbox authority; App reviews use their installation and Brain checks;
    * - `of`: the giving it is to be sent under (generation, mark, account): checked with the token now, and read again,
    *   durably, inside the claim;
    * - `deadline`: the record whose time limit binds the claim (`{ of: key }`: past it, not claimed, and recorded late),
@@ -2144,44 +2254,52 @@ export class GithubGrant extends DurableObject<Env> {
    * now says why).
    */
   async #claimAndSend<T>(
-    step: { recheck: Recheck | "work"; of: { generation: number; mark: string; account: number }; deadline: { of: string } | { none: string }; brain: { name: string; call: string } | null; claim: (txn: DurableObjectTransaction, at: number) => Promise<boolean> },
+    step: { recheck: Recheck | null; target?: Recheck; of: { generation: number; mark: string; account: number } | { installationCheck: () => Promise<boolean>; executor: string }; deadline: { of: string } | { none: string }; brain: { name: string; call: string } | null; claim: (txn: DurableObjectTransaction, at: number) => Promise<boolean> },
     send: () => Promise<T>,
   ): Promise<{ sent: T; at: number } | { not: "not_yet" | "withdrawn" | "changed" | "held" | "late" | "claimed" }> {
-    if (step.recheck !== "work") {
-      const still = await step.recheck().catch(() => "later" as const);
-      if (still === "later") return { not: "not_yet" };
-      if (still === "no") return { not: "withdrawn" };
-    }
-    if (!(await this.#stillActing(step.of))) return { not: "changed" };
+    const identity = step.of;
     const attempt = crypto.randomUUID();
-    if (step.brain) {
-      const self = await this.#load();
-      const say = self ? await this.env.BRAIN.getByName(step.brain.name).aboutToSend(step.brain.call, { attempt, grant: await grantName(self.who) }).catch(() => "unreachable" as const) : "unreachable";
-      if (say === "unreachable") return { not: "not_yet" };
-      if (say === "withdrawn") return { not: "withdrawn" };
-      if (say === "held") return { not: "held" };
-    }
-    // The claim: the giving read again, durably, the attempt not given up meanwhile, the time limit, and the step as it
-    // stands now, in one transaction after every wait; the attempt's claim written with it.
-    const claimed = await this.ctx.storage.transaction(async (txn): Promise<number | "changed" | "withdrawn" | "late" | false> => {
-      if (!this.#stands(await txn.get<Stored>("grant"), step.of)) return "changed";
-      if (step.brain && (await txn.get<{ given_up?: number }>(`${ATTEMPT}${attempt}`))?.given_up !== undefined) return "withdrawn";
-      const at = Date.now();
-      if ("of" in step.deadline) {
-        const record = await txn.get<Op>(step.deadline.of);
-        if (record && at >= record.deadline) return "late";
-      }
-      if (!(await step.claim(txn, at))) return false;
-      if (step.brain) await txn.put(`${ATTEMPT}${attempt}`, { claimed: at });
-      return at;
+    let permitted = false;
+    const claimed = await recheckAndClaim<void, number, "not_yet" | "withdrawn" | "changed" | "held" | "late" | "claimed">({
+      recheck: async () => {
+        if (step.recheck !== null) {
+          const still = await step.recheck().catch(() => "later" as const);
+          if (still === "later") return { not: "not_yet" };
+          if (still === "no") return { not: "withdrawn" };
+        }
+        if (!("installationCheck" in identity) && !await this.#stillActing(identity)) return { not: "changed" };
+        if ("installationCheck" in identity && !await identity.installationCheck()) return { not: "changed" };
+        if (step.target) {
+          const target = await step.target();
+          if (target !== "yes") return { not: target === "later" ? "not_yet" : "changed" };
+        }
+        if (step.brain) {
+          const name = "executor" in identity ? identity.executor : await this.#load().then((self) => self && grantName(self.who));
+          const say = name ? await this.env.BRAIN.getByName(step.brain.name).aboutToSend(step.brain.call, { attempt, grant: name }).catch(() => "unreachable" as const) : "unreachable";
+          if (say === "unreachable") return { not: "not_yet" };
+          if (say === "withdrawn") return { not: "withdrawn" };
+          if (say === "held") return { not: "held" };
+          permitted = true;
+        }
+        return { ok: undefined };
+      },
+      claim: () => this.ctx.storage.transaction(async (txn) => {
+        if (!("installationCheck" in identity) && !this.#stands(await txn.get<Stored>("grant"), identity)) return { not: "changed" };
+        if (step.brain && (await txn.get<{ given_up?: number }>(`${ATTEMPT}${attempt}`))?.given_up !== undefined) return { not: "withdrawn" };
+        const at = Date.now();
+        if ("of" in step.deadline) {
+          const record = await txn.get<Op>(step.deadline.of);
+          if (record && at >= record.deadline) return { not: "late" };
+        }
+        if (!(await step.claim(txn, at))) return { not: "claimed" };
+        if (step.brain) await txn.put(`${ATTEMPT}${attempt}`, { claimed: at });
+        return { ok: at };
+      }),
     });
-    if (typeof claimed !== "number") {
-      // (The Brain's request marked as being sent for this attempt, and nothing sent: given back. Should that word be
-      // lost, the attempt's record here says it was never claimed, to whoever asks.)
-      if (step.brain) await this.env.BRAIN.getByName(step.brain.name).sendDeclined(step.brain.call, attempt).catch(() => undefined);
-      // (Its time up: recorded as late, as it always was.)
-      if (claimed === "late" && "of" in step.deadline) await this.#late(step.deadline.of);
-      return { not: claimed === false ? "claimed" : claimed };
+    if ("not" in claimed) {
+      if (permitted && step.brain) await this.env.BRAIN.getByName(step.brain.name).sendDeclined(step.brain.call, attempt).catch(() => undefined);
+      if (claimed.not === "late" && "of" in step.deadline) await this.#late(step.deadline.of);
+      return claimed;
     }
     // Claimed: sent at once, with nothing between that could fail. Then, never failing the send: the Brain's mark made
     // final (lost, it is final anyway once asked: the record here says claimed), and attempts long past let go.
@@ -2190,7 +2308,82 @@ export class GithubGrant extends DurableObject<Env> {
       await this.env.BRAIN.getByName(step.brain.name).sendClaimed(step.brain.call, attempt).catch(() => undefined);
       await this.#pruneAttempts().catch(() => undefined);
     }
-    return { sent, at: claimed };
+    return { sent, at: claimed.ok };
+  }
+
+  /** App reviews use an object named for their tenant, installation and repo. The claim compares the frozen record in its transaction. */
+  readonly #claimReview: InstallationClaim = (step, send) => this.#claimAndSend({
+    recheck: null, of: { installationCheck: step.check, executor: step.grant },
+    deadline: { none: "the review is pinned to the verified PR state and reviewed head" },
+    brain: { name: step.brain, call: step.call }, claim: step.claim,
+  }, send);
+
+  async freezeOperation(route:PersonalRoute,repo:string,repoId:number,number:number,asked:RequestedWrite) {
+    if(route.grant!==this.ctx.id.name)return {not:"personal binding mismatch"} as const;
+    const held=await this.#acting(route);
+    if(typeof held!=="object")return {not:"personal authorization changed"} as const;
+    return freezeOperation(this.env, getWith(held.token),repo,repoId,number,asked,route.account);
+  }
+
+  async operationStands(r:OperationRequest):Promise<boolean>{
+    if(!r.personal || r.personal.grant!==this.ctx.id.name)return false;
+    const held=await this.#acting(r.personal);
+    return typeof held==="object" && await this.#writable(held,r.repo,r.repoId)==="yes" &&
+      await recheckOperation(this.env, getWith(held.token),r,await signedPayload(this.env,r)) && this.#same(await this.#load(),r.personal);
+  }
+
+  async readOperationResult(r:OperationRequest,ticket:WriteTicket):Promise<OperationReceipt>{
+    const unknown:OperationReceipt={state:"unknown",why:"the sending identity can no longer verify the operation"};
+    if(!r.personal || r.personal.grant!==this.ctx.id.name || ticket.credential!=="personal" || ticket.account!==r.personal.account)return unknown;
+    const held=await this.#acting(r.personal);
+    return typeof held==="object"?readOperation(this.env, getWith(held.token),r,ticket):unknown;
+  }
+
+  /** Redeem only the repository Brain's live single-use ticket; the OAuth token stays in this object. */
+  async sendClaimedOperation(repoBrain:string,id:string,nonce:string):Promise<OperationReceipt>{
+    const claimed=await this.env.BRAIN.getByName(repoBrain).githubOperationHeld(id,nonce);
+    const denied:OperationReceipt={state:"refused",why:"the frozen personal authorization or target changed"};
+    if(!claimed || claimed.ticket.credential!=="personal")return denied;
+    const {request:r,ticket}=claimed;
+    if(!r.personal || r.personal.grant!==this.ctx.id.name || r.personal.account!==ticket.account ||
+       scopeName({tenant:parseScope(r.origin.brain).tenant,kind:"repo",id:r.repo})!==repoBrain || Date.now()>=ticket.until)return denied;
+    const held=await this.#acting(r.personal);
+    const input=await signedPayload(this.env,r);
+    if(typeof held!=="object" || await this.#writable(held,r.repo,r.repoId)!=="yes" || !await recheckOperation(this.env, getWith(held.token),r,input))return denied;
+    const credential = r.personal;
+    const consumed=await this.ctx.storage.transaction(async tx=>{
+      const uses=await tx.get<Record<string,number>>("operation_sends") ?? {};
+      const currentUses=Object.fromEntries(Object.entries(uses).filter(([,until])=>until>Date.now()));
+      const current=await tx.get<Stored>("grant");
+      if(!this.#same(current,credential) || current?.grant?.version!==held.version || Date.now()>=ticket.until || currentUses[id]!==undefined)return false;
+      await tx.put("operation_sends",{...currentUses,[id]:ticket.until});
+      return true;
+    });
+    return consumed?sendApprovedWrite(held.token,r,ticket,input,async()=>!!await signedPayload(this.env,r) && this.#same(await this.#load(),credential)):this.readOperationResult(r,ticket);
+  }
+
+  async postAppReview(binding: ReviewBinding, task: string, findings: Findings) {
+    if (this.ctx.id.name !== reviewExecutorName(binding)) return { state: "refused" as const, reason: "审阅执行器与冻结的仓库身份不符" };
+    return publishReview(this.env, this.ctx.storage, binding, task, findings, this.#claimReview);
+  }
+
+  async resumeAppReview(binding: ReviewBinding, task: string) {
+    if (this.ctx.id.name !== reviewExecutorName(binding)) return { state: "refused" as const, reason: "审阅执行器与冻结的仓库身份不符" };
+    return resumeReview(this.env, this.ctx.storage, binding, task, this.#claimReview);
+  }
+
+  async readPublishedReview(binding: ReviewBinding, task: string, receipt: ReviewReceipt) {
+    if (this.ctx.id.name === reviewExecutorName(binding)) return publishedFindings(this.env, this.ctx.storage, binding, task, receipt);
+  }
+
+  async checkAppReview(binding: ReviewBinding, task: string) {
+    if (this.ctx.id.name !== reviewExecutorName(binding)) return { state: "refused" as const, reason: "审阅执行器与冻结的仓库身份不符" };
+    return reconcileAppReview(this.env, this.ctx.storage, binding, task);
+  }
+
+  async undoAppReview(binding: ReviewBinding, task: string, comment: number, call: string) {
+    if (this.ctx.id.name !== reviewExecutorName(binding)) return "refused" as const;
+    return removeReviewComment(this.env, this.ctx.storage, binding, task, comment, call, this.#claimReview);
   }
 
   /** A step whose time was up before it was claimed: recorded as late, by its own kind of record. */
@@ -2233,8 +2426,11 @@ export class GithubGrant extends DurableObject<Env> {
    * commit is still ours (see github-pulls.ts). Only under what the work was lent.
    */
   async pullPushed(of: { generation: number; mark: string; account: number }, line: string, sha: string): Promise<boolean> {
-    for (const [key, op] of await this.#triesOf(line)) {
-      if (op.log === "refused" || !sameGiving(op, of) || op.heads?.includes(sha)) continue;
+    if (!isCommitId(sha)) return false;
+    const tries = (await this.#triesOf(line)).filter(([, op]) => op.log !== "refused" && sameGiving(op, of));
+    if (tries.some(([, op]) => op.heads?.some(id => !isCommitId(id, sha.length)))) return false;
+    for (const [key, op] of tries) {
+      if (op.heads?.includes(sha)) continue;
       await this.ctx.storage.put(key, { ...op, heads: [...(op.heads ?? []), sha].slice(-MAX_HEADS) } satisfies Op);
     }
     return true;
@@ -2504,39 +2700,42 @@ export class GithubGrant extends DurableObject<Env> {
     if (Date.now() >= op.deadline) return end("failed", { why: "late" });
     const held = await this.#token();
     if (!held || held === "later") return held ?? "unauthorised";
-    // The name still means the repository it was asked for, and the person can see it.
-    let seen: Response;
-    try {
-      seen = await github(held.token, `/repos/${op.repo}`);
-    } catch {
-      return end("failed", { why: "unreachable" });
-    }
-    if (seen.status === 401) return await this.#refused(held.version), "unauthorised";
-    const repository = seen.ok ? ((await seen.json().catch(() => null)) as { id?: unknown } | null) : null;
-    if (!repository) return end("failed", { why: seen.status === 404 || seen.status === 403 ? "no_access" : seen.status >= 300 && seen.status < 400 ? "moved" : "unreachable" });
-    if (repository.id !== op.repo_id) return end("failed", { why: "moved" });
-    if (approvedAs !== undefined && approvedAs !== held.account) return end("failed", { why: "changed" });
-    // To no wider audience than when it was asked for: a repository that was not public then is not public now.
-    if (op.private && (repository as { private?: unknown }).private === false) return end("failed", { why: "audience" });
-    // What is commented on: that it is there, and what it is called, as the person themselves can
-    // see it. Asked with their token and only now, so that nothing of a repository is told to
-    // someone before they have shown they can read it.
-    if (comment) {
-      let at: Response;
+    const checkTarget = async (): Promise<string | undefined> => {
+      // The name still means the repository it was asked for, and the person can see it.
+      let seen: Response;
       try {
-        at = await github(held.token, `/repos/${op.repo}/issues/${op.number}`);
+        seen = await github(held.token, `/repos/${op.repo}`);
       } catch {
-        return end("failed", { why: "unreachable" });
+        return "unreachable";
       }
-      if (at.status === 401) return await this.#refused(held.version), "unauthorised";
-      // Not there, gone, or answered with somewhere else (moved to another repository): not this one to comment on.
-      if (at.status === 404 || at.status === 410 || (at.status >= 300 && at.status < 400)) return end("failed", { why: "no_target" });
-      // There, and not theirs to see (the organisation asks for a sign-in the token has not had, say).
-      if (at.status === 403) return end("failed", { why: "no_comment" });
-      const it = at.ok ? ((await at.json().catch(() => null)) as { title?: unknown; html_url?: unknown } | null) : null;
-      if (!it || typeof it.title !== "string" || typeof it.html_url !== "string") return end("failed", { why: "unreachable" });
-      op.target = { title: it.title, url: it.html_url };
-    }
+      if (seen.status === 401) return "unauthorised";
+      const repository = seen.ok ? ((await seen.json().catch(() => null)) as { id?: unknown } | null) : null;
+      if (!repository) return seen.status === 404 || seen.status === 403 ? "no_access" : seen.status >= 300 && seen.status < 400 ? "moved" : "unreachable";
+      if (repository.id !== op.repo_id) return "moved";
+      if (approvedAs !== undefined && approvedAs !== held.account) return "changed";
+      // To no wider audience than when it was asked for: a repository that was not public then is not public now.
+      if (op.private && (repository as { private?: unknown }).private === false) return "audience";
+      // What is commented on: that it is there, and what it is called, as the person themselves can
+      // see it. Asked with their token and only now, so that nothing of a repository is told to
+      // someone before they have shown they can read it.
+      if (comment) {
+        let at: Response;
+        try {
+          at = await github(held.token, `/repos/${op.repo}/issues/${op.number}`);
+        } catch {
+          return "unreachable";
+        }
+        if (at.status === 401) return "unauthorised";
+        // Not there, gone, or answered with somewhere else (moved to another repository): not this one to comment on.
+        if (at.status === 404 || at.status === 410 || (at.status >= 300 && at.status < 400)) return "no_target";
+        // There, and not theirs to see (the organisation asks for a sign-in the token has not had, say).
+        if (at.status === 403) return "no_comment";
+        const it = at.ok ? ((await at.json().catch(() => null)) as { title?: unknown; html_url?: unknown } | null) : null;
+        if (!it || typeof it.title !== "string" || typeof it.html_url !== "string") return "unreachable";
+        op.target = { title: it.title, url: it.html_url };
+      }
+      return undefined;
+    };
     // The last thing before the send: what it was asked under still stands, and its time is not up.
     if (!(await stands())) return end("failed", { why: "changed" });
     if (Date.now() >= op.deadline) return end("failed", { why: "late" });
@@ -2558,9 +2757,20 @@ export class GithubGrant extends DurableObject<Env> {
     // taken up yet: there it lets this go, or marks its request as being sent, in one step, and from then on whoever
     // takes it back is told it was too late); then claimed (posting), and sent.
     const was = op.stage;
+    let targetFailure: string | undefined;
+    let givingReplaced = false;
     const out = await this.#claimAndSend(
       {
         recheck,
+        target: async () => {
+          targetFailure = await checkTarget();
+          const current = await this.#load();
+          // The same account can grant access anew while GitHub is answering. Leave the request
+          // unclaimed so a new attempt can verify the target with that giving's own token.
+          givingReplaced = current?.generation === op.generation && !!current.grant && current.grant.version !== held.version;
+          if (givingReplaced) return "later";
+          return targetFailure === undefined ? "yes" : "no";
+        },
         of: { generation: op.generation, mark: op.mark, account: held.account },
         deadline: { of: `op:${call}` },
         brain: op.brain ? { name: op.brain, call } : null,
@@ -2584,6 +2794,21 @@ export class GithubGrant extends DurableObject<Env> {
       },
     );
     if ("not" in out) {
+      if (givingReplaced) return "later";
+      if (targetFailure === "unauthorised") {
+        await this.#refused(held.version);
+        return "unauthorised";
+      }
+      if (targetFailure) {
+        const why = targetFailure;
+        return this.ctx.storage.transaction(async txn => {
+          const current = await txn.get<Op>(`op:${call}`);
+          if (!current || current.stage !== was) return current;
+          const failed: Op = { ...current, stage: "failed", why };
+          await txn.put(`op:${call}`, failed);
+          return failed;
+        });
+      }
       if (out.not === "not_yet") return "not_yet";
       if (out.not === "held") return "held";
       if (out.not === "withdrawn") return end("failed", { why: "withdrawn" });
@@ -2655,7 +2880,7 @@ export class GithubGrant extends DurableObject<Env> {
    * one renewal at a time, since GitHub takes what renews a token once only. "later": it could not
    * be renewed just now, and what is held is kept.
    */
-  async #token(): Promise<Acting | "later" | undefined> {
+  async #currentToken(): Promise<Acting | "later" | undefined> {
     const grant = (await this.#load())?.grant;
     if (!grant) return undefined;
     try {
@@ -2668,6 +2893,24 @@ export class GithubGrant extends DurableObject<Env> {
     if (!grant.refresh || (grant.refresh_expires_at ?? 0) <= Date.now()) return await this.#withdraw((now) => now?.grant?.version === grant.version), undefined;
     this.#renewing ??= this.#renew(grant.version).finally(() => (this.#renewing = undefined));
     return this.#renewing;
+  }
+
+  /** Time the current credential was handed to an operation, including access checks.
+   * Merely inspecting a grant or checking its standing does not count as use. */
+  async #token(): Promise<Acting | "later" | undefined> {
+    const held = await this.#currentToken();
+    if (!held || held === "later") return held;
+    return this.ctx.storage.transaction(async tx => {
+      const [stored, last] = await Promise.all([tx.get<Stored>("grant"), tx.get<ConsoleUse>("console-use")]);
+      if (!stored?.grant) return undefined;
+      // A replacement already exists. Let the caller retry under it rather than starting OAuth again.
+      if (stored.grant.version !== held.version) return "later";
+      const stamp = stored.grant.mark ?? stored.grant.since;
+      const at = Date.now();
+      if (!last || last.generation !== stored.generation || last.stamp !== stamp || at - last.at > CONSOLE_USE_INTERVAL_MS)
+        await tx.put("console-use", { generation: stored.generation, stamp, at } satisfies ConsoleUse);
+      return held;
+    });
   }
 
   async #renew(version: string): Promise<Acting | "later" | undefined> {
@@ -2714,12 +2957,26 @@ export class GithubGrant extends DurableObject<Env> {
     });
   }
 
+  /** Only the public repository number can leave this probe. A token that can see private metadata cannot turn that into a public read. */
+  async publicRepository(repo: string): Promise<{ id: number } | { limited: true; retryAt?: number } | "not_public" | "unauthorised" | "later"> {
+    const held = await this.#token();
+    if (!held || held === "later") return held ?? "unauthorised";
+    const response = await github(held.token, `/repos/${repo}`);
+    if (response.status === 401) return await this.#refused(held.version), "unauthorised";
+    const answer = await readAnswer(response);
+    if (answer.limited) return { limited: true, retryAt: answer.retryAt };
+    if (response.status === 403 || response.status === 404 || response.status === 410 || (response.status >= 300 && response.status < 400)) return "not_public";
+    if (!response.ok) return "later";
+    const id = publicRepoId(answer.body, repo);
+    return id === undefined ? "not_public" : { id };
+  }
+
   /**
    * Whether this person, with their own token, can see a repository now, and that it is the one
    * meant (by GitHub's number for it). Where they can: under which authorisation, for a record of
    * something lent on the strength of it. The token stays here.
    */
-  async sees(repo: string, repoId: number): Promise<{ account: number; generation: number; mark: string; push: boolean } | "unauthorised" | "later" | "no_access" | "unreachable"> {
+  async sees(repo: string, repoId: number, includeLogin = false, publicOnly = false): Promise<{ account: number; login?: string; generation: number; mark: string; push: boolean } | "unauthorised" | "later" | "no_access" | "unreachable"> {
     const held = await this.#token();
     if (!held || held === "later") return held ?? "unauthorised";
     let seen: Response;
@@ -2733,7 +2990,7 @@ export class GithubGrant extends DurableObject<Env> {
     if (await limited(seen)) return "unreachable";
     const found = seen.ok ? ((await seen.json().catch(() => null)) as { id?: unknown; permissions?: { push?: unknown } } | null) : null;
     if (!found) return seen.status === 404 || seen.status === 403 || (seen.status >= 300 && seen.status < 400) ? "no_access" : "unreachable";
-    if (found.id !== repoId) return "no_access";
+    if (found.id !== repoId || (publicOnly && publicRepoId(found, repo) !== repoId)) return "no_access";
     // (Whether they may write there too, as GitHub says now: what is pushed with their token asks it each time.)
     const push = found.permissions?.push === true;
     // As it stands now: taken away, or replaced, while GitHub was asked, it is not this one any more.
@@ -2744,7 +3001,7 @@ export class GithubGrant extends DurableObject<Env> {
       stored.grant.mark = random(16);
       await this.ctx.storage.put("grant", stored);
     }
-    return { account: stored.grant.account, generation: stored.generation, mark: stored.grant.mark, push };
+    return { account: stored.grant.account, ...(includeLogin ? { login: stored.grant.login } : {}), generation: stored.generation, mark: stored.grant.mark, push };
   }
 
   /**
@@ -2752,24 +3009,33 @@ export class GithubGrant extends DurableObject<Env> {
    * asked, of that repository alone, after GitHub has said the name is still the repository of that number. Said
    * with it: the giving of the authorisation it was read under, to tie what was read to (see readHolds).
    */
-  async read(repo: string, repoId: number, asked: ReadAsked, expect?: { account: number }): Promise<{ answers: ReadAnswer[]; account: number; generation: number; mark: string } | "unauthorised" | "later" | "no_access" | "unreachable" | "other_account"> {
-    const sees = await this.sees(repo, repoId);
+  async read(repo: string, repoId: number, asked: ReadAsked, expect?: { account: number; giving?: { generation: number; mark: string } }, publicOnly = false, audit?: CallMeta["context"], entry?: ReadEntry): Promise<{ answers: ReadAnswer[]; account: number; generation: number; mark: string } | "unauthorised" | "later" | "no_access" | "unreachable" | "other_account"> {
+    const giving = expect?.giving && { account: expect.account, ...expect.giving };
+    if (giving && !await this.#standsNow(giving)) return "other_account";
+    const sees = await this.sees(repo, repoId, false, publicOnly);
     if (typeof sees === "object" && expect && sees.account !== expect.account) return "other_account";
     if (typeof sees !== "object") return sees;
     const held = await this.#token();
     if (!held || held === "later") return held ?? "unauthorised";
     // (The token it is read with, as it is about to be used: of the very account expected, or nothing is asked.)
     if (expect && held.account !== expect.account) return "other_account";
+    if (giving) {
+      const stored = await this.#load();
+      if (!this.#same(stored, giving) || stored?.grant?.version !== held.version) return "other_account";
+    }
+    if (entry && !await this.#permitsRead(entry, asked.what === "api" ? "github_api" : "github_read", repoId, sees)) return "no_access";
     const answers: ReadAnswer[] = [];
     for (const path of readPaths(repo, asked, { person: true })) {
       let answer: Response;
       try {
-        answer = await github(held.token, path);
+        answer = await github(held.token, path, {}, audit);
       } catch {
         return "unreachable";
       }
       if (answer.status === 401) return await this.#refused(held.version), "unauthorised";
-      answers.push(await readAnswer(answer));
+      const result = await readAnswer(answer);
+      answers.push(result);
+      if (result.limited) break;
     }
     // Read under the giving it was asked under: one taken away or replaced meanwhile, and nothing of it is given back.
     const stored = await this.#load();
@@ -2868,12 +3134,16 @@ export class GithubGrant extends DurableObject<Env> {
   async #withdraw(write: (stored: Stored | undefined) => boolean): Promise<boolean> {
     const [stored, lent] = await Promise.all([this.#load(), this.ctx.storage.list<number>({ prefix: "lent:" })]);
     if (!write(stored)) return false;
-    for (const [key, at] of lent) {
-      void this.ctx.storage.put(`stop:${key.slice("lent:".length)}`, at);
-      void this.ctx.storage.delete(key);
-    }
-    if (lent.size > 0) void this.ctx.storage.setAlarm(Date.now());
+    this.#queueStops(this.ctx.storage, lent);
     return true;
+  }
+
+  #queueStops(store: Pick<DurableObjectTransaction, "put" | "delete" | "setAlarm">, lent: Map<string, number>) {
+    for (const [key, at] of lent) {
+      void store.put(`stop:${key.slice("lent:".length)}`, at);
+      void store.delete(key);
+    }
+    if (lent.size > 0) void store.setAlarm(Date.now());
   }
 
   /** Stops each piece of work that is to be stopped. Says whether any could not be told. */
@@ -3023,18 +3293,23 @@ export const setUp = (env: Env) => Boolean(redirectUri(env) && grantsKey(env) &&
  * the tenant by the operator. Asked with the tenant's own credential for it, never the person's:
  * that the person can reach a repository does not make it this tenant's.
  */
-export async function repositoryOf(env: Env, tenant: string, repo: string, to: "write" | "read" = "write"): Promise<{ id: number; private: boolean; name: string; installation?: string } | "not_connected" | "unknown"> {
+export async function repositoryOf(env: Env, tenant: string, repo: string, to: "write" | "read" | "cover" | "viewer" = "write"): Promise<{ id: number; private: boolean; name: string; installation?: string } | "not_connected" | "unknown"> {
   const linked = await registry(env).githubRepo(repo);
   if (linked && linked.tenant !== tenant) return "not_connected";
   const app = Boolean(env.GITHUB_APP_ID || env.GITHUB_APP_PRIVATE_KEY);
   if (!app && !linked) return "not_connected";
   try {
-    const credential = await githubTokenFor(env, tenant, repo, to);
+    const credential = await githubTokenFor(env, tenant, repo, to === "viewer" ? "cover" : to);
     if (!credential) return "not_connected";
     const seen = await github(credential.token, `/repos/${repo}`);
     if (seen.status === 404 || (seen.status >= 300 && seen.status < 400)) return "not_connected";
-    const found = seen.ok ? ((await seen.json().catch(() => null)) as { id?: unknown; private?: unknown; full_name?: unknown } | null) : null;
-    return found && typeof found.id === "number" && typeof found.private === "boolean" && typeof found.full_name === "string" && found.full_name.toLowerCase() === repo.toLowerCase() ? { id: found.id, private: found.private, name: found.full_name, ...(credential.installation ? { installation: credential.installation } : {}) } : "unknown";
+    const found = seen.ok ? ((await seen.json().catch(() => null)) as { id?: unknown; private?: unknown; full_name?: unknown; visibility?: unknown } | null) : null;
+    if (!found || typeof found.id !== "number" || !Number.isSafeInteger(found.id) || found.id <= 0 ||
+      typeof found.private !== "boolean" || typeof found.full_name !== "string" || found.full_name.toLowerCase() !== repo.toLowerCase()) return "unknown";
+    // An installation credential can read internal repositories. A viewer gets
+    // the public shortcut only when GitHub explicitly identifies this repo as public.
+    const restricted = to === "viewer" ? found.visibility !== "public" || publicRepoId(found, repo) !== found.id : found.private;
+    return { id: found.id, private: restricted, name: found.full_name, ...(credential.installation ? { installation: credential.installation } : {}) };
   } catch {
     return "unknown";
   }
@@ -3130,7 +3405,7 @@ export const githubCreateIssue: ConnectorTool = {
   follows: true,
   conditions: { if_none_found: "only if the work, having searched the repository's issues, found none: where the person asked for one to be opened only if there is none already. It is then opened only where every search the work made was answered whole and read to its last page" },
   parameters: { repo: { type: "string" }, title: { type: "string" }, body: { type: "string" } },
-  run: (context, args) => act("issue", context, args),
+  run: (context, args) => runLowWrite("github_create_issue", context, args),
 };
 
 export const githubComment: ConnectorTool = {
@@ -3143,7 +3418,7 @@ export const githubComment: ConnectorTool = {
   shared: true,
   follows: true,
   parameters: { repo: { type: "string" }, number: { type: "integer" }, body: { type: "string" } },
-  run: (context, args) => act("comment", context, args),
+  run: (context, args) => runLowWrite("github_comment", context, args),
 };
 
 /**
@@ -3409,6 +3684,10 @@ async function attempt(kind: Kind, context: ToolContext, args: Record<string, un
   const ended = kept !== undefined && (kept.stage === "posted" || kept.stage === "failed" || (kept.log !== undefined && kept.log !== "planned"));
   if (context.unsteered && !ended) {
     const own = await context.unsteered(true);
+    if (own !== "later") void shadow(() => {
+      const key = kind === "issue" ? "github_create_issue" : kind === "comment" ? "github_comment" : kind + "." + (kept?.edit ?? fresh?.edit)?.verb;
+      observeOrdinary(key, context.callId, own === true ? "personalOAuth" : undefined, own === true, own === true ? "allow" : "refuse");
+    });
     if (own === "no basis") return { error: `this request was kept from before what it rests on was kept with it, so it is not gone on with in the person's name; ${none}. They can ask again` };
     if (own === "later") return notYet(context, none);
     if (!own) return { error: `the message this request rests on was taken back or changed since; ${none} in their name. If they still want it, they can ask again` };
@@ -3535,20 +3814,23 @@ function editOf(kind: "labels" | "assignees", args: Record<string, unknown>): Ed
  * A low-impact write made through the one executor (RFC #257 §5) by github_api: a comment, an issue, or a change of
  * labels or assignees, each by the same path as its own tool (once for a call, as the person, its receipt and undo).
  */
-export function writeThrough(kind: Kind, context: ToolContext, args: Record<string, unknown>): Promise<unknown> {
-  return act(kind, context, args);
+export function writeThrough(kind: Kind, context: ToolContext, args: Record<string, unknown>, publicRequest: Record<string, unknown>): Promise<unknown> {
+  const key = kind === "issue" ? "github_create_issue" : kind === "comment" ? "github_comment"
+    : kind === "labels" ? (args.verb === "add" ? "labels.add" : "labels.remove")
+    : args.verb === "add" ? "assignees.add" : "assignees.remove";
+  return runLowWrite(key, context, args, publicRequest);
 }
 
 export const githubUndo: ConnectorTool = {
   name: "github_undo",
   description:
-    `Takes back an issue or a comment that was made on GitHub as the person who asked, through this, when they ask for that (\"撤回\", \"删掉刚才那条\", \"关掉那个 issue\"): an issue is closed (as not planned), a comment is deleted, a change of labels or assignees is put back (with the \`undo\` url its receipt gave, only what is still as it left it). For a draft pull request opened from their work, the latest step not yet taken back is: being marked ready (it is a draft again), a change of its title and text (put back), or its opening (it is closed); each only while it is as that step left it. \`url\` is its link, as it was given when it was made. Only something made for this same person: in this very conversation (a topic of a chat is one of its own), or anywhere where this is their own chat with the agent; and only while it is still among what is kept for them (a limited number: up to ${MAX_OPS} issues and comments asked for this person in all, the oldest finished ones cleared as room is needed); anything no longer kept, or anything else, they close or delete on GitHub themselves. What GitHub has already sent (notifications, emails, webhooks) and anything someone has already read cannot be taken back: say so.`,
+    `Takes back an issue or a comment that was made on GitHub as the person who asked, through this, when they ask for that (\"撤回\", \"删掉刚才那条\", \"关掉那个 issue\"): an issue is closed (as not planned), a comment is deleted, a change of labels or assignees is put back (with the \`undo\` url its receipt gave, only what is still as it left it). For a draft pull request opened from their work, the latest step not yet taken back is: being marked ready (it is a draft again), a change of its title and text (put back), or its opening (it is closed); each only while it is as that step left it. \`url\` is its link, as it was given when it was made. Only something made for this same person: in this very conversation (a topic of a chat is one of its own), or anywhere where this is their own chat with the agent; and only while it is still among what is kept for them (a limited number: up to ${MAX_OPS} issues and comments asked for this person in all, the oldest finished ones cleared as room is needed). A new issue or PR close can be proposed with github_api. What GitHub has already sent (notifications, emails, webhooks) and anything someone has already read cannot be taken back: say so.`,
   effect: "act",
   asAsker: true,
   optional: true,
   shared: true,
   parameters: { url: { type: "string" } },
-  run: identityFirst(undoAct, "nothing was taken back"),
+  run: (context, args) => runLowWrite("github_undo", context, args),
 };
 
 /**
@@ -3568,7 +3850,7 @@ export const githubRequestReviewers: ConnectorTool = {
   follows: false,
   writes: "request_reviewers",
   parameters: { repo: { type: ["string", "null"] }, number: { type: ["integer", "null"] }, reviewers: { type: ["array", "null"], items: { type: "string" } }, team_reviewers: { type: ["array", "null"], items: { type: "string" } }, condition: { type: ["string", "null"], enum: ["none", "no_reviewer", null] }, propose: { type: ["boolean", "null"], description: "true to only propose it (nothing is asked): for when you are not sure enough to act, so that they can accept or narrow your list. Then send the proposal with send_message (proposal)." }, from_proposal: { type: ["string", "null"], description: "Where they replied to your proposal to accept it: its id, with `item` for each item they kept, every other field null (who, where and under what condition are taken from the proposal as they saw it). Never with propose." }, item: { type: ["integer", "null"], description: "With from_proposal: the item's number in the proposal's list as it was shown." } },
-  run: reviewersAct,
+  run: (context, args) => runLowWrite("github_request_reviewers", context, args),
 };
 
 const NOTHING_ASKED = "nobody was asked to review";
@@ -3778,7 +4060,7 @@ const NOT_RECALLED = "What GitHub already sent about it (notifications, emails, 
  * organisation; where several people talk, only in a chat of the organisation's own with them still in it, asked now.
  * An error (with what was not done) otherwise.
  */
-async function personHere(context: ToolContext, nothing: string): Promise<{ who: Who } | { error: string }> {
+export async function personHere(context: ToolContext, nothing: string): Promise<{ who: Who } | { error: string }> {
   const { env, origin, scope } = context;
   if (scope.kind !== "user" && scope.kind !== "chat") return { error: "this can only be done for one person, where they talk to the agent" };
   if (!setUp(env)) return { error: "acting on GitHub as a person is not set up on this deployment" };
@@ -3811,7 +4093,7 @@ async function undoAct(context: ToolContext, args: Record<string, unknown>): Pro
   const grant = env.GITHUB_GRANTS.getByName(await grantName(who));
   // Asked again just before anything is taken back: the request still stands (§4.3), the place, and the person still there (§2 I3b).
   const recheck = lastCheck(context, "nothing was taken back");
-  const { state, op, why, detail, check, kind, removed, kept, items, verb, steps, stopped: stoppedCode } = await grant.undo(url, scopeName(scope), context.sessionKey ?? "", scope.kind === "user", context.callId, recheck);
+  const { state, op, why, detail, check, kind, removed, kept, verb, steps, stopped: stoppedCode } = await grant.undo(url, scopeName(scope), context.sessionKey ?? "", scope.kind === "user", context.callId, recheck);
   // A change of labels or assignees (RFC #257 §5): only what GitHub's events showed as its own, and still as it left it.
   if (kind === "labels" || kind === "assignees" || /#change-[0-9a-f]{12}$/.test(url)) {
     if (steps) return { url, ...undoReply(steps, { verb, already: state === "already", stopped: stoppedCode ? undoStopped(stoppedCode) : undefined }) };
@@ -3855,7 +4137,7 @@ async function undoAct(context: ToolContext, args: Record<string, unknown>): Pro
   }
   const what = op?.kind === "comment" ? "comment" : "issue";
   if (state === "undone" || state === "already") return { undone: true, ...(state === "already" ? { already: true } : {}), url, note: `${state === "already" ? `The ${what} was already ${what === "comment" ? "deleted" : "closed"}; nothing more was done.` : `The ${what} was ${what === "comment" ? "deleted" : "closed, as not planned"}, as the person.`} ${NOT_RECALLED}` };
-  if (state === "none") return { error: `that is not one made for this person through this, in this conversation (or it is no longer kept: a limited number is, up to ${MAX_OPS} issues, comments and steps of pull requests asked for this person in all, the oldest finished ones cleared as room is needed), so nothing was taken back. Only what was made here for them can be; anything else they can close or delete on GitHub themselves` };
+  if (state === "none") return { error: `that is not one made for this person through this, in this conversation (or it is no longer kept: a limited number is, up to ${MAX_OPS} issues, comments and steps of pull requests asked for this person in all, the oldest finished ones cleared as room is needed), so nothing was taken back. Undo requires the original receipt. A new issue or PR close can be proposed with github_api` };
   if (state === "unknown") return { error: "it could not be confirmed that it was taken back (GitHub did not find it just now, or did not answer whole); it is not said to be done. They can ask again in a little while, or close or delete it on GitHub themselves" };
   if (state === "changed" || state === "unauthorised") return { error: "the person's GitHub authorisation is not the authorisation it was made under any more (it was given up, or given anew, perhaps as another account), so it is not taken back from here; nothing was done. They can close or delete it on GitHub themselves" };
   if (state === "no_access") return { error: "the person cannot see that repository (or change it) any more, so nothing was taken back. They can ask whoever runs it" };
@@ -3901,7 +4183,7 @@ export const githubReadyPr: ConnectorTool = {
   optional: true,
   shared: true,
   parameters: { url: { type: "string" } },
-  run: identityFirst(readyAct, "it was not marked ready"),
+  run: (context, args) => runLowWrite("github_ready_pr", context, args),
 };
 
 /**
@@ -3949,6 +4231,20 @@ function identityFirst(run: (context: ToolContext, args: Record<string, unknown>
     return run(context, args);
   };
 }
+
+// Native entry points take the already classified arguments. The public API facade
+// remains responsible for its own outcome and for storing its original wire request.
+export const nativeLowWrites: Record<LowKey, ConnectorTool["run"]> = {
+  github_create_issue: (c, a) => act("issue", c, a),
+  github_comment: (c, a) => act("comment", c, a),
+  github_ready_pr: identityFirst(readyAct, "it was not marked ready"),
+  github_undo: identityFirst(undoAct, "nothing was taken back"),
+  github_request_reviewers: reviewersAct,
+  "labels.add": (c, a) => act("labels", c, a),
+  "labels.remove": (c, a) => act("labels", c, a),
+  "assignees.add": (c, a) => act("assignees", c, a),
+  "assignees.remove": (c, a) => act("assignees", c, a),
+};
 
 /**
  * Every tool that writes on GitHub with a person's own credential (RFC #257 §4.2, §4.3, §24.4). Each checks the identity
@@ -4011,7 +4307,7 @@ export const githubDisconnect: ConnectorTool = {
 export async function grantHolds(env: Env, scope: Scope, condition: string, generation: number): Promise<Holds | undefined> {
   const part = condition.split("|");
   if (part[0] !== "github") return undefined;
-  if (part[1] === "read") return readHolds(env, scope, condition, generation);
+  if (part[1] === "read" || part[1] === "public-read") return readHolds(env, scope, condition, generation);
   // (A request that waited on a confirmation card, from before they were done away with, waits on nothing that can come: over.)
   if ((scope.kind !== "user" && scope.kind !== "chat") || part[1] !== "auth" || part.length !== 4 || !/^[0-9a-f]{64}$/.test(part[2])) return { state: "gone" };
   return env.GITHUB_GRANTS.getByName(part[2]).covers(generation, part[3]);
@@ -4022,32 +4318,40 @@ export async function grantHolds(env: Env, scope: Scope, condition: string, gene
  * of the repository of that number as one of this organisation's, and, where several people talk, in a chat that is
  * the organisation's own with them still in it. Asked afresh each time. Throws where that cannot be found out.
  */
-export function readCondition(grant: string, repo: string, repoId: number, account: number, mark: string): string {
-  return `github|read|${grant}|${repo}|${repoId}|${account}|${mark}`;
+export function readCondition(grant: string, repo: string, repoId: number, account: number, mark: string, publicOnly = false, chatId?: string): string {
+  const audience = publicOnly && chatId !== undefined ? `|${encodeURIComponent(chatId)}` : "";
+  return `github|${publicOnly ? "public-read" : "read"}|${grant}|${repo}|${repoId}|${account}|${mark}${audience}`;
 }
 
 async function readHolds(env: Env, scope: Scope, condition: string, generation: number): Promise<Holds> {
-  const found = /^github\|read\|([0-9a-f]{64})\|([\w.-]+\/[\w.-]+)\|(\d+)\|(\d+)\|([A-Za-z0-9_-]+)$/.exec(condition);
+  const found = /^github\|(?:public-read|read)\|([0-9a-f]{64})\|([\w.-]+\/[\w.-]+)\|(\d+)\|(\d+)\|([A-Za-z0-9_-]+)(?:\|([^|]+))?$/.exec(condition);
   if (!found || (scope.kind !== "user" && scope.kind !== "chat")) return { state: "gone" };
-  const [, name, repo, repoId, account, mark] = found;
+  const [, name, repo, repoId, account, mark, chat] = found;
+  const publicOnly = condition.startsWith("github|public-read|");
+  // Existing public conditions belong only to the requester's DM. Group conditions name their exact audience.
+  if (chat !== undefined && (!publicOnly || scope.kind !== "chat" || encodeURIComponent(scope.id) !== chat)) return { state: "gone" };
+  if (publicOnly && chat === undefined && scope.kind !== "user") return { state: "gone" };
   const grant = env.GITHUB_GRANTS.getByName(name);
   if (!(await grant.holds({ generation, mark, account: Number(account) }))) return { state: "gone" };
+  if (publicOnly && scope.kind === "user") {
+    const who = await grant.whose();
+    if (who?.tenant !== scope.tenant || who.open_id !== scope.id) return { state: "gone" };
+  }
   // And they can still read it themselves: that the organisation may, and their authorisation stands, does not say so.
-  const sees = await grant.sees(repo, Number(repoId));
+  const sees = await grant.sees(repo, Number(repoId), false, publicOnly);
   if (sees === "later" || sees === "unreachable") throw new Error("whether the person can still read that repository could not be found out just now");
   if (typeof sees !== "object" || sees.account !== Number(account) || sees.generation !== generation || sees.mark !== mark) return { state: "gone" };
-  const repository = await repositoryOf(env, scope.tenant, repo, env.GITHUB_APP_ID || env.GITHUB_APP_PRIVATE_KEY ? "read" : "write");
-  if (repository === "unknown") throw new Error("whether that repository is still the organisation's could not be found out just now");
-  if (repository === "not_connected" || repository.id !== Number(repoId)) return { state: "gone" };
+  if (!publicOnly) {
+    const repository = await repositoryOf(env, scope.tenant, repo, env.GITHUB_APP_ID || env.GITHUB_APP_PRIVATE_KEY ? "read" : "write");
+    if (repository === "unknown") throw new Error("whether that repository is still the organisation's could not be found out just now");
+    if (repository === "not_connected" || repository.id !== Number(repoId)) return { state: "gone" };
+  }
   if (scope.kind === "chat") {
     const who = await grant.whose();
-    if (!who) return { state: "gone" };
-    const is = chatIs(await chatFactsFor(env, who.chat_app_id, scope.id), who.tenant_key);
-    if (is === "unknown") throw new Error("whether this chat is still the organisation's own could not be found out just now");
-    if (is !== "internal") return { state: "gone" };
-    const there = await personInChat(env, who.chat_app_id, scope.id, who.open_id);
-    if (there === "unknown") throw new Error("whether the person is still in this chat could not be found out just now");
-    if (!there) return { state: "gone" };
+    if (who?.tenant !== scope.tenant) return { state: "gone" };
+    const membership = await standsInChat(env, who.chat_app_id, scope.id, who.open_id, who.tenant_key);
+    if (membership === "unknown") throw new Error("whether the requester is still in an internal chat could not be found out just now");
+    if (membership !== "yes") return { state: "gone" };
   }
   return { state: "holds", since: 0 };
 }
@@ -4121,7 +4425,7 @@ export async function grantConfirm(request: Request, env: Env): Promise<Response
     if (how === "done") return page("授权成功", "现在可以回到聊天里。如果你刚才的请求还在等待，我会接着处理，不用再发一遍。");
     if (how === undefined) return page("这个链接已经用过或已失效", "请回到聊天里，重新向我发起请求。", 400);
     console.log(JSON.stringify({ github_authorisation_refused: "another_person" }));
-    await grant.refuse(state[2]);
+    await grant.refuse(state[2], true);
     return page("这个 GitHub 账号不能用在这里", "在这个组织里，这个 GitHub 账号已经属于另一位成员，或者你已经授权过另一个 GitHub 账号。要换账号，请先在聊天里让我取消原来的授权；否则请用你自己的账号重新操作，或联系管理员。", 403);
   } catch {
     return page("授权没有成功", "请回到聊天里，需要的话再跟我说一遍。如果一直不成功，请联系管理员。", 400);

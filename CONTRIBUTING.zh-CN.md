@@ -19,11 +19,35 @@ pnpm check        # 先做类型检查，再跑全部测试
 
 GitHub Actions 在检查摘要中记录预计是否命中缓存，每次仍实跑全套测试。失败用例附有本地复现命令，恢复和保存缓存的步骤会显示传输耗时。
 
+CI 还会分别在 `github-read`、`github-read-shadow`、`github-write-shadow`、`github-read,github-write`、`github-triggers-shadow`、`github-triggers` 和 `github-read,github-write,github-triggers` 下跑全套测试。连接器对照出现意外差异时，对应检查会失败。在本地复现时使用该任务的完整配置，例如 `CONNECTOR_DECLARATIONS=github-read,github-write pnpm check`。
+
+### 测量 Workers 测试耗时
+
+把 `AOA_TEST_TIMINGS` 设为 JSON 报告路径，Vitest 会记录每个用例的实际耗时。共用的 Brain 闹钟助手和 GitHub、飞书测试夹具还会记录闹钟与存储 RPC 的开始、结束时间，包含到对象的往返时间，单位均为毫秒。下面的命令用三个 worker 跑一次完整检查，并列出最慢的 20 个用例。
+
+```sh
+CI=true VITEST_MAX_WORKERS=3 CONNECTOR_DECLARATIONS=github-read-shadow AOA_TEST_TIMINGS=/tmp/aoa-tests.json pnpm check > /tmp/aoa-tests.log 2>&1
+jq -r '[.testResults[] | .assertionResults[] | select(.duration != null)] | sort_by(-.duration)[:20][] | [.duration, .fullName] | @tsv' /tmp/aoa-tests.json
+```
+
+### 在本机演练升级和回滚
+
+在已按锁文件安装依赖的工作树中，拉取两个待测版本并运行：
+
+```sh
+git fetch origin main github-integration
+node e2e/upgrade-drill.mjs origin/main origin/github-integration
+```
+
+脚本依次启动旧版、候选版，再启动旧版，三次共用同一份临时 SQLite 数据。传入两个提交 SHA 可以重跑同一次对比。三个进程共用当前工作树的 Wrangler 和依赖，飞书、GitHub 和模型使用本地替身。脚本用 SQL 构造切换前的旧提醒和排队任务，手动触发生产代码中的定时处理，核对发送次数、回执、待办状态，以及回滚后能否写入新消息。升级时若已结束的一次性提醒仍有旧答复待发，原群应收到一条说明。若曾尝试发送且结果未知，说明会提示无法确认送达，需要时可以再问一次。旧答案被拦下且原群没有收到说明时，脚本打印 `FINDING`，跑完回滚检查再以退出码 1 结束。其他断言失败会停在出错步骤。
+
 ## 提交 PR 之前
 
 - `pnpm check` 通过，并且退出状态为 0。每个用例都通过的一次运行仍然可能是失败的（一个未处理的异常就会这样），请看退出状态，不要只看通过数。
 - 新的行为有对应的测试。凡是决定“某个动作是否被允许”的逻辑，除了测批准，也要测各种拒绝。
 - 文档描述的是代码现在的行为。中英文文档并排维护（`*.md` 和 `*.zh-CN.md`），请两份都更新；做不到的话，在 PR 里说明哪一份没有改。
+
+修改连接器包对应的宿主适配器或负责批准发送的模块后，运行 `node .github/ci/github-adapter-digest.mjs --write` 更新源码摘要，并将摘要一起提交。处理涉及这些文件的合并冲突后也要重新生成。运行 `pnpm typecheck` 可验证摘要。
 
 ## 代码的写法
 

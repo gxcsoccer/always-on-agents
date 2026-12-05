@@ -141,11 +141,12 @@ function fixture() {
 }
 
 /** A container whose agent has ended as told: what the task reads of its files, and every command it was given. */
-function ended(container: { exec: (argv: string[]) => Promise<unknown> }, how: { code: string; events: object[] }) {
+function ended(container: { exec: (argv: string[]) => Promise<unknown> }, how: { code: string; events: object[]; head?: string }) {
   const commands: string[][] = [];
   const out = (text: string | undefined) => ({ output: async () => ({ exitCode: text === undefined ? 1 : 0, stdout: new TextEncoder().encode(text ?? ""), stderr: new Uint8Array() }) });
   container.exec = async (argv) => {
     commands.push(argv);
+    if (argv[0] === "/usr/bin/git" && argv.includes("HEAD^{commit}")) return out(how.head);
     if (argv[0] !== "tail") return out("");
     const path = argv.at(-1)!;
     return out(path.endsWith("/exit-code") ? how.code : path.endsWith("/events.jsonl") ? how.events.map((each) => JSON.stringify(each)).join("\n") : undefined);
@@ -1195,6 +1196,53 @@ describe("a sandbox task that was lent a person's own authorisation", () => {
   });
 });
 
+describe.each([40, 64])("the final Git push claim with %i-digit IDs", width => {
+  it.each(["unchanged", "new branch", "mixed formats", "zero new ID", "invalid old ID", "history format changed", "request revoked", "lease revoked", "task ended", "task expired", "head moved", "approval withdrawn", "approval expired", "ref changed"])(
+    "checks the same held request after preparation: %s", async mode => {
+      const { task, records } = fixture();
+      const repo = "acme/core";
+      const otherWidth = width === 40 ? 64 : 40;
+      const old = (mode === "new branch" ? "0" : "a").repeat(width), next = "b".repeat(width);
+      const ref = { ref: "refs/heads/topic", old, new: next };
+      await task.start({ id: "fixture", prompt: "work", repository: "https://github.com/" + repo, brain: "t:user:ou_1" });
+      records.set("state", { ...records.get("state"), branches: { [repo]: "topic" } });
+      const held = "one-held-push";
+      expect((await task.authorize(held, "git_push", repo, [ref], "prepare")).state).toBe("pending");
+      expect((await task.answer("allow", "approved", records.get("state").pending.id)).ok).toBe(true);
+      expect((await task.authorize(held, "git_push", repo, [ref], "prepare")).state).toBe("allow");
+
+      // Change the owner after the request was approved, as the last remote read is in flight.
+      let lease = true, basis = true;
+      vi.spyOn(task, "pushToken").mockImplementation(async () => lease ? "fixture-token" : false);
+      Object.assign((task as any).env, { BRAIN: { getByName: () => ({ delegationLive: async () => basis }) } });
+      vi.spyOn(globalThis, "fetch").mockImplementation(async input => {
+        expect(String(input)).toBe("https://api.github.com/repos/acme/core/git/ref/heads/topic");
+        const state = records.get("state");
+        if (mode === "task ended") state.phase = "cancelled";
+        if (mode === "task expired") state.created_at = 0;
+        if (mode === "approval withdrawn") delete state.grants[held];
+        if (mode === "approval expired" && state.grants[held]) state.grants[held].until = 0;
+        if (mode === "request revoked") basis = false;
+        if (mode === "lease revoked") lease = false;
+        if (mode === "history format changed") state.published = { [repo]: { branch: "topic", sha: "f".repeat(otherWidth) } };
+        records.set("state", state);
+        if (mode === "new branch") return new Response(null, { status: 404 });
+        return Response.json({ ref: ref.ref, object: { sha: mode === "head moved" ? "c".repeat(width) : old } });
+      });
+      const proposed = { ...ref };
+      if (mode === "ref changed") proposed.new = "d".repeat(width);
+      if (mode === "mixed formats") proposed.new = "d".repeat(otherWidth);
+      if (mode === "zero new ID") proposed.new = "0".repeat(width);
+      if (mode === "invalid old ID") proposed.old = "x".repeat(width);
+      const results = await Promise.all([task.claimPush(held, repo, proposed), task.claimPush(held, repo, proposed)]);
+      const tickets = results.filter(r => "ok" in r);
+      const allowed = mode === "unchanged" || mode === "new branch";
+      expect(tickets).toEqual(allowed ? [{ ok: { token: "fixture-token", attempt: held } }] : []);
+      expect(records.get("state").published?.[repo]?.tries ?? {}).toEqual(allowed ? { [held]: next } : {});
+      if (["mixed formats", "zero new ID", "invalid old ID", "history format changed"].includes(mode)) expect(records.get("state").grants[held]).toBeDefined();
+    });
+});
+
 describe("a sandbox task's tally of its searches", () => {
   it("keeps more searches than it can tell apart against the repository they were of: one search of A, then forty of B (review of 9ac9218, 1)", async () => {
     const { task, records } = fixture();
@@ -1231,6 +1279,7 @@ describe("a sandbox task that publishes (docs/design/draft-prs.zh-CN.md)", () =>
     const branch = "bot-work/fixture-fix-the-flaky-clock-test";
     const first = await made.task.pushing("acme/core", "b".repeat(40));
     await made.task.pushed("acme/core", first, "ok");
+    await expect(made.task.pushing("acme/core", "b".repeat(64))).rejects.toThrow("object format");
     expect(made.records.get("state").published).toEqual({ "acme/core": { branch, sha: "b".repeat(40), sure: true } });
     // Sent, and never heard back from: on record as not known, the branch still where GitHub last said it was.
     const lost = await made.task.pushing("acme/core", "c".repeat(40));
@@ -1773,5 +1822,38 @@ describe("a sandbox task that was given messages of the conversation", () => {
     expect(await sandboxWorker.start!(env(left), work)).toEqual({ state: "started" });
     expect(starts.at(-1)).not.toHaveProperty("material");
     expect(starts.at(-1).seed).not.toHaveProperty("material");
+  });
+});
+
+describe("proof of the sandbox review", () => {
+  it.each(["checked", "checked SHA-256", "head changed", "head unreadable", "no inspection", "truncated", "restricted read"])("certifies the actual checkout after the reviewer exits (%s)", async (mode) => {
+    const { task, container, records } = fixture();
+    const revision = (char: string) => ({ repo: "acme/app", id: 11, sha: char.repeat(mode === "checked SHA-256" ? 64 : 40) });
+    const review = { tenant: "acme", installation: "8", repo: "acme/app", repoId: 11, pullId: 101, number: 7, base: revision("a"), head: revision("b") };
+    const text = mode === "truncated" ? "x".repeat(9000) : JSON.stringify({ commit: review.head.sha, summary: "looked", comments: [] });
+    const events = [
+      { type: "turn_end", toolResults: mode === "no inspection" ? [] : [{ role: "toolResult", toolName: "bash", isError: false }] },
+      { type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text }] } },
+      { type: "agent_settled" },
+    ];
+    const expected = { task: "fixture", base: review.base.sha, head: review.head.sha, text, restricted: mode === "restricted read",
+      ...(mode === "restricted read" ? { source: "advisory" } : {}) };
+    const commands = ended(container, { code: "0", events, head: mode === "head unreadable" ? undefined : mode === "head changed" ? review.base.sha : review.head.sha });
+    await task.start({ id: "fixture", prompt: "review", brain: "acme:chat:c", repository: "https://github.com/acme/app", review });
+    expect(commands.some((argv) => argv.includes("/opt/agent/prepare-review.sh") && argv.includes(review.base.sha) && argv.includes(review.head.sha))).toBe(true);
+    expect(await task.outboundMode()).toBe("review");
+    await task.noteReviewSource("/repos/acme/app/contents/test");
+    if (mode === "restricted read") await task.noteReviewSource("/repos/acme/app/security-advisories");
+    for (const source of ["issues/3", "pulls/12", "commits/abc/check-runs", "actions/jobs/42/logs"]) await task.noteReviewSource("/repos/acme/app/" + source);
+    await task.noteReviewSource("/repos/open/code/contents/README.md", { repo: "open/code", anonymous: true });
+    expect(await task.checkedReview()).toBeNull();
+    const state = records.get("state");
+    expect(state.cwd).toBe("/workspace/job/repo");
+    state.model_calls = 1;
+    records.set("state", state);
+    await task.alarm();
+    expect(commands.filter((argv) => argv.includes("HEAD^{commit}"))).toHaveLength(1);
+    expect(await task.checkedReview()).toEqual(mode === "checked" || mode === "checked SHA-256" || mode === "restricted read" ? expected : null);
+    expect(await task.snapshot()).toBeNull();
   });
 });

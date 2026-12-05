@@ -1,3 +1,4 @@
+import { queueLowQuestion, sameLowScope } from "./github-low-approvals";
 /**
  * Requests that wait and are carried on, and what a run read under (guards). One part of the Brain, in a file of its own: it works on the same database, in the
  * same transactions, through the shared store and what else the Brain hands it (RequestsHost). Nothing here is reachable
@@ -14,8 +15,7 @@ import { type WorkEnd, workIs } from "./work";
 import { anchorsStand, delegationOf, delegationStands, firingOf, writesStand } from "./delegation";
 import { firingLive } from "./reminder-confirm";
 import { firingBasisOf } from "./basis";
-import { standingOfMark } from "./revisions";
-import { freeze, requestsHold, requireHeld, resolveBasis, sameBasis } from "./basis";
+import { type PlatformStanding, UNVERIFIABLE_REQUEST, freeze, requestsHold, requireHeld, resolveBasis, sameBasis } from "./basis";
 
 /** The guards the Brain answers for itself (see Requests.over). */
 const BRAIN_GUARD = "brain";
@@ -106,7 +106,7 @@ export interface RequestsHost {
   /** Settles with the registry which messages this conversation holds, as far as it can now (see basisHolds). */
   settleHolders(): Promise<void>;
   /** Whether the messages requests that waited rest on stand on their platform now (see BrainAgent). */
-  platformStands(ids: string[]): Promise<"yes" | "no" | "later">;
+  platformStands(ids: string[]): Promise<PlatformStanding>;
   /** Whether a person is still in this chat, and it the organisation's own (as the chat connector says now). */
   standsFor(connector: string, origin: Record<string, string>, person: string): Promise<"yes" | "gone" | "outside" | "unknown">;
   /** Calls under way whose result is outside text not yet recorded as such. */
@@ -304,7 +304,7 @@ export class Requests implements Wakes {
       ? undefined
       : this.#s
           .rows<Continuation>("SELECT * FROM continuations WHERE status = 'waiting' AND session_id = ? AND person = ? AND connector = ? AND tool = ? AND interaction = ? AND args = ?", run.session_id, acting.person, acting.connector, tool, waiting.interaction, JSON.stringify(waiting.request))
-          .find((each) => JSON.stringify([...(JSON.parse(each.events) as { said: number[] }).said].sort()) === JSON.stringify([...acting.events.said].sort()));
+          .find((each) => sameLowScope(this.#s, waiting.condition, each.condition) && JSON.stringify([...(JSON.parse(each.events) as { said: number[] }).said].sort()) === JSON.stringify([...acting.events.said].sort()));
     if (twice && !replacing) {
       // Which request this call was answered with, kept: made again after an interruption it has
       // the same answer, whatever has become of that request since (see RunTools.connectorTool).
@@ -336,7 +336,7 @@ export class Requests implements Wakes {
         // (And where they are reached directly, kept only for a way in shown where they asked: this one may be shown
         // otherwise than the one before it was.)
         const { directly: _before, here: _was, ...kept } = JSON.parse(existing.events) as Record<string, unknown>;
-        const events = JSON.stringify({ ...kept, ...(here && directly ? { directly } : {}), ...(here ? { here: JSON.stringify(here) } : {}), on: waiting.on });
+        const events = JSON.stringify({ ...kept, ...(waiting.githubLowApproval ? { githubLowApproval: true } : {}), ...(here && directly ? { directly } : {}), ...(here ? { here: JSON.stringify(here) } : {}), on: waiting.on });
         this.#s.sql.exec("UPDATE continuations SET status = 'waiting', subject = ?, condition = ?, generation = ?, interaction = ?, until = ?, direct = ?, claimed_at = NULL, check_at = NULL, events = ? WHERE id = ?", waiting.subject, waiting.condition, waiting.generation, waiting.interaction, waiting.until, where, events, id);
       } else {
         const basis = made ?? this.basis(run.id);
@@ -350,7 +350,7 @@ export class Requests implements Wakes {
           acting.person,
           id,
           run.session_id,
-          JSON.stringify({ ...acting.events, ...(here && directly ? { directly } : {}), ...(here ? { here: JSON.stringify(here) } : {}), on: waiting.on }),
+          JSON.stringify({ ...acting.events, ...(waiting.githubLowApproval ? { githubLowApproval: true } : {}), ...(waiting.githubOperation ? { githubOperation: waiting.githubOperation } : {}), ...(here && directly ? { directly } : {}), ...(here ? { here: JSON.stringify(here) } : {}), on: waiting.on }),
           acting.connector,
           tool,
           // What to call again, as the tool itself put it: never what the model wrote.
@@ -365,6 +365,7 @@ export class Requests implements Wakes {
         );
         this.#s.audit("(system)", "request.waiting", { request: id, on: waiting.on });
       }
+      if (from) queueLowQuestion(this.#s, waiting.condition, from);
       // What a tool that hands work to a worker keeps waiting is a piece of work, under the request's own id.
       // Handed over where the tool says so, and wherever nothing is put before the person: what is waited for is then the worker's.
       this.#work(id, "open", waiting.handed === true || !shows);
@@ -729,6 +730,11 @@ export class Requests implements Wakes {
     const id = String((JSON.parse(event.data ?? "{}") as { request?: string }).request ?? "");
     const before = this.#s.rows<Continuation>("SELECT * FROM continuations WHERE id = ?", id)[0];
     if (!before || before.status !== "waiting") return drop();
+    const operation = before.tool === "github_api" && !!JSON.parse(before.events).githubOperation;
+    if (operation && before.until <= Date.now()) {
+      this.endRequest(id, "expired", "the operation authorisation wait expired");
+      return drop();
+    }
     let answer: Holds;
     try {
       answer = await holds(this.#b.env, before.connector, this.#s.scope(), before.condition, before.generation);
@@ -756,11 +762,16 @@ export class Requests implements Wakes {
       const promised = () => this.promised(id);
       const say = (which: NoticeKey) => void this.#b.enqueueMessage(`over:${id}`, now.session_id, null, this.#b.notice(which, now.session_id), undefined, undefined, { target: now.target });
       const tell = (which: "underWayOver" | "underWayGone" | "underWayRefused") => void (promised() && say(which));
+      if (operation && now.until <= Date.now()) {
+        this.endRequest(id, "expired", "the operation authorisation wait expired");
+        return drop();
+      }
       if (answer.state === "gone") {
         this.endRequest(id, "void", "what it waited for was taken away");
         tell(answer.refused ? "underWayRefused" : "underWayGone");
+        if (operation && !answer.refused && !promised()) say("operationAuthChanged");
         // The way in they were shown did not work: said once for that way in, however many requests waited on it.
-        if (answer.refused && now.interaction && !promised()) this.#b.enqueueMessage(`refused:${now.interaction}`, now.session_id, null, this.#b.notice("notAuthorised", now.session_id), undefined, undefined, { target: now.target });
+        if (answer.refused && now.interaction && !promised()) this.#b.enqueueMessage(`refused:${now.interaction}`, now.session_id, null, this.#b.notice(operation && answer.anotherAccount ? "operationWrongAccount" : "notAuthorised", now.session_id), undefined, undefined, { target: now.target });
         return drop();
       }
       // (Taken up on the tool's look only while it is still in time as it is taken up: the look may have taken a while.)
@@ -864,6 +875,17 @@ export class Requests implements Wakes {
     const record = this.#s.rows<Continuation & { session_key: string | null }>("SELECT c.*, s.session_key FROM continuations c LEFT JOIN sessions s ON s.id = c.session_id WHERE c.id = ?", id)[0];
     const worker = record && (this.#b.handsTo(record.connector, record.tool) ?? handedOverTo(record));
     if (worker) workIs(this.#s, { id, worker, sessionKey: record.session_key ?? "", person: record.person ?? null, under: { condition: record.condition, generation: record.generation }, handed }, as);
+  }
+
+  /** A resumed request that exhausted its evidence wait gets one plain answer at its original destination. */
+  originalUnverified(id: string): void {
+    const request = this.#s.rows<Continuation>("SELECT * FROM continuations WHERE id = ? AND status = 'resuming'", id)[0];
+    if (!request) return;
+    this.#s.transaction(() => {
+      this.endRequest(request.id, "unverified", "the original message could not be verified");
+      this.#s.sql.exec("UPDATE runs SET closed = 'settled' WHERE id = ?", request.run_id);
+      this.#b.enqueueMessage(`unverified_message:${request.id}`, request.session_id, null, this.#b.notice("originalUnverified", request.session_id), undefined, undefined, { target: request.target });
+    });
   }
 
   /** Ends a request, once. What ended it is kept; nothing ended is ever reopened. */
@@ -1188,6 +1210,7 @@ export class Requests implements Wakes {
           // (And as they stand on their platform now, asked afresh before what it came to goes out.)
           const now = held === "yes" ? await this.#b.platformStands(ids) : held;
           if (now === "later") throw new Error("whether the request it was lent on still stands could not be found out just now");
+          if (now === "unverifiable") return UNVERIFIABLE_REQUEST;
           if (now === "no") return "the request it was lent on was taken back or changed";
           // (An edit found just now is recorded: read again as it stands, with nothing waited on after.)
           if ((await requestsHold(this.#s, ids, async () => undefined)) !== "yes") return "the request it was lent on was taken back or changed";

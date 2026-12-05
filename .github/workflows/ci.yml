@@ -23,6 +23,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm check:styles
       - run: pnpm typecheck
+      - run: pnpm console:build
       # brand/spec/moon.css and design/nsh-theme.json are generated from design/tokens.json
       - run: node design/build-tokens.mjs --check
 
@@ -71,3 +72,38 @@ jobs:
         with:
           path: node_modules/.vite/task-cache
           key: ${{ steps.restore.outputs.cache-primary-key }}
+
+  connector-declarations:
+    name: check (${{ matrix.job || matrix.declarations }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - declarations: github-read
+          - declarations: github-read-shadow
+          - declarations: github-write-shadow
+          - declarations: github-read,github-write
+          - declarations: github-triggers-shadow
+          - declarations: github-triggers
+          - declarations: github-read,github-write,github-triggers
+          - job: team-workflows
+            workflows: shadow
+          - job: team-workflows-dispatch
+            declarations: github-read,github-write,github-triggers
+            workflows: dispatch
+    env:
+      CONNECTOR_DECLARATIONS: ${{ matrix.declarations }}
+      TEAM_WORKFLOWS: ${{ matrix.workflows }}
+    steps:
+      - name: Record the local reproduction command
+        run: echo "Re-run with \`${CONNECTOR_DECLARATIONS:+CONNECTOR_DECLARATIONS=$CONNECTOR_DECLARATIONS }${TEAM_WORKFLOWS:+TEAM_WORKFLOWS=$TEAM_WORKFLOWS }pnpm check\`." >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm check

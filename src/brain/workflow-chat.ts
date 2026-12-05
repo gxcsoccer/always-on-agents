@@ -1,0 +1,730 @@
+import { declarationBundles } from "../agent.config";
+import { compileCatalog, type Catalog } from "../connectors/declarations/compile";
+import { digest } from "../connectors/declarations/content";
+import { feishuWorkflowChannel, workflowDelivery, workflowStanding } from "../connectors/feishu-workflow-channel";
+import { DeliveryVoid, isOn } from "../connectors";
+import type { Ctx } from "../connectors/declarations";
+import type { Env } from "../env";
+import { scopeName } from "../events";
+import { placeOf } from "./reminders";
+import type { BrainStore, InboxRow, Row } from "./store";
+import { WorkflowRuntime } from "./workflow-runtime";
+import { teamWorkflowOwner } from "./team-workflows";
+import { defaultLimits, sameValue, type WorkSpec, type WorkflowHost } from "./workflow-definition";
+import { inspectGithub, member, type ChatSource } from "./workflow-chat-github";
+import {
+  playbooks,
+  renderWorkflow,
+  scheduledTurns,
+  workflowDecision,
+  workflowPin,
+  type ChatDraft,
+  type WorkflowWords,
+} from "./workflow-chat-view";
+import { MAX_MESSAGE_TEXT } from "./tools";
+import type { StopTarget } from "./budget-control";
+
+export const workflowsInChat = (env: Pick<Env, "TEAM_WORKFLOWS">) =>
+  env.TEAM_WORKFLOWS === "shadow" || env.TEAM_WORKFLOWS === "dispatch";
+let compiled: Catalog | undefined;
+async function catalog() {
+  return (compiled ??= await compileCatalog([...declarationBundles, feishuWorkflowChannel]));
+}
+
+type Named = { id: string; name: string; place: string };
+type Preview = {
+  ref: string;
+  hash: string;
+  workflow: string;
+  place: string;
+  source: number;
+  request: string;
+  draft: string;
+  body: string;
+  expires: number;
+  closed: number;
+};
+type Ports = {
+  verified(event: InboxRow): boolean;
+  revisit?(event: InboxRow): Promise<boolean>;
+  stillShown?(event: InboxRow, subject: string, text: string): Promise<boolean>;
+  send(idem: string, event: InboxRow, text: string): void;
+  enqueue?(key: string, source: ChatSource, text: string): void;
+  inspect?: typeof inspectGithub;
+  member?: typeof member;
+};
+const unclear = {
+  clarify: "Ask which workflow or preview they mean, or request a fresh preview. No change was confirmed.",
+};
+const unavailable = {
+  clarify: "The current person, conversation, repository access or revision could not be verified. Nothing changed.",
+};
+
+// Splitting the exact text keeps provider-sized messages tied to one immutable preview.
+function parts(body: string, ref: string) {
+  const prefix = "workflow-preview:" + ref;
+  const chunks: string[] = [];
+  for (let from = 0; from < body.length; ) {
+    let end = Math.min(from + MAX_MESSAGE_TEXT, body.length);
+    if (end < body.length && /[\uD800-\uDBFF]/.test(body[end - 1])) end--;
+    chunks.push(body.slice(from, end));
+    from = end;
+  }
+  return chunks.map((text, i) => ({ text, idem: i === chunks.length - 1 ? prefix : prefix + ":" + i }));
+}
+
+export class WorkflowChat {
+  readonly runtime: WorkflowRuntime;
+  constructor(
+    private env: Env,
+    private storage: DurableObjectStorage,
+    private store: BrainStore,
+    private ports: Ports,
+  ) {
+    this.runtime = new WorkflowRuntime(env, storage, store, {
+      build: async (source, draft) => this.host(source, await catalog(), draft),
+      enqueue: (key, source, text) => {
+        if (!ports.enqueue) throw Error("Missing workflow outbox");
+        ports.enqueue(key, source, text);
+      },
+    });
+  }
+
+  private tables() {
+    this.store.sql.exec(
+      "CREATE TABLE IF NOT EXISTS workflow_chat_gaps(place TEXT,name TEXT COLLATE NOCASE,person TEXT,event INTEGER NOT NULL,idem TEXT NOT NULL,missing TEXT NOT NULL,PRIMARY KEY(place,name,person))",
+    );
+    this.store.sql.exec(
+      "CREATE TABLE IF NOT EXISTS workflow_chat_controls(request TEXT PRIMARY KEY, workflow TEXT NOT NULL, generation INTEGER NOT NULL, op TEXT NOT NULL, result TEXT)",
+    );
+    this.store.sql.exec(
+      "CREATE TABLE IF NOT EXISTS workflow_chat_names(id TEXT PRIMARY KEY,place TEXT NOT NULL,name TEXT NOT NULL, UNIQUE(place,name COLLATE NOCASE))",
+    );
+    this.store.sql.exec(
+      "CREATE TABLE IF NOT EXISTS workflow_chat_previews(ref TEXT PRIMARY KEY, hash TEXT NOT NULL, workflow TEXT NOT NULL, place TEXT NOT NULL, source INTEGER NOT NULL, request TEXT UNIQUE NOT NULL, draft TEXT NOT NULL, body TEXT NOT NULL, expires INTEGER NOT NULL, closed INTEGER NOT NULL DEFAULT 0)",
+    );
+  }
+  private source(event?: InboxRow): ChatSource | undefined {
+    if (
+      !event ||
+      !workflowsInChat(this.env) ||
+      !this.ports.verified(event) ||
+      event.source !== "feishu" ||
+      event.kind !== "message" ||
+      !event.reply_to
+    )
+      return;
+    const data = JSON.parse(event.data ?? "{}"),
+      principal = JSON.parse(event.principal),
+      target = JSON.parse(event.reply_to);
+    if (
+      principal.kind !== "human" ||
+      !principal.explicit ||
+      !principal.id ||
+      data.card ||
+      data.question ||
+      data.routed_from ||
+      data.about_question ||
+      data.reply_only ||
+      !data.origin?.app_id ||
+      !data.origin?.tenant_key ||
+      target.connector !== "feishu" ||
+      target.address?.app_id !== data.origin.app_id ||
+      !Number.isFinite(data.written_at) ||
+      typeof data.message_id !== "string" ||
+      !data.message_id
+    )
+      return;
+    const scope = this.store.scope(),
+      place = JSON.stringify([scopeName(scope), event.session_key]);
+    if (
+      !placeOf(event.reply_to) ||
+      (scope.kind === "chat" ? target.address.chat_id !== scope.id : scope.kind !== "user" || principal.id !== scope.id)
+    )
+      return;
+    return {
+      scope,
+      target: event.reply_to,
+      session: event.session_key,
+      origin: data.origin,
+      actor: {
+        tenant: scope.tenant,
+        place,
+        entry: {
+          issuer: "feishu",
+          realm: JSON.stringify([data.origin.app_id, data.origin.tenant_key]),
+          subject: principal.id,
+        },
+      },
+    };
+  }
+  private previewBy(ref: string) {
+    return this.store.rows<Preview>("SELECT * FROM workflow_chat_previews WHERE ref=?", ref)[0];
+  }
+  private event(id: number) {
+    return this.store.rows<InboxRow>("SELECT * FROM inbox WHERE id=?", id)[0];
+  }
+  private sent(p: Preview) {
+    const messages = parts(p.body, p.ref);
+    let last;
+    for (const part of messages) {
+      const row = this.store.rows<Row>(
+        "SELECT target,text,sent_at,json_extract(receipt,'$.subject') AS message FROM outbox WHERE idem=? AND status='sent'",
+        part.idem,
+      )[0];
+      if (!row?.message || row.text !== part.text || placeOf(row.target) !== placeOf(this.event(p.source)?.reply_to))
+        return;
+      last = { message: String(row.message), at: Number(row.sent_at), place: p.place };
+    }
+    return last;
+  }
+  private tied(event: InboxRow, p: Preview) {
+    const delivered = this.sent(p),
+      data = JSON.parse(event.data ?? "{}");
+    if (
+      !delivered ||
+      data.written_at < delivered.at ||
+      !this.source(event) ||
+      this.source(event)?.actor.place !== p.place ||
+      placeOf(event.reply_to) !== placeOf(this.event(p.source)?.reply_to)
+    )
+      return;
+    if (data.replies_to) return data.replies_to === delivered.message && data.replied_directly ? delivered : undefined;
+    // Untargeted ordinary answers require exactly one pending delivered preview and adjacency on both sides.
+    const open = this.store.rows<Preview>(
+      "SELECT * FROM workflow_chat_previews WHERE place=? AND closed=0 AND expires>?",
+      p.place,
+      Date.now(),
+    );
+    if (open.length !== 1 || open[0].ref !== p.ref) return;
+    if (
+      this.store.rows(
+        "SELECT 1 FROM inbox WHERE session_key=? AND id>? AND id<? AND kind='message' LIMIT 1",
+        event.session_key,
+        p.source,
+        event.id,
+      ).length
+    )
+      return;
+    const later = this.store.rows<Row>(
+      "SELECT target FROM outbox WHERE status='sent' AND sent_at>=? AND instr(idem,?)!=1",
+      delivered.at,
+      "workflow-preview:" + p.ref,
+    );
+    return later.some((row) => placeOf(row.target) === placeOf(event.reply_to)) ? undefined : delivered;
+  }
+
+  private host(
+    source: ChatSource,
+    c: Catalog,
+    draft: ChatDraft,
+    opts: { valid?: () => boolean; answer?: InboxRow; ref?: string } = {},
+  ) {
+    const inspect = this.ports.inspect ?? inspectGithub;
+    const actor = source.actor;
+    const inPlace = (a: typeof actor) =>
+      a.tenant === actor.tenant &&
+      a.place === actor.place &&
+      a.entry.issuer === actor.entry.issuer &&
+      a.entry.realm === actor.entry.realm &&
+      !!a.entry.subject;
+    const access = (a: typeof actor) => inPlace(a) && (this.ports.member ?? member)(this.env, { ...source, actor: a });
+    const evidence = async (a: typeof actor, d: ChatDraft, win: number) => {
+      if (!inPlace(a)) return;
+      const e = await inspect(this.env, { ...source, actor: a }, d, win, false);
+      return e && "grant" in e ? e : undefined;
+    };
+    const host: WorkflowHost = {
+      catalog: c,
+      bundledClass: (ref) =>
+        (Object.keys(playbooks) as ChatDraft["playbook"][]).find(
+          (k) => playbooks[k] === ref.key && ref.connector === "github",
+        ),
+      access: async (a, s, intent) => s.ref === actor.place && intent !== "quota" && (await access(a)),
+      evidence: async (a, revision, plan) => {
+        if (!inPlace(a) || plan.destination.place !== actor.place) return;
+        const proved = await evidence(a, draft, revision.limits.windowMs);
+        return proved && { grants: [proved.grant], estimate: proved.estimate };
+      },
+      resource: (_ref, input, held) => {
+        if (!input || typeof input !== "object" || Array.isArray(input) || input.repository !== draft.repository)
+          return;
+        const grants = JSON.parse(held.grant) as WorkSpec["grants"];
+        return grants.length === 1 ? grants[0].resource : undefined;
+      },
+      validProbe: () => false,
+      stands: async (spec) => {
+        if (!inPlace(spec.setter) || spec.plan.destination.place !== actor.place || !isOn(this.env, "github"))
+          return false;
+        const now = await evidence(spec.setter, draft, spec.revision.limits.windowMs);
+        return !!now && sameValue(spec.grants, [now.grant]);
+      },
+      canControl: async (a, spec) => {
+        if (!inPlace(a) || spec.setter.place !== actor.place || !(await access(a))) return false;
+        if (sameValue(a.entry, spec.setter.entry)) return true;
+        if (!spec.plan.triggers.every((t) => (t.args.input as { repository: string }).repository === draft.repository))
+          return false;
+        // The incoming member must qualify for every original action, even when editing the tool list down.
+        const now = await evidence(
+          a,
+          { ...draft, tools: spec.plan.allowedTools.map((t) => t.key) },
+          spec.revision.limits.windowMs,
+        );
+        return !!now && spec.grants.every((g) => g.resource === now.grant.resource);
+      },
+      changed: (id, receipt, spec) => this.runtime.changed(id, receipt, { ...source, actor: spec.setter }, draft),
+      currentControl: opts.valid,
+      currentReply: (id) => !!opts.answer && id === String(opts.answer.id) && !!this.source(this.event(opts.answer.id)),
+      shown: async (ref, hash) => {
+        const p = this.previewBy(ref);
+        if (p?.hash !== hash) return;
+        const delivered = this.sent(p);
+        if (delivered && this.ports.stillShown) {
+          const original = this.event(p.source);
+          for (const part of parts(p.body, p.ref)) {
+            const receipt = this.store.rows<{ subject: string }>(
+              "SELECT json_extract(receipt,'$.subject') AS subject FROM outbox WHERE idem=?",
+              part.idem,
+            )[0];
+            if (!receipt?.subject || !(await this.ports.stillShown(original, receipt.subject, part.text))) return;
+          }
+        }
+        return delivered;
+      },
+      reply: async (id) => {
+        const event = opts.answer && this.event(opts.answer.id),
+          preview = opts.ref && this.previewBy(opts.ref);
+        if (!event || !preview || id !== String(event.id) || !this.source(event)) return;
+        const shown = this.tied(event, preview);
+        return shown
+          ? { actor, parent: shown.message, text: event.text ?? "", at: JSON.parse(event.data!).written_at }
+          : undefined;
+      },
+    };
+    return host;
+  }
+  private owner(
+    source: ChatSource,
+    c: Catalog,
+    draft: ChatDraft,
+    opts?: { valid?: () => boolean; answer?: InboxRow; ref?: string },
+  ) {
+    return teamWorkflowOwner(this.env, this.storage, source.actor.tenant, this.host(source, c, draft, opts));
+  }
+
+  async use(event: InboxRow, call: string, words: WorkflowWords) {
+    const source = this.source(event);
+    if (
+      !source ||
+      !isOn(this.env, "github") ||
+      !(await (this.ports.member ?? member)(this.env, source)) ||
+      (this.ports.revisit && !(await this.ports.revisit(event)))
+    )
+      return unavailable;
+    this.tables();
+    const { actor } = source,
+      c = await catalog();
+    const names = this.store.rows<Named>("SELECT * FROM workflow_chat_names WHERE place=? ORDER BY name", actor.place);
+    if (words.operation === "answer") return this.answer(event, source, c);
+    if (words.operation === "list") {
+      const visible = [];
+      for (const item of names) {
+        const prior = this.last(item.id);
+        if (!prior) continue;
+        const draft: ChatDraft = JSON.parse(prior.draft);
+        if (await this.visible(source, draft)) visible.push({ name: item.name, playbook: draft.playbook });
+      }
+      return { workflows: visible };
+    }
+    const name = words.name?.trim();
+    if (!name || name.length > 100 || /[\r\n]/.test(name)) return unclear;
+    const request = JSON.stringify([event.id, call]);
+    const replay = this.store.rows<Preview>("SELECT * FROM workflow_chat_previews WHERE request=?", request)[0];
+    if (replay) return { previewQueued: true, note: "The exact preview was already queued; finish this turn." };
+    const existing = names.find((n) => n.name.toLowerCase() === name.toLowerCase());
+    const control = this.store.rows<{ workflow: string; generation: number; op: string; result: string | null }>(
+      "SELECT * FROM workflow_chat_controls WHERE request=?",
+      request,
+    )[0];
+    if (control?.result) return JSON.parse(control.result);
+    if ((words.operation === "create") === !!existing) return unclear;
+    const prior = existing && this.last(existing.id);
+    const old: ChatDraft | undefined = prior && JSON.parse(prior.draft);
+    if (existing && !old) return unclear;
+    if (existing && ["pause", "stop", "delete"].includes(words.operation)) {
+      const owner = this.owner(source, c, old!, { valid: () => !!this.source(this.event(event.id)) });
+      const current = await owner.current(actor, existing.id);
+      if (!current?.active || !this.source(event) || Number(current.active.confirmation) > event.id) return unavailable;
+      const op = words.operation as "pause" | "stop" | "delete";
+      this.store.sql.exec(
+        "INSERT OR IGNORE INTO workflow_chat_controls VALUES(?,?,?,?,NULL)",
+        request,
+        existing.id,
+        current.active.generation,
+        op,
+      );
+      const frozen = this.store.rows<{ workflow: string; generation: number; op: typeof op }>(
+        "SELECT * FROM workflow_chat_controls WHERE request=?",
+        request,
+      )[0];
+      if (frozen.workflow !== existing.id || frozen.op !== op) return unclear;
+      const done = await owner.control(actor, existing.id, frozen.generation, op);
+      if (!done) return unavailable;
+      return this.store.transaction(() => {
+        this.close(existing.id, op === "delete");
+        const result = { operation: op, state: done.state };
+        this.store.sql.exec(
+          "UPDATE workflow_chat_controls SET result=? WHERE request=?",
+          JSON.stringify(result),
+          request,
+        );
+        return result;
+      });
+    }
+    if (!["create", "edit", "takeover", "resume"].includes(words.operation)) return unclear;
+    if (old && !(await this.visible(source, old))) return unavailable;
+    const playbook = words.playbook ?? old?.playbook;
+    if (!playbook || !Object.hasOwn(playbooks, playbook) || (old && old.playbook !== playbook)) return unclear;
+    const language = words.language ?? old?.language ?? (/[\u3400-\u9fff]/u.test(event.text ?? "") ? "zh-CN" : "en");
+    const skill = c.bundles.find((b) => b.bundle.connector === "github");
+    const template = skill?.bundle.declarations.find((d) => d.kind === "skill" && d.key === playbooks[playbook]);
+    const markdown =
+      words.markdown ??
+      old?.markdown ??
+      (template?.kind === "skill" && skill ? skill.files[template.files[language]] : "");
+    const draft: ChatDraft = {
+      name,
+      playbook,
+      language,
+      repository: (words.repository ?? old?.repository ?? "").toLowerCase(),
+      markdown,
+      events: words.events ?? old?.events ?? [],
+      schedule: words.schedule === "" ? null : (words.schedule ?? old?.schedule ?? null),
+      timeZone: words.timeZone ?? old?.timeZone ?? null,
+      tools: words.tools ?? old?.tools ?? ["github_read"],
+      stopWhen: words.stopWhen ?? old?.stopWhen ?? "",
+    };
+    if (
+      !/^[\w.-]+\/[\w.-]+$/.test(draft.repository) ||
+      !draft.markdown.trim() ||
+      !draft.stopWhen.trim() ||
+      !draft.tools.length ||
+      draft.events.length > 16 ||
+      draft.tools.length > 16 ||
+      (!draft.schedule && !draft.events.length)
+    )
+      return {
+        clarify:
+          "Ask for the repository, playbook text, triggers or schedule, tools and stop condition that are still missing.",
+      };
+    if (draft.schedule) {
+      if (!draft.timeZone || !scheduledTurns(draft.schedule))
+        return { clarify: "Ask for an explicit daily, weekday, weekly or interval schedule and IANA time zone." };
+      try {
+        new Intl.DateTimeFormat("en", { timeZone: draft.timeZone });
+      } catch {
+        return { clarify: "Ask for the schedule’s IANA time zone." };
+      }
+    }
+    const pin = (kind: string, key: string) => workflowPin(c, "github", kind, key);
+    const owner = this.owner(source, c, draft);
+    const current = existing && (await owner.current(actor, existing.id));
+    if (current?.active && Number(current.active.confirmation) > event.id) return unclear;
+    if (existing && (!current || (words.operation === "resume" && current.active?.state !== "paused"))) return unclear;
+    if (
+      existing &&
+      !current?.active &&
+      prior &&
+      !sameValue(this.source(this.event(prior.source))?.actor ?? null, actor)
+    )
+      return unavailable;
+    const gap = this.store.rows<{ event: number; idem: string; missing: string }>(
+      "SELECT event,idem,missing FROM workflow_chat_gaps WHERE place=? AND name=? AND person=?",
+      actor.place,
+      name,
+      actor.entry.subject,
+    )[0];
+    if (gap && (JSON.parse(gap.missing) as string[]).some((key) => !draft.events.includes(key))) {
+      const notice = this.store.rows<Row>("SELECT sent_at FROM outbox WHERE idem=? AND status='sent'", gap.idem)[0];
+      const at = JSON.parse(event.data!).written_at;
+      if (
+        !notice ||
+        event.id <= gap.event ||
+        at < notice.sent_at ||
+        workflowDecision(event.text ?? "") !== undefined ||
+        (draft.schedule &&
+          !/(?:schedule|poll|interval|hour|daily|weekly|every|at \d|改为|定时|轮询|每|周[一二三四五六日天])/iu.test(
+            event.text ?? "",
+          ))
+      )
+        return {
+          clarify:
+            "Ask whether the person wants to change the unavailable triggers. Wait for a separate choice before showing a revised preview.",
+        };
+    }
+    const missing = draft.events.filter(
+      (key) => !skill?.bundle.declarations.some((d) => d.kind === "trigger" && d.source === "event" && d.key === key),
+    );
+    const proof = missing.length
+      ? {
+          guidance:
+            language === "zh-CN"
+              ? "当前连接器还不支持所请求的事件。可以选择已支持的事件，或指定一个定时检查，再确认新的预览。"
+              : "This connector does not support the requested event. Choose a supported event or specify a scheduled check, then confirm the revised preview.",
+        }
+      : await (this.ports.inspect ?? inspectGithub)(this.env, source, draft, defaultLimits(playbook).windowMs, true);
+    if (!proof || !this.source(event)) return unavailable;
+    if ("guidance" in proof) {
+      const idem = "workflow-guidance:" + (await digest([request, actor]));
+      return this.store.transaction(() => {
+        this.store.sql.exec(
+          "INSERT OR REPLACE INTO workflow_chat_gaps VALUES(?,?,?,?,?,?)",
+          actor.place,
+          name,
+          actor.entry.subject,
+          event.id,
+          idem,
+          JSON.stringify(draft.events),
+        );
+        this.ports.send(idem, event, proof.guidance);
+        return { guidance: "Setup guidance was queued in the conversation. Wait for the person's separate choice." };
+      });
+    }
+    if (draft.tools.some((key) => !skill?.bundle.declarations.some((d) => d.kind === "tool" && d.key === key)))
+      return {
+        clarify:
+          "A requested workflow tool is unavailable. Explain the gap and ask which supported effects are wanted.",
+      };
+    const input = { repository: draft.repository };
+    const triggers: WorkSpec["plan"]["triggers"] = draft.events.map((key) => ({
+      definition: pin("trigger", key),
+      args: { input },
+    }));
+    if (draft.schedule)
+      triggers.push({
+        definition: pin("trigger", "schedule.recurring"),
+        args: {
+          input: { connector: "github", ...input, resources: [] },
+          schedule: { expression: draft.schedule, timeZone: draft.timeZone! },
+        },
+      });
+    const plan: WorkSpec["plan"] = {
+      triggers,
+      allowedTools: draft.tools.map((t) => pin("tool", t)),
+      stopWhen: draft.stopWhen,
+      destination: {
+        channel: {
+          ...workflowPin(c, "feishu", "channel", "conversation"),
+          kind: source.scope.kind === "chat" ? "group" : "direct",
+        },
+        place: actor.place,
+      },
+    };
+    const scope = { kind: source.scope.kind === "chat" ? ("group" as const) : ("team" as const), ref: actor.place };
+    let candidate =
+      current?.candidate ??
+      (await owner.draft(
+        actor,
+        scope,
+        playbook,
+        markdown,
+        request,
+        !words.markdown && template ? { bundle: pin("skill", playbooks[playbook]), language } : undefined,
+      ));
+    if (candidate && current && (await owner.read(actor, candidate))?.revision.markdown !== markdown)
+      candidate = await owner.edit(actor, candidate, markdown);
+    if (!candidate) return unavailable;
+    const preview = await owner.preview(
+      actor,
+      candidate,
+      current?.active?.generation ?? null,
+      plan,
+      words.operation !== "takeover",
+    );
+    if (!preview || !this.source(event)) return unavailable;
+    const body = renderWorkflow(name, preview.spec, language, this.env.TEAM_WORKFLOWS!);
+    return this.store.transaction(() => {
+      const id = candidate.id;
+      this.store.sql.exec("INSERT OR IGNORE INTO workflow_chat_names VALUES (?,?,?)", id, actor.place, name);
+      if (
+        !this.store.rows(
+          "SELECT 1 FROM workflow_chat_names WHERE id=? AND place=? AND name=? COLLATE NOCASE",
+          id,
+          actor.place,
+          name,
+        ).length
+      )
+        return unclear;
+      this.close(id, false);
+      this.store.sql.exec(
+        "DELETE FROM workflow_chat_gaps WHERE place=? AND name=? AND person=?",
+        actor.place,
+        name,
+        actor.entry.subject,
+      );
+      this.store.sql.exec(
+        "INSERT INTO workflow_chat_previews VALUES(?,?,?,?,?,?,?,?,?,0)",
+        preview.ref,
+        preview.digest,
+        id,
+        actor.place,
+        event.id,
+        request,
+        JSON.stringify(draft),
+        body,
+        preview.spec.expiresAt,
+      );
+      for (const part of parts(body, preview.ref)) this.ports.send(part.idem, event, part.text);
+      return {
+        previewQueued: true,
+        note: "The exact preview is the normal chat reply; finish without another message.",
+      };
+    });
+  }
+
+  private last(id: string) {
+    return this.store.rows<Preview>(
+      "SELECT * FROM workflow_chat_previews WHERE workflow=? ORDER BY CASE closed WHEN 0 THEN 0 WHEN 2 THEN 1 ELSE 2 END, rowid DESC LIMIT 1",
+      id,
+    )[0];
+  }
+  private async visible(source: ChatSource, draft: ChatDraft) {
+    const e = await (this.ports.inspect ?? inspectGithub)(
+      this.env,
+      source,
+      { ...draft, tools: ["github_read"], events: [] },
+      defaultLimits(draft.playbook).windowMs,
+      false,
+    );
+    return !!e && "grant" in e;
+  }
+  private close(id: string, remove: boolean) {
+    this.store.sql.exec("UPDATE workflow_chat_previews SET closed=1 WHERE workflow=? AND closed=0", id);
+    if (remove) {
+      this.store.sql.exec("DELETE FROM workflow_chat_previews WHERE workflow=?", id);
+      this.store.sql.exec("DELETE FROM workflow_chat_names WHERE id=?", id);
+    }
+  }
+  private async answer(event: InboxRow, source: ChatSource, c: Catalog) {
+    const rows = this.store.rows<Preview>(
+      "SELECT * FROM workflow_chat_previews WHERE place=? AND closed=0 AND expires>?",
+      source.actor.place,
+      Date.now(),
+    );
+    const matches = rows.filter((p) => this.tied(event, p));
+    if (matches.length !== 1 || !workflowDecision(event.text ?? "")) return unclear;
+    const p = matches[0],
+      draft: ChatDraft = JSON.parse(p.draft);
+    const initial = this.event(p.source);
+    if (
+      !initial ||
+      !this.source(initial) ||
+      (this.ports.revisit && (!(await this.ports.revisit(initial)) || !(await this.ports.revisit(event))))
+    )
+      return unclear;
+    const owner = this.owner(source, c, draft, { answer: event, ref: p.ref });
+    const done = await owner.confirm(p.ref, p.hash, String(event.id));
+    if (!done && !(await owner.declined(source.actor, p.ref))) return unclear;
+    this.store.sql.exec("UPDATE workflow_chat_previews SET closed=? WHERE ref=?", done ? 2 : 1, p.ref);
+    return done
+      ? { confirmed: true, name: draft.name, ...done, shadow: this.env.TEAM_WORKFLOWS === "shadow" }
+      : { declined: true };
+  }
+  private channelContext(source: ChatSource, call: string): Ctx {
+    const { actor } = source;
+    return {
+      tenant: actor.tenant,
+      agent: actor.tenant,
+      entry: actor.entry,
+      person: null,
+      event: call,
+      trace: call,
+      place: actor.place,
+      resource: actor.place,
+      definitionDigest: feishuWorkflowChannel.adapterDigest,
+    };
+  }
+
+  async deliver<T extends { subject: string } | void>(
+    idem: string,
+    target: string,
+    text: string,
+    send: () => Promise<T>,
+  ) {
+    const ref = idem.slice("workflow-preview:".length).split(":")[0];
+    const id = idem.startsWith("workflow-preview:")
+      ? this.previewBy(ref)?.source
+      : this.store.rows<{ event: number }>("SELECT event FROM workflow_chat_gaps WHERE idem=?", idem)[0]?.event;
+    const source = id && this.source(this.event(id));
+    if (!source || placeOf(target) !== placeOf(source.target)) throw new DeliveryVoid("Workflow destination changed");
+    return workflowDelivery(this.channelContext(source, idem), idem, text, send);
+  }
+
+  async gate(row: Row) {
+    if (!workflowsInChat(this.env)) return false;
+    this.tables();
+    const idem = String(row.idem);
+    if (idem.startsWith("workflow-guidance:")) {
+      const gap = this.store.rows<{ event: number }>("SELECT event FROM workflow_chat_gaps WHERE idem=?", idem)[0];
+      const event = gap && this.event(gap.event),
+        source = this.source(event);
+      return (
+        !!source &&
+        placeOf(row.target) === placeOf(source.target) &&
+        (await (this.ports.member ?? member)(this.env, source))
+      );
+    }
+    const p = this.previewBy(idem.slice("workflow-preview:".length).split(":")[0]);
+    if (!p || p.closed || p.expires <= Date.now()) return false;
+    const pieces = parts(p.body, p.ref),
+      i = pieces.findIndex((piece) => piece.idem === idem);
+    if (i < 0 || pieces[i].text !== row.text) return false;
+    if (i > 0) {
+      const prior = this.store.rows<Row>("SELECT status FROM outbox WHERE idem=?", pieces[i - 1].idem)[0];
+      if (prior?.status === "pending") return { hold: Date.now() + 2000 };
+      if (prior?.status !== "sent") return false;
+    }
+    const original = this.event(p.source),
+      source = original && this.source(original);
+    if (
+      !source ||
+      placeOf(row.target) !== placeOf(source.target) ||
+      (this.ports.revisit && !(await this.ports.revisit(original)))
+    )
+      return false;
+    const draft: ChatDraft = JSON.parse(p.draft),
+      owner = this.owner(source, await catalog(), draft);
+    return workflowStanding(
+      this.channelContext(source, idem),
+      async () => !!(await owner.pending(source.actor, p.ref)) && !!this.source(this.event(p.source)),
+    );
+  }
+  async stopTargets(event: InboxRow): Promise<StopTarget[]> {
+    const source = this.source(event);
+    if (!source || (this.ports.revisit && !(await this.ports.revisit(event)))) return [];
+    this.tables();
+    const c = await catalog(),
+      targets: StopTarget[] = [];
+    for (const item of this.store.rows<Named>("SELECT * FROM workflow_chat_names WHERE place=?", source.actor.place)) {
+      const p = this.last(item.id);
+      if (!p) continue;
+      const owner = this.owner(source, c, JSON.parse(p.draft), { valid: () => !!this.source(this.event(event.id)) });
+      const current = await owner.current(source.actor, item.id),
+        active = current?.active;
+      if (!active || active.state === "stopped") continue;
+      if (!sameValue(active.spec.setter, source.actor) && !(await owner.mayControl(source.actor, item.id))) continue;
+      targets.push({
+        key: "workflow:" + item.id + ":" + active.generation,
+        kind: "workflow",
+        label: item.name,
+        stop: async (valid) => {
+          if (!valid()) return false;
+          const done = await owner.control(source.actor, item.id, active.generation, "stop");
+          if (done) this.close(item.id, false);
+          return !!done;
+        },
+      });
+    }
+    return targets;
+  }
+}

@@ -151,6 +151,15 @@ describe("the one credential table (§3.1)", () => {
     expect(credentialFor(read("a/b"), { kind: "internal_group", linked: [] }, { visibility: "public" })).toEqual({ use: "anonymous" });
   });
 
+  it("selects a personal public read only for the verified member of an unbound internal group", () => {
+    const group = { kind: "internal_group" as const, linked: [] };
+    const facts = { visibility: "public" as const, publicContent: true, member: true, personal: true, unsteered: true };
+    expect(credentialFor(read("a/b"), group, facts)).toEqual({ use: "personal" });
+    for (const key of ["member", "personal", "unsteered", "publicContent"]) {
+      expect(credentialFor(read("a/b"), group, { ...facts, [key]: false })).toEqual({ use: "anonymous" });
+    }
+  });
+
   it("reads a chat's linked repository with that installation, and no other repository with it", () => {
     expect(credentialFor(read("a/b"), { kind: "internal_group", linked: ["A/B"] }, { visibility: "private" })).toEqual({ use: "installation" });
     // Another private repository in the same chat: the personal path and its conditions, never the installation.
