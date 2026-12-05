@@ -10,6 +10,10 @@ import type { Connector } from "./connectors/types";
 import { sandboxWorker } from "./workers/sandbox/worker";
 import type { Worker } from "./workers/types";
 import guidance from "./workers.md";
+import type { Registration } from "./connectors/declarations/compile";
+
+/** Reviewed declaration packages, compiled independently of the live connector registry. */
+export const declarationBundles: readonly Registration[] = [];
 
 const config: { connectors: Connector[]; workers: Worker[]; retired?: Worker[]; first_worker?: string; guidance: string; trusted: string[] } = {
   connectors: [consoleConnector, githubConnector, feishuConnector, doubaoConnector],
