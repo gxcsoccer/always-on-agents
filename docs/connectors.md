@@ -2,6 +2,8 @@
 
 **English** | [简体中文](connectors.zh-CN.md)
 
+New connector packages under `src/connectors/<connector>/` use the [v1 declaration SDK](../src/connectors/declarations/index.ts). Register the bundle, named slot bindings, packaged skill text and executable artifact digest in `declarationBundles` in `src/agent.config.ts`. The [compiler](../src/connectors/declarations/compile.ts) validates the references and produces a frozen, content-addressed catalogue independently of live dispatch. The [test adapter](../test/fixtures/connector-adapters/sample/adapter.ts) shows all five declaration kinds. Run `pnpm check` to check package imports and catalogue conformance.
+
 A connector joins the agent to one outside system. It does three things: verifies that an inbound request really came from that system and turns it into an event, says who caused the event and whether they were addressing the agent, and delivers the agent's messages.
 
 All examples assume `B` is the base URL of your deployment and `ADMIN_KEY` is the admin key. The admin API is described in [Operations](operations.md).

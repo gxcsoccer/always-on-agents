@@ -2,6 +2,8 @@
 
 [English](connectors.md) | **简体中文**
 
+新连接器包放在 `src/connectors/<connector>/`，通过 [v1 声明 SDK](../src/connectors/declarations/index.ts) 使用宿主能力。在 `src/agent.config.ts` 的 `declarationBundles` 中注册声明包、具名槽位处理器、随包技能正文和可执行产物摘要。[编译器](../src/connectors/declarations/compile.ts) 校验引用并生成按内容摘要标识的不可变目录。目录编译独立于现有派发。[测试适配器](../test/fixtures/connector-adapters/sample/adapter.ts) 展示五类声明。运行 `pnpm check` 可检查包的导入边界及目录契约。
+
 一个 connector 把 agent 接到一个外部系统上。它做三件事：验证入站请求确实来自那个系统，并把它变成事件；说明是谁引起了这个事件、是不是在对 agent 说话；把 agent 的消息投递出去。
 
 下面的例子里，`B` 是你的部署的地址，`ADMIN_KEY` 是管理密钥。管理接口见[运维](operations.zh-CN.md)。
