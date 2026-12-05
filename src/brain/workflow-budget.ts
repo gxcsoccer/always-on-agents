@@ -20,6 +20,7 @@ export async function reserveWorkflowCall(
   amount: number,
   worker: WorkerCeiling | undefined,
   valid: () => boolean,
+  turn?: string,
 ) {
   const tenant = await registry.recordUsage(queue.tenant, amount);
   const day = tenant.day;
@@ -31,6 +32,7 @@ export async function reserveWorkflowCall(
     queue.db.exec("INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)", key, String(used(key) + delta));
   const adjust = (delta: number) => {
     queue.save("usage", day, (queue.mark<number>("usage", day) ?? 0) + delta);
+    if (turn) queue.save("turnTokens", turn, (queue.mark<number>("turnTokens", turn) ?? 0) + delta);
     add(scopeKey, delta);
     if (workerKey) add("workflow_worker:" + workerKey, delta);
   };

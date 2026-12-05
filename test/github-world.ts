@@ -30,7 +30,7 @@ export const world = {
   /** Tokens GitHub has issued: whose, and whether each is still good. */
   tokens: new Map<string, { account: number; good: boolean }>(),
   refreshes: new Map<string, number>(),
-  repos: new Map<string, { id: number; private: boolean; full_name: string; members: number[]; installation?: string }>(),
+  repos: new Map<string, { id: number; private: boolean; visibility?: "public"|"private"|"internal"; full_name: string; members: number[]; installation?: string }>(),
   /** Files in repositories, by "owner/name:path". */
   files: new Map<string, string>(),
   /** Messages of a chat the agent was not sent, by id: as the chat service gives them when asked. */
@@ -624,7 +624,7 @@ export function installWorld() {
     if (!tenant && repo.private && !repo.installation && (env as any).GITHUB_APP_ID) return Response.json({ message: "Not Found" }, { status: 404 });
     // (What the one asking may do there: to push, they have to be one of those the repository lets write.)
     if (!at[2]) await world.duringRepo?.();
-    if (!at[2]) return Response.json({ id: repo.id, private: repo.private, full_name: repo.full_name, permissions: { pull: true, triage: tenant || repo.members.includes(user!.account) || world.triagers.has(`${at[1].toLowerCase()}:${user!.account}`), push: tenant || repo.members.includes(user!.account), admin: !tenant && world.admins.has(`${at[1].toLowerCase()}:${user!.account}`) } });
+    if (!at[2]) return Response.json({ id: repo.id, private: repo.private, visibility:repo.visibility, full_name: repo.full_name, permissions: { pull: true, triage: tenant || repo.members.includes(user!.account) || world.triagers.has(`${at[1].toLowerCase()}:${user!.account}`), push: tenant || repo.members.includes(user!.account), admin: !tenant && world.admins.has(`${at[1].toLowerCase()}:${user!.account}`) } });
     if ((init?.method ?? "GET") === "GET") {
       if (world.listingDown) return Response.json({ message: "down" }, { status: 502 });
       return Response.json(world.issues.filter((each) => each.repo === at[1].toLowerCase() && loginOf(each.user.id) === url.searchParams.get("creator")));

@@ -1,6 +1,6 @@
 import type { BoundTrigger } from "../connector-triggers";
 import type { Env } from "../env";
-import type { BindingReceipt, DeclarationRef } from "../connectors/declarations";
+import type { BindingReceipt, DeclarationRef, Entry } from "../connectors/declarations";
 import { digest, snapshot } from "../connectors/declarations/content";
 import { shadow } from "../connector-shadow";
 import { workflowDecision } from "./workflow-chat-view";
@@ -14,7 +14,8 @@ import { bindingAuthority, bundleText, defaultLimits, sameValue, toolEffects, ty
 export type DisplayedWorkflow = WorkSpec & { bindings: BoundTrigger[] };
 type Displayed = DisplayedWorkflow;
 type Active = BindingReceipt & { spec: Displayed; confirmation: string };
-type Definition = { scope: WorkScope; candidate: SkillPin; active?: Active; preview?: string; deleted?: boolean; pauseReason?: string };
+export type WorkflowDefinition = { scope: WorkScope; candidate: SkillPin; active?: Active; preview?: string; deleted?: boolean; stoppedBy?:Entry; stoppedAt?:number; pauseReason?: string; pausedAt?:number; pauseAuthorization?:{id:string;entry:Entry} };
+type Definition = WorkflowDefinition;
 type PreviewRecord = OperationRow & { spec: Displayed; binding: { digest: string; workflowDigest: string }; issued: number };
 type Store = DurableObjectStorage;
 
@@ -112,7 +113,7 @@ class Definitions {
     await this.bindings(active.spec).controlWorkflow(bindingAuthority(active.spec),generation,"pause", receipt=>{
       const def=this.get<Definition>("definition",id);
       if (!def?.active || def.active.state!=="active" || def.active.generation!==generation) return false;
-      this.put("definition",id,{...def,preview:undefined,pauseReason:reason,active:{...def.active,...receipt}});
+      this.put("definition",id,{...def,preview:undefined,pauseReason:reason,pausedAt:Date.now(),pauseAuthorization:undefined,active:{...def.active,...receipt}});
       this.host.changed?.(id,receipt,active.spec);
       return true;
     });
@@ -286,15 +287,16 @@ class Definitions {
     const prior = this.get<{ ref: string; receipt: BindingReceipt }>("confirmation", event);
     if (prior) return prior.ref === ref ? prior.receipt : undefined;
     const current = this.get<Definition>("definition", spec.revision.pin.id);
-    if (!current || current.deleted || current.preview !== ref || (current.active && !await this.host.canControl(reply.actor, current.active.spec)) ||
-        !await this.host.stands(spec)) return;
+    if (!current || current.deleted || current.preview !== ref || (current.active && !await this.host.canControl(reply.actor, current.active.spec))) return;
+    await this.host.beforeConfirm?.(spec);
+    if (!await this.host.stands(spec)) return;
     return this.bindings(spec).confirmWorkflow(bindingAuthority(spec), ref, shown.binding.digest, event, shown.binding.workflowDigest, receipt => {
       const pin = spec.revision.pin;
       const def = this.get<Definition>("definition", pin.id);
       if (!def || def.deleted || def.preview !== ref || !sameValue(def.candidate, pin) ||
           (def.active?.generation ?? null) !== spec.expectedGeneration || this.get("confirmation", event)) return false;
       if (this.host.currentReply?.(event) === false || this.decision(ref, shown, "approve", event) !== "approved") return false;
-      this.put("definition", pin.id, { ...def, active: { ...receipt, spec, confirmation: event }, preview: undefined, pauseReason: undefined });
+      this.put("definition", pin.id, { ...def, active: { ...receipt, spec, confirmation: event }, preview: undefined, pauseReason: undefined, pausedAt:undefined, pauseAuthorization:undefined });
       this.host.changed?.(pin.id,receipt,spec);
       this.put("confirmation", event, { ref, receipt });
       return true;
@@ -326,7 +328,7 @@ class Definitions {
       if (!current?.active || current.deleted || current.active.generation !== generation || this.host.currentControl?.() === false) return false;
       if (op === "delete") {
         this.retire(id,current.scope,receipt.generation);
-      } else this.put("definition", id, { ...current, preview: undefined, active: { ...current.active, ...receipt } });
+      } else this.put("definition", id, { ...current, preview: undefined, stoppedBy:op === "stop" ? actor.entry : undefined, stoppedAt:op === "stop" ? Date.now() : undefined, pauseReason:op === "pause" ? "manual" : undefined, pausedAt:op === "pause" ? Date.now() : undefined, pauseAuthorization:undefined, active: { ...current.active, ...receipt } });
       this.host.changed?.(id,receipt,active.spec);
       this.put("control", command, receipt);
       return true;

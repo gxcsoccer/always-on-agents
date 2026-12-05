@@ -7,6 +7,7 @@ import { connector, connectors, isOn } from "./connectors";
 import { apiError, apiJson, connectorViewer, invisible, isViewerEntry } from "./connector-viewer";
 import { githubAuthorizations } from "./connectors/github-authorizations";
 import { runPanelRoute } from "./run-panel-route";
+import { workflowsApi } from "./workflow-api";
 import { githubReadiness } from "./connectors/github-readiness";
 import type { Env } from "./env";
 import { registry } from "./registry";
@@ -47,6 +48,17 @@ export default {
       }
       if (path[1] === "agents" && path[3] === "runs" && (path.length === 5 || (path.length === 6 && path[5] === "stop"))) {
         return await runPanelRoute(request,env,path[2],path[4],path[5] === "stop");
+      }
+      if (path[1] === "agents" && path[3] === "workflows") {
+        try {
+          const viewer = await connectorViewer(request,env,path[2],false);
+          if (viewer instanceof Response) return viewer;
+          if (viewer.role === "agentAdmin" && (!viewer.entry || !await registry(env).isConnectorAdmin(viewer.tenant,viewer.entry)))
+            return apiError(403,"forbidden","This entry cannot use the agent admin view.");
+          return await workflowsApi(request,url,viewer,env,path.slice(4));
+        } catch {
+          return apiError(503,"temporarily_unavailable","Workflow information is temporarily unavailable.");
+        }
       }
       if (path[1] === "agents" && path[3] === "connectors") {
         const readiness = path[5] === "readiness" && path.length === 6;

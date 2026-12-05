@@ -1,3 +1,6 @@
+import { teamWorkflowsEnabled } from "../env";
+import { queueRevocation, deliverRevocation, retryRevocations, deliveredImpact, needsTimerResume, queueTimerResume, resumeTimers } from "./github-revoke-impact";
+import type { Affects, GrantImpact } from "../workflow-types";
 import { freezeOperation, recheckOperation, readOperation } from "./github-high-dispatch";
 import { runLowWrite, type LowKey } from "./github-write-dispatch";
 import { permitsGithubRead, type ReadEntry } from "./github-dispatch";
@@ -487,7 +490,7 @@ type ConsoleBinding = { account: string; binding: string };
 type RevokeRequest = { id: string; key: string; version: string; who: Who; link?: ConsoleBinding };
 type FormerGrant = Pick<Stored, "who" | "bound" | "binding" | "generation">;
 type RevokeReceipt = { id: string; version: string; former: FormerGrant };
-type RevokeOutcome = "revoked" | "missing" | "changed" | "key_conflict";
+type RevokeOutcome = { affects: Affects; pending?: true } | "missing" | "changed" | "key_conflict";
 const matchesBinding = (s: Stored | undefined, link: ConsoleBinding | undefined): s is Stored =>
   !!s && !!link && s.bound !== undefined && String(s.bound) === link.account && (s.binding ?? "") === link.binding;
 const consoleVersion = (id: string, s: Stored) => hex(JSON.stringify([id, s.generation, s.binding, s.grant?.mark ?? s.grant?.version ?? null]));
@@ -607,6 +610,7 @@ export class GithubGrant extends DurableObject<Env> {
     if (!before || !first?.held) return undefined;
     const name = await grantName(before.who);
     const account = String(first.held.account);
+    const resumes = teamWorkflowsEnabled(this.env) && await needsTimerResume(this.ctx.storage,account);
     const claimed = await registry(this.env).claimGithubPerson(before.who.tenant, account, name, random(16), before.generation);
     if (!claimed) return "another";
     const now = Date.now();
@@ -622,6 +626,7 @@ export class GithubGrant extends DurableObject<Env> {
       through.at = now;
       stored.grant = { ...grant, since: now, mark: random(16) };
       stored.bound = grant.account;
+      if (resumes) void queueTimerResume(this.ctx.storage, stored.who.tenant, name, account, stored.generation);
       stored.linkedAt = now;
       void this.ctx.storage.delete("console-use");
       stored.binding = claimed.binding;
@@ -694,6 +699,17 @@ export class GithubGrant extends DurableObject<Env> {
     };
   }
 
+  async consoleImpactBasis(tenant: string, link: ConsoleBinding) {
+    const stored = await this.#load();
+    return matchesBinding(stored,link) && stored.who.tenant === tenant ? this.#impactBasis(stored,link.account) : undefined;
+  }
+
+  async #impactBasis(stored: Stored, account: string): Promise<GrantImpact> {
+    const who = stored.who;
+    return {name:await grantName(who),account,generation:JSON.stringify([stored.generation,stored.grant?.mark ?? null]),
+      entry:{issuer:"feishu",realm:JSON.stringify([who.chat_app_id,who.tenant_key]),subject:who.open_id}};
+  }
+
   /** Both the console and the existing chat/provider revocation end the same local grant. */
   async drop(only?: number): Promise<void> { await this.#drop(only); }
 
@@ -720,17 +736,35 @@ export class GithubGrant extends DurableObject<Env> {
       await tx.put("grant", { ...stored, generation: stored.generation + 1, pending: [], grant: undefined, bound: undefined, binding: undefined, linkedAt: undefined, owed });
       await tx.delete("console-use");
       this.#queueStops(tx, await tx.list<number>({ prefix: "lent:" }));
-      if (request && key) await tx.put(key, { id: request.id, version: request.version, former } satisfies RevokeReceipt);
+      if (request && key) {
+        await tx.put(key, { id:request.id, version:request.version, former } satisfies RevokeReceipt);
+        if (teamWorkflowsEnabled(this.env)) {
+          await queueRevocation(tx,stored.who.tenant,await this.#impactBasis(stored,String(stored.bound)),
+            {id:request.id,version:request.version,at:Date.now()},stored.generation,stored.binding);
+          await tx.put("console-paused-account:"+String(stored.bound),stored.generation);
+        }
+      }
       await tx.setAlarm(Date.now());
       return { state: "revoked" as const, former };
     });
-    if (outcome.former) {
-      // A retry after an interrupted Registry call repeats only this conditional cleanup.
-      const was = outcome.former;
-      await registry(this.env).releaseGithubPerson(await grantName(was.who), was.bound === undefined ? undefined : String(was.bound),
-        was.bound === undefined ? undefined : was.binding, was.generation);
+    if (outcome.state !== "revoked") return outcome.state;
+    if (request && teamWorkflowsEnabled(this.env)) {
+      // A committed revoke succeeds even if a destination Brain is unavailable. The grant alarm
+      // owns any remaining acknowledgements. An inline callback can finish after the HTTP response.
+      const complete = deliverRevocation(this.env,this.ctx.storage,request.version).then(() => true, () => false);
+      this.ctx.waitUntil(complete);
+      let timeout: ReturnType<typeof setTimeout> | undefined;
+      let finished: boolean;
+      try {
+        finished = await Promise.race([complete, new Promise<boolean>(resolve => {timeout = setTimeout(()=>resolve(false),1000);})]);
+      } finally { clearTimeout(timeout); }
+      const affects = await deliveredImpact(this.ctx.storage, request.version);
+      return finished ? { affects } : {affects,pending:true};
     }
-    return outcome.state;
+    const was = outcome.former;
+    await registry(this.env).releaseGithubPerson(await grantName(was.who), was.bound === undefined ? undefined : String(was.bound),
+      was.bound === undefined ? undefined : was.binding, was.generation);
+    return {affects:{timers:[],workflows:[]}};
   }
 
   /**
@@ -3174,12 +3208,15 @@ export class GithubGrant extends DurableObject<Env> {
 
   /** What is due: work lent a token that is gone is stopped, and each conversation that is owed word is told, until each has been. */
   async alarm(): Promise<void> {
+    const enabled = teamWorkflowsEnabled(this.env);
+    const pendingPauses = enabled && await retryRevocations(this.env,this.ctx.storage).catch(() => true);
+    const pendingResumes = enabled && await resumeTimers(this.env,this.ctx.storage).catch(() => true);
     const left = await this.#halt();
     const next = await this.#tell();
     const settling = await this.#settleDueReviewers().catch(() => LAND_MS);
     const sets = await this.#settleDueSets().catch(() => LAND_MS);
     const undos = await this.#settleDueUndos().catch(() => LAND_MS);
-    const waits = [...(left ? [15_000] : []), ...(next === undefined ? [] : [next]), ...(settling === undefined ? [] : [settling]), ...(sets === undefined ? [] : [sets]), ...(undos === undefined ? [] : [undos])];
+    const waits = [...(left || pendingPauses || pendingResumes ? [15_000] : []), ...(next === undefined ? [] : [next]), ...(settling === undefined ? [] : [settling]), ...(sets === undefined ? [] : [sets]), ...(undos === undefined ? [] : [undos])];
     if (waits.length > 0) void this.ctx.storage.setAlarm(Date.now() + Math.min(...waits));
   }
 

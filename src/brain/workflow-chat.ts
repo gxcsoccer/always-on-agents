@@ -4,7 +4,8 @@ import { digest } from "../connectors/declarations/content";
 import { feishuWorkflowChannel, workflowDelivery, workflowStanding } from "../connectors/feishu-workflow-channel";
 import { DeliveryVoid, isOn } from "../connectors";
 import type { Ctx } from "../connectors/declarations";
-import type { Env } from "../env";
+import { teamWorkflowsEnabled, type Env } from "../env";
+import { registry } from "../registry";
 import { scopeName } from "../events";
 import { placeOf } from "./reminders";
 import type { BrainStore, InboxRow, Row } from "./store";
@@ -24,8 +25,7 @@ import {
 import { MAX_MESSAGE_TEXT } from "./tools";
 import type { StopTarget } from "./budget-control";
 
-export const workflowsInChat = (env: Pick<Env, "TEAM_WORKFLOWS">) =>
-  env.TEAM_WORKFLOWS === "shadow" || env.TEAM_WORKFLOWS === "dispatch";
+export const workflowsInChat = teamWorkflowsEnabled;
 let compiled: Catalog | undefined;
 async function catalog() {
   return (compiled ??= await compileCatalog([...declarationBundles, feishuWorkflowChannel]));
@@ -272,6 +272,8 @@ export class WorkflowChat {
         );
         return !!now && spec.grants.every((g) => g.resource === now.grant.resource);
       },
+      beforeConfirm: spec => registry(this.env).indexWorkflowPlace(this.store.scopeName(),[spec.revision.pin.id],
+        spec.grants.flatMap(g => g.connector === "github" && g.kind === "personalOAuth" ? [g.grant] : [])),
       changed: (id, receipt, spec) => this.runtime.changed(id, receipt, { ...source, actor: spec.setter }, draft),
       currentControl: opts.valid,
       currentReply: (id) => !!opts.answer && id === String(opts.answer.id) && !!this.source(this.event(opts.answer.id)),
@@ -370,6 +372,7 @@ export class WorkflowChat {
       if (frozen.workflow !== existing.id || frozen.op !== op) return unclear;
       const done = await owner.control(actor, existing.id, frozen.generation, op);
       if (!done) return unavailable;
+      if (op === "delete") await registry(this.env).retireWorkflowPlace(this.store.scopeName(),existing.id);
       return this.store.transaction(() => {
         this.close(existing.id, op === "delete");
         const result = { operation: op, state: done.state };

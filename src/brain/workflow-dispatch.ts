@@ -305,7 +305,7 @@ export class WorkflowDispatcher {
             release("parked");
             return;
           }
-          const settle = await reserveWorkflowCall(q, registry(this.env), spec, amount, ceiling, valid);
+          const settle = await reserveWorkflowCall(q, registry(this.env), spec, amount, ceiling, valid, turn);
           if (!settle) {
             release("parked");
             return;
@@ -378,6 +378,7 @@ export class WorkflowDispatcher {
           q.save("delivery", turn, { key: deliveryKey, ...receipt });
           q.save("effect", receipt.receipt, { hops: Math.max(...view.members.map((e) => e.hops)) });
         }
+        if (receipt.state === "refused" || receipt.state === "unknown") q.save("delivery", turn, { key: deliveryKey, state: receipt.state });
         if (!valid()) return;
         if (receipt.state === "unknown" || (receipt.state === "delivered" && !receipt.receipt)) {
           release("sealed");

@@ -1269,12 +1269,13 @@ export class Runner {
     const timer = firingOf(this.#b.requests.basis(runId));
     const d = timer ? delegationOf(this.#s, timer) : undefined;
     if (!timer || !d) return;
-    type Why = "ok" | "delegationGone" | "delegationOutside" | "delegationWithdrawn" | "delegationUnknown" | "cancelled";
+    type Why = "ok" | "delegationGone" | "delegationOutside" | "delegationWithdrawn" | "delegationUnknown" | "cancelled" | "paused";
     // How it stands here, as kept: read again after every wait below, and last just before it is decided (word of a
     // message taken back may come in while one is under way, by the very settling it waits on).
     // (The timer itself first; then what it reads and what it writes, each apart (RFC #243): either still standing is enough.)
     const kept = (): Why => {
-      if (firingStands(this.#s, timer) !== "live") return "cancelled";
+      const standing = firingStands(this.#s,timer);
+      if (standing !== "live") return standing === "paused" ? "paused" : "cancelled";
       return (readsGiven(d) && delegationStands(this.#s, timer) === "live") || writesStand(this.#s, timer).length > 0 ? "ok" : "delegationWithdrawn";
     };
     const unsettled = () => marksOf(d).some((mark) => syncing(this.#s, mark.subject));
@@ -1291,7 +1292,7 @@ export class Runner {
     if (why === "ok") this.#s.setMeta(`delegated_reads:${runId}`, readsGiven(d) && delegationStands(this.#s, timer) === "live" ? "1" : "0");
     if (why === "ok") return usedWell(this.#s, timer, "start");
     // (A settling still under way after it was tried just now is said once, like anything else not known: see tellOnce.)
-    if (why === "cancelled") return;
+    if (why === "cancelled" || why === "paused") return;
     const session = this.#s.rows<{ session_id: string }>("SELECT session_id FROM runs WHERE id = ?", runId)[0]?.session_id;
     // (Said once, in the same step as it is kept as said: see tellOnce.)
     if (session) this.#s.transaction(() => {

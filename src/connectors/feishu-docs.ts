@@ -129,10 +129,10 @@ function ledBackTo(context: ToolContext): (DocumentRef & { link?: string; messag
  * Whether a person still stands in a chat, as the chat service says now: the chat the organisation's own (of the one they
  * were verified in), and they still in it. "unknown" where either cannot be found out just now.
  */
-export async function standsInChat(env: Env, appId: string, chatId: string, openId: string, tenantKey: string): Promise<"yes" | "gone" | "outside" | "unknown"> {
+export async function standsInChat(env: Env, appId: string, chatId: string, openId: string, tenantKey: string, named?: { name?: string }): Promise<"yes" | "gone" | "outside" | "unknown"> {
   let is: ReturnType<typeof chatIs> = "unknown";
   try {
-    is = chatIs(await chatFactsFor(env, appId, chatId), tenantKey);
+    is = chatIs(await chatFactsFor(env, appId, chatId, named), tenantKey);
   } catch {
     return "unknown";
   }

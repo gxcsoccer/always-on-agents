@@ -1,3 +1,4 @@
+import type { WorkflowDetail, WorkflowItem } from "../src/workflow-types";
 import { env, exports } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -42,9 +43,9 @@ function entry(person: Member) {
     subject: person.openId,
   };
 }
-function consoleRequest(key: string, person: Member, path: string, role = "member", init: RequestInit = {}) {
+function agentRequest(key: string, person: Member, path: string, role = "member", init: RequestInit = {}) {
   return exports.default.fetch(
-    new Request("https://console.test/v1/agents/" + TENANT + "/connectors/github/" + path, {
+    new Request("https://console.test/v1/agents/" + TENANT + "/" + path, {
       ...init,
       headers: {
         authorization: "Bearer " + key,
@@ -53,6 +54,17 @@ function consoleRequest(key: string, person: Member, path: string, role = "membe
       },
     }),
   );
+}
+function consoleRequest(key:string, person:Member, path:string, role="member", init:RequestInit={}) {
+  return agentRequest(key,person,"connectors/github/"+path,role,init);
+}
+async function visibleWorkflow({key,member,group}:Awaited<ReturnType<typeof authorizeMember>>) {
+  const response = await agentRequest(key,member,"workflows");
+  expect(response.status).toBe(200);
+  const {items} = await response.json<{items:WorkflowItem[]}>();
+  const row = items.find(item=>item.scope.id === group && item.name === name);
+  expect(row).toBeDefined();
+  return row!;
 }
 async function authRows(key: string, who: Member, role = "member") {
   const response = await consoleRequest(key, who, "authorizations", role);
@@ -186,7 +198,7 @@ async function authorizeMember() {
   expect((await consoleRequest(key, other, "authorizations/" + row.id)).status).toBe(404);
   const detail = await consoleRequest(key, member, "authorizations/" + row.id);
   expect(detail.status).toBe(200);
-  expect(await detail.json()).toEqual(row);
+  expect(await detail.json()).toEqual({...row,affects:{timers:[],workflows:[]}});
   const readiness = await consoleRequest(key, member, "readiness?repository=" + encodeURIComponent(PRIVATE));
   expect(readiness.status).toBe(200);
   expect(await readiness.json()).toMatchObject({
@@ -324,26 +336,49 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
     expect(await recordedTurns(chat)).toMatchObject([{ steps: 1 }]);
   }, 15_000);
 
-  describe("after DELETE succeeds and before another event", () => {
-    let observed: Awaited<ReturnType<typeof state>>;
-    beforeEach(async () => {
-      const fixture = await authorizeMember();
-      const chat = await activate(fixture, PRIVATE);
-      const { key, member, row } = fixture;
-      const result = await revoke(key, member, row.id, row.authorization.version!, "remove-before-next-event");
-      expect(result.status).toBe(200);
-      expect(await result.json()).toMatchObject({ id: row.id, state: "revoked" });
-      observed = await state(chat);
-      expect(observed).toMatchObject([{ generation: 1 }]);
-    });
-    // Pending on the integration base: the next event pauses it, but DELETE itself does not.
-    // Once revoke updates its dependents synchronously, convert this to a regular test.
-    it.fails("shows the dependent workflow as paused immediately", async () => {
-      expect(observed).toMatchObject([{ state: "paused", reason: "grant_revoked" }]);
+  it("shows the dependent workflow as paused immediately", async () => {
+    const fixture = await authorizeMember();
+    const { key, member, row } = fixture;
+    await activate(fixture, PRIVATE);
+    const result = await revoke(key,member,row.id,row.authorization.version!,"remove-before-next-event");
+    expect(result.status).toBe(200);
+    expect(await visibleWorkflow(fixture)).toMatchObject({
+      generation:2,status:"paused",pauseReason:{code:"grant_revoked",authorization:{id:row.id,member:member.openId}},
     });
   });
 
-  it.todo("console workflows list/detail/stop through the public workflow API");
-  it.todo("authorization detail and DELETE return affected workflows in affects");
+  it("lists, reads and stops the chat-confirmed workflow through the public API",async () => {
+    const fixture = await authorizeMember();
+    const {key,member} = fixture;
+    const chat = await activate(fixture,PRIVATE);
+    const workflow = await visibleWorkflow(fixture);
+    expect(workflow).toMatchObject({status:"active",generation:1,can:{stop:true},trigger:{events:["watch.pr.review"]}});
+    const path = "workflows/"+workflow.id;
+    const read = await agentRequest(key,member,path);
+    expect(read.status).toBe(200);
+    const detail = await read.json<WorkflowDetail>();
+    expect(detail).toMatchObject({...workflow,recentTurns:[]});
+    const etag = read.headers.get("ETag");
+    expect(etag).toBe('"'+detail.etag+'"');
+    const stop = await agentRequest(key,member,path+"/stop","member",{method:"POST",headers:{"If-Match":etag!,"Idempotency-Key":"console-stop"}});
+    expect(stop.status).toBe(200);
+    expect(await stop.json()).toMatchObject({id:workflow.id,status:"stopped",generation:2});
+    expect(await state(chat)).toMatchObject([{state:"stopped",generation:2}]);
+  });
+
+  it("forecasts and acknowledges the workflow that uses the personal authorization",async () => {
+    const fixture = await authorizeMember();
+    const {key,member,row} = fixture;
+    await activate(fixture,PRIVATE);
+    const {id,name:workflowName} = await visibleWorkflow(fixture);
+    const affects = {timers:[],workflows:[{id,name:workflowName}]};
+    const before = await consoleRequest(key,member,"authorizations/"+row.id);
+    expect(before.status).toBe(200);
+    expect(await before.json()).toMatchObject({affects});
+    const result = await revoke(key,member,row.id,row.authorization.version!,"remove-affected");
+    expect(result.status).toBe(200);
+    expect(await result.json()).toEqual({id:row.id,state:"revoked",affects});
+    expect(await visibleWorkflow(fixture)).toMatchObject({id,status:"paused"});
+  });
   it.todo("workbench web-session credentials on readiness, authorizations and workflows");
 });

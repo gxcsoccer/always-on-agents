@@ -1,5 +1,6 @@
+import { authorizationImpact } from "../workflow-api";
 import { apiError, apiJson, invisible, type ConnectorViewer } from "../connector-viewer";
-import type { Env } from "../env";
+import { teamWorkflowsEnabled, type Env } from "../env";
 import { registry } from "../registry";
 import { grantName } from "./github-grant";
 import { verifiedGithubEntry } from "./github-viewer";
@@ -25,11 +26,12 @@ export async function githubAuthorizations(request: Request, url: URL, viewer: C
     if (!version || !/^[A-Za-z0-9._:-]{1,128}$/.test(key)) return apiError(400, "invalid_precondition", "Supply one quoted version and a valid idempotency key.");
     const [link] = await db.githubAuthorizationBindings(viewer.tenant, { id, owner: ownName });
     // The owner's DO also knows completed revocations after the index row is removed.
-    const outcome = await env.GITHUB_GRANTS.getByName(ownName).revokeAuthorization({ id, version, key, who, link });
+    const owner = env.GITHUB_GRANTS.getByName(ownName);
+    const outcome = await owner.revokeAuthorization({ id, version, key, who, link });
     if (outcome === "missing") return invisible();
     if (outcome === "changed") return apiError(412, "version_mismatch", "The authorization changed. Read it again.");
     if (outcome === "key_conflict") return apiError(409, "idempotency_conflict", "This key was used for another revocation.");
-    return apiJson({ id, state: "revoked" });
+    return apiJson({ id, state: "revoked", ...outcome });
   }
 
   const page = Number(pages[0] ?? 1);
@@ -39,7 +41,10 @@ export async function githubAuthorizations(request: Request, url: URL, viewer: C
   const projected = await Promise.all(bindings.slice(0, pageSize).map(async link => {
     const authorization = await env.GITHUB_GRANTS.getByName(link.name).authorizationView(
       viewer.tenant, link.id, link, ownName === link.name ? who : undefined, viewer.role === "agentAdmin");
-    return authorization && { id: link.id, authorization };
+    if (!authorization) return null;
+    if (id === undefined) return {id:link.id,authorization};
+    const basis = !teamWorkflowsEnabled(env) || viewer.role === "operator" ? undefined : await env.GITHUB_GRANTS.getByName(link.name).consoleImpactBasis(viewer.tenant,link);
+    return {id:link.id,authorization,affects:await authorizationImpact(env,viewer.tenant,basis)};
   }));
   if (viewer.role === "agentAdmin" && (!viewer.entry || !await db.isConnectorAdmin(viewer.tenant, viewer.entry)))
     return apiError(403, "forbidden", "This entry cannot use the agent admin view.");

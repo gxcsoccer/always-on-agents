@@ -36,18 +36,43 @@ export function retireBindingPayloads(db: SqlStorage,binding: string,receipt: Re
 
 // One object's storage owns one synthetic binding, its queue and receipts.
 // There are no network, alarm or dispatch capabilities. Restarting the owner reopens the same SQLite records.
-export class SyntheticWork implements WorkHooks {
-  constructor(private storage: DurableObjectStorage, readonly binding: string, private ports: BindingOwnerPorts) {
-    storage.sql.exec("CREATE TABLE IF NOT EXISTS synthetic_work (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
-  }
+export class BindingControls {
+  constructor(protected storage: DurableObjectStorage, readonly binding: string, private allowed: BindingOwnerPorts["canControl"]) {}
 
-  private get<T>(key: string): T | undefined {
+  protected get<T>(key: string): T | undefined {
     const row = this.storage.sql.exec<{ value: string }>("SELECT value FROM synthetic_work WHERE key=?", JSON.stringify([this.binding, key])).toArray()[0];
     return row && JSON.parse(row.value);
   }
 
-  private put(key: string, value: unknown) {
+  protected put(key: string, value: unknown) {
     this.storage.sql.exec("INSERT OR REPLACE INTO synthetic_work (key,value) VALUES (?,?)", JSON.stringify([this.binding, key]), JSON.stringify(value));
+  }
+
+  control(actor: Authority, binding: string, generation: number, op: "pause" | "stop" | "delete", commit?: (receipt: Receipt) => boolean): Receipt | undefined {
+    return this.storage.transactionSync(() => {
+      const live = this.get<Live>("live");
+      if (!live || !!live.spec.workflowDigest !== !!commit || (op === "delete" && !commit) || binding !== this.binding || actor.place !== live.spec.authority.place ||
+          !this.allowed(actor, live.spec.authority)) return;
+      const key = JSON.stringify(["control", actor.setter, generation, op]);
+      const prior = this.get<Receipt>(key);
+      if (prior) return prior;
+      if (generation !== live.generation || (live.state === "stopped" && op !== "delete") || (op === "pause" && live.state === "paused")) return;
+      const receipt: Receipt = { generation: generation + Number(live.state !== "stopped"), state: op === "pause" ? "paused" : "stopped" };
+      if (commit && !commit(receipt)) return;
+      if (op === "delete") {
+        retireBindingPayloads(this.storage.sql,this.binding,receipt);
+      } else this.put("live", { ...live, ...receipt });
+      this.put(key, receipt);
+      return receipt;
+    });
+  }
+
+}
+
+export class SyntheticWork extends BindingControls implements WorkHooks {
+  constructor(storage: DurableObjectStorage, binding: string, private ports: BindingOwnerPorts) {
+    super(storage, binding, (actor, authority) => ports.canControl(actor, authority));
+    storage.sql.exec("CREATE TABLE IF NOT EXISTS synthetic_work (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
   }
 
   private bind({ definition, args }: TriggerProposal, authority: Authority): BoundTrigger {
@@ -113,25 +138,6 @@ export class SyntheticWork implements WorkHooks {
       if (commit && !commit(receipt)) return;
       this.put("live", { ...receipt, spec });
       this.put(key, { hash, receipt });
-      return receipt;
-    });
-  }
-
-  control(actor: Authority, binding: string, generation: number, op: "pause" | "stop" | "delete", commit?: (receipt: Receipt) => boolean): Receipt | undefined {
-    return this.storage.transactionSync(() => {
-      const live = this.get<Live>("live");
-      if (!live || !!live.spec.workflowDigest !== !!commit || (op === "delete" && !commit) || binding !== this.binding || actor.place !== live.spec.authority.place ||
-          !this.ports.canControl(actor, live.spec.authority)) return;
-      const key = JSON.stringify(["control", actor.setter, generation, op]);
-      const prior = this.get<Receipt>(key);
-      if (prior) return prior;
-      if (generation !== live.generation || (live.state === "stopped" && op !== "delete") || (op === "pause" && live.state === "paused")) return;
-      const receipt: Receipt = { generation: generation + Number(live.state !== "stopped"), state: op === "pause" ? "paused" : "stopped" };
-      if (commit && !commit(receipt)) return;
-      if (op === "delete") {
-        retireBindingPayloads(this.storage.sql,this.binding,receipt);
-      } else this.put("live", { ...live, ...receipt });
-      this.put(key, receipt);
       return receipt;
     });
   }

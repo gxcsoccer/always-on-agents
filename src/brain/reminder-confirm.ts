@@ -278,7 +278,7 @@ export function firingLive(store: BrainStore, id: string): boolean {
 export function cancelTimer(store: BrainStore, id: string): boolean {
   return store.transaction(() => {
     const changed = store.rows(`UPDATE timers SET status='cancelled' WHERE id=? AND
-      (status='active' OR (status='done' AND ?)) AND json_extract(data,'$.task_id') IS NULL RETURNING id`,
+      (status IN ('active','paused') OR (status='done' AND ?)) AND json_extract(data,'$.task_id') IS NULL RETURNING id`,
       id, stillOwed(store, id) ? 1 : 0).length > 0;
     if (changed) calledOff(store, id);
     return changed;
