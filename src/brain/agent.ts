@@ -565,6 +565,7 @@ export class BrainAgent extends DurableObject<Env> {
 
   async githubOperationOutcome(r:OperationRequest,result:OperationReceipt) {
     if(r.origin.brain!==this.#store.scopeName())return;
+    await this.#workflows.runtime.effects.operation(r,result);
     const visible=await operationPlaceStands(this.env,r);
     const detail=result.state==="done"?"操作已完成":result.state==="reached"?"目标状态已达成，归属未确认":result.state==="refused"?"操作未执行":"操作结果未知";
     const text=visible?[r.repo+(r.number ? " #"+r.number : ""),detail,result.status?"GitHub HTTP "+result.status:"",r.op.kind==="merge" && result.state==="done"?"合并无法撤销。":"",result.oid??"",result.signature ? "GitHub 签名核验："+result.signature : "",result.reviewId?"review #"+result.reviewId:""].filter(Boolean).join(" · "):"GitHub 操作已处理，当前对话无法核对详情。";
@@ -975,6 +976,10 @@ export class BrainAgent extends DurableObject<Env> {
   async authorizationImpact(tenant: string, grant: GrantImpact) {
     return grantImpact(this.#store,tenant,grant);
   }
+  workflowCommentPosted(call: string, owner: string, repositoryId: number, commentId: number) {
+    return this.#workflows.runtime.effects.postedComment(call,owner,repositoryId,commentId);
+  }
+
   async workflowEventReady(repository:string) {
     if (this.#workflows.runtime.eventReady(repository)) await this.#wakeBy(Date.now());
   }

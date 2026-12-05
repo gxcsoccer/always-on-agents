@@ -63,39 +63,7 @@ export function scheduledTurns(expression: string) {
   return perDay ? perDay * (parts[4] === "*" ? 1 : parts[4] === "1-5" ? 5 / 7 : 1 / 7) : undefined;
 }
 
-export function workflowDecision(words: string): "allow" | "deny" | undefined {
-  const normalized = words
-    .trim()
-    .replace(/[.!。！]+$/u, "")
-    .trim()
-    .toLowerCase();
-  if (
-    [
-      "yes",
-      "ok",
-      "okay",
-      "agree",
-      "confirm",
-      "approve",
-      "go ahead",
-      "yes, please",
-      "looks good",
-      "use this version",
-      "同意",
-      "确认",
-      "可以",
-      "好的",
-      "好",
-      "就按这版",
-      "按这版执行",
-      "就这么办",
-      "批准",
-    ].includes(normalized)
-  )
-    return "allow";
-  if (["no", "decline", "deny", "reject", "cancel", "不同意", "拒绝", "取消", "不要", "不要执行"].includes(normalized))
-    return "deny";
-}
+
 
 export function renderWorkflow(
   name: string,

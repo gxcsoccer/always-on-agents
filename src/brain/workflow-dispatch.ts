@@ -3,6 +3,7 @@ import { githubWriteMode } from "../connectors/github-dispatch";
 import type { DeclarationRef } from "../connectors/declarations";
 import { digest } from "../connectors/declarations/content";
 import { registry } from "../registry";
+import type { WorkflowCause } from "../workflow-events";
 import type { Env } from "../env";
 import { respond, type Item, type ToolDefinition } from "../model/openai";
 import { driveBrainRun } from "./run-loop";
@@ -20,7 +21,7 @@ export type WorkflowSignal = {
   source: Source;
   resource: string;
   evidence: string;
-  cause?: { origin: string; receipt: string; hops: number; exactEcho: boolean };
+  cause?: WorkflowCause;
 };
 type Projection = { text: string; boundary?: string };
 export interface DispatchHost extends WorkflowHost, WorkflowToolHost {

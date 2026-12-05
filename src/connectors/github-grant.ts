@@ -2709,11 +2709,17 @@ export class GithubGrant extends DurableObject<Env> {
 
   async #post(call: string, recheck: Recheck): Promise<Op | "unauthorised" | "later" | "not_yet" | "held" | undefined> {
     const op = await this.op(call);
-    if (!op || op.stage === "posted" || op.stage === "failed") return op;
+    if (!op || op.stage === "failed") return op;
+    const publish = async (record: Op) => {
+      if (this.env.TEAM_WORKFLOWS === "dispatch" && call.startsWith('["') && record.stage === "posted" && record.kind === "comment" && record.comment && record.brain && this.ctx.id.name)
+        await this.env.BRAIN.getByName(record.brain).workflowCommentPosted(call,this.ctx.id.name,record.repo_id,record.comment.id);
+      return record;
+    };
+    if (op.stage === "posted") return publish(op);
     const end = async (stage: Op["stage"], more: Partial<Op> = {}) => {
       const now: Op = { ...op, ...more, stage };
       await this.ctx.storage.put(`op:${call}`, now);
-      return now;
+      return publish(now);
     };
     // One kept from before things were done at once: sent only where it was approved on a card as an account (and, below,
     // only as that account). Anything else of then is over; they can ask again.
