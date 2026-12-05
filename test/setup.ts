@@ -1,5 +1,8 @@
 import { githubDispatchModes } from "../src/connectors/github-dispatch-modes";
-import { afterAll, afterEach, expect } from "vitest";
+import { afterAll, afterEach, beforeAll, expect } from "vitest";
+
+// Load the Worker after the file has registered its module mocks and before its first test pays for startup.
+beforeAll(async () => { await import("./entry"); });
 
 declare const __RYSTIC_REVIEW__: null | { bridge: string };
 

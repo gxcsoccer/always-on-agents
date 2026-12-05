@@ -50,6 +50,8 @@ jobs:
         id: suite
         env:
           CACHE_STATUS: ${{ steps.probe.outputs.status }}
+          # Keep Miniflare's temporary SQLite databases and WALs on tmpfs during Workers tests.
+          TMPDIR: /dev/shm
         run: |
           echo "Predicted test cache status: ${CACHE_STATUS:-unavailable}" | tee -a "$GITHUB_STEP_SUMMARY"
           code=0
@@ -112,3 +114,5 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm check
+        env:
+          TMPDIR: /dev/shm
