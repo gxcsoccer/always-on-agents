@@ -1,3 +1,4 @@
+import { permitsGithubRead, type ReadEntry } from "./github-dispatch";
 import { shadow } from "../connector-shadow";
 import { signedPayload } from "./github-signed-commit";
 import { observeOrdinary } from "./github-authority-shadow";
@@ -2056,8 +2057,13 @@ export class GithubGrant extends DurableObject<Env> {
     }
   }
 
+  #permitsRead(entry: ReadEntry, tool: "github_read" | "github_api", repoId: number, held: { account: number; generation: number; mark: string }) {
+    return permitsGithubRead(this.env, tool, entry, String(repoId), { kind: "personalOAuth", account: String(held.account),
+      grant: this.ctx.id.toString(), generation: JSON.stringify([held.generation, held.mark]) });
+  }
+
   /** Pull request facts read as this person (see github-read.ts). */
-  async readPullFacts(repo: string, repoId: number, asked: { what: "ci" | "reviewers"; number: number }, expect?: { account: number }): Promise<{ facts: Record<string, unknown> | { error: string }; account: number; generation: number; mark: string } | "unauthorised" | "later" | "no_access" | "unreachable" | "other_account"> {
+  async readPullFacts(repo: string, repoId: number, asked: { what: "ci" | "reviewers"; number: number }, expect?: { account: number }, entry?: ReadEntry): Promise<{ facts: Record<string, unknown> | { error: string }; account: number; generation: number; mark: string } | "unauthorised" | "later" | "no_access" | "unreachable" | "other_account"> {
     const sees = await this.sees(repo, repoId);
     // (Where it is read for a reminder, by the one account it was set with: another account's is never used for it.)
     if (typeof sees === "object" && expect && sees.account !== expect.account) return "other_account";
@@ -2066,6 +2072,7 @@ export class GithubGrant extends DurableObject<Env> {
     if (!held || held === "later") return held ?? "unauthorised";
     // (The token it is read with, as it is about to be used: of the very account expected, or nothing is asked.)
     if (expect && held.account !== expect.account) return "other_account";
+    if (entry && !await this.#permitsRead(entry, "github_read", repoId, sees)) return "no_access";
     const fetchWithToken = getWith(held.token);
     let refused = false;
     const get: Get = async (path) => {
@@ -3000,7 +3007,7 @@ export class GithubGrant extends DurableObject<Env> {
    * asked, of that repository alone, after GitHub has said the name is still the repository of that number. Said
    * with it: the giving of the authorisation it was read under, to tie what was read to (see readHolds).
    */
-  async read(repo: string, repoId: number, asked: ReadAsked, expect?: { account: number; giving?: { generation: number; mark: string } }, publicOnly = false, audit?: CallMeta["context"]): Promise<{ answers: ReadAnswer[]; account: number; generation: number; mark: string } | "unauthorised" | "later" | "no_access" | "unreachable" | "other_account"> {
+  async read(repo: string, repoId: number, asked: ReadAsked, expect?: { account: number; giving?: { generation: number; mark: string } }, publicOnly = false, audit?: CallMeta["context"], entry?: ReadEntry): Promise<{ answers: ReadAnswer[]; account: number; generation: number; mark: string } | "unauthorised" | "later" | "no_access" | "unreachable" | "other_account"> {
     const giving = expect?.giving && { account: expect.account, ...expect.giving };
     if (giving && !await this.#standsNow(giving)) return "other_account";
     const sees = await this.sees(repo, repoId, false, publicOnly);
@@ -3014,6 +3021,7 @@ export class GithubGrant extends DurableObject<Env> {
       const stored = await this.#load();
       if (!this.#same(stored, giving) || stored?.grant?.version !== held.version) return "other_account";
     }
+    if (entry && !await this.#permitsRead(entry, asked.what === "api" ? "github_api" : "github_read", repoId, sees)) return "no_access";
     const answers: ReadAnswer[] = [];
     for (const path of readPaths(repo, asked, { person: true })) {
       let answer: Response;

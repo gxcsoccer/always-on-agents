@@ -1,3 +1,4 @@
+import { githubDispatch, githubDispatchMode, offeredGithubReads } from "./github-dispatch";
 /**
  * GitHub connector.
  *
@@ -66,7 +67,7 @@ export const githubConnector: Connector = {
   stillIs: grantStillIs,
   // (In a chat several share, also the taking away of the chat's link to a repository.)
   offers: async (env, event) => {
-    const offered = await grantOffers(env, event);
+    const offered = await offeredGithubReads(env, await grantOffers(env, event));
     // (Watching a repository is the chat's, not one person's authorisation: offered in a group of a chat app of the tenant's, whatever else is.)
     const appId = (event.data?.origin as { app_id?: unknown } | undefined)?.app_id;
     const group = event.data?.group === true && typeof appId === "string" && (await registry(env).feishuApp(appId)) !== null;
@@ -117,7 +118,10 @@ export const githubConnector: Connector = {
     return undefined;
   },
   // A comment is Markdown. Nobody is reminded by `mention` there (it is not carried out for comments).
-  channel: { shows: () => ({ markdown: true, reminds: false }), deliver: deliverGithub, standing: commentStanding },
+  channel: { shows: () => ({ markdown: true, reminds: false }), deliver: deliverGithub, standing: async (env, scope, subject) => {
+    const run = await githubDispatch(env, "standing", () => commentStanding, c => c.pins.discussionStanding.nativeForOwner(c.binding(c.channel.standing, "standing")));
+    return run(env, scope, subject);
+  } },
 };
 
 const TRUSTED_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
@@ -497,7 +501,7 @@ export async function handleGithubWebhook(request: Request, env: Env): Promise<R
   // repository: it is the App's own, signed with the App's secret, and is about that account
   // wherever it authorised.
   if (type === "github_app_authorization") {
-    if (!env.GITHUB_WEBHOOK_SECRET || !(await verifySignature(env.GITHUB_WEBHOOK_SECRET, raw, request.headers.get("x-hub-signature-256")))) return refused();
+    if (!env.GITHUB_WEBHOOK_SECRET || !(await verifiedSignature(env, env.GITHUB_WEBHOOK_SECRET, raw, request.headers.get("x-hub-signature-256")))) return refused();
     const account: unknown = payload?.sender?.id;
     if (payload?.action !== "revoked" || typeof account !== "number") return json({ ignored: "nothing to do" }, 202);
     return json({ revoked: await authorisationRevoked(env, account) }, 202);
@@ -522,7 +526,7 @@ export async function handleGithubWebhook(request: Request, env: Env): Promise<R
     tenant = linkedRepo?.tenant ?? null;
     secret = linkedRepo?.secret;
   }
-  if (!tenant || !secret || !(await verifySignature(secret, raw, request.headers.get("x-hub-signature-256")))) return refused();
+  if (!tenant || !secret || !(await verifiedSignature(env, secret, raw, request.headers.get("x-hub-signature-256")))) return refused();
 
   // A webhook set on one repository says, as it is made (or asked to again), which events it is sent: noted, as of
   // then, for whoever asks whether what is opened there reaches here (RFC #201 §8). Only what that says, when.
@@ -541,7 +545,7 @@ export async function handleGithubWebhook(request: Request, env: Env): Promise<R
   }
   // What was opened, for the chats that watch the repository (RFC #201): kept before anything is answered, apart from
   // the repository's own conversation, which is not woken for it.
-  const normalized = normalize(type, payload, env.GITHUB_BOT_HANDLE || DEFAULT_HANDLE);
+  const normalized = await channelEvent(env, type, payload, env.GITHUB_BOT_HANDLE || DEFAULT_HANDLE);
   const direct = normalized?.event?.data?.github_discussion === true ? normalized.event : undefined;
   if (installation && normalized?.event?.kind === "message" && !Number.isSafeInteger(payload.repository?.id)) return refused();
   if (!direct && installation && guidanceEnabled(env) && typeof repoName === "string" && /^[\w.-]+\/[\w.-]+$/.test(repoName) && Number.isSafeInteger(payload.repository.id)) {
@@ -781,6 +785,42 @@ export function normalize(
   return undefined;
 }
 
+async function verifiedSignature(env: Env, secret: string, raw: string, signature: string | null) {
+  return githubDispatch(env, "verify", () => verifySignature(secret, raw, signature), async c => {
+    const pin = c.pins.verifiedWebhook;
+    const ports = pin.forOwner(async verify => verify(secret, raw, signature));
+    return (await c.binding(c.channel.verify, "channel.verify").run(ports, null, "webhook")) === true;
+  });
+}
+
+/** The signed body determines both the inbox key and the reply address. Share a
+ * normalization within one dispatcher, including PR deliveries carrying two events. */
+export function channelEvent(env: Env, type: string, payload: unknown, handle: string) {
+  return githubDispatch(env, "normalize", () => normalize(type, payload, handle), async c => {
+    const { webhookEvents, webhookKey, replyThread } = c.pins;
+    const outputs = new Map<typeof normalize, Normalized | undefined>();
+    const once = (run: typeof normalize) => {
+      if (!outputs.has(run)) outputs.set(run, run(type, payload, handle));
+      return outputs.get(run);
+    };
+    const result = once(webhookEvents.nativeForOwner(c.binding(c.channel.normalize, "normalize")));
+    if (!result) return;
+    for (const field of ["event", "lifecycle"] as const) {
+      const event = result[field];
+      if (!event) continue;
+      const source = await c.binding(c.channel.dedupe, "dedupe").run(webhookKey.forOwner(async normalize => once(normalize)![field]!.source_id), null);
+      const destination = await c.binding(c.channel.routeReply, "routeReply").run(replyThread.forOwner(async normalize => {
+        const target = once(normalize)![field]!.reply_to;
+        return target ? JSON.stringify(target) : null;
+      }), null, event.session_key);
+      event.source_id = source;
+      if (destination !== null) event.reply_to = JSON.parse(destination);
+      else delete event.reply_to;
+    }
+    return result;
+  }, (a, b) => JSON.stringify(a) === JSON.stringify(b));
+}
+
 export async function verifySignature(secret: string, body: string, header: string | null): Promise<boolean> {
   if (!header || !/^sha256=[0-9a-f]{64}$/.test(header)) return false;
   const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
@@ -831,6 +871,13 @@ export async function deliverCiNotice(
  * we never saw the response.
  */
 export async function deliverGithub(env: Env, scope: Scope, target: Target, message: OutboundMessage): Promise<Receipt> {
+  if (message.review || githubDispatchMode(env) === "off") return nativeGithubDelivery(env, scope, target, message);
+  const run = await githubDispatch(env, "deliver", () => nativeGithubDelivery,
+    c => c.pins.discussionDelivery.nativeForOwner(c.binding(c.channel.deliver, "deliver")));
+  return run(env, scope, target, message);
+}
+
+export async function nativeGithubDelivery(env: Env, scope: Scope, target: Target, message: OutboundMessage): Promise<Receipt> {
   const { repo, number } = target.address;
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo ?? "") || !/^\d+$/.test(number ?? "")) throw new Error("bad GitHub address");
   // A repository scope speaks only on its own repository.

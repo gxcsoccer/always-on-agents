@@ -1,3 +1,4 @@
+import { chatReadEntry, discloseGithubRead, discussionReadEntry, githubDispatch, githubDispatchMode, permitsGithubRead, permitsInstallationRead } from "./github-dispatch";
 import { approvedRoute, type RequestedWrite } from "./github-approved-write";
 import { proposeOperation, resumeOperation } from "./github-propose-operation";
 /**
@@ -361,7 +362,11 @@ function installationJobs(env: Env, tenant: string, repo: string, only?: string,
 }
 
 /** A repository conversation reads with its pinned installation. Diagnostic results contain check facts, never raw job logs. */
-export async function readDiscussion(env: Env, scope: Scope, address: Record<string, string>, args: Record<string, unknown>) {
+type Discussion = { env: Env; scope: Scope; discussion: Record<string, string> };
+export function readDiscussion(env: Env, scope: Scope, address: Record<string, string>, args: Record<string, unknown>) {
+  return dispatchRead({ env, scope, discussion: address }, args);
+}
+async function nativeDiscussionRead(env: Env, scope: Scope, address: Record<string, string>, args: Record<string, unknown>) {
   const repo = scope.id.toLowerCase();
   if (scope.kind !== "repo" || String(args.repo).toLowerCase() !== repo || address.repo.toLowerCase() !== repo) return refuse("different repository");
   const asked = askedOf(args);
@@ -369,6 +374,8 @@ export async function readDiscussion(env: Env, scope: Scope, address: Record<str
   const bound = Number(address.repo_id);
   const issued = await githubTokenFor(env, scope.tenant, repo, asked.what === "ci" ? "ci" : "read", address.installation, bound);
   if (!issued?.installation) return refuse("installation");
+  if (githubDispatchMode(env) !== "off" && !await permitsInstallationRead(env, "github_read", discussionReadEntry(scope, address), String(bound), issued))
+    return refuse("installation");
   const headers = { authorization: "Bearer " + issued.token, "user-agent": "always-on-agent" };
   if (!await discussionStands(headers, address)) return { error: STEERED };
   if (asked.what === "ci" || asked.what === "reviewers") {
@@ -420,6 +427,7 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
     if (context.pin?.(repo, reader.id) === "mismatch") return { error: NOW_ANOTHER, [ENDED]: "unreadable: name moved" };
     return readAsPerson(context, reader.name, repo, reader.id, asked, true, reader.audit);
   }
+  const tool = asked.what === "api" ? "github_api" : "github_read";
   const identity = await readingIdentity(env, scope, repo, connected);
   if (identity.kind === "undetermined") return identity.limit ? rateLimited(identity.limit, identity.step) : later(identity.step);
   // (The name pinned to its number for this request: the same name meaning another repository than earlier in it is not gone on with.)
@@ -429,14 +437,18 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
   if (pinned === "mismatch") return { error: NOW_ANOTHER, [ENDED]: "unreadable: name moved" };
   if (identity.kind === "public") {
     if (reminderOver()) return refuse("delegation over");
+    const by = reader?.use ?? "anonymous";
+    if (githubDispatchMode(env) !== "off" && by === "anonymous" &&
+        !await permitsGithubRead(env, tool, chatReadEntry(context), String(pinId ?? repo), { kind: "anonymous" })) return refuse("no_access");
     if (asked.what === "reviewers" || asked.what === "ci") {
       const facts = await pullFacts(getWith(undefined), repo, asked.number);
       return facts === "unreachable" ? later("public read") : bounded(facts);
     }
-    const by = reader?.use ?? "anonymous";
     const installed = typeof identity.repository === "object" ? identity.repository.installation : undefined;
     const token = by === "installation" ? await githubTokenFor(env, scope.tenant, repo, "public", installed, pinId).catch(() => undefined) : undefined;
     if (by === "installation" && !token) return later("installation token");
+    if (githubDispatchMode(env) !== "off" && token && !await permitsInstallationRead(env, tool, chatReadEntry(context), String(pinId ?? repo), token))
+      return refuse("no_access");
     const answers = await readWith(token?.token, paths, { credential: by, context: reader?.audit });
     if (answers === "unreachable") return later("public read");
     if (token && asked.what === "api") for (const answer of answers) answer.body = withoutIssueFields(answer.body);
@@ -459,6 +471,8 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
         return later("installation token");
       }
       if (reminderOver()) return refuse("delegation over");
+      if (githubDispatchMode(env) !== "off" && !await permitsInstallationRead(env, tool, chatReadEntry(context), String(repository.id), token, link.under))
+        return refuse("no_access");
       if (asked.what === "reviewers" || asked.what === "ci") {
         const get = getWith(token.token);
         const facts = asked.what === "ci"
@@ -558,9 +572,10 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
 
 async function readAsPerson(context: ToolContext, name: string, repo: string, repoId: number, asked: ReadAsked, publicOnly = false, audit?: CallMeta["context"]) {
   const grant = context.env.GITHUB_GRANTS.getByName(name);
+  const entry = githubDispatchMode(context.env) === "off" ? undefined : chatReadEntry(context);
   const request = asked.what === "reviewers" || asked.what === "ci"
-    ? grant.readPullFacts(repo, repoId, asked)
-    : grant.read(repo, repoId, asked, undefined, publicOnly, audit);
+    ? grant.readPullFacts(repo, repoId, asked, undefined, entry)
+    : grant.read(repo, repoId, asked, undefined, publicOnly, audit, entry);
   // The RPC stub loses the shape of the facts and answers returned by the grant.
   const done = (await request.catch(() => "unreachable" as const)) as Awaited<ReturnType<GithubGrant["read" | "readPullFacts"]>>;
   if (done === "later" || done === "unreachable") return later(`grant ${done}`);
@@ -583,7 +598,8 @@ async function readAsPerson(context: ToolContext, name: string, repo: string, re
   if (publicOnly) {
     const current = await grantHolds(context.env, context.scope, condition, done.generation).catch(() => undefined);
     if (!current) return later("public probe");
-    if (current.state !== "holds") return refuse("no_access");
+    const stands = current.state === "holds";
+    if (!(entry ? await discloseGithubRead(context.env, entry, String(repoId), condition, done.generation, stands) : stands)) return refuse("no_access");
   }
   // Tied to what it was read under: said only while that still stands (the same giving, the same repository as the
   // organisation's, and where several people talk, a chat of the organisation's own with them still in it).
@@ -757,14 +773,36 @@ export const githubRead: ConnectorTool = {
     path: { type: "string" },
     ref: { type: "string" },
   },
-  async run(context, args) {
-    const result = (await read(context, args)) as Record<string | symbol, unknown>;
-    const ended = typeof result?.[ENDED] === "string" ? (result[ENDED] as string) : isWaitingFor(result) ? "waiting: authorisation" : typeof result?.error === "string" ? "error" : "read";
-    if (result && ENDED in result) delete result[ENDED];
-    context.outcome?.(ended);
-    return result;
-  },
+  run: dispatchRead,
 };
+
+async function dispatchRead(context: ToolContext | Discussion, args: Record<string, unknown>) {
+  if (githubDispatchMode(context.env) === "off" || ("delegated" in context && context.delegated)) return nativeGithubRead(context, args);
+  const run = await githubDispatch(context.env, "github_read", () => nativeGithubRead,
+    c => c.pins.github_read.nativeForOwner(c.binding(c.read("github_read").execute, "read.execute")));
+  return run(context, args);
+}
+
+export function nativeGithubRead(context: ToolContext | Discussion, args: Record<string, unknown>) {
+  if ("discussion" in context) return nativeDiscussionRead(context.env, context.scope, context.discussion, args);
+  return readResult(context, args);
+}
+async function readResult(context: ToolContext, args: Record<string, unknown>) {
+  const result = (await read(context, args)) as Record<string | symbol, unknown>;
+  const ended = typeof result?.[ENDED] === "string" ? result[ENDED] as string : isWaitingFor(result) ? "waiting: authorisation" : typeof result?.error === "string" ? "error" : "read";
+  if (result && ENDED in result) delete result[ENDED];
+  context.outcome?.(ended);
+  return result;
+}
+// The public facade renders invalid GETs and historically ignores their body. A
+// direct SDK invocation must already be the narrower repository-scoped read.
+const publicGet = Symbol("public GitHub API GET");
+export function nativeApiRead(context: ToolContext, args: Record<string, unknown>, facade?: typeof publicGet) {
+  const invalidSlot = facade !== publicGet && (args.body != null || typeof args.repo !== "string" || typeof apiAsked(args.repo, args.path) === "string");
+  if (invalidSlot || context.resuming?.githubOperation || String(args.method ?? "GET").toUpperCase() !== "GET")
+    throw new Error("expected a repository read");
+  return readResult(context, { repo: args.repo, what: "api", path: args.path });
+}
 
 const isWaitingFor = (result: unknown) => typeof result === "object" && result !== null && "waiting" in result;
 
@@ -806,11 +844,10 @@ export const githubApi: ConnectorTool = {
     }
     const method = String(args.method ?? "GET").toUpperCase();
     if (method === "GET") {
-      const result = (await read(context, { repo: args.repo, what: "api", path: args.path })) as Record<string | symbol, unknown>;
-      const ended = typeof result?.[ENDED] === "string" ? (result[ENDED] as string) : isWaitingFor(result) ? "waiting: authorisation" : typeof result?.error === "string" ? "error" : "read";
-      if (result && ENDED in result) delete result[ENDED];
-      context.outcome?.(ended);
-      return result;
+      if (context.delegated || githubDispatchMode(context.env) === "off") return nativeApiRead(context, args, publicGet);
+      const run = await githubDispatch(context.env, "github_api", () => nativeApiRead,
+        c => c.pins.github_api.nativeForOwner(c.binding(c.read("github_api").execute, "read.execute")));
+      return run(context, args, publicGet);
     }
     // (A reminder may be given this tool to read with, within what its setter named: never to write.)
     if (context.delegated) {
