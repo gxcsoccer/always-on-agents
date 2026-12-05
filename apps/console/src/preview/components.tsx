@@ -58,7 +58,6 @@ const sidebarWorks = [
 function ShellExample() {
   const [path, navigate] = useState("/a/acme");
   const [compact, collapse] = useState(false);
-  const [signedIn, signIn] = useState(true);
   const [, , id, section, workId] = path.split("/");
   const agent = demoViewer.agents.find((a) => a.id === id);
   const area = !agent
@@ -70,16 +69,10 @@ function ShellExample() {
         : "chat";
   const title =
     sidebarWorks.find((work) => work.id === workId)?.title ??
-    { chat: "对话", settings: "成员", works: "全部工作", account: "我的 agent" }[area];
-  if (!signedIn)
-    return (
-      <button className="secondary" onClick={() => signIn(true)}>
-        重新打开示例
-      </button>
-    );
+    { chat: "对话", settings: "设置", works: "全部工作", account: "我的 agent" }[area];
   return (
     <div className={"preview-shell" + (compact ? " collapsed" : "")}>
-      <aside id="preview-sidebar" data-compact={compact} aria-label="示例导航">
+      <aside className="aoa" id="preview-sidebar" data-compact={compact} aria-label="示例导航">
         <WorkspaceSidebar
           viewer={demoViewer}
           agent={agent}
@@ -88,7 +81,6 @@ function ShellExample() {
           works={id === "acme" ? sidebarWorks : []}
           workId={workId}
           navigate={navigate}
-          logout={() => signIn(false)}
         />
       </aside>
       <div>

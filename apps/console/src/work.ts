@@ -75,3 +75,9 @@ export function updatedLabel(at: number) {
   const day = dayOf(at);
   return day === "今天" ? timeOf(at) : day;
 }
+
+export function attentionFor(work: Pick<WorkSummary, "state" | "needsMe">) {
+  if (work.state === "失败") return "fail";
+  if (work.state === "失去联系" || work.state === "等待启动回执") return "unsure";
+  if (work.needsMe || work.state === "待确认") return "wait";
+}

@@ -6,6 +6,7 @@ import avatar from "../../../brand/avatars-blob/png/manbo.png";
 import "../../../brand/spec/moon.css";
 import "./style.css";
 import "./components/components.css";
+import { Button, PageHeader, Panel, PanelRow } from "./ui";
 import { Chat, type Message } from "./Chat";
 import { Members } from "./Members";
 import { canManageAgent, roleName, type Agent, type Viewer } from "./workspace";
@@ -26,7 +27,7 @@ interface Page {
   more: boolean;
 }
 const cursor = (m: Message) => String(m.seq);
-const failure = (e: unknown) => (e instanceof Error ? e.message : "连接中断，请重试。");
+const failure = (e: unknown) => (e instanceof Error ? e.message : "请求中断，请重试。");
 
 function Conversation({
   agent,
@@ -226,13 +227,16 @@ function App() {
     void load();
   }, [load]);
   const route =
-    /^\/a\/([a-z0-9-]+)(\/(?:settings\/)?members|\/works(?:\/([a-f0-9-]{36}))?)?\/?$/.exec(path);
+    /^\/a\/([a-z0-9-]+)(\/settings|\/(?:settings\/)?members|\/works(?:\/([a-f0-9-]{36}))?)?\/?$/.exec(
+      path,
+    );
   const agent = viewer?.agents.find((a) => a.id === route?.[1]);
   const membersPage = route?.[2]?.endsWith("/members") ?? false;
+  const settingsHome = path === "/settings" || route?.[2] === "/settings";
   const worksPage = route?.[2]?.startsWith("/works") ?? false;
   const workId = route?.[3];
   const feed = useWorkFeed<{ works: WorkSummary[] }>(
-    agent && !membersPage
+    agent && !membersPage && !settingsHome
       ? "agents/" +
           agent.id +
           "/works" +
@@ -321,17 +325,25 @@ function App() {
         </section>
       </main>
     );
-  const area = !agent ? "account" : membersPage ? "settings" : worksPage ? "works" : "chat";
+  const area = settingsHome
+    ? "settings"
+    : !agent
+      ? "account"
+      : membersPage
+        ? "settings"
+        : worksPage
+          ? "works"
+          : "chat";
   const side = (compact: boolean) => (
     <WorkspaceSidebar
       viewer={viewer}
       agent={agent}
       compact={compact}
       area={area}
+      membersPage={membersPage}
       workId={workId}
       works={feed.data?.works}
       navigate={navigate}
-      logout={logout}
     />
   );
   const navigation = (
@@ -355,9 +367,11 @@ function App() {
       : area === "works"
         ? "全部工作"
         : area === "settings"
-          ? canManage
-            ? "成员"
-            : "成员管理"
+          ? settingsHome
+            ? "设置"
+            : canManage
+              ? "成员"
+              : "成员管理"
           : path.startsWith("/a/")
             ? "无法打开此 agent"
             : "我的 agent";
@@ -366,7 +380,7 @@ function App() {
       <div className={"shell" + (collapsed ? " collapsed" : "")}>
         <aside
           id="workspace-sidebar"
-          className="sidebar"
+          className="aoa sidebar"
           data-compact={collapsed}
           aria-label="导航"
         >
@@ -375,7 +389,7 @@ function App() {
         <main className="workspace">
           <Dialog.Portal>
             <Dialog.Overlay className="overlay" />
-            <Dialog.Content className="drawer">
+            <Dialog.Content className="aoa drawer">
               <Dialog.Title className="sr-only">工作台导航</Dialog.Title>
               <Dialog.Description className="sr-only">切换 agent 或管理账号</Dialog.Description>
               <Dialog.Close className="drawer-close" aria-label="关闭导航">
@@ -403,7 +417,38 @@ function App() {
               {error}
             </p>
           )}
-          {agent ? (
+          {settingsHome ? (
+            <section className="aoa workspace-settings-page">
+              <PageHeader title="设置" />
+              {canManage && agent && (
+                <Panel title="工作台">
+                  <PanelRow
+                    title="成员"
+                    description="管理成员及邀请"
+                    action={
+                      <Button onClick={() => navigate("/a/" + agent.id + "/settings/members")}>
+                        管理成员
+                      </Button>
+                    }
+                  />
+                </Panel>
+              )}
+              <Panel title="账号">
+                <PanelRow
+                  title={viewer.email}
+                  action={<Button onClick={() => navigate("/account/agents")}>我的 agent</Button>}
+                />
+                <PanelRow
+                  title="退出当前账号"
+                  action={
+                    <Button disabled={busy} onClick={logout}>
+                      退出登录
+                    </Button>
+                  }
+                />
+              </Panel>
+            </section>
+          ) : agent ? (
             membersPage ? (
               canManage ? (
                 <Members
@@ -478,11 +523,11 @@ function App() {
             </section>
           )}
           {agent && (
-            <div className="conversation-pane" hidden={membersPage || worksPage}>
+            <div className="conversation-pane" hidden={membersPage || settingsHome || worksPage}>
               <Conversation
                 key={viewer.email + "/" + agent.id}
                 agent={agent}
-                active={!membersPage && !worksPage}
+                active={!membersPage && !settingsHome && !worksPage}
                 onExpired={refreshIdentity}
                 works={works}
                 openWork={openWork}

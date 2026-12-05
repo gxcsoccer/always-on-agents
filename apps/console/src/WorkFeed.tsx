@@ -33,7 +33,7 @@ export function useWorkFeed<T>(path: string | null, onExpired: () => void) {
           onExpired();
           return;
         }
-        const error = e instanceof Error ? e.message : "暂时无法连接，请重试。";
+        const error = e instanceof Error ? e.message : "请求失败，请重试。";
         const inaccessible = e instanceof ApiError && (e.status === 403 || e.status === 404);
         setState((old) => ({
           path,

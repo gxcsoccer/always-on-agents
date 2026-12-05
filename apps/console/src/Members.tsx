@@ -55,7 +55,7 @@ export function Members({
         onExpired();
         return;
       }
-      setError(e instanceof Error ? e.message : "无法连接工作台，请重试。");
+      setError(e instanceof Error ? e.message : "暂时无法访问工作台，请重试。");
     },
     [onExpired],
   );

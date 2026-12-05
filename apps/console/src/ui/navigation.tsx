@@ -5,6 +5,7 @@ import { Glyph, IconButton } from "./controls";
 
 export function SidebarRow({
   label,
+  description,
   icon,
   compact,
   sub,
@@ -14,6 +15,7 @@ export function SidebarRow({
   onClick,
 }: {
   label: string;
+  description?: string;
   icon?: TablerIcon;
   compact?: boolean;
   sub?: boolean;
@@ -29,7 +31,8 @@ export function SidebarRow({
       className={"aoa-nav" + (sub ? " aoa-nav--sub" : "")}
       aria-current={current ? "page" : undefined}
       aria-expanded={expanded}
-      title={compact ? label : undefined}
+      aria-label={description ?? label}
+      title={description ?? label}
       onClick={onClick}
     >
       {icon && <Glyph icon={icon} />}
@@ -42,6 +45,7 @@ export function SidebarRow({
 export function Sidebar({
   name,
   compact,
+  header,
   onToggle,
   onSearch,
   onSettings,
@@ -50,8 +54,9 @@ export function Sidebar({
 }: {
   name: string;
   compact: boolean;
-  onToggle: () => void;
-  onSearch: () => void;
+  header?: ReactNode;
+  onToggle?: () => void;
+  onSearch?: () => void;
   onSettings: () => void;
   settingsCurrent?: boolean;
   children: ReactNode;
@@ -59,14 +64,16 @@ export function Sidebar({
   return (
     <nav className="aoa-sidebar" data-compact={compact} aria-label={name + "导航"}>
       <div className="aoa-sidebar__head">
-        <span className="aoa-sidebar__name">{name}</span>
-        <IconButton label="搜索" icon={IconSearch} onClick={onSearch} />
-        <IconButton
-          label={compact ? "展开侧栏" : "收起侧栏"}
-          aria-expanded={!compact}
-          icon={IconLayoutSidebar}
-          onClick={onToggle}
-        />
+        {header ?? <span className="aoa-sidebar__name">{name}</span>}
+        {onSearch && <IconButton label="搜索" icon={IconSearch} onClick={onSearch} />}
+        {onToggle && (
+          <IconButton
+            label={compact ? "展开侧栏" : "收起侧栏"}
+            aria-expanded={!compact}
+            icon={IconLayoutSidebar}
+            onClick={onToggle}
+          />
+        )}
       </div>
       <div className="aoa-sidebar__items">{children}</div>
       <SidebarRow

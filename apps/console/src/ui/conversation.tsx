@@ -1,12 +1,36 @@
 import type { ComponentProps, ReactNode } from "react";
 import { Composer as MessageInput } from "../components/Composer";
-import { IconChevronRight } from "@tabler/icons-react";
-import { Glyph, type Attention } from "./controls";
+import { type Attention } from "./controls";
 
 export function Composer(props: ComponentProps<typeof MessageInput>) {
   return <MessageInput {...props} appearance="moon" />;
 }
-type Status = { label: string; level?: Attention; duration?: string; onDetails: () => void };
+type Status = {
+  label: string;
+  level?: Attention;
+  duration?: string;
+  onDetails: () => void;
+  detailLabel?: string;
+  context?: string;
+};
+export function ReplyStatus({ label, level, duration, onDetails, detailLabel, context }: Status) {
+  return (
+    <div className="aoa-statusline">
+      {context && <span>{context}</span>}
+      <span data-level={level}>{label}</span>
+      {duration && (
+        <>
+          <span aria-hidden="true">·</span>
+          <span>{duration}</span>
+        </>
+      )}
+      <span aria-hidden="true">·</span>
+      <button type="button" aria-label={detailLabel} onClick={onDetails}>
+        详情
+      </button>
+    </div>
+  );
+}
 export function Message({
   speaker,
   name,
@@ -14,6 +38,7 @@ export function Message({
   avatar,
   quote,
   status,
+  actions,
   children,
 }: {
   speaker: "agent" | "mine" | "member";
@@ -22,10 +47,11 @@ export function Message({
   avatar?: string;
   quote?: string;
   status?: Status;
+  actions?: ReactNode;
   children: ReactNode;
 }) {
   return (
-    <article className={"aoa-msg aoa-msg--" + speaker}>
+    <article aria-label={name} className={"aoa-msg aoa-msg--" + speaker}>
       {speaker !== "mine" && (
         <span aria-hidden="true" className={"aoa-avatar aoa-avatar--" + speaker}>
           {avatar ? <img src={avatar} alt="" /> : name.slice(0, 1)}
@@ -40,15 +66,8 @@ export function Message({
           {quote && <div className="aoa-quote">{quote}</div>}
           {children}
         </div>
-        {status && (
-          <div className="aoa-statusline">
-            <span data-level={status.level}>{status.label}</span>
-            {status.duration && <span>{status.duration}</span>}
-            <button type="button" onClick={status.onDetails}>
-              详情 <Glyph inline icon={IconChevronRight} />
-            </button>
-          </div>
-        )}
+        {status && <ReplyStatus {...status} />}
+        {actions}
       </div>
     </article>
   );

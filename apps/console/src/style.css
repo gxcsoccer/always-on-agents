@@ -226,7 +226,7 @@ small,
   flex: none;
 }
 .workspace-picker strong {
-  font-weight: 600;
+  font: var(--aoa-type-body-strong);
 }
 .menu-trigger svg,
 .nav > svg {
@@ -370,24 +370,6 @@ small,
   text-align: center;
   padding: 32px 20px;
 }
-.greeting::before {
-  content: "";
-  position: absolute;
-  z-index: -1;
-  inset: -60px -18px 0;
-  pointer-events: none;
-  background: radial-gradient(
-    closest-side,
-    color-mix(in srgb, var(--aoa-warm-core) 26%, transparent),
-    color-mix(in srgb, var(--aoa-warm-edge) 12%, transparent) 55%,
-    transparent
-  );
-}
-@media (prefers-reduced-transparency: reduce) {
-  .greeting::before {
-    display: none;
-  }
-}
 .greeting h2 {
   font: var(--aoa-type-title);
   letter-spacing: -0.035em;
@@ -460,7 +442,6 @@ small,
   color: var(--aoa-secondary);
 }
 .send-row,
-.message-tools,
 .quote {
   display: flex;
   align-items: center;
@@ -512,65 +493,15 @@ blockquote {
   color: var(--aoa-secondary);
   font: var(--aoa-type-caption);
 }
-.message {
-  min-width: 0;
-}
-.message.person {
-  align-self: flex-end;
-  max-width: 78%;
-}
-.message.agent {
-  display: grid;
-  grid-template-columns: 24px minmax(0, 1fr);
-  gap: 12px;
-}
-.message-avatar {
-  width: 24px;
-  height: 24px;
-  object-fit: contain;
-}
-.message-content {
-  min-width: 0;
-}
-.bubble {
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  margin: 0;
-  font: var(--aoa-type-prose);
-  background: var(--aoa-selected);
-  padding: 9px 14px;
-  border-radius: var(--aoa-radius-panel) var(--aoa-radius-panel) var(--aoa-radius-tag) var(--aoa-radius-panel);
-}
-.message-tools {
-  flex-wrap: wrap;
-  margin-top: 5px;
-  font: var(--aoa-type-caption);
-  color: var(--aoa-secondary);
-}
-.message.person .message-tools {
-  justify-content: flex-end;
-}
-.message-tools button {
+.chat .message-reply {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 2px 0;
-  color: inherit;
-  font: inherit;
-}
-.work-link {
-  text-decoration: underline;
-  text-decoration-color: var(--aoa-control);
-  text-underline-offset: 3px;
+  gap: var(--aoa-space-1);
+  color: var(--aoa-secondary);
+  font: var(--aoa-type-caption);
 }
 @media (hover: hover) and (pointer: fine) {
-  .message-reply {
-    opacity: 0;
-  }
-  .message:hover .message-reply,
-  .message:focus-within .message-reply {
-    opacity: 1;
-  }
+  .aoa-msg:not(:hover):not(:focus-within) .message-reply { opacity: 0; }
 }
 .older {
   align-self: center;
@@ -1173,7 +1104,7 @@ blockquote {
   margin-top: 0.25em;
 }
 .report-prose :is(h1, h2, h3, h4, h5, h6) {
-  font: 600 1.05em/1.5 var(--aoa-ui);
+  font: var(--aoa-type-body-strong);
   margin-top: 1em;
 }
 .report-prose > :first-child {
@@ -1184,7 +1115,7 @@ blockquote {
   text-underline-offset: 3px;
 }
 .report-prose :not(pre) > code {
-  font: 0.88em/1.5 var(--aoa-mono);
+  font: var(--aoa-type-code);
   background: var(--aoa-hover);
   border-radius: var(--aoa-radius-tag);
   padding: 0.08em 0.28em;
@@ -1203,9 +1134,6 @@ blockquote {
 .report-prose pre code {
   font: inherit;
   white-space: inherit;
-}
-.message.agent .report-prose {
-  margin: 0;
 }
 
 .process .small {
@@ -1612,7 +1540,35 @@ blockquote {
     width: auto;
     justify-self: start;
   }
-  .message.person {
-    max-width: 88%;
-  }
 }
+
+
+.workspace-channel { margin-block-start: var(--aoa-space-4); }
+.workspace-nav-meta { color: var(--aoa-secondary); font: var(--aoa-type-caption); white-space: nowrap; }
+.sidebar.aoa, .drawer.aoa { padding: 0; }
+:is(.sidebar, .drawer) > .aoa-sidebar {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  border: 0;
+}
+.aoa-sidebar__head .side-top { width: 100%; margin: 0; }
+.drawer .aoa-sidebar__head { padding-right: var(--aoa-space-12); }
+.aoa-sidebar__head .workspace-picker { width: 100%; }
+.workspace-settings-page {
+  display: grid;
+  align-content: start;
+  gap: var(--aoa-space-6);
+  width: min(100%, var(--aoa-layout-content));
+  margin-inline: auto;
+  padding: var(--aoa-space-8) var(--aoa-space-5);
+  overflow-y: auto;
+}
+.chat .aoa-composer-wrap {
+  width: min(100%, 720px);
+  align-self: center;
+  padding: var(--aoa-space-2) var(--aoa-space-4) var(--aoa-space-4);
+}
+.chat .aoa-msg { min-width: 0; }
+.chat .aoa-statusline { flex-wrap: wrap; }
+.chat .preserve { white-space: pre-wrap; }
