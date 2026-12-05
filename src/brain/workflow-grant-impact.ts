@@ -128,6 +128,11 @@ export function pauseGrantDependents(
     const key = "workflow-revocation:" + revoked.version;
     const recorded = s.meta(key);
     if (recorded) return JSON.parse(recorded) as Affects;
+    // A binding already paused on an older credential may be preparing its replacement.
+    // Record the revoked generation even when no active binding needs to transition.
+    const fence = "workflow-revoked-generation:" + grant.name;
+    const generation = Number(JSON.parse(grant.generation)[0]);
+    if (generation > Number(s.meta(fence) ?? -1)) s.setMeta(fence, String(generation));
     const affected = grantImpact(s, tenant, grant, revoked);
     const pauseReason = {
       code: "grant_revoked",
@@ -205,8 +210,7 @@ export function pauseGrantDependents(
         id,
       );
     }
-    if (affected.timers.length || affected.workflows.length)
-      s.setMeta(key, JSON.stringify(affected));
+    s.setMeta(key, JSON.stringify(affected));
     return affected;
   });
 }

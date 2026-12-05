@@ -26,6 +26,8 @@ it("keeps workflow configuration independent of its latest recorded run", () => 
   expect(state(workflow)).toBe("已启用");
   expect(state(item)).toBe("已暂停");
   expect(why(item)).toBe("所用授权已撤销");
+  expect(why({...item, pauseReason:{code:"grant_revoked",notice:"original_place_unavailable"}}))
+    .toBe("所用授权已撤销。原会话不可用，暂停通知未送达。");
   expect(why({ ...item, status: "stopped" })).toBeUndefined();
 });
 it("names the event and its visible source without exposing an opaque trigger key", () => {

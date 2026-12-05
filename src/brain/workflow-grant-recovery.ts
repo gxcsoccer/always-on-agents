@@ -47,6 +47,7 @@ export class WorkflowGrantRecovery {
   paused(id: string, generation: number, def: Confirmed) {
     const context = this.ports.context(id, def);
     if (context) this.store.setMeta("workflow-chat-context:" + id, JSON.stringify(context));
+    else this.store.setMeta("workflow-missing-notice:" + id, String(generation));
     grantNotice(
       this.store,
       id,
@@ -66,6 +67,13 @@ export class WorkflowGrantRecovery {
       tenant,
     );
     for (const { id } of rows) await this.recover(id, current);
+    return this.store.rows(
+      `SELECT 1 FROM team_workflows, json_each(team_workflows.value,'$.active.spec.grants') g
+       WHERE tenant=? AND kind='definition' AND json_extract(team_workflows.value,'$.active.state')='paused'
+       AND json_extract(team_workflows.value,'$.pauseReason')='grant_revoked'
+       AND json_extract(team_workflows.value,'$.pauseAuthorization.previousPause') IS NULL
+       AND json_extract(g.value,'$.grant')=? LIMIT 1`, tenant, current.owner,
+    ).length > 0;
   }
 
   private async budget(id: string, spec: WorkSpec) {
@@ -125,15 +133,15 @@ export class WorkflowGrantRecovery {
     );
     if (!match) return;
     const context = this.ports.context(id, def);
-    if (
-      !context ||
-      !sameValue(context.source.actor, previous.setter) ||
-      context.source.actor.place !== previous.plan.destination.place
-    )
+    if (!context || !sameValue(context.source.actor, previous.setter) ||
+        context.source.actor.place !== previous.plan.destination.place) {
+      this.store.setMeta("workflow-missing-notice:" + id, String(active.generation));
       return;
+    }
     const live = () => {
       const row = read();
       return (
+        current.generation > Number(this.store.meta("workflow-revoked-generation:" + current.owner) ?? -1) &&
         row?.active.state === "paused" &&
         row.active.generation === active.generation &&
         row.pauseReason === "grant_revoked" &&

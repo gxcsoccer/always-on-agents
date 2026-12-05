@@ -198,7 +198,10 @@ export async function workflowPage(
         can: { stop: def.active.state !== "stopped" && canControl(authority, spec.setter.entry) },
         ...(reason
           ? {
-              pauseReason: { code: pauseCode, ...(authorization ? { authorization } : {}) },
+              pauseReason: { code: pauseCode, ...(authorization ? { authorization } : {}),
+                ...(reason === "grant_revoked" && (admin || sameValue(spec.setter.entry, viewer.entry)) &&
+                  s.meta("workflow-missing-notice:" + row.id) === String(generation) &&
+                  { notice: "original_place_unavailable" as const }) },
               pausedAt:
                 def.active.state === "paused" ? (def.pausedAt ?? null) : (parked?.at ?? null),
             }
@@ -289,7 +292,7 @@ export async function stopWorkflow(
     (result) => {
       const current = definitions(s, id)[0];
       if (current?.value !== row.value) return false;
-      s.sql.exec("DELETE FROM meta WHERE key IN (?,?,?)","workflow-chat-context:"+id,"workflow-grant-prompt:"+id,"workflow-grant-notices:"+id);
+      s.sql.exec("DELETE FROM meta WHERE key IN (?,?,?,?)","workflow-missing-notice:"+id,"workflow-chat-context:"+id,"workflow-grant-prompt:"+id,"workflow-grant-notices:"+id);
       s.sql.exec(
         "UPDATE team_workflows SET value=? WHERE tenant=? AND kind='definition' AND id=?",
         JSON.stringify({

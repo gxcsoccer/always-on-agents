@@ -24,7 +24,7 @@ export type WorkflowItem = {
   playbook: string;
   status: "active" | "paused" | "stopped";
   generation: number;
-  pauseReason?: { code: WorkflowPauseCode; authorization?: { id: string; member: string } };
+  pauseReason?: { code: WorkflowPauseCode; notice?: "original_place_unavailable"; authorization?: { id: string; member: string } };
   pausedAt?: number | null;
   scope: { kind: ScopeKind; id: string; name: string };
   createdBy: { memberId: string; name?: string };

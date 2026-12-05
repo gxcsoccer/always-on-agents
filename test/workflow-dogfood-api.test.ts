@@ -806,6 +806,70 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
     const reason = {membership:"会话的成员", repository:"仓库权限", budget:"预算不足"}[issue];
     expect(chat.heard().filter(text => text.includes(reason))).toHaveLength(1);
     expect(world.sent.filter(m => m.content.text?.includes(reason))).toHaveLength(1);
+    if (issue === "budget") {
+      const owner = await member.grant();
+      const marker = () => runInDurableObject(owner, (_brain, state) => state.storage.get("workflow-grant-revoked"));
+      expect(await marker()).toBeDefined();
+      await rowsOf(chat.stub, "DELETE FROM meta WHERE key=?", "tokens:" + new Date().toISOString().slice(0,10));
+      // The next OAuth callback installs a new credential after the previous one expired.
+      await runInDurableObject(owner, async (_grant, state) => {
+        const value = await state.storage.get<Awaited<ReturnType<Member["stored"]>>>("grant");
+        value.grant.expires_at = Date.now() - 1;
+        value.grant.refresh_expires_at = Date.now() - 1;
+        await state.storage.put("grant", value);
+      });
+      await grantFromChat(member, member.account, PUBLIC);
+      await rest(chat.stub);
+      expect(await state(chat)).toMatchObject([{state:"active",generation:3}]);
+      expect(await marker()).toBeUndefined();
+      expect(chat.heard().filter(text => text.includes("工作流已恢复"))).toHaveLength(1);
+    }
+  },15_000);
+
+  it("retries an interrupted pause and acknowledges a repeated RPC exactly once", async () => {
+    const fixture = await authorizeMember();
+    const { member, key, row } = fixture;
+    const chat = await activate(fixture, PRIVATE);
+    const owner = await member.grant();
+    const stored = await member.stored();
+    const grant = await owner.consoleImpactBasis(TENANT, {account:String(member.account),binding:stored.binding});
+    const revoked = {id:row.id, version:row.authorization.version!, at:Date.now()};
+    await rowsOf(chat.stub, `CREATE TRIGGER fixture_fail_pause BEFORE UPDATE ON team_workflows
+      WHEN json_extract(NEW.value,'$.pauseReason')='grant_revoked' BEGIN SELECT RAISE(ABORT,'fixture pause unavailable'); END`);
+    try {
+      const response = await revoke(key, member, row.id, revoked.version, "retry-pause");
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({state:"revoked",pending:true});
+      expect(await state(chat)).toMatchObject([{state:"active"}]);
+    } finally {
+      await rowsOf(chat.stub, "DROP TRIGGER fixture_fail_pause");
+    }
+    await member.at().settle();
+    await rest(chat.stub);
+    const receipt = await chat.stub.pauseRevokedGrant(TENANT, grant, revoked);
+    expect(receipt).toMatchObject({workflows:[{name}]});
+    expect(await chat.stub.pauseRevokedGrant(TENANT, grant, revoked)).toEqual(receipt);
+    expect(await state(chat)).toMatchObject([{state:"paused",generation:2}]);
+    expect(chat.heard().filter(text => text.includes("授权已撤销"))).toHaveLength(1);
+  },15_000);
+
+  it("preserves an undeliverable legacy notice for the setter and admin in the workbench", async () => {
+    const fixture = await authorizeMember();
+    const { key, member, adminMember, other, row } = fixture;
+    const chat = await activate(fixture, PRIVATE);
+    const { id } = await visibleWorkflow(fixture);
+    await rowsOf(chat.stub, "DELETE FROM meta WHERE key=?", "workflow-chat-context:"+id);
+    await rowsOf(chat.stub, "DELETE FROM workflow_jobs WHERE id=?", id);
+    await rowsOf(chat.stub, "DELETE FROM workflow_chat_previews WHERE workflow=?", id);
+    const before = world.sent.length;
+    await revoke(key, member, row.id, row.authorization.version!, "missing-original");
+    await rest(chat.stub);
+    const read = async (person: Member, role?:string) =>
+      (await agentRequest(key,person,"workflows/"+id,role)).json<WorkflowDetail>();
+    for (const item of [await read(member),await read(adminMember,"agentAdmin")])
+      expect(item.pauseReason).toMatchObject({code:"grant_revoked",notice:"original_place_unavailable"});
+    expect((await read(other)).pauseReason).toEqual({code:"grant_revoked"});
+    expect(world.sent.slice(before).filter(m=>m.content.text?.includes("授权已撤销"))).toEqual([]);
   },15_000);
 
   it("refuses another group member's stop request and delivers the refusal to the group", async () => {

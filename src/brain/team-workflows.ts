@@ -329,6 +329,7 @@ class Definitions {
       previous.generation,{digest:workflowDigest,expiresAt:spec.expiresAt});
     if (!prepared || !sameValue(prepared.triggers,previous.spec.bindings) || !live()) return false;
     await this.host.beforeConfirm?.(spec);
+    if (!await this.host.stands(spec) || !live()) return false;
     const event = JSON.stringify(["restore-grant",id,previous.generation,workflowDigest]);
     const restored = await bindings.confirmWorkflow(authority,prepared.ref,prepared.digest,event,workflowDigest,receipt => {
       const def = live();
