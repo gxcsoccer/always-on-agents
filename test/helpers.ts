@@ -2,7 +2,7 @@
  * Shared test helpers: a scripted stand-in for the model (it replaces global fetch), builders for
  * events and model outputs, and handles on the objects under test.
  */
-import { runDurableObjectAlarm } from "cloudflare:test";
+import { alarmRPC } from "./do-timing";
 import { env } from "cloudflare:workers";
 import { afterEach, expect, vi } from "vitest";
 import { toolTableProblems } from "./strict-tool-schemas";
@@ -102,7 +102,7 @@ export function brain(kind: "user" | "chat" | "repo" = "user") {
 }
 
 /** Runs the Brain's wake-up now instead of waiting for the alarm. Returns false if none was due. */
-export const wake = (stub: any) => runDurableObjectAlarm(stub);
+export const wake = alarmRPC;
 
 export const task = (id: string) => (env as any).TASKS.getByName(id) as any;
 

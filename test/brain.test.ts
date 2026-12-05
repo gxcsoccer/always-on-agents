@@ -1,4 +1,4 @@
-import { runInDurableObject } from "cloudflare:test";
+import { reset, runInDurableObject } from "cloudflare:test";
 import { exports as workerExports } from "cloudflare:workers";
 import { env } from "cloudflare:workers";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -1474,12 +1474,13 @@ describe("tasks and approvals", () => {
 
   it("does not approve when the question cannot be found where it was shown and could have been changed there", async () => {
     const { stub, id, code } = await taskAwaitingApproval();
+    const subject = `test:note:question-${id}`;
     await runInDurableObject(stub, (_instance: unknown, state: DurableObjectState) => {
       // As if the question had been posted somewhere others can edit it, and that place does not know it.
       state.storage.sql.exec(
         "UPDATE outbox SET target = ?, receipt = ? WHERE ask IS NOT NULL",
         JSON.stringify({ connector: "notes", address: {} }),
-        JSON.stringify({ subject: "test:note:unknown-question", holder: "q" }),
+        JSON.stringify({ subject, holder: "q" }),
       );
     });
     expect((await reply(stub, id, "bob", `approve ${code}`)).error).toMatch(/cannot be found where it was shown/);
@@ -1491,10 +1492,10 @@ describe("tasks and approvals", () => {
     expect((await reply(stub, id, "bob", `approve ${code}`)).error).toMatch(/cannot be identified there/);
     expect(await answersSent(id)).toHaveLength(0);
     await runInDurableObject(stub, (_instance: unknown, state: DurableObjectState) => {
-      state.storage.sql.exec("UPDATE outbox SET receipt = ? WHERE ask IS NOT NULL", JSON.stringify({ subject: "test:note:unknown-question", holder: "q" }));
+      state.storage.sql.exec("UPDATE outbox SET receipt = ? WHERE ask IS NOT NULL", JSON.stringify({ subject, holder: "q" }));
     });
     // Where it is known and unchanged, the same approval goes through.
-    notes.set("test:note:unknown-question", { revision: 1, holder: "q", deleted: false, edited: false });
+    notes.set(subject, { revision: 1, holder: "q", deleted: false, edited: false });
     expect(await reply(stub, id, "bob", `approve ${code}`)).toMatchObject({ ok: true, decision: "allow" });
   });
 
@@ -2001,18 +2002,22 @@ describe("tasks and approvals", () => {
 
   it("shows what was decided on a question that a newer one replaced before the answer was confirmed", async () => {
     const { stub, id, code } = await taskAwaitingApproval();
-    await task(id).configure({ answerDelayMs: 1_500 });
+    await task(id).holdAnswer();
     // One run passes the answer on; another wakes for the second question and has nothing to add.
     model.replies([call("answer_task", { task_id: id, decision: "allow", reason: "ok" })], [say("")], [say("")]);
     const callsBefore = modelCalls.length;
-    // Left to its own alarm this time, so that something else can reach the Brain while it works.
     await stub.ingest(message(`approve ${code}`, { user: "bob", session_key: "chat" }));
-    // The worker has the answer, and puts its next question before the Brain hears that it landed.
-    await vi.waitFor(async () => expect(await answersSent(id)).toHaveLength(1), { timeout: 8_000, interval: 50 });
-    await stub.taskEvent(id, 2, "needs_input", { ...ask, id: "q-2" });
-    // Nothing is said about the first question until it is known how it ended.
-    expect(await closures(stub)).toEqual([null, null]);
-
+    const answering = wake(stub);
+    try {
+      // The worker recorded the answer. It holds its acknowledgement until the new question arrives.
+      await vi.waitFor(async () => expect(await answersSent(id)).toHaveLength(1), { timeout: 8_000, interval: 10 });
+      await stub.taskEvent(id, 2, "needs_input", { ...ask, id: "q-2" });
+      expect(await closures(stub)).toEqual([null, null]);
+    } finally {
+      await task(id).releaseAnswer();
+      await answering;
+    }
+    await wake(stub);
     // Then the first card says what happened to it. The second question is still open.
     await vi.waitFor(async () => expect((await closures(stub))[0]).toMatchObject({ state: "approved" }), { timeout: 8_000, interval: 50 });
     expect((await closures(stub))[1]).toBeNull();
@@ -2397,6 +2402,7 @@ describe("records and limits", () => {
   });
 
   it("goes by the limits the operator set for the tenant: read and set by figure, back to the default by null, and nothing that is not a limit", async () => {
+    await reset(); // This scenario checks globally keyed task slots and usage counters.
     const { stub, name } = brain();
     const tenant = name.split(":")[0];
     const registry = (env as any).REGISTRY.getByName("global");

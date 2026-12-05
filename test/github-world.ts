@@ -1,5 +1,5 @@
 /** Shared GitHub and Feishu fixtures backed by the real Brain and Workers storage. */
-import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
+import { alarmRPC, storageRPC } from "./do-timing";
 import { env, exports } from "cloudflare:workers";
 import { afterEach, beforeEach, expect, vi } from "vitest";
 import { challengeOf } from "../src/connectors/feishu-grant";
@@ -640,13 +640,13 @@ export function installWorld() {
 let people = 0;
 let ticks = 0;
 export const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
-export const rowsOf = (stub: any, query: string, ...args: unknown[]): Promise<any[]> => runInDurableObject(stub, (_i: unknown, state: DurableObjectState) => state.storage.sql.exec(query, ...(args as any[])).toArray());
+export const rowsOf = (stub: any, query: string, ...args: unknown[]): Promise<any[]> => storageRPC(stub, (_i: unknown, state: DurableObjectState) => state.storage.sql.exec(query, ...(args as any[])).toArray());
 export const admin = (method: string, path: string, body?: unknown) => (exports as any).default.fetch(new Request(`https://agent.test/v1/admin/${path}`, { method, headers: { authorization: "Bearer test-admin", "content-type": "application/json" }, ...(body ? { body: JSON.stringify(body) } : {}) })) as Promise<Response>;
 export const registry = () => (env as any).REGISTRY.getByName("global");
 
 export async function rest(stub: any) {
   const busy = () =>
-    runInDurableObject(stub, (_i: unknown, state: DurableObjectState) => {
+    storageRPC(stub, (_i: unknown, state: DurableObjectState) => {
       const some = (query: string) => state.storage.sql.exec(query).toArray().length > 0;
       const run = state.storage.sql.exec("SELECT r.retry_at FROM runs r JOIN meta m ON m.value = r.id WHERE m.key = 'active_run'").toArray()[0] as { retry_at: number | null } | undefined;
       const next = state.storage.sql.exec("SELECT next_at FROM outbox WHERE status = 'pending' ORDER BY id LIMIT 1").toArray()[0] as { next_at: number } | undefined;
@@ -668,7 +668,7 @@ export function someone(tenant = TENANT, app = APP, org = ORG) {
   const who = { tenant, chat_app_id: app.app_id, tenant_key: org, open_id: openId };
   const grant = async () => (env as any).GITHUB_GRANTS.getByName(await grantName(who)) as any;
   let n = 0;
-  const stored = async () => runInDurableObject(await grant(), (_i: unknown, state: DurableObjectState) => state.storage.get<any>("grant"));
+  const stored = async () => storageRPC(await grant(), (_i: unknown, state: DurableObjectState) => state.storage.get<any>("grant"));
   /** Where they talk to the agent: alone (their own chat), or in a chat several people share. */
   const at = (chatId?: string) => {
     const stub = (env as any).BRAIN.getByName(scopeName(chatId ? { tenant, kind: "chat", id: chatId } : { tenant, kind: "user", id: openId })) as any;
@@ -705,7 +705,7 @@ export function someone(tenant = TENANT, app = APP, org = ORG) {
     const replies = (to: string, text: string) => says(text, [], undefined, to);
     /** Lets what is due happen: the grant telling the Brain, the Brain carrying on. */
     const settle = async () => {
-      await runDurableObjectAlarm(await grant());
+      await alarmRPC(await grant());
       await vi.waitFor(async () => expect((await stored())?.owed).toBeUndefined(), { interval: 5 });
       await rest(stub);
     };

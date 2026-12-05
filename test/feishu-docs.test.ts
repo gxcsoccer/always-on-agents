@@ -1,5 +1,6 @@
 import { DeliveryRejected } from "../src/connectors";
-import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
+import { reset, runInDurableObject } from "cloudflare:test";
+import { alarmRPC, storageRPC } from "./do-timing";
 import { env, exports } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -300,7 +301,7 @@ function installFakeFeishu() {
 let people = 0;
 const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
 /** Rows of a Brain's own records, for looking at what it kept. */
-const rowsOf = (stub: any, query: string, ...args: unknown[]): Promise<any[]> => runInDurableObject(stub, (_i: unknown, state: DurableObjectState) => state.storage.sql.exec(query, ...(args as any[])).toArray());
+const rowsOf = (stub: any, query: string, ...args: unknown[]): Promise<any[]> => storageRPC(stub, (_i: unknown, state: DurableObjectState) => state.storage.sql.exec(query, ...(args as any[])).toArray());
 /** A person, their scope's Brain, and their direct chat with the bot. */
 /** Messages the bot was never sent, which Feishu hands over when asked for one by its id. */
 const quotable = new Map<string, { chat_id: string; open_id: string; text: string; parent?: string; at?: number }>();
@@ -414,10 +415,10 @@ function someone() {
     });
   };
   /** What the grant still owes the Brain: word of a token it has not yet been told of. */
-  const owed = async () => (await runInDurableObject(await grant(), (_i: unknown, state: DurableObjectState) => state.storage.get<any>("grant")))?.owed?.[0] as { event: string; attempts: number } | undefined;
+  const owed = async () => (await storageRPC(await grant(), (_i: unknown, state: DurableObjectState) => state.storage.get<any>("grant")))?.owed?.[0] as { event: string; attempts: number } | undefined;
   /** Lets everything that is due happen: the grant telling the Brain, the Brain carrying on and sending. */
   const settle = async () => {
-    await runDurableObjectAlarm(await grant());
+    await alarmRPC(await grant());
     // The alarm may have gone off by itself a moment ago and still be on its way to the Brain.
     if (!cut) await vi.waitFor(async () => expect(await owed()).toBeUndefined(), { interval: 5 });
     await quiet();
@@ -490,6 +491,7 @@ async function authorised(person: ReturnType<typeof someone>, doc: string, kind 
 }
 
 beforeEach(async () => {
+  await reset(); // Each example starts with its own grants, invitations and delivered messages.
   installFakeModel();
   installFakeFeishu();
   const registry = (env as any).REGISTRY.getByName("global");
@@ -1637,7 +1639,7 @@ describe("a request that waits and is carried on", () => {
     // The token is kept, and the Brain cannot be reached just then.
     await dee.cutOff();
     expect((await consent(invitation(dee.openId), dee)).status).toBe(200);
-    await runDurableObjectAlarm(await dee.grant());
+    await alarmRPC(await dee.grant());
     await dee.quiet();
     expect((await dee.owed())?.attempts).toBeGreaterThan(0);
     expect((await dee.requests()).map((each) => each.status)).toEqual(["waiting"]);

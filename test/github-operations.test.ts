@@ -542,14 +542,21 @@ describe("durable text input before the Feishu acknowledgement", () => {
       // A new instance sees exactly the input which was acknowledged before the simulated restart.
       await runInDurableObject(repoStub, async (_, rs) => {
         const ops = new GitHubOperations(new BrainStore(rs), e);
-        const pending = ops.settleWords(Date.now());
-        await working;
-        if (mode === "slow interpretation")
-          await new Promise((resolve) => setTimeout(resolve, 3100));
-        const claimed = await ops.claim(r.id, async () => ({ ok: "ticket" }));
-        expect("not" in claimed).toBe(true);
-        finish();
-        await pending;
+        vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+        try {
+          const pending = ops.settleWords(Date.now());
+          try {
+            await working;
+            if (mode === "slow interpretation") await vi.advanceTimersByTimeAsync(3100);
+            const claimed = await ops.claim(r.id, async () => ({ ok: "ticket" }));
+            expect("not" in claimed).toBe(true);
+          } finally {
+            finish();
+            await pending;
+          }
+        } finally {
+          vi.useRealTimers();
+        }
         expect(ops.row(r.id).phase).toBe("refused");
         expect(started).toBe(1);
         expect(ops.nextWakeAt()).toBeNull();

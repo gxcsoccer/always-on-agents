@@ -4,7 +4,7 @@
  * only once it has been looked at afresh that it may still be said there. With the real Registry and Brain, and
  * stand-ins for GitHub and the chat service. (Each watch here asks for no updates: those are tested in repo-watch-updates.)
  */
-import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
+import { reset, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { env, exports } from "cloudflare:workers";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -253,7 +253,6 @@ function opened(name: string, kind: "issue" | "pr", over: Partial<Item> = {}, at
 /** Lets everything that was taken in be handed on and said: the registry's dispatch, then each chat's Brain. */
 async function settle(...chats: string[]) {
   for (let i = 0; i < 5; i++) {
-    // (Every chat earlier tests left watching is handed what is opened too: until the registry has nothing left due.)
     for (let j = 0; j < 40; j++) {
       await runDurableObjectAlarm(registry());
       const left = await runInDurableObject(registry(), async (_o, state) => state.storage.sql.exec("SELECT (SELECT COUNT(*) FROM watch_intake WHERE done = 0) + (SELECT COUNT(*) FROM watch_handoffs WHERE next_at <= ?) AS n", Date.now()).one().n);
@@ -280,6 +279,8 @@ let chats = 0;
 const newChat = () => `oc_w${++chats}`;
 
 beforeEach(async () => {
+  // A webhook fans out to every matching watch in registry storage.
+  await reset();
   installWorld();
   Object.assign(env as any, { GITHUB_APP_ID: "4242", GITHUB_APP_PRIVATE_KEY: key });
   await registry().createTenant(TENANT, TENANT);
@@ -975,19 +976,24 @@ describe("a new issue or pull request said in a chat that watches the repository
   });
 
   it("says nothing of what was opened before the chat watched it, nor of a kind it watched only later", async () => {
-    const chat = newChat();
-    const before = opened("acme/site", "issue", {}, Date.now() - 60_000);
-    await watch(chat, "acme/site", ["issue"]);
-    const prBefore = opened("acme/site", "pr");
-    await new Promise((resolve) => setTimeout(resolve, 1_100));
-    const issueBetween = opened("acme/site", "issue");
-    // (A second on: pull requests are watched from a later second than the issue was opened in.)
-    await new Promise((resolve) => setTimeout(resolve, 1_100));
-    await watch(chat, "acme/site", ["issue", "pr"]);
-    for (const each of [before, prBefore, issueBetween]) await signed(each.event, each.payload);
-    await settle(chat);
-    // (The issue opened while issues were watched is said: adding pull requests did not move when issues began.)
-    expect(textsTo(chat)).toEqual([expect.stringContaining(issueBetween.item.title)]);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const chat = newChat();
+      const before = opened("acme/site", "issue", {}, Date.now() - 60_000);
+      await watch(chat, "acme/site", ["issue"]);
+      const prBefore = opened("acme/site", "pr");
+      vi.setSystemTime(Date.now() + 1_100);
+      const issueBetween = opened("acme/site", "issue");
+      // (A second on: pull requests are watched from a later second than the issue was opened in.)
+      vi.setSystemTime(Date.now() + 1_100);
+      await watch(chat, "acme/site", ["issue", "pr"]);
+      for (const each of [before, prBefore, issueBetween]) await signed(each.event, each.payload);
+      await settle(chat);
+      // (The issue opened while issues were watched is said: adding pull requests did not move when issues began.)
+      expect(textsTo(chat)).toEqual([expect.stringContaining(issueBetween.item.title)]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("drops only the one where what was opened is no longer there, and goes on watching", async () => {
@@ -1692,6 +1698,7 @@ describe("independent review of notification delivery timing", () => {
     });
     await nudge(chat);
     await settle(chat);
+    expect(advanced).toBe(true);
     expect(textsTo(chat).filter((text) => /另有 2 个/.test(text))).toHaveLength(1);
   });
 
