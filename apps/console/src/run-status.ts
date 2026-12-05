@@ -57,10 +57,10 @@ const levels: Partial<Record<RunOutcome, Attention>> = {
 };
 const reasons: Record<ReasonCode, string> = {
   input_queued: "已收到请求，正在排队。",
-  input_admitted: "助手正在判断怎样处理这条请求。",
-  task_returned: "执行结果已返回，助手正在整理回复。",
-  wait_resumed: "等待已结束，助手正在继续处理。",
-  budget_restored: "额度已恢复，助手正在继续处理。",
+  input_admitted: "正在判断怎样处理这条请求。",
+  task_returned: "执行结果已返回，正在整理回复。",
+  wait_resumed: "等待已结束，正在继续处理。",
+  budget_restored: "额度已恢复，正在继续处理。",
   task_accepted: "执行端已接下任务，正在处理。",
   question_shown: "请求已发出，正在等确认。",
   grant_requested: "操作需要授权，正在等授权。",

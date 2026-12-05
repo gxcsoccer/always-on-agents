@@ -20,6 +20,9 @@ import { isZeroObjectId } from "../git-object-id";
 import { contentDigest } from "./feishu-content";
 import { mentionsOf, emphasised, mentionToken } from "./markdown";
 import type { Env } from "../env";
+import { linkingEnabled } from "../person-links/types";
+import { receiveIdentityCommand } from "../person-links/feishu";
+import { linkCodes, parseLinkCommand } from "../person-links/flow-types";
 import { type InboundEvent, type Scope, type Target, privateSessionKey, scopeName } from "../events";
 import { AMBIENT_GOAL_MAX, type FeishuApp, registry } from "../registry";
 import { API, chatFactsFor, hex, personInChat, tenantAccessToken, forgetTenantAccessToken } from "./feishu-api";
@@ -230,6 +233,7 @@ export async function handleFeishuWebhook(request: Request, env: Env, appId: str
  * should be answered with.
  */
 export async function receiveFeishu(env: Env, app: FeishuApp, body: any, defer?: (work: Promise<unknown>) => void): Promise<unknown> {
+  if (linkingEnabled(env, app.tenant) && await receiveIdentityCommand(env, app, body, flat)) return { handled: true };
   // A button pressed on one of the agent's cards. Feishu shows what we return as a toast.
   if (body.header?.event_type === "card.action.trigger") {
     // The off button on a card that announced recording, from before it was stopped only by an admin:
@@ -755,12 +759,18 @@ export async function quotedFeishu(env: Env, scope: Scope, event: { principal: {
   // Whether the message named is the one this was written in reply to itself, as the event said.
   const directly = event.data?.replied_directly === true ? true : event.data?.ancestor === true ? "ancestor" : false;
   const found = await quotedBy(bearer, app, scope.id, parent, who, event.signal, directly);
-  if (found !== "lapsed") return found;
+  const visible = async (quote: Quoted) => {
+    if (!linkingEnabled(env,scope.tenant) || !quote.text) return quote;
+    if (parseLinkCommand(quote.text)) return {};
+    const codes=linkCodes(quote.text);
+    return codes.length && await registry(env).knownLinkCodes(scope.tenant,codes,{app:app.app_id,org:who.tenant_key,id:parent}) ? {} : quote;
+  };
+  if (found !== "lapsed") return visible(found);
   // The app's token lapsed before its time: forgotten, and the message asked for once more.
   await forgetTenantAccessToken(env, app.app_id, bearer);
   if (event.signal?.aborted) return {};
   const again = await quotedBy(await tenantAccessToken(env, app.app_id, event.signal), app, scope.id, parent, who, event.signal, directly);
-  return again === "lapsed" ? {} : again;
+  return again === "lapsed" ? {} : visible(again);
 }
 
 /**

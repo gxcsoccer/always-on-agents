@@ -3,6 +3,9 @@ import type { Env } from "../env";
 import { scopeName } from "../events";
 import { registry } from "../registry";
 import { digest, randomToken, SESSION_SECONDS } from "./accounts";
+import { linkCodes, parseLinkCommand } from "../person-links/flow-types";
+import { webLinkRoute } from "../person-links/web";
+import { linkingEnabled } from "../person-links/types";
 import { SESSION_COOKIE, WEB_TOKEN, validWebMutation, webCookie, webOriginConfigured } from "./session";
 
 import { workSpan } from "../work-trace";
@@ -122,6 +125,7 @@ export async function handleWeb(request: Request, env: Env, path: string[]): Pro
   }
   if (path[0] !== "agents" || !member.agents.some((a) => a.id === path[1]))
     return error("找不到这个页面。", 404);
+  if (path[2] === "identity") return webLinkRoute(env,path[1],token,request,path.slice(3),data);
   const brain = env.BRAIN.getByName(
     scopeName({ tenant: path[1], kind: "user", id: member.person }),
   );
@@ -191,6 +195,13 @@ export async function handleWeb(request: Request, env: Env, path: string[]): Pro
       return error("请检查消息和引用。", 400);
     const messageId = data.id,
       text = data.text.trim();
+    const link = linkingEnabled(env, path[1]) && parseLinkCommand(text);
+    const codes=linkingEnabled(env,path[1]) ? linkCodes(text) : [];
+    if (link || (codes.length && await reg.knownLinkCodes(path[1],codes))) {
+      if (!link || link.kind !== "unlink" || data.replyTo) return error("请在身份关联页面操作，口令只发给飞书助手私聊。", 400);
+      const result = await reg.personLinkWeb(path[1], token, link);
+      return result.status === 200 ? json({ accepted: true }, 202) : error("这次关联已失效。", result.status);
+    }
     const result = await workSpan("web.message", { "aoa.message.id": messageId }, async () =>
       brain.webPost(messageId, text, data.replyTo as string | undefined),
     );

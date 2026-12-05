@@ -47,6 +47,14 @@ function inspectScript(report, file, source) {
     file.endsWith("x") ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
   );
   function visit(node) {
+    const text =
+      ts.isStringLiteralLike(node) || ts.isJsxText(node) || ts.isTemplateLiteralToken(node);
+    if (text && node.text.includes("助手")) {
+      report(
+        relative(root, file) + " | console copy | use the workspace agent name",
+        tree.getLineAndCharacterOfPosition(node.getStart()).line + 1,
+      );
+    }
     if (ts.isPropertyAssignment(node) || ts.isJsxAttribute(node)) {
       const name = node.name.getText(tree).replace(/^["']|["']$/g, "");
       const property = name.replace(/[A-Z]/g, (letter) => "-" + letter.toLowerCase());

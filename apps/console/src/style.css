@@ -1442,9 +1442,6 @@ blockquote {
   display: grid;
   align-content: start;
   gap: var(--aoa-space-6);
-  width: min(100%, var(--aoa-layout-content));
-  margin-inline: auto;
-  padding: var(--aoa-space-8) var(--aoa-space-5);
   overflow-y: auto;
 }
 .chat .aoa-composer-wrap {
@@ -1508,7 +1505,7 @@ blockquote {
 .fact-disclosure[open] > summary svg { transform:rotate(90deg); }
 .reply-actions { display:flex; flex-wrap:wrap; align-items:center; gap:var(--aoa-space-2); }
 .aoa .settings-group-label { padding:var(--aoa-space-4) var(--aoa-space-3) var(--aoa-space-1); color:var(--aoa-secondary); font:var(--aoa-type-caption); }
-.aoa.access-page { display:flex; flex-direction:column; gap:var(--aoa-space-5); min-height:0; width:min(100%, 880px); margin-inline:auto; overflow:auto; padding:var(--aoa-space-8) var(--aoa-space-6) var(--aoa-space-8); }
+.aoa.access-page { display:flex; flex-direction:column; gap:var(--aoa-space-5); min-height:0; overflow:auto; }
 .access-page h2 { font:var(--aoa-type-body-strong); }
 .access-page .access-back { width:fit-content; color:var(--aoa-secondary); font:var(--aoa-type-note); }
 .access-page .aoa-panel__row { flex-wrap:wrap; row-gap:var(--aoa-space-2); }
@@ -1522,7 +1519,8 @@ blockquote {
 .access-impact ul { padding-inline-start:var(--aoa-space-5); }
 .access-notice { padding:var(--aoa-space-4); background:var(--aoa-hover); border-radius:var(--aoa-radius-control); }
 .access-notice button { margin-top:var(--aoa-space-2); }
-@media(max-width:600px) { .aoa.access-page { padding:var(--aoa-space-5) var(--aoa-space-4); } }
+.aoa.settings-page { width:min(100%, 880px); margin-inline:auto; padding:var(--aoa-space-8) var(--aoa-space-6); }
+@media(max-width:600px) { .aoa.settings-page { padding:var(--aoa-space-5) var(--aoa-space-4); } }
 
 .settings-channels { margin-bottom:var(--aoa-space-4); }
 .access-facts dl.run-facts { margin-top:var(--aoa-space-2); }
@@ -1539,6 +1537,7 @@ blockquote {
 .workflow-row small { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .workflow-row b { font:var(--aoa-type-body-strong); }
 .workflow-page small { display:block; margin-top:var(--aoa-space-1); font:var(--aoa-type-caption); color:var(--aoa-secondary); }
+.workflow-page .workflow-note { color:var(--aoa-secondary); font:var(--aoa-type-note); }
 .workflow-page .workflow-no-runs { padding:var(--aoa-space-4); }
 .workflow-stop { display:flex; justify-content:flex-start; }
 .run-layout .workflow-page { margin-inline:auto; }

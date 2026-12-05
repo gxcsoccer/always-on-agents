@@ -1,8 +1,10 @@
 import { LinkLookupUnavailable } from "../src/person-links/lookup";
+import { browser, identityPath, setup as setupLink } from "./person-link-fixture";
+import { request as webRequest } from "./web-session";
 import type { OperationRequest } from "../src/connectors/github-operation";
 import type { OperationalWorkflowDetail, WorkflowDetail, WorkflowItem } from "../src/workflow-types";
 import { env, exports } from "cloudflare:workers";
-import { runInDurableObject } from "cloudflare:test";
+import { runInDurableObject, runDurableObjectAlarm } from "cloudflare:test";
 import { BrainStore } from "../src/brain/store";
 import { TurnRuns } from "../src/brain/turn-runs";
 import { sameEntry, type RunPanel } from "../src/run-panel";
@@ -1686,5 +1688,36 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
     }
   }, 15_000);
 
-  it.todo("GET /v1/web/agents/{agent}/identity reports the web member's linked chat identity");
+
+});
+
+it("GET /v1/web/agents/{agent}/identity reports unavailable, none, pending, then the confirmed display name", async () => {
+  const off = await browser("identity-acceptance-off");
+  const status = async (tenant: string, cookie: string) => {
+    const response = await webRequest(identityPath(tenant), undefined, cookie);
+    expect(response.status).toBe(200);
+    return response.json();
+  };
+  expect(await status("identity-acceptance-off", off.cookie)).toEqual({
+    linking: "unavailable", link: { state: "none" }, linked_entry_kinds: [],
+  });
+  const { web, dm, base, issue, tenant } = await setupLink("identity-acceptance");
+  try {
+    expect(await status(tenant, web.cookie)).toEqual({
+      linking: "available", link: { state: "none" }, linked_entry_kinds: [],
+    });
+    const code = await issue(web.cookie);
+    expect(await status(tenant, web.cookie)).toEqual({
+      linking: "available", link: { state: "pending", expires_at: code.expires_at }, linked_entry_kinds: [],
+    });
+    await dm("/link " + code.code);
+    await runDurableObjectAlarm(registry(env as unknown as Env));
+    await dm("确认");
+    expect((await webRequest(base() + "/confirm", { attempt: code.attempt }, web.cookie)).status).toBe(200);
+    expect(await status(tenant, web.cookie)).toEqual({
+      linking: "available", link: { state: "linked", display_name: "Test colleague" }, linked_entry_kinds: ["feishu"],
+    });
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });

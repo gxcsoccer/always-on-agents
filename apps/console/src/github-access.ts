@@ -20,7 +20,6 @@ export type AuthorizationList = {
 };
 export type GrantDetail = AuthorizationRow & { affects: Affects };
 export type GrantReceipt = { id: string; state: "revoked"; affects: Affects; pending?: boolean };
-export type IdentityStatus = { linked_entry_kinds: string[]; chat_identity_linked: boolean };
 export type Capabilities = { events: string[]; permissions: Record<string, string> };
 export type ReadinessRow = {
   action: string;

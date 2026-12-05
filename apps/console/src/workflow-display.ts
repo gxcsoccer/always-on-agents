@@ -29,7 +29,7 @@ export const identity = (item: WorkflowItem) =>
     : item.runsAs.kind === "public"
       ? "公开访问"
       : item.runsAs.name || "个人授权";
-export const state = (item: WorkflowItem) =>
+export const state = (item: Pick<WorkflowItem, "status">) =>
   item.status === "stopped" ? "已停止" : item.status === "paused" ? "已暂停" : "已启用";
 export const why = (item: WorkflowItem) =>
   item.status === "paused" ? pauseReasons[item.pauseReason?.code ?? "unknown"] : undefined;
