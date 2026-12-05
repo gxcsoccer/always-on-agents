@@ -1,3 +1,5 @@
+import { compareTrigger, probeTurn, turnBudget } from "../connector-triggers";
+import { registeredProbe } from "../registered-triggers";
 /**
  * The run loop: claim a batch of events, call the model, carry out its tool calls, repeat until it
  * stops. After every step the transcript is on disk, so a run interrupted by a deploy or a crash
@@ -746,7 +748,12 @@ export class Runner {
         await release();
         break;
       }
-      if (!tenant.allowed || this.tokensToday() >= limits.scope_daily_tokens) {
+      const scopeSpent = tenant.allowed ? this.tokensToday() : 0;
+      const exhausted = !tenant.allowed || scopeSpent >= limits.scope_daily_tokens;
+      compareTrigger("budget", exhausted ? "defer" : "ordinary", () =>
+        turnBudget(Boolean(tenant.allowed) && scopeSpent < limits.scope_daily_tokens, false, false),
+        (event, fields) => this.#s.log(event, fields));
+      if (exhausted) {
         await release();
         if (!this.#stillActive(runId)) return;
         // A request that was being carried on cannot wait until tomorrow: its time would be up.
@@ -971,7 +978,11 @@ export class Runner {
     const digest = current && stands() && /^[a-f0-9]{64}$/.test(current) ? current : undefined;
     const identity = original ? JSON.stringify([original.repo_id, original.setter, original.basis, original.place]) : null;
     const previous = row.identity === identity ? row.previous : null;
-    return { timer, identity, previous, stands, current: digest, skip: digest !== undefined && digest === previous && row.skips < 6 && row.status === "active" };
+    const skip = digest !== undefined && digest === previous && row.skips < 6 && row.status === "active";
+    compareTrigger("probe", skip, () => probeTurn(registeredProbe(resource.connector, hook?.readTool), {
+      previous: row.previous, current: digest, sameBasis: row.identity === identity, skips: row.skips, active: row.status === "active",
+    }) === "skip", (event, fields) => this.#s.log(event, fields));
+    return { timer, identity, previous, stands, current: digest, skip };
   }
 
   /** The run, if it is still the one this object is working on. Checked after every await. */

@@ -1,0 +1,154 @@
+import { accepts, eventMatches, type BoundTrigger, type Definition, type TriggerArgs, type TriggerDefinition, type VerifiedEvent } from "../connector-triggers";
+import type { Catalog } from "../connectors/declarations/compile";
+import { digest, snapshot } from "../connectors/declarations/content";
+import type { Json } from "../connectors/declarations";
+
+// Opaque references supplied by the synthetic owner after verifying the entry, destination and grant generation.
+type Authority = { setter: string; place: string; grant: string };
+type Proposal = { definition: Definition; args: TriggerArgs };
+type Spec = { authority: Authority; triggers: BoundTrigger[]; expectedGeneration: number | null; expiresAt: number };
+type Receipt = { generation: number; state: "active" | "paused" | "stopped" };
+type Live = Receipt & { spec: Spec };
+type Signal = ({ source: "event"; delivery: string } & VerifiedEvent) |
+  { source: "schedule"; definition: Definition; binding: number; intendedAt: number };
+type OwnerPorts = {
+  catalog: Catalog;
+  // These resolve the reviewed adapter's resource and probe validator under this frozen authority.
+  resource(definition: Definition, input: Json, authority: Authority): string | undefined;
+  validProbe(definition: Definition, input: Json, resource: string, authority: Authority): boolean;
+  stands(authority: Authority, resource?: string): boolean;
+  canControl(actor: Authority, authority: Authority): boolean;
+};
+export interface WorkHooks {
+  preview(authority: Authority, triggers: Proposal[], expectedGeneration: number | null): Promise<{ ref: string; digest: string; spec: Spec }>;
+  activate(actor: Authority, preview: string, digest: string, confirmation: string): Receipt | undefined;
+  control(actor: Authority, binding: string, generation: number, op: "pause" | "stop"): Receipt | undefined;
+}
+
+function sameRef(a: Definition, b: Definition): boolean {
+  return a.connector === b.connector && a.key === b.key && a.digest === b.digest && a.revision === b.revision;
+}
+
+// Only fixture owners construct this port. One object's storage owns one synthetic binding, its queue and receipts.
+// There are no network, alarm or dispatch capabilities. Restarting the owner reopens the same SQLite records.
+export class SyntheticWork implements WorkHooks {
+  constructor(private storage: DurableObjectStorage, readonly binding: string, private ports: OwnerPorts) {
+    storage.sql.exec("CREATE TABLE IF NOT EXISTS synthetic_work (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+  }
+
+  private get<T>(key: string): T | undefined {
+    const row = this.storage.sql.exec<{ value: string }>("SELECT value FROM synthetic_work WHERE key=?", JSON.stringify([this.binding, key])).toArray()[0];
+    return row && JSON.parse(row.value);
+  }
+
+  private put(key: string, value: unknown) {
+    this.storage.sql.exec("INSERT OR REPLACE INTO synthetic_work (key,value) VALUES (?,?)", JSON.stringify([this.binding, key]), JSON.stringify(value));
+  }
+
+  private definition(ref: Definition): TriggerDefinition {
+    const entry = this.ports.catalog.bundles.find(b => b.bundle.connector === ref.connector && b.digest === ref.digest);
+    const trigger = entry?.bundle.declarations.find(d => d.kind === "trigger" && d.key === ref.key && d.revision === ref.revision);
+    if (trigger?.kind !== "trigger") throw Error("unknown pinned trigger");
+    return trigger;
+  }
+
+  private bind({ definition, args }: Proposal, authority: Authority): BoundTrigger {
+    const trigger = this.definition(definition);
+    if (!accepts(trigger.input, args.input)) throw Error("invalid trigger input");
+    const resource = this.ports.resource(definition, args.input, authority);
+    if (!resource || !this.ports.stands(authority, resource)) throw Error("unbound resource");
+    const bound = { definition, args, resource };
+    if (trigger.source === "event") {
+      if (args.schedule !== undefined) throw Error("event cannot have a schedule");
+      return { ...bound, source: "event", event: trigger.event, channel: trigger.channel };
+    }
+    if (!args.schedule?.expression.trim() || !args.schedule.timeZone) throw Error("missing schedule");
+    new Intl.DateTimeFormat("en", { timeZone: args.schedule.timeZone });
+    const input = args.schedule.probeInput;
+    const probe = trigger.changeProbe;
+    if (input !== undefined && (!probe || !accepts(probe.input, input) || !this.ports.validProbe(definition, input, resource, authority)))
+      throw Error("invalid change probe");
+    return { ...bound, source: "schedule", cadence: trigger.cadence,
+      ...(input !== undefined && probe && { changeProbe: { readTool: probe.readTool, validate: probe.validate, fingerprint: probe.fingerprint } }) };
+  }
+
+  async preview(authority: Authority, proposals: Proposal[], expectedGeneration: number | null) {
+    if (!this.ports.stands(authority) || !proposals.length) throw Error("ineligible preview");
+    if ((this.get<Live>("live")?.generation ?? null) !== expectedGeneration) throw Error("stale generation");
+    const triggers = proposals.map(p => this.bind(p, authority));
+    const keys = triggers.map(t => JSON.stringify(snapshot([t.definition, t.args])));
+    if (new Set(keys).size !== keys.length) throw Error("duplicate trigger binding");
+    const spec: Spec = structuredClone({ authority, triggers, expectedGeneration, expiresAt: Date.now() + 600_000 });
+    const hash = await digest({ binding: this.binding, spec });
+    const ref = crypto.randomUUID();
+    this.put("preview:" + ref, { hash, spec });
+    return { ref, digest: hash, spec };
+  }
+
+  activate(actor: Authority, preview: string, hash: string, confirmation: string): Receipt | undefined {
+    return this.storage.transactionSync(() => {
+      const shown = this.get<{ hash: string; spec: Spec }>("preview:" + preview);
+      if (!shown || shown.hash !== hash || !confirmation) return;
+      const spec = shown.spec;
+      if (actor.setter !== spec.authority.setter || actor.place !== spec.authority.place ||
+          actor.grant !== spec.authority.grant || !this.ports.stands(spec.authority)) return;
+      const key = "activation:" + confirmation;
+      const prior = this.get<{ hash: string; receipt: Receipt }>(key);
+      if (prior) return prior.hash === hash ? prior.receipt : undefined;
+      if (spec.triggers.some(t => !this.ports.stands(spec.authority, t.resource))) return;
+      const live = this.get<Live>("live");
+      if (spec.expiresAt <= Date.now() || (live?.generation ?? null) !== spec.expectedGeneration ||
+          (live && (actor.place !== live.spec.authority.place || !this.ports.canControl(actor, live.spec.authority)))) return;
+      const receipt: Receipt = { generation: (spec.expectedGeneration ?? 0) + 1, state: "active" };
+      this.put("live", { ...receipt, spec });
+      this.put(key, { hash, receipt });
+      return receipt;
+    });
+  }
+
+  control(actor: Authority, binding: string, generation: number, op: "pause" | "stop"): Receipt | undefined {
+    return this.storage.transactionSync(() => {
+      const live = this.get<Live>("live");
+      if (!live || binding !== this.binding || actor.place !== live.spec.authority.place ||
+          !this.ports.canControl(actor, live.spec.authority)) return;
+      const key = JSON.stringify(["control", actor.setter, generation, op]);
+      const prior = this.get<Receipt>(key);
+      if (prior) return prior;
+      if (generation !== live.generation || live.state === "stopped" || (op === "pause" && live.state === "paused")) return;
+      const receipt: Receipt = { generation: generation + 1, state: op === "stop" ? "stopped" : "paused" };
+      this.put("live", { ...live, ...receipt });
+      this.put(key, receipt);
+      return receipt;
+    });
+  }
+
+  enqueue(generation: number, signal: Signal): string | undefined {
+    return this.storage.transactionSync(() => {
+      const live = this.get<Live>("live");
+      if (!live || live.state !== "active" || live.generation !== generation || !this.ports.stands(live.spec.authority)) return;
+      const matching = live.spec.triggers.filter((t, index) => this.ports.stands(live.spec.authority, t.resource) && (signal.source === "event"
+        ? t.source === "event" && eventMatches({ ...t.definition, resource: t.resource, channel: t.channel, event: t.event }, signal)
+        : t.source === "schedule" && index === signal.binding && sameRef(t.definition, signal.definition) && Number.isSafeInteger(signal.intendedAt)));
+      if (!matching.length || (signal.source === "event" && !signal.delivery)) return;
+      const key = JSON.stringify(signal.source === "event" ? ["event", generation, signal.connector, signal.channel, signal.delivery] :
+        ["tick", generation, signal.binding, signal.intendedAt]);
+      const resources = [...new Set(matching.map(t => t.resource))];
+      if (!this.get("fire:" + key)) this.put("fire:" + key, { generation, resources, claimed: false });
+      return key;
+    });
+  }
+
+  // Claim and control are synchronous transactions in the same owner. A claim already won keeps its receipt.
+  claim(key: string): "claimed" | "already_claimed" | "void" {
+    return this.storage.transactionSync(() => {
+      const fire = this.get<{ generation: number; resources: string[]; claimed: boolean }>("fire:" + key);
+      if (!fire) return "void";
+      if (fire.claimed) return "already_claimed";
+      const live = this.get<Live>("live");
+      if (!live || live.state !== "active" || fire.generation !== live.generation ||
+          fire.resources.some(resource => !this.ports.stands(live.spec.authority, resource))) return "void";
+      this.put("fire:" + key, { ...fire, claimed: true });
+      return "claimed";
+    });
+  }
+}

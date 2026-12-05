@@ -1,3 +1,5 @@
+import { compareTrigger } from "../connector-triggers";
+import { watchTriggerMatches } from "../connectors/github-watch-trigger";
 import type { Env } from "../env";
 import { MAX_WATCHED_REPOS, WATCH_DEADLINE_MS, registry, type WatchKind } from "../registry";
 import { guidanceEnabled } from "../connectors/github-capabilities";
@@ -98,10 +100,15 @@ export class SetterWatches {
   #eligible(row: Subscription, event: SetterEvent): boolean {
     const spec = JSON.parse(row.spec) as SetterWatchSpec;
     const kind = "watch" in event ? event.watch : event.kind;
-    const start = spec.kinds.includes(kind) ? row.active_at : guidanceEnabled(this.host.env) && spec.requested?.includes(kind)
+    const subscribed = spec.kinds.includes(kind);
+    const setupAt = !subscribed && guidanceEnabled(this.host.env) && spec.requested?.includes(kind)
       ? this.store.rows<{enabled_at:number|null}>("SELECT enabled_at FROM setter_setup_kinds WHERE version=? AND kind=?",row.version,kind)[0]?.enabled_at : null;
-    return row.active_at !== null && start != null && start <= Math.min(event.received_at, "at" in event ? event.at : event.opened_at)
+    const start = subscribed ? row.active_at : setupAt;
+    const eligible = row.active_at !== null && start != null && start <= Math.min(event.received_at, "at" in event ? event.at : event.opened_at)
       && spec.installation === event.installation && spec.repoId === event.repo_id && spec.repo === event.repo;
+    compareTrigger("watch", eligible, () => watchTriggerMatches(spec, event, row.active_at, setupAt),
+      (name, fields) => this.store.log(name, fields));
+    return eligible;
   }
 
   // The first read and the enqueue boundary both use this candidate's own evidence. Only IDs enter the queue.
