@@ -8,6 +8,7 @@
  * early as it can be told (see `ignorable`): nothing is asked of anyone for it, nothing is kept and
  * nothing of it is logged.
  */
+import { waitUntil } from "cloudflare:workers";
 import { directoryPilot } from "../channel-directory-config";
 import type { Env } from "../env";
 import { type Scope, type Target, scopeName } from "../events";
@@ -307,18 +308,20 @@ const CHAT_EVENTS = new Set(["im.chat.member.bot.added_v1", "im.message.recalled
  * What Feishu says happened in a chat, where that bears on listening there. Undefined for an event
  * that is not one of these; `{ ignored: true }` for one of a chat that is not listened to.
  */
-export async function chatEvent(env: Env, app: FeishuApp, body: any): Promise<unknown> {
+export async function chatEvent(env: Env, app: FeishuApp, body: any, defer: (work:Promise<unknown>)=>void = waitUntil): Promise<unknown> {
   const type = body?.header?.event_type;
   if (!CHAT_EVENTS.has(type)) return undefined;
   const event = body.event ?? {};
   const chat = event.chat_id;
   if (typeof chat !== "string" || !/^[A-Za-z0-9_-]{1,100}$/.test(chat)) return { ignored: true };
   const people = (): string[] => (Array.isArray(event.users) ? event.users : []).map((each: any) => each?.user_id?.open_id).filter((id: unknown): id is string => typeof id === "string" && /^[A-Za-z0-9_-]{1,100}$/.test(id));
-  const operation = event.external === true ? "removed" : directoryEvents.get(type);
+  const operation = directoryEvents.get(type);
   if (operation && app.tenant && directoryPilot(env,app.tenant) && body.header?.app_id === app.app_id &&
       typeof body.header.tenant_key === "string" && body.header.tenant_key) {
-    await registry(env).directoryMembership(scopeName({tenant:app.tenant,kind:"chat",id:chat}),
-      JSON.stringify([app.app_id,body.header.tenant_key]),operation,people(),Number(body.header.create_time));
+    // Signed membership is useful even in an unrecorded chat. Native ambient handling has its own receipt.
+    defer(registry(env).directoryMembership(scopeName({tenant:app.tenant,kind:"chat",id:chat}),
+      JSON.stringify([app.app_id,body.header.tenant_key]),event.external===true ? "removed" : operation,people(),Number(body.header.create_time))
+      .catch(()=>undefined));
   }
   const state = await registry(env).chatAmbient(app.app_id, chat);
   // A message taken back where it was written, whether or not anything is recorded there: whatever was made from it

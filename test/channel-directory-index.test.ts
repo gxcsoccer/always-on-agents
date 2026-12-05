@@ -1,6 +1,7 @@
 import { env, exports } from "cloudflare:workers";
 import { runInDurableObject } from "cloudflare:test";
 import { expect, it } from "vitest";
+import { BrainAgent } from "../src/brain/agent";
 import { BrainStore } from "../src/brain/store";
 import { BrainChannelDirectory } from "../src/brain/channel-directory";
 import {
@@ -166,11 +167,14 @@ it("reads only the primary private place and linked groups; signed leaves suppre
       users: [{ user_id: { open_id: member.subject } }],
     },
   };
+  const background: Promise<unknown>[] = [];
   await chatEvent(
     env as Env,
     { app_id: "cli_test", tenant } as FeishuApp,
     body,
+    (work) => background.push(work),
   );
+  await Promise.all(background);
   await reg.publishDirectory(group, [presence], 0);
   expect(await audiences()).toEqual(["web"]);
   expect(await audiences(true)).toEqual(["feishu_group", "web"]);
@@ -224,6 +228,21 @@ it("registers only verified native destinations, rejects mismatched realms and b
           .map((row) => row.person),
       ).toEqual([member]);
       expect(c.ack(changes)).toBe(true);
+      const observeAt = (at: number) =>
+        c.observe({
+          id: at,
+          kind: event.kind,
+          source: event.source,
+          session_key: direct,
+          principal: JSON.stringify(event.principal),
+          reply_to: JSON.stringify(target),
+          data: JSON.stringify({ ...event.data, written_at: at }),
+          received_at: at,
+        });
+      observeAt(250_000);
+      expect(c.prepare()).toEqual([]);
+      observeAt(301_000);
+      expect(c.prepare().map((change) => change.at)).toEqual([301_000]);
       expect(s.rows("SELECT * FROM directory_destinations")).toEqual([
         { app: "cli_test", chat: "oc_dm", realm },
       ]);
@@ -314,4 +333,165 @@ it("keeps GitHub placements separate and removes a source on unlink or installat
     );
     expect(db.sources(tenant, "oc_two", realm)).toEqual([]);
   });
+});
+it("continues native member handling when the shadow registry is blocked or rejects", async () => {
+  let fail!: () => void;
+  const native: string[][] = [],
+    background: Promise<unknown>[] = [];
+  const blocked = new Promise<void>((_resolve, reject) => {
+    fail = () => reject(Error("registry unavailable"));
+  });
+  const e = {
+    CONSOLE_CHANNEL_DIRECTORY: JSON.stringify({
+      [tenant]: { mode: "shadow", viewers: [] },
+    }),
+    REGISTRY: {
+      getByName: () => ({
+        directoryMembership: () => blocked,
+        chatAmbient: async () => ({ on: 1, tenant }),
+      }),
+    },
+    BRAIN: {
+      getByName: () => ({
+        heardMembers: async ({ joined }: { joined: string[] }) => {
+          native.push(joined);
+        },
+      }),
+    },
+  } as unknown as Env;
+  const app = { tenant, app_id: "cli_test" } as FeishuApp;
+  const body = {
+    header: {
+      event_type: "im.chat.member.user.added_v1",
+      app_id: app.app_id,
+      tenant_key: "org",
+      create_time: "2000",
+    },
+    event: {
+      chat_id: "oc_ambient",
+      users: [{ user_id: { open_id: "ou_new" } }],
+    },
+  };
+  expect(await chatEvent(e, app, body, (p) => background.push(p))).toEqual({
+    ok: true,
+  });
+  expect(native).toEqual([["ou_new"]]);
+  expect(background).toHaveLength(1);
+  fail();
+  await expect(Promise.all(background)).resolves.toEqual([undefined]);
+});
+
+it("keeps a native timer's earlier wake and retries an unavailable directory independently", async () => {
+  await runInDurableObject(
+    env.BRAIN.getByName(tenant + ":user:retry"),
+    async (_i, state) => {
+      const e = {
+        ...env,
+        REGISTRY: {
+          getByName: () => ({
+            noteScope: async () => {},
+            publishDirectory: async () => {
+              throw Error("fixture outage");
+            },
+          }),
+        },
+      } as unknown as Env;
+      const instance = new BrainAgent(state, e),
+        s = new BrainStore(state);
+      const due = Date.now() + 15_000;
+      s.sql.exec(
+        "INSERT INTO timers(id,due_at,session_key,note,created_at) VALUES('pending',?,'dm','fixture',1)",
+        due,
+      );
+      await instance.alarm();
+      expect(Number(s.meta("directory_retry_at"))).toBeGreaterThan(due);
+      expect(s.meta("wake_failures")).toBeUndefined();
+      expect((await state.storage.getAlarm())!).toBeLessThanOrEqual(due);
+      expect(
+        s.rows("SELECT 1 FROM directory_outbox WHERE id='pending'"),
+      ).toHaveLength(1);
+    },
+  );
+});
+
+it("publishes the self-serve placement on settlement and retires a link-only group at unlink", async () => {
+  const chat = "oc_invite",
+    repo = "owner/directory",
+    owner = tenant + ":chat:" + chat;
+  await reg.createTenant(tenant, "pilot");
+  await reg.setFeishuApp(tenant, {
+    app_id: "cli_test",
+    app_secret: "fixture",
+    transport: "long_connection",
+  });
+  await reg.linkGithubInstallation("42", tenant);
+  const origin = {
+    app_id: "cli_test",
+    tenant_key: "org",
+    chat_name: "Fixture",
+    repo_id: 77,
+  };
+  const id = "k".repeat(42),
+    seen = { repo_id: 77, installation: "42", login: "operator" };
+  expect(
+    await reg.inviteChatLink(id, "link", tenant, chat, repo, origin),
+  ).toMatchObject({ made: true });
+  expect((await reg.settleChatLinkPressed(id, seen))?.outcome).toBe("linked");
+  const current = () =>
+    runInDurableObject(reg, (_i, s) => {
+      const index = new ChannelDirectoryIndex(s.storage);
+      const row = index
+        .audiences(tenant, site, null, true, "", 100)
+        .find((a) => a.owner === owner);
+      return {
+        eligible: !!row,
+        ...s.storage.sql
+          .exec(
+            "SELECT revision,active FROM directory_places WHERE owner=?",
+            owner,
+          )
+          .one(),
+      };
+    });
+  const first = await current();
+  expect(first.eligible).toBe(true);
+  const remove = "v".repeat(42);
+  await reg.inviteChatLink(remove, "unlink", tenant, chat, repo, origin);
+  expect((await reg.settleChatLinkPressed(remove, seen))?.outcome).toBe(
+    "unlinked",
+  );
+  const gone = await current();
+  expect(gone.eligible).toBe(false);
+  expect(gone.revision).toBeGreaterThan(first.revision);
+  await reg.linkChatRepo(tenant, chat, repo, {
+    ...seen,
+    app_id: "cli_test",
+    tenant_key: "org",
+  });
+  const relinked = await current();
+  expect(relinked.eligible).toBe(true);
+  await reg.linkGithubInstallation("42", tenant);
+  expect((await current()).revision).toEqual(relinked.revision);
+  await reg.createTenant("directory-transfer", "other");
+  await reg.linkGithubInstallation("42", "directory-transfer");
+  expect((await current()).eligible).toBe(false);
+  expect((await current()).revision).toBeGreaterThan(relinked.revision);
+  await reg.linkGithubInstallation("42", tenant);
+  // A verified conversation remains a place when only the repository is removed.
+  await reg.publishDirectory(
+    owner,
+    [
+      {
+        kind: "presence",
+        rev: 1,
+        id: "p",
+        origin: { channel: "feishu_group", realm },
+        person: member,
+        at: Date.now(),
+      },
+    ],
+    0,
+  );
+  await reg.unlinkChatRepo(tenant, chat, repo);
+  expect((await current()).eligible).toBe(true);
 });

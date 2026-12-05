@@ -43,7 +43,24 @@ export const directoryFixtures = {
     places: places([web], true),
     bindings: { items: [], incomplete: true },
   },
-  largeGroup: { places: places([web]), bindings: { items: [] } },
+  // One small confirmed group remains visible alongside an excluded oversized group.
+  largeGroup: { places: places([web, product]), bindings: { items: [] } },
+  timerWithSetter: {
+    places: places([web]),
+    bindings: {
+      items: [
+        {
+          id: "timer-one",
+          kind: "timer",
+          name: "提醒",
+          place: web,
+          setter: { name: "我", ref: "person-self" },
+          standing: "active",
+          lastRun: null,
+        },
+      ],
+    },
+  },
   placeWithoutBinding: { places: places([support]), bindings: { items: [] } },
   paused: {
     places: places([product]),

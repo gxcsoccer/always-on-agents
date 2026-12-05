@@ -50,6 +50,8 @@ export class ChannelDirectoryIndex {
         PRIMARY KEY(owner,kind,id));
       CREATE INDEX IF NOT EXISTS directory_binding_places ON directory_bindings(place,kind,id);
       CREATE INDEX IF NOT EXISTS directory_place_members ON directory_people(place,at);
+      CREATE TABLE IF NOT EXISTS directory_witnesses(place TEXT PRIMARY KEY);
+      CREATE TABLE IF NOT EXISTS directory_link_state(place TEXT PRIMARY KEY,versions TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS directory_scanned(owner TEXT PRIMARY KEY,checked INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS directory_progress(tenant TEXT PRIMARY KEY,last_ack_at INTEGER NOT NULL,replay_lag_ms INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS directory_backfill(owner TEXT PRIMARY KEY,retry INTEGER NOT NULL);
@@ -61,7 +63,7 @@ export class ChannelDirectoryIndex {
     `);
   }
 
-  private place(owner: string, origin: DirectoryOrigin) {
+  private place(owner: string, origin: DirectoryOrigin, witnessed = true) {
     const key = originKey(origin),
       { tenant } = parseScope(owner);
     this.sql.exec(
@@ -73,11 +75,26 @@ export class ChannelDirectoryIndex {
       origin.channel,
       origin.channel === "feishu_group" ? origin.realm : origin.entry.realm,
     );
-    return this.sql
+    const place = this.sql
       .exec<{
         place: string;
-      }>("SELECT place FROM directory_places WHERE owner=? AND origin=?", owner, key)
+      }>(
+        "SELECT place FROM directory_places WHERE owner=? AND origin=?",
+        owner,
+        key,
+      )
       .one().place;
+    if (origin.channel === "feishu_group" && witnessed) {
+      this.sql.exec(
+        "INSERT OR IGNORE INTO directory_witnesses VALUES(?)",
+        place,
+      );
+      this.sql.exec(
+        "UPDATE directory_places SET active=1,revision=revision+1 WHERE place=? AND active=0 AND changed=0",
+        place,
+      );
+    }
+    return place;
   }
 
   private edge(
@@ -101,7 +118,12 @@ export class ChannelDirectoryIndex {
     const prior = this.sql
       .exec<{
         active: number;
-      }>("SELECT active FROM directory_people WHERE tenant=? AND person=? AND place=?", tenant, entryKey(person), place)
+      }>(
+        "SELECT active FROM directory_people WHERE tenant=? AND person=? AND place=?",
+        tenant,
+        entryKey(person),
+        place,
+      )
       .toArray()[0];
     const updated = this.sql.exec(
       `INSERT INTO directory_people VALUES(?,?,?,?,?) ON CONFLICT(tenant,person,place)
@@ -143,7 +165,12 @@ export class ChannelDirectoryIndex {
         const previous = this.sql
           .exec<{
             rev: number;
-          }>("SELECT rev FROM directory_bindings WHERE owner=? AND kind=? AND id=?", owner, change.kind, change.id)
+          }>(
+            "SELECT rev FROM directory_bindings WHERE owner=? AND kind=? AND id=?",
+            owner,
+            change.kind,
+            change.id,
+          )
           .toArray()[0];
         if (previous && previous.rev >= change.rev) continue;
         const place = origin ? this.place(owner, origin) : null;
@@ -226,7 +253,14 @@ export class ChannelDirectoryIndex {
         WHERE e.tenant=?1 AND e.person=?3 AND e.active=1 AND p.channel='feishu_group' AND e.place>?5
       UNION SELECT place FROM directory_places WHERE ?4 AND tenant=?1 AND channel='feishu_group' AND active=1 AND place>?5)
       SELECT p.place,p.owner,p.origin,p.channel,p.realm,p.revision FROM eligible e JOIN directory_places p ON p.place=e.place
-      WHERE p.tenant=?1 AND p.active=1 ORDER BY e.place LIMIT ?6`,
+      WHERE p.tenant=?1 AND p.active=1 AND (p.channel<>'feishu_group' OR p.changed>0
+      OR EXISTS(SELECT 1 FROM directory_witnesses w WHERE w.place=p.place)
+      OR EXISTS(SELECT 1 FROM directory_people e WHERE e.place=p.place)
+      OR EXISTS(SELECT 1 FROM directory_bindings b WHERE b.place=p.place)
+      OR EXISTS(SELECT 1 FROM chat_repo_links l JOIN github_installations i ON i.tenant=l.tenant AND i.installation_id=l.installation
+        WHERE l.tenant=p.tenant AND l.chat=substr(p.owner,length(p.tenant)+7) AND l.repo_id_source='verified'
+        AND l.repo_id IS NOT NULL AND l.app_id=json_extract(p.realm,'$[0]') AND l.tenant_key=json_extract(p.realm,'$[1]')))
+      ORDER BY e.place LIMIT ?6`,
         tenant,
         entryKey(primary),
         linked ? entryKey(linked) : null,
@@ -237,24 +271,78 @@ export class ChannelDirectoryIndex {
       .toArray();
   }
 
+  installationChanged(tenant: string, installation: string) {
+    // One native write invalidates old handles. The alarm visits affected owners twelve at a time.
+    const owners =
+      "SELECT l.tenant||':chat:'||l.chat FROM chat_repo_links l WHERE l.tenant=? AND l.installation=?";
+    this.sql.exec(
+      "UPDATE directory_places SET revision=revision+1 WHERE owner IN (" +
+        owners +
+        ")",
+      tenant,
+      installation,
+    );
+    this.sql.exec(
+      "DELETE FROM directory_scanned WHERE owner IN (" + owners + ")",
+      tenant,
+      installation,
+    );
+  }
+
   registerLinkedGroup(owner: string) {
     const { tenant, kind, id } = parseScope(owner);
     if (kind !== "chat") return;
-    for (const { app_id, tenant_key } of this.sql.exec<{
+    const realms = new Map<string, string[]>();
+    for (const row of this.sql.exec<{
       app_id: string;
       tenant_key: string;
+      version: string;
     }>(
-      `SELECT DISTINCT l.app_id,l.tenant_key
+      `SELECT l.app_id,l.tenant_key,l.version
       FROM chat_repo_links l JOIN github_installations i ON i.tenant=l.tenant AND i.installation_id=l.installation
       WHERE l.tenant=? AND l.chat=? AND l.repo_id_source='verified' AND l.repo_id IS NOT NULL
-      AND l.app_id IS NOT NULL AND l.tenant_key IS NOT NULL`,
+      AND l.app_id IS NOT NULL AND l.tenant_key IS NOT NULL ORDER BY l.version`,
       tenant,
       id,
-    ))
-      this.place(owner, {
-        channel: "feishu_group",
-        realm: JSON.stringify([app_id, tenant_key]),
-      });
+    )) {
+      const realm = JSON.stringify([row.app_id, row.tenant_key]);
+      if (!realms.has(realm)) realms.set(realm, []);
+      realms.get(realm)!.push(row.version);
+    }
+    for (const realm of realms.keys())
+      this.place(owner, { channel: "feishu_group", realm }, false);
+    for (const { place, realm } of this.sql
+      .exec<{
+        place: string;
+        realm: string;
+      }>(
+        "SELECT place,realm FROM directory_places WHERE owner=? AND channel='feishu_group'",
+        owner,
+      )
+      .toArray()) {
+      const versions = JSON.stringify(realms.get(realm) ?? []);
+      const previous = this.sql
+        .exec<{
+          versions: string;
+        }>("SELECT versions FROM directory_link_state WHERE place=?", place)
+        .toArray()[0];
+      if (previous?.versions === versions || (!previous && versions === "[]"))
+        continue;
+      this.sql.exec(
+        "INSERT OR REPLACE INTO directory_link_state VALUES(?,?)",
+        place,
+        versions,
+      );
+      // A group discovered solely through its installation disappears with its last verified placement.
+      this.sql.exec(
+        `UPDATE directory_places SET revision=revision+1,active=CASE
+        WHEN changed<>0 OR EXISTS(SELECT 1 FROM directory_witnesses WHERE place=?1)
+          OR EXISTS(SELECT 1 FROM directory_people WHERE place=?1)
+          OR EXISTS(SELECT 1 FROM directory_bindings WHERE place=?1) THEN active ELSE ?2 END WHERE place=?1`,
+        place,
+        Number(versions !== "[]"),
+      );
+    }
   }
 
   // A GitHub installation belongs to this tenant today and the verified link belongs to this realm.
@@ -283,7 +371,7 @@ export class ChannelDirectoryIndex {
       AND NOT EXISTS(SELECT 1 FROM directory_backfill WHERE owner=name AND retry>?)
       ORDER BY name LIMIT ?`,
         tenant,
-        now - 3_600_000,
+        now - 7 * 86400_000,
         now,
         limit,
       )

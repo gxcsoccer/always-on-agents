@@ -1068,10 +1068,6 @@ export class BrainAgent extends DurableObject<Env> {
       }
       // And any whose removal is due again, also when no run was made.
       await this.#marks.clear(Date.now());
-      if (this.#directory?.pending()) {
-        const changes = this.#directory.prepare();
-        if (await registry(this.env).publishDirectory(this.#store.scopeName(),changes,this.#directory.lag())) this.#directory.ack(changes);
-      }
     } catch (err) {
       // A wake-up that fails is not left to be tried again at once and for ever: how many have failed in a row is
       // kept, and the next is put off by more each time (see `#rearm`). What failed is noted without its words,
@@ -1080,6 +1076,9 @@ export class BrainAgent extends DurableObject<Env> {
       this.#store.setMeta("wake_failures", String(Number(this.#store.meta("wake_failures") ?? 0) + 1));
       this.#store.log("wake_failed", { failures: Number(this.#store.meta("wake_failures")), kind: err instanceof Error ? err.name : typeof err });
     } finally {
+      if (this.#directory) {
+        this.ctx.waitUntil(this.#directory.flush((changes, lag) => registry(this.env).publishDirectory(this.#store.scopeName(), changes, lag)).catch(() => undefined));
+      }
       if (!failed && this.#store.meta("wake_failures") !== undefined) this.#store.sql.exec("DELETE FROM meta WHERE key = 'wake_failures'");
       await this.#rearm();
     }
@@ -1095,7 +1094,8 @@ export class BrainAgent extends DurableObject<Env> {
   async #rearm(): Promise<void> {
     const now = Date.now();
     const candidates: number[] = [];
-    if (this.#directory?.pending()) candidates.push(now + 1_000);
+    const directoryAt = this.#directory?.nextWake(now);
+    if (directoryAt != null) candidates.push(directoryAt);
     const cancellation = this.#store.stops.nextWakeAt();
     if (cancellation !== null) candidates.push(cancellation);
     const active = this.#runner.activeRun();

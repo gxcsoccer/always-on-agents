@@ -129,6 +129,7 @@ export class BrainChannelDirectory {
     const sql = store.sql;
     sql.exec(`CREATE TABLE IF NOT EXISTS directory_outbox(
       rev INTEGER PRIMARY KEY AUTOINCREMENT,kind TEXT NOT NULL,id TEXT NOT NULL,payload TEXT,at INTEGER NOT NULL DEFAULT (unixepoch()*1000),UNIQUE(kind,id));
+      CREATE TABLE IF NOT EXISTS directory_presence_queued(person TEXT PRIMARY KEY,at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS directory_destinations(app TEXT NOT NULL,chat TEXT NOT NULL,realm TEXT NOT NULL,PRIMARY KEY(app,chat,realm));
       CREATE TABLE IF NOT EXISTS directory_scan(source TEXT PRIMARY KEY, position TEXT);
       CREATE TABLE IF NOT EXISTS directory_published(kind TEXT NOT NULL,id TEXT NOT NULL,PRIMARY KEY(kind,id));
@@ -242,6 +243,16 @@ export class BrainChannelDirectory {
         this.store.sql.exec("DELETE FROM directory_scan WHERE source='timer'");
     }
     const key = entryKey(person);
+    const last = this.store.rows<{ at: number }>(
+      "SELECT at FROM directory_presence_queued WHERE person=?",
+      key,
+    )[0]?.at;
+    if (last !== undefined && at < last + 300_000) return;
+    this.store.sql.exec(
+      "INSERT OR REPLACE INTO directory_presence_queued VALUES(?,?)",
+      key,
+      at,
+    );
     const newer = this.store.rows(
       "SELECT 1 FROM directory_outbox WHERE kind='presence' AND id=? AND json_extract(payload,'$.at')>=?",
       key,
@@ -361,6 +372,34 @@ export class BrainChannelDirectory {
       }
     });
     return !this.pending();
+  }
+
+  // Reserve the independent retry before the RPC, so the native alarm can rearm without waiting.
+  async flush(
+    send: (changes: DirectoryChange[], lag: number) => Promise<boolean>,
+  ) {
+    const now = Date.now();
+    if (
+      !this.pending() ||
+      Number(this.store.meta("directory_retry_at") ?? 0) > now
+    )
+      return;
+    this.store.setMeta("directory_retry_at", String(now + 30_000));
+    try {
+      const changes = this.prepare();
+      if (await send(changes, this.lag())) {
+        this.ack(changes);
+        this.store.sql.exec("DELETE FROM meta WHERE key='directory_retry_at'");
+      }
+    } catch {
+      /* The outbox and independent retry time survive a failed directory RPC. */
+    }
+  }
+
+  nextWake(now: number) {
+    return this.pending()
+      ? Math.max(now + 1000, Number(this.store.meta("directory_retry_at") ?? 0))
+      : null;
   }
 
   lag() {

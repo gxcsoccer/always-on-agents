@@ -548,7 +548,7 @@ export class Registry extends DurableObject<Env> {
     if (!this.#directory) return null;
     let next: number|null = null;
     for (const tenant of directoryPilots(this.env).keys()) {
-      const at = this.#directory.sql.exec<{at:number|null}>(`SELECT min(max(coalesce(b.retry,0),coalesce(d.checked+3600000,0))) AS at FROM directory_owners s
+      const at = this.#directory.sql.exec<{at:number|null}>(`SELECT min(max(coalesce(b.retry,0),coalesce(d.checked+604800000,0))) AS at FROM directory_owners s
         LEFT JOIN directory_backfill b ON b.owner=s.name LEFT JOIN directory_scanned d ON d.owner=s.name
         WHERE s.tenant=?`,tenant).one().at;
       if (at !== null) next = Math.min(next ?? Infinity,at);
@@ -913,7 +913,10 @@ export class Registry extends DurableObject<Env> {
     this.#requireTenant(tenant);
     const sql = this.ctx.storage.sql;
     this.ctx.storage.transactionSync(() => {
-      sql.exec("INSERT INTO github_installations (installation_id, tenant) VALUES (?, ?) ON CONFLICT(installation_id) DO UPDATE SET tenant = excluded.tenant", installationId, tenant);
+      const changed = sql.exec("INSERT INTO github_installations (installation_id, tenant) VALUES (?, ?) ON CONFLICT(installation_id) DO UPDATE SET tenant = excluded.tenant WHERE github_installations.tenant != excluded.tenant RETURNING tenant", installationId, tenant).toArray();
+      if (changed.length && this.#directory) {
+        for (const pilot of directoryPilots(this.env).keys()) this.#directory.installationChanged(pilot, installationId);
+      }
       // (GitHub says nothing of this: a watch of another tenant waiting on it ends here, in the same step.)
       this.#endWaiting("installation = ? AND tenant != ?", [installationId, tenant], "notset", { why: "gone" });
     });
@@ -1362,7 +1365,13 @@ export class Registry extends DurableObject<Env> {
     if (!/^[A-Za-z0-9_-]{1,100}$/.test(chat)) throw new Error("chat must be a chat id");
     // (Also where it was kept before: an earlier version of this code, brought back, reads that, and
     // must not find a link there that has been taken away since.)
-    if (repo === null) return void (sql.exec("DELETE FROM chat_repo_links WHERE tenant = ? AND chat = ?", tenant, chat), sql.exec("DELETE FROM chat_repos WHERE tenant = ? AND chat = ?", tenant, chat), sql.exec("DELETE FROM chat_repos_gone"));
+    if (repo === null) {
+      sql.exec("DELETE FROM chat_repo_links WHERE tenant=? AND chat=?",tenant,chat);
+      sql.exec("DELETE FROM chat_repos WHERE tenant=? AND chat=?",tenant,chat);
+      sql.exec("DELETE FROM chat_repos_gone");
+      this.#directoryLinksChanged(tenant,chat);
+      return;
+    }
     if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) throw new Error("repo must be owner/name");
     const name = repo.toLowerCase();
     const there = sql.exec<{ version: string }>("SELECT version FROM chat_repo_links WHERE tenant = ? AND chat = ? AND repo = ?", tenant, chat, name).toArray()[0];
@@ -1383,10 +1392,7 @@ export class Registry extends DurableObject<Env> {
       as.tenant_key ?? null,
       as.repo_id !== undefined ? "verified" : null,
     );
-    if (this.#directory && directoryPilot(this.env,tenant)) {
-      this.#directory.registerLinkedGroup(scopeName({tenant,kind:"chat",id:chat}));
-      await this.#seeTo(Date.now()+1_000);
-    }
+    this.#directoryLinksChanged(tenant,chat);
     return { version, made: true };
   }
 
@@ -1416,7 +1422,14 @@ export class Registry extends DurableObject<Env> {
     // of what an earlier version does, not of this.)
     if (gone.length > 0) sql.exec("DELETE FROM chat_repos WHERE tenant = ? AND chat = ? AND repo = ?", tenant, chat, repo.toLowerCase());
     sql.exec("DELETE FROM chat_repos_gone");
+    if (gone.length) this.#directoryLinksChanged(tenant,chat);
     return gone.length > 0;
+  }
+
+  #directoryLinksChanged(tenant:string,chat:string) {
+    if (!this.#directory || !directoryPilot(this.env,tenant)) return;
+    this.#directory.registerLinkedGroup(scopeName({tenant,kind:"chat",id:chat}));
+    this.ctx.waitUntil(this.#seeTo(Date.now()+1_000).catch(()=>undefined));
   }
 
   /** The repositories a chat's tasks may be lent a credential for (lowercase owner/name), each with its link as it was made. */
@@ -1631,6 +1644,7 @@ export class Registry extends DurableObject<Env> {
     }
     const claimed = claiming && outcome === "linked";
     if (claimed) sql.exec("INSERT INTO github_installations (installation_id, tenant) VALUES (?, ?)", seen.installation, invitation.tenant);
+    if (outcome==="linked" || outcome==="unlinked") this.#directoryLinksChanged(invitation.tenant,invitation.chat);
     // (Full: nothing was done, and the invitation stays open for when there is room; only this visit is over.)
     if (outcome === "full") visit !== undefined && this.#over("visit = ?", visit, now);
     else {
