@@ -18,7 +18,7 @@ export function defaultLimits(kind: PlaybookClass): WorkLimits {
 }
 export type SkillPin = { id: string; revision: number; digest: string };
 export type Revision = { pin: SkillPin; scope: WorkScope; playbook: PlaybookClass; markdown: string; limits: WorkLimits;
-  source: { bundle: DeclarationRef; language: "en" | "zh-CN" } | { fork: SkillPin }; author: Entry };
+  source: { bundle: DeclarationRef; language: "en" | "zh-CN" } | { fork: SkillPin } | { chat: true; template?: {bundle: DeclarationRef; language: "en" | "zh-CN"} }; author: Entry };
 export type WorkPlan = { triggers: TriggerProposal[]; allowedTools: DeclarationRef[]; destination: { channel: ChannelDestination; place: string }; stopWhen: string };
 export type WorkSpec = { revision: Revision; plan: WorkPlan; setter: WorkflowActor; grants: Frozen[];
   effects: Tier[]; estimate: { turnsPerDay: number | null; basis: string }; expectedGeneration: number | null; expiresAt: number };
@@ -38,6 +38,8 @@ export interface WorkflowHost {
   stands(spec: WorkSpec, resource?: string): Promise<boolean>;
   canControl(actor: WorkflowActor, spec: WorkSpec): Promise<boolean>;
   shown(preview: string, digest: string): Promise<{ message: string; place: string; at: number } | undefined>;
+  currentControl?(): boolean;
+  currentReply?(event: string): boolean;
   reply(event: string): Promise<{ actor: WorkflowActor; parent: string; text: string; at: number } | undefined>;
 }
 export const sameValue = (a: unknown, b: unknown) => JSON.stringify(snapshot(a)) === JSON.stringify(snapshot(b));

@@ -3,7 +3,7 @@ import type { Env } from "../env";
 import type { BindingReceipt, DeclarationRef } from "../connectors/declarations";
 import { digest, snapshot } from "../connectors/declarations/content";
 import { shadow } from "../connector-shadow";
-import { readTiedDecision } from "./approval";
+import { workflowDecision } from "./workflow-chat-view";
 import { recordDurableDecision, type OperationRow } from "./durable-operations";
 import { retireBindingPayloads, shadowEventBindings } from "./synthetic-work";
 import { WorkflowDispatcher, type DispatchHost } from "./workflow-dispatch";
@@ -32,6 +32,11 @@ export function teamWorkflowOwner(env: Pick<Env, "TEAM_WORKFLOWS">, storage: Sto
     return (...args: A) => observe(w => run(w, ...structuredClone(args)));
   }
   return {
+    current: command((w, ...args: Parameters<Definitions["current"]>) => w.current(...args)),
+    mayControl: command((w, ...args: Parameters<Definitions["mayControl"]>) => w.mayControl(...args)),
+    pending: command((w, ...args: Parameters<Definitions["pending"]>) => w.pending(...args)),
+    declined: command((w, ...args: Parameters<Definitions["declined"]>) => w.declined(...args)),
+    draft: command((w, ...args: Parameters<Definitions["draft"]>) => w.draft(...args)),
     publish: command((w, ...args: Parameters<Definitions["publish"]>) => w.publish(...args)),
     fork: command((w, ...args: Parameters<Definitions["fork"]>) => w.fork(...args)),
     edit: command((w, actor: WorkflowActor, pin: SkillPin, markdown: string) => w.edit(actor, pin, { markdown })),
@@ -118,6 +123,42 @@ class Definitions {
     });
   }
 
+  async current(actor: WorkflowActor, id: string) {
+    const def = this.get<Definition>("definition", id);
+    if (!def || !await this.access(actor, def.scope, "read")) return;
+    const now = this.get<Definition>("definition", id);
+    if (now && !now.deleted) return { candidate: now.candidate, active: now.active, preview: now.preview };
+  }
+
+  async mayControl(actor: WorkflowActor, id: string) {
+    const def = this.get<Definition>("definition", id);
+    return !!def?.active && await this.access(actor, def.scope, "edit") && await this.host.canControl(actor, def.active.spec);
+  }
+
+  async pending(actor: WorkflowActor, ref: string) {
+    const p = this.get<PreviewRecord>("preview", ref);
+    if (!p || p.phase !== "pending" || Date.now() >= p.expires ||
+        (!sameValue(actor, p.spec.setter) && !await this.host.canControl(actor, p.spec)) ||
+        !await this.access(actor, p.spec.revision.scope, "edit") || !await this.host.stands(p.spec)) return false;
+    const current = this.get<Definition>("definition", p.spec.revision.pin.id);
+    return current?.preview === ref && !current.deleted && sameValue(current.candidate, p.spec.revision.pin);
+  }
+
+  async declined(actor: WorkflowActor, ref: string) {
+    const preview = this.get<PreviewRecord>("preview", ref);
+    return preview?.phase === "refused" && sameValue(preview.spec.setter, actor);
+  }
+
+  async draft(actor: WorkflowActor, scope: WorkScope, playbook: Revision["playbook"], markdown: string, request: string, template?: {bundle: DeclarationRef; language: "en" | "zh-CN"}) {
+    if (!request || !markdown.trim() || markdown.length > 64_000 || !await this.access(actor, scope, "edit")) return;
+    if (template && (this.host.bundledClass(template.bundle) !== playbook || bundleText(this.host.catalog, template.bundle, template.language) !== markdown)) return;
+    const id = await digest({ actor, scope, request });
+    const content = { scope, author: actor.entry, playbook, markdown, limits: defaultLimits(playbook), source: { chat: true as const, ...(template && {template}) } };
+    const existing = this.get<Revision>("revision", JSON.stringify([id, 1]));
+    if (existing) return existing.pin.digest === await digest({ tenant: this.tenant, id, revision: 1, content }) ? existing.pin : undefined;
+    return this.append(id, content);
+  }
+
   async publish(actor: WorkflowActor, scope: WorkScope, bundle: DeclarationRef, language: "en" | "zh-CN") {
     if (!await this.access(actor, scope, "edit")) return;
     const playbook = this.host.bundledClass(bundle);
@@ -158,7 +199,7 @@ class Definitions {
       content.limits = { ...content.limits, ...change.limits };
       if (content.limits.activeTurns !== 1 || content.limits.batch > content.limits.queue) return;
     } else {
-      if (!("fork" in content.source) || !change.markdown.trim() || change.markdown.length > 64_000) return;
+      if ("bundle" in content.source || !change.markdown.trim() || change.markdown.length > 64_000) return;
       content.markdown = change.markdown;
     }
     return this.append(pin.id, { ...content, author: actor.entry }, pin);
@@ -179,17 +220,21 @@ class Definitions {
     });
   }
 
-  async preview(actor: WorkflowActor, pin: SkillPin, expectedGeneration: number | null, plan: WorkPlan) {
+  async preview(actor: WorkflowActor, pin: SkillPin, expectedGeneration: number | null, plan: WorkPlan, keepCurrentSetter = false) {
     const def = this.get<Definition>("definition", pin.id);
     const revision = this.revision(pin);
     if (!revision || !def || def.deleted || def.active?.state === "stopped" || !sameValue(def.candidate, pin) ||
         (def.active?.generation ?? null) !== expectedGeneration || !await this.access(actor, def.scope, "edit") ||
         !plan.destination.place || !plan.stopWhen.trim()) return;
     if (def.active && !await this.host.canControl(actor, def.active.spec)) return;
-    const evidence = await this.host.evidence(actor, revision, plan);
-    if (!evidence?.grants.length || evidence.grants.some(g => !sameValue(g.entry, actor.entry) || g.place !== actor.place || !g.resource)) return;
+    // An equivalent editor may prepare text for the existing setter. Only that setter
+    // can confirm the new grant-bound version. Takeover always resolves the editor’s own grant.
+    const setter = keepCurrentSetter && def.active ? def.active.spec.setter : actor;
+    if (setter.place !== actor.place || !await this.access(setter, def.scope, "edit")) return;
+    const evidence = await this.host.evidence(setter, revision, plan);
+    if (!evidence?.grants.length || evidence.grants.some(g => !sameValue(g.entry, setter.entry) || g.place !== setter.place || !g.resource)) return;
     const issued = Date.now();
-    const spec: WorkSpec = structuredClone({ revision, plan, setter: actor, grants: evidence.grants, effects: toolEffects(this.host.catalog, plan.allowedTools),
+    const spec: WorkSpec = structuredClone({ revision, plan, setter, grants: evidence.grants, effects: toolEffects(this.host.catalog, plan.allowedTools),
       estimate: evidence.estimate, expectedGeneration, expiresAt: issued + revision.limits.previewMs });
     if (!await this.host.stands(spec)) return;
     const workflowDigest = await digest(spec);
@@ -220,11 +265,11 @@ class Definitions {
     if (!delivered?.message || delivered.place !== reply.actor.place || reply.parent !== delivered.message ||
         !Number.isFinite(reply.at) || !Number.isFinite(delivered.at) || delivered.at < shown.issued ||
         reply.at < delivered.at || reply.at >= shown.expires || reply.at > Date.now()) return;
-    const decision = readTiedDecision(reply.text, ref);
+    const decision = workflowDecision(reply.text);
     if (decision === "deny") {
       this.storage.transactionSync(() => {
         const def = this.get<Definition>("definition", spec.revision.pin.id);
-        if (!def || def.preview !== ref) return;
+        if (!def || def.preview !== ref || this.host.currentReply?.(event) === false) return;
         this.decision(ref, shown, "veto", event);
         this.put("definition", spec.revision.pin.id, { ...def, preview: undefined });
       });
@@ -241,7 +286,7 @@ class Definitions {
       const def = this.get<Definition>("definition", pin.id);
       if (!def || def.deleted || def.preview !== ref || !sameValue(def.candidate, pin) ||
           (def.active?.generation ?? null) !== spec.expectedGeneration || this.get("confirmation", event)) return false;
-      if (this.decision(ref, shown, "approve", event) !== "approved") return false;
+      if (this.host.currentReply?.(event) === false || this.decision(ref, shown, "approve", event) !== "approved") return false;
       this.put("definition", pin.id, { ...def, active: { ...receipt, spec, confirmation: event }, preview: undefined, pauseReason: undefined });
       this.put("confirmation", event, { ref, receipt });
       return true;
@@ -270,7 +315,7 @@ class Definitions {
     if (def.deleted || active.generation !== generation) return;
     const commit = (receipt: BindingReceipt) => {
       const current = this.get<Definition>("definition", id);
-      if (!current?.active || current.deleted || current.active.generation !== generation) return false;
+      if (!current?.active || current.deleted || current.active.generation !== generation || this.host.currentControl?.() === false) return false;
       if (op === "delete") {
         this.retire(id,current.scope,receipt.generation);
       } else this.put("definition", id, { ...current, preview: undefined, active: { ...current.active, ...receipt } });

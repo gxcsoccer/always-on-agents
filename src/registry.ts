@@ -182,6 +182,17 @@ export class Registry extends DurableObject<Env> {
     return this.#setup.version(tenant,installation);
   }
 
+  // An aggregate for a verified workflow preview. Include only selected watch kinds. Incomplete
+  // history (for example CI signals) is reported separately by the caller.
+  workflowWatchVolume(tenant: string, repository: string, id: number, kinds: string[], windowMs: number) {
+    const since = Date.now() - 7 * 86_400_000;
+    return this.ctx.storage.sql.exec<{ samples: number; batches: number; first: number | null }>(
+      `SELECT count(*) AS samples, count(DISTINCT CAST(received_at / ? AS INTEGER)) AS batches, min(received_at) AS first
+       FROM watch_intake WHERE tenant=? AND repo_id=? AND received_at>=? AND json_extract(opened,'$.repo')=?
+       AND coalesce(json_extract(opened,'$.watch'),json_extract(opened,'$.kind')) IN (SELECT value FROM json_each(?))`,
+      Math.max(1, windowMs), tenant, id, since, repository, JSON.stringify(kinds)).one();
+  }
+
   async githubSetupFor(target: RepoSetup, features: GuidedFeature[], requester?: SetupRequester) {
     if (!guidanceEnabled(this.env)) return {};
     await this.#seeTo(Date.now());

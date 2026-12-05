@@ -184,7 +184,7 @@ export class Outbox implements Wakes {
       if (about != null && aside.has(about)) continue;
       candidates.push(row.next_at);
       // (The system's words of a watched repository step aside too: what else is said here does not wait for them.)
-      if (isWatchWords(row.idem)) continue;
+      if (isWatchWords(row.idem) || /^workflow-(preview|guidance):/.test(row.idem)) continue;
       if (row.interaction == null) break;
       aside.add(row.interaction);
     }
@@ -356,7 +356,7 @@ export class Outbox implements Wakes {
         }
         // The system's words of a watched repository: looked at afresh and written just before each attempt, and never
         // holding up anything else here, whether they wait to be tried again or cannot be found out just now.
-        if (isWatchWords(row.idem)) {
+        if (isWatchWords(row.idem) || /^workflow-(preview|guidance):/.test(row.idem)) {
           if (row.next_at > Date.now()) {
             aside.add(Number(row.id));
             continue;

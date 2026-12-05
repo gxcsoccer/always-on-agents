@@ -1,3 +1,4 @@
+import type { WorkflowWords } from "./workflow-chat-view";
 import { declaredSchedule, githubChangeProbe, prepareGithubTriggers, triggerMode, type GithubTriggers } from "../connectors/github-trigger-dispatch";
 import { checkLowApproval } from "./github-low-approvals";
 import { shadow } from "../connector-shadow";
@@ -62,6 +63,7 @@ export const READ_OUTSIDE = "this run has read text from outside through a tool.
 /** What a run's tools need from the Brain they are part of. */
 export interface RunToolsHost {
   readonly env: Env;
+  workflow?(event: InboxRow, call: string, words: WorkflowWords): Promise<unknown>;
   /** Tells the registry where this conversation stands on the messages it holds something of, as far as it can now (see syncHolders). */
   settleHolders(): Promise<void>;
   /** Whether the messages requests that waited rest on stand on their platform now (see BrainAgent). */
@@ -1509,6 +1511,13 @@ export class RunTools {
         return { ok: true, deleted: existed };
       },
 
+      workflow: async (call, words) => {
+        const asker = this.#b.actingFor(run.id), basis = this.#b.requests.basis(run.id);
+        if (!asker || asker.delegated || this.#b.outside.has(run.id) || !this.#b.mayUse(run.id, "team_workflow") ||
+            !this.#b.workflow || basis.length !== 1 || this.#b.soleAsker(run.id) !== asker.person ||
+            this.#b.requests.continuationOf(run.id) || this.#b.following(run.id)) throw Error("This workflow needs the person's own current message.");
+        return this.#b.workflow(basis[0], call, words);
+      },
       setTimer: (callId, delaySeconds, note, repeat, stopAfterReminding = false, reads = [], acts = [], probe) => {
         const save = (triggers?: GithubTriggers) => {
           const cadence = repeat === null ? "once" : "recurring";
