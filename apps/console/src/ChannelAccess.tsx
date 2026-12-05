@@ -1,0 +1,504 @@
+import { useEffect, useRef, useState } from "react";
+import { AlertDialog } from "radix-ui";
+import { api, ApiError } from "./api";
+import { useWorkFeed } from "./WorkFeed";
+import { Button, PageHeader, Panel, PanelRow, Tabs } from "./ui";
+import { OverlaySurface } from "./ui/Surface";
+import { dateTime } from "./run-status";
+import {
+  groupFor,
+  missingRequirements,
+  myAuthorizations,
+  readinessGroups,
+  reasonText,
+  safeFixLink,
+  type AuthorizationList,
+  type GrantDetail,
+  type GrantReceipt,
+  type IdentityStatus,
+  type RepositoryReadiness,
+} from "./github-access";
+
+type Props = {
+  name: string;
+  agent: string;
+  onExpired: () => void;
+  navigate: (path: string) => void;
+};
+const root = (agent: string) => "agents/" + encodeURIComponent(agent);
+const grants = (agent: string) => root(agent) + "/connectors/github/authorizations";
+const grantState = (state: string) => (state === "active" ? "有效" : "需要重新授权");
+const showDate = (at: number | null) => (at === null ? "暂无记录" : dateTime(at));
+
+function ReadProblem({
+  status,
+  retry,
+  resource = false,
+}: {
+  status?: number;
+  retry: () => void;
+  resource?: boolean;
+}) {
+  return (
+    <div role="alert" className="access-notice">
+      <p>
+        {status === 404 || status === 403
+          ? resource
+            ? "找不到这个仓库，或者你没有查看权限。"
+            : "找不到这条记录，或者你没有查看权限。"
+          : "现在查不了，请稍后再试。"}
+      </p>
+      <Button onClick={retry}>再查一次</Button>
+    </div>
+  );
+}
+export function MyAuthorizations({
+  name,
+  agent,
+  onExpired,
+  navigate,
+  id,
+}: { id?: string } & Props) {
+  const list = useWorkFeed(id ? null : grants(agent), onExpired, myAuthorizations);
+  const identity = useWorkFeed<IdentityStatus>(id ? null : root(agent) + "/identity", onExpired);
+  if (id)
+    return (
+      <AuthorizationDetail
+        name={name}
+        key={id}
+        agent={agent}
+        id={id}
+        onExpired={onExpired}
+        navigate={navigate}
+      />
+    );
+  return (
+    <section className="aoa access-page">
+      <PageHeader
+        title="我的授权"
+        description={name + "以你的名义使用 GitHub 时，会用到这里的授权。"}
+      />
+      {list.error ? (
+        <ReadProblem status={list.status} retry={list.refresh} />
+      ) : !list.data ? (
+        <p role="status">正在读取授权…</p>
+      ) : list.data.length ? (
+        <Panel title="GitHub">
+          {list.data.map((row) => (
+            <PanelRow
+              key={row.id}
+              title={row.authorization.providerLogin || "个人授权"}
+              description={grantState(row.authorization.state)}
+              action={
+                <Button
+                  onClick={() => navigate("/a/" + agent + "/settings/authorizations/" + row.id)}
+                >
+                  查看授权
+                </Button>
+              }
+            />
+          ))}
+        </Panel>
+      ) : (
+        <Panel title="GitHub">
+          {!identity.data && !identity.error ? (
+            <PanelRow title="正在核对聊天身份…" />
+          ) : identity.data?.chat_identity_linked === true ? (
+            <PanelRow
+              title="你现在没有 GitHub 授权"
+              description={"需要时，" + name + "会在飞书里给你一张授权卡片。"}
+            />
+          ) : identity.data?.chat_identity_linked === false ? (
+            <PanelRow
+              title="先关联聊天身份"
+              description="当前网页账号还没有对应的飞书身份，关联后可查看你的授权。"
+            />
+          ) : (
+            <PanelRow
+              title="尚未查到你的授权"
+              description="当前无法核对网页账号对应的聊天身份。"
+              action={<Button onClick={identity.refresh}>再查一次</Button>}
+            />
+          )}
+        </Panel>
+      )}
+    </section>
+  );
+}
+function AuthorizationDetail({ name, agent, id, onExpired, navigate }: Props & { id: string }) {
+  const path = grants(agent) + "/" + id;
+  const detail = useWorkFeed<GrantDetail>(path, onExpired);
+  const [attempt, setAttempt] = useState<{ record: GrantDetail; key: string }>();
+  const [confirming, setConfirming] = useState(false),
+    [busy, setBusy] = useState(false);
+  const [error, setError] = useState(""),
+    [receipt, setReceipt] = useState<GrantReceipt>();
+  const controller = useRef<AbortController | null>(null);
+  useEffect(() => () => controller.current?.abort(), []);
+  const mine = detail.data?.authorization.version ? detail.data : undefined;
+  async function revoke() {
+    if (!attempt?.record.authorization.version || controller.current) return;
+    const signal = new AbortController();
+    controller.current = signal;
+    setBusy(true);
+    setError("");
+    try {
+      const outcome = await api<GrantReceipt>(path, undefined, signal.signal, {
+        method: "DELETE",
+        headers: {
+          "If-Match": '"' + attempt.record.authorization.version + '"',
+          "Idempotency-Key": attempt.key,
+        },
+      });
+      if (!signal.signal.aborted) {
+        setReceipt(outcome);
+        setAttempt(undefined);
+        setConfirming(false);
+      }
+    } catch (e) {
+      if (signal.signal.aborted) return;
+      if (e instanceof ApiError && e.status === 401) {
+        onExpired();
+        return;
+      }
+      if (e instanceof ApiError && [403, 404, 409, 412].includes(e.status)) {
+        setAttempt(undefined);
+        setConfirming(false);
+        detail.refresh();
+        setError(
+          e.status === 412
+            ? "授权已变化，请重新查看影响范围后再决定。"
+            : "这项授权已无法按上次的记录撤销，请重新查看。",
+        );
+      } else setError("尚未收到撤销回执，可以重试这一次请求。");
+    } finally {
+      if (!signal.signal.aborted) {
+        controller.current = null;
+        setBusy(false);
+      }
+    }
+  }
+  const impact = attempt?.record.affects;
+  return (
+    <section className="aoa access-page">
+      <button
+        className="access-back"
+        onClick={() => navigate("/a/" + agent + "/settings/authorizations")}
+      >
+        ← 我的授权
+      </button>
+      <PageHeader
+        title="GitHub 个人授权"
+        description={receipt ? undefined : (mine?.authorization.providerLogin ?? undefined)}
+      />
+      {error && !confirming && <p role="alert">{error}</p>}
+      {receipt ? (
+        <Panel title="已撤销本地授权">
+          <PanelRow
+            title={receipt.pending ? "正在通知受影响的工作" : "撤销已完成"}
+            description={receipt.pending ? "部分工作尚未确认暂停。" : name + "已停止使用这项授权。"}
+          />
+        </Panel>
+      ) : detail.error || (detail.data && !mine) ? (
+        <ReadProblem status={detail.status ?? 404} retry={detail.refresh} />
+      ) : mine ? (
+        <>
+          <section className="access-facts">
+            <h2>授权记录</h2>
+            <dl className="run-facts">
+              {Object.entries({
+                状态: grantState(mine.authorization.state),
+                授权入口: "飞书",
+                授权时间: showDate(mine.authorization.linkedAt),
+                上次使用: showDate(mine.authorization.lastUsedAt),
+              }).map(([label, value]) => (
+                <div key={label}>
+                  <dt>{label}</dt>
+                  <dd>{value}</dd>
+                </div>
+              ))}
+            </dl>
+          </section>
+          <Panel title="撤销授权">
+            <PanelRow
+              title="停止用你的 GitHub 账号做事"
+              description="确认前可以查看受影响的定时任务和工作流。"
+              action={
+                <Button
+                  onClick={() => {
+                    setError("");
+                    setAttempt((old) =>
+                      old?.record.authorization.version === mine.authorization.version
+                        ? old
+                        : { record: mine, key: crypto.randomUUID() },
+                    );
+                    setConfirming(true);
+                  }}
+                >
+                  撤销授权
+                </Button>
+              }
+            />
+          </Panel>
+        </>
+      ) : (
+        <p role="status">正在读取授权…</p>
+      )}
+      <AlertDialog.Root
+        open={confirming && !!attempt}
+        onOpenChange={(open) => {
+          if (!busy) setConfirming(open);
+        }}
+      >
+        <AlertDialog.Portal>
+          <OverlaySurface>
+            <AlertDialog.Overlay className="aoa-scrim" />
+            <AlertDialog.Content className="aoa-dialog access-confirm">
+              <AlertDialog.Title>撤销这项 GitHub 授权？</AlertDialog.Title>
+              <AlertDialog.Description>
+                {name}将停止使用
+                {attempt?.record.authorization.providerLogin
+                  ? " " + attempt.record.authorization.providerLogin + " "
+                  : "你的 GitHub 账号"}
+                的授权。
+              </AlertDialog.Description>
+              {impact && (
+                <div className="access-impact">
+                  {impact.timers.length + impact.workflows.length === 0 ? (
+                    <p>当前记录中没有会暂停的工作。</p>
+                  ) : (
+                    <>
+                      <b>这些工作会暂停</b>
+                      <ul>
+                        {impact.timers.map((t) => (
+                          <li key={"t" + t.id}>
+                            <span>定时任务 · </span>
+                            {t.name}
+                          </li>
+                        ))}
+                        {impact.workflows.map((w) => (
+                          <li key={"w" + w.id}>
+                            <span>工作流 · </span>
+                            {w.name}
+                          </li>
+                        ))}
+                      </ul>
+                    </>
+                  )}
+                </div>
+              )}
+              {error && <p role="alert">{error}</p>}
+              <div className="aoa-dialog__foot">
+                <AlertDialog.Cancel asChild>
+                  <Button disabled={busy}>取消</Button>
+                </AlertDialog.Cancel>
+                <Button variant="danger" disabled={busy} onClick={revoke}>
+                  {busy ? "正在撤销…" : error ? "重试撤销" : "确认撤销"}
+                </Button>
+              </div>
+            </AlertDialog.Content>
+          </OverlaySurface>
+        </AlertDialog.Portal>
+      </AlertDialog.Root>
+    </section>
+  );
+}
+
+export function GitHubSettings({
+  name,
+  agent,
+  onExpired,
+  navigate,
+  params,
+}: Props & { params: URLSearchParams }) {
+  const [page, setPage] = useState(1);
+  const first = useWorkFeed<AuthorizationList>(grants(agent), onExpired);
+  const rest = useWorkFeed<AuthorizationList>(
+    page > 1 ? grants(agent) + "?page=" + page : null,
+    onExpired,
+  );
+  const members = page === 1 ? first : rest;
+  const ready = (
+    <Readiness
+      name={name}
+      agent={agent}
+      onExpired={onExpired}
+      params={params}
+      navigate={navigate}
+    />
+  );
+  const canView = first.data?.can?.viewMembers === true;
+  return (
+    <section className="aoa access-page">
+      {params.has("turn") && params.has("scope") && (
+        <button
+          className="access-back"
+          onClick={() =>
+            navigate(
+              "/a/" +
+                agent +
+                "?" +
+                new URLSearchParams({ turn: params.get("turn")!, scope: params.get("scope")! }),
+            )
+          }
+        >
+          ← 回到刚才那一轮
+        </button>
+      )}
+      <PageHeader title="GitHub" description={"查看" + name + "在仓库里可以做哪些事。"} />
+      {canView ? (
+        <Tabs
+          label="GitHub 设置"
+          defaultValue="ready"
+          items={[
+            { value: "ready", label: "能用什么", content: ready },
+            {
+              value: "members",
+              label: "成员授权",
+              content: members.error ? (
+                <ReadProblem status={members.status} retry={members.refresh} />
+              ) : !members.data ? (
+                <p role="status">正在读取成员授权…</p>
+              ) : (
+                <>
+                  <Panel title="成员的 GitHub 授权">
+                    {members.data!.authorizations.map((row) => (
+                      <PanelRow
+                        key={row.id}
+                        title={row.authorization.providerLogin ?? "GitHub 账号"}
+                        description={[
+                          row.authorization.member?.subject,
+                          grantState(row.authorization.state),
+                          row.authorization.lastUsedAt === null
+                            ? null
+                            : "上次使用 " + dateTime(row.authorization.lastUsedAt),
+                        ]
+                          .filter(Boolean)
+                          .join(" · ")}
+                        action={
+                          row.authorization.version && (
+                            <Button
+                              onClick={() =>
+                                navigate("/a/" + agent + "/settings/authorizations/" + row.id)
+                              }
+                            >
+                              去我的授权
+                            </Button>
+                          )
+                        }
+                      />
+                    ))}
+                    {!members.data!.authorizations.length && <PanelRow title="暂无成员授权" />}
+                  </Panel>
+                  <div className="access-pager">
+                    {page > 1 && <Button onClick={() => setPage(page - 1)}>上一页</Button>}
+                    {members.data!.nextPage && (
+                      <Button onClick={() => setPage(members.data!.nextPage!)}>下一页</Button>
+                    )}
+                  </div>
+                </>
+              ),
+            },
+          ]}
+        />
+      ) : (
+        <>
+          <h2>能用什么</h2>
+          {ready}
+        </>
+      )}
+    </section>
+  );
+}
+function Readiness({ agent, onExpired, navigate, params }: Props & { params: URLSearchParams }) {
+  const selected = params.get("repository") ?? "";
+  const [input, setInput] = useState(selected);
+  useEffect(() => setInput(selected), [selected]);
+  const feed = useWorkFeed<RepositoryReadiness>(
+    root(agent) +
+      "/connectors/github/readiness" +
+      (selected ? "?" + new URLSearchParams({ repository: selected }) : ""),
+    onExpired,
+  );
+  const rows = feed.data?.actions ?? [];
+  return (
+    <div className="access-ready">
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          const next = new URLSearchParams(params);
+          if (input.trim()) next.set("repository", input.trim());
+          else next.delete("repository");
+          if (selected === input.trim()) feed.refresh();
+          else navigate("/a/" + agent + "/settings/github" + (next.size ? "?" + next : ""));
+        }}
+      >
+        <label>
+          仓库
+          <input
+            aria-label="仓库"
+            className="aoa-input"
+            placeholder="owner/name"
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+          />
+        </label>
+        <Button type="submit">查看</Button>
+      </form>
+      {feed.error ? (
+        <ReadProblem status={feed.status} retry={feed.refresh} resource />
+      ) : !feed.data ? (
+        <p role="status">正在读取仓库权限…</p>
+      ) : !selected ? (
+        <p>输入仓库名，查看这里可用的操作和触发条件。</p>
+      ) : (
+        <>
+          <p>
+            {rows.filter((row) => row.state === "ready").length} 项已就绪，共 {rows.length} 项。
+          </p>
+          {readinessGroups.map((title) => {
+            const group = rows.filter((row) => groupFor(row) === title);
+            if (!group.length) return null;
+            return (
+              <Panel key={title} title={title + " · " + group.length}>
+                {group.map((row) => {
+                  const link = safeFixLink(row.fixLink);
+                  const missing = missingRequirements(row);
+                  return (
+                    <PanelRow
+                      key={row.action}
+                      title={row.label["zh-CN"] ?? row.label.en}
+                      description={[
+                        reasonText[row.reason] ?? "暂时无法确认。",
+                        missing.length ? "仍需 " + missing.join("、") : null,
+                        row.observedAt !== null ? "核对于 " + dateTime(row.observedAt) : null,
+                      ]
+                        .filter(Boolean)
+                        .join(" ")}
+                      action={
+                        link ? (
+                          <a href={link} target="_blank" rel="noreferrer">
+                            去 GitHub 设置 ↗
+                          </a>
+                        ) : (
+                          row.reason === "personal_authorization_not_checked" && (
+                            <Button
+                              onClick={() => navigate("/a/" + agent + "/settings/authorizations")}
+                            >
+                              我的授权
+                            </Button>
+                          )
+                        )
+                      }
+                    />
+                  );
+                })}
+              </Panel>
+            );
+          })}
+          {!rows.length && <p>这个仓库暂无可用操作记录。</p>}
+        </>
+      )}
+    </div>
+  );
+}

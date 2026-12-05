@@ -35,20 +35,21 @@ export async function githubAuthorizations(request: Request, url: URL, viewer: C
   }
 
   const page = Number(pages[0] ?? 1);
+  const viewMembers = viewer.role === "agentAdmin";
   const ownerOnly = viewer.role === "member";
   const bindings = ownerOnly && !ownName ? [] : await db.githubAuthorizationBindings(viewer.tenant,
     { id, owner: ownerOnly ? ownName : undefined, offset: (page - 1) * pageSize });
   const projected = await Promise.all(bindings.slice(0, pageSize).map(async link => {
     const authorization = await env.GITHUB_GRANTS.getByName(link.name).authorizationView(
-      viewer.tenant, link.id, link, ownName === link.name ? who : undefined, viewer.role === "agentAdmin");
+      viewer.tenant, link.id, link, ownName === link.name ? who : undefined, viewMembers);
     if (!authorization) return null;
     if (id === undefined) return {id:link.id,authorization};
     const basis = !teamWorkflowsEnabled(env) || viewer.role === "operator" ? undefined : await env.GITHUB_GRANTS.getByName(link.name).consoleImpactBasis(viewer.tenant,link);
     return {id:link.id,authorization,affects:await authorizationImpact(env,viewer.tenant,basis)};
   }));
-  if (viewer.role === "agentAdmin" && (!viewer.entry || !await db.isConnectorAdmin(viewer.tenant, viewer.entry)))
+  if (viewMembers && (!viewer.entry || !await db.isConnectorAdmin(viewer.tenant, viewer.entry)))
     return apiError(403, "forbidden", "This entry cannot use the agent admin view.");
   if (id !== undefined) return projected[0] ? apiJson(projected[0]) : invisible();
-  return apiJson({ agent: viewer.tenant, connector: "github", authorizations: projected.filter(row => row !== null),
+  return apiJson({ agent: viewer.tenant, connector: "github", can:{viewMembers}, authorizations: projected.filter(row => row !== null),
     nextPage: bindings.length > pageSize ? page + 1 : null });
 }
