@@ -477,7 +477,7 @@ export class GitHubOperations {
       if (!row.github_question) return { not: "question unverified" };
       const current = await this.discussion(r, JSON.parse(row.github_question));
       if (current.state === "veto" || current.state === "invalid")
-        this.#record(id, "sync", "veto");
+        await this.#record(id, "sync", "veto");
       if(current.state==="unknown")return {not:"GitHub discussion temporarily unavailable"};
       if (
         current.state !== "clear" ||

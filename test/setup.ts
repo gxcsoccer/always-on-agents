@@ -1,3 +1,4 @@
+import { githubDispatchModes } from "../src/connectors/github-dispatch-modes";
 import { afterAll, afterEach, expect } from "vitest";
 
 declare const __RYSTIC_REVIEW__: null | { bridge: string };
@@ -31,7 +32,8 @@ afterEach(checkOutbound);
 afterAll(checkOutbound);
 
 declare const __TEST_GITHUB_DISPATCH__: string;
-if (__TEST_GITHUB_DISPATCH__ === "github-read" || __TEST_GITHUB_DISPATCH__ === "github-read-shadow") {
+const dispatch = githubDispatchModes(__TEST_GITHUB_DISPATCH__);
+if (dispatch.read !== "off" || dispatch.write !== "off") {
   // shadow() contains observer exceptions. Fail after the scenario, outside the observed action.
   const differences = new Set<string>();
   for (const level of ["warn", "log"] as const) {

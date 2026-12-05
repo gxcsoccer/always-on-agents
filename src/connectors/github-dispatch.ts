@@ -1,3 +1,4 @@
+import { githubDispatchModes } from "./github-dispatch-modes";
 import { bindAuthority } from "../connector-authority";
 import { shadow } from "../connector-shadow";
 import type { Env } from "../env";
@@ -47,8 +48,7 @@ let compiled: GithubCatalogue | undefined;
 async function catalogue() { return compiled ?? (compiled = await compileGithub()); }
 
 export function githubDispatchMode(env: Env) {
-  const flag = env?.CONNECTOR_DECLARATIONS;
-  return flag === "github-read" || flag === "github-read-shadow" ? flag : "off";
+  return githubDispatchModes(env?.CONNECTOR_DECLARATIONS).read;
 }
 
 /** Both dispatchers plan against the same verified observation. Only the returned
@@ -61,8 +61,7 @@ export function githubDispatch<T>(
 }
 
 export function githubWriteMode(env: Env) {
-  const flag = env?.CONNECTOR_DECLARATIONS;
-  return flag === "github-write" || flag === "github-write-shadow" ? flag : "off";
+  return githubDispatchModes(env?.CONNECTOR_DECLARATIONS).write;
 }
 export function githubWriteDispatch<T>(env: Env, surface: string, native: () => T | Promise<T>,
   declared: (c: GithubCatalogue) => T | Promise<T>, equal: (a: T, b: T) => boolean = Object.is) {

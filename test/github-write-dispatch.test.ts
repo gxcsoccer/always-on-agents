@@ -28,6 +28,20 @@ vi.mock("../src/agent.config", async original => {
 });
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
+// This fixture deliberately changes the comment gate from steered to once. Shadowing it
+// must report that exact difference at entry and at send, while the native action still runs.
+async function checkCommentDispatch(config: Env, act: () => Promise<unknown>) {
+  if (githubWriteMode(config) !== "github-write-shadow") return act();
+  const warnings = vi.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    await act();
+    const mismatch = JSON.stringify({ connector_authority: "shadow", port: "lowWrite.approval", mismatch: true });
+    expect(warnings.mock.calls).toEqual([[mismatch], [mismatch]]);
+  } finally {
+    warnings.mockRestore();
+  }
+}
+
 it("releases one exact low gate from a verified reply and reuses it only in the same scope", async () => {
   await setupGithubWorld();
   const person = someone();
@@ -101,7 +115,9 @@ it("releases one exact low gate from a verified reply and reuses it only in the 
       const native = { ...worker, CONNECTOR_DECLARATIONS: flag };
       expect(githubWriteMode(native)).toBe(flag === "github-write-shadow" ? flag : "off");
       const calls = port.mock.calls.length;
-      await githubComment.run({ ...context, env: native, callId: crypto.randomUUID() }, args);
+      const writes = world.commentWrites.length;
+      await checkCommentDispatch(native, () => githubComment.run({ ...context, env: native, callId: crypto.randomUUID() }, args));
+      expect(world.commentWrites).toHaveLength(writes + 1);
       expect(port.mock.calls).toHaveLength(calls);
     }
   });
@@ -114,7 +130,7 @@ it("delivers the reviewed question and resumes the original public tool on a rep
   const chat = active ? person.at() : await authorised(person);
   reported(PUBLIC, 9, "Item");
   model.replies([comments(PUBLIC, 9)], ...(active ? [[say("")]] : done("已评论")));
-  await chat.saysViaFeishu("请在 " + PUBLIC + " 的 #9 下评论。");
+  await checkCommentDispatch(env as Env, () => chat.saysViaFeishu("请在 " + PUBLIC + " 的 #9 下评论。"));
   if (!active) {
     expect(world.commentWrites).toHaveLength(1);
     return;

@@ -78,7 +78,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        declarations: [github-read, github-read-shadow]
+        declarations:
+          - github-read
+          - github-read-shadow
+          - github-write-shadow
+          - github-read,github-write
     env:
       CONNECTOR_DECLARATIONS: ${{ matrix.declarations }}
     steps:

@@ -2,7 +2,7 @@ import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { offeredFor, toolsOn } from "../src/connectors";
 import { githubConnector, handleGithubWebhook } from "../src/connectors/github";
-import { githubDispatch, githubDispatchMode } from "../src/connectors/github-dispatch";
+import { githubDispatch, githubDispatchMode, githubWriteDispatch, githubWriteMode } from "../src/connectors/github-dispatch";
 import { githubPins } from "../src/connectors/github-declarations";
 import { githubApi } from "../src/connectors/github-read";
 import type { Env } from "../src/env";
@@ -12,7 +12,7 @@ import { assertConnectorParity } from "./assert-connector-parity";
 import { CHAT_APP, ORG, PUBLIC, TENANT, setupGithubWorld, someone, useGithubInstallation } from "./github-world";
 
 declare const __TEST_GITHUB_DISPATCH__: string;
-const modes = ["", "github-read-shadow", "github-read"] as const;
+const modes = ["", "github-read-shadow", "github-read", "github-read,github-write"] as const;
 const settings = (mode: string) => ({ ...env, CONNECTOR_DECLARATIONS: mode } as unknown as Env);
 afterEach(() => vi.restoreAllMocks());
 
@@ -124,10 +124,23 @@ it("uses the selected plan and exposes metadata-only differences to the parity a
   expect(await githubDispatch(settings("github-read-shadow"), "resolve", native, candidate)).toBe("native");
   expect(await githubDispatch(settings("github-read"), "resolve", native, candidate)).toBe("candidate");
   expect(warnings.mock.calls).toEqual(Array(2).fill([JSON.stringify({ connector_authority: "shadow", port: "resolve", mismatch: true })]));
-  const unknown = settings("unrecognized");
-  expect(githubDispatchMode(unknown)).toBe("off");
-  expect(await githubDispatch(unknown, "resolve", native, candidate)).toBe("native");
-  expect(candidate).toHaveBeenCalledTimes(2);
+  const combined = settings("github-write, github-read");
+  expect(await githubDispatch(combined, "resolve", native, candidate)).toBe("candidate");
+  expect(await githubWriteDispatch(combined, "send", native, candidate)).toBe("candidate");
+  const mixed = settings("github-read,github-write-shadow");
+  expect(githubDispatchMode(mixed)).toBe("github-read");
+  expect(githubWriteMode(mixed)).toBe("github-write-shadow");
+});
+
+it("rejects invalid mode lists before either dispatcher runs a plan", () => {
+  const plan = vi.fn();
+  for (const value of ["unknown", "github-read,unknown", "github-write,", "github-read,,github-write",
+    "github-read,github-read-shadow", "github-write-shadow,github-write", "github-read,github-read"]) {
+    const config = settings(value);
+    expect(() => githubDispatch(config, "resolve", plan, plan)).toThrow("CONNECTOR_DECLARATIONS");
+    expect(() => githubWriteDispatch(config, "send", plan, plan)).toThrow("CONNECTOR_DECLARATIONS");
+  }
+  expect(plan).not.toHaveBeenCalled();
 });
 
 it("honors the Worker binding for the whole existing suite", async () => {

@@ -5,7 +5,7 @@ const quote = (value) => "'" + value.replaceAll("'", "'\\''") + "'";
 const firstLine = (value) => String(value ?? "").split(/\r?\n/, 1)[0].slice(0, 400);
 
 const mode = process.env.CONNECTOR_DECLARATIONS;
-const prefix = mode === "github-read" || mode === "github-read-shadow" ? "CONNECTOR_DECLARATIONS=" + mode + " " : "";
+const prefix = mode ? "CONNECTOR_DECLARATIONS=" + quote(mode) + " " : "";
 const reproduceFile = file => prefix + "pnpm exec vitest run " + quote(file.relativeModuleId);
 
 export default class TestSummary {
