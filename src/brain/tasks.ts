@@ -8,7 +8,7 @@
  * from the systems outside it, it is handed (TasksHost).
  */
 import { ciRepairRollout } from "../connectors/github-ci-config";
-import type { CiTask } from "../connectors/github-ci-approval";
+import { interpretReply, type CiTask } from "../connectors/github-ci-approval";
 import { repositoryNamed } from "../connectors/github-app";
 import { reposOf } from "../connectors/github-lend";
 import { reviewLayout, notSteered, postCheckedReview, recordReviewItem, reviewBatchKey, reviewItems, reviewRefusalKey, taskReview, type ReviewOutcome } from "./pr-review";
@@ -30,11 +30,12 @@ import type { Started, Worker } from "../workers";
 import { pinnedReview, type Actor, type Handed, type Prepared } from "../workers/types";
 import { ATTACHED_GONE, Attached, LEFT_GONE } from "./attached";
 import { History } from "./history";
-import type { Outbox } from "./outbox";
+import { noticeFor, type Outbox } from "./outbox";
 import { type WorkEnd, workIs } from "./work";
-import { decidingReply, speaksAgainst } from "./approval";
+import { decidingReply, quotes, speaksAgainst } from "./approval";
+import { placeOf } from "./reminders";
 import { forAskerAlone } from "./requests";
-import type { Revisions } from "./revisions";
+import { saidAt, type Revisions } from "./revisions";
 import { DEFAULT_LIMITS, type Limits, limitsFrom } from "../limits";
 import { type BrainStore, type InboxRow, type Row, type RunRow, TERMINAL_TASK, type Wakes } from "./store";
 
@@ -1513,22 +1514,34 @@ export class Tasks implements Wakes {
     };
   }
 
-  /**
-   * Passes a person's decision on to a waiting task.
-   *
-   * The model proposes; this code decides whether a person actually agreed. When a worker asks for
-   * approval, the Brain itself sends the question to the conversation, with a short code made for
-   * that one question (see `event`). An approval counts only if:
-   *   - it is made in the conversation the task belongs to
-   *   - the question was delivered there
-   *   - a message in this run, sent after the question, contains that question's code
-   *   - that message is from a member who explicitly addressed the agent
-   *   - outside a private conversation, that member is the one person who requested the task
-   * A refusal needs any member's message sent after the question; it does not need the code.
-   *
-   * The question being answered is recorded before the worker is called. If the call's outcome is
-   * lost and this tool call is replayed, it answers that same question again, never a newer one.
-   */
+  /** An explicit reply names the delivered question. A fresh message can answer only the one
+   * open question at this place, with no intervening conversation. */
+  #workerReply(run: RunRow, session: string, requester: string | null, ask: string, code: string, shown: Row): InboxRow | undefined {
+    const entries = this.#s.rows<InboxRow>(
+      "SELECT * FROM inbox WHERE run_id=? AND kind='message' AND json_extract(data,'$.card') IS NOT 1 LIMIT 2", run.id);
+    if (entries.length > 1) return;
+    const event = entries[0] ?? this.#s.rows<InboxRow>(
+      "SELECT * FROM inbox WHERE session_key=? AND status IN ('claimed','done') AND kind='message' AND json_extract(data,'$.question')=? AND json_extract(data,'$.card') IS NOT 1 AND json_extract(principal,'$.id')=? AND received_at>? ORDER BY id DESC LIMIT 1",
+      session, ask, requester, shown.sent_at)[0];
+    if (!event || event.session_key !== session || !event.text || saidAt(event) <= shown.sent_at ||
+        quotes(event.text, code) || /^(?:approve(?: all)?|deny|批准|同意|拒绝)[ :：]+[A-Z0-9]{4}[.!。！]?$/i.test(event.text.trim()) || !this.#r.stillStands(event)) return;
+    const principal = JSON.parse(event.principal) as Principal;
+    const data = JSON.parse(event.data ?? "{}");
+    if (principal.id !== requester || !this.#b.isDecider(principal, event.source) || data.card ||
+        data.github_discussion || data.replied_to_agent || data.consumed) return;
+    if (data.question !== undefined) return data.question === ask ? event : undefined;
+    const place = placeOf(shown.target);
+    if (!place || placeOf(event.reply_to) !== place || data.replies_to || data.reply_only || data.about_question || data.routed_from) return;
+    const opens = this.#s.rows<{ask: string}>(
+      "SELECT json_extract(t.pending,'$.ask') AS ask FROM tasks t JOIN outbox o ON o.idem=json_extract(t.pending,'$.ask') WHERE t.session_key=? AND t.status='needs_input' AND o.status='sent' AND o.closed IS NULL LIMIT 2", session);
+    if (opens.length !== 1 || opens[0].ask !== ask) return;
+    const intervening = this.#s.rows(
+      "SELECT 1 FROM inbox WHERE session_key=? AND kind='message' AND id!=? AND received_at>=? AND NOT (json_extract(data,'$.card') IS 1 AND json_extract(data,'$.question') IS ?) UNION ALL SELECT 1 FROM outbox WHERE (run_id IS NULL OR run_id IN (SELECT id FROM runs WHERE session_id=?)) AND idem!=? AND sent_at>=? LIMIT 1",
+      session, event.id, shown.sent_at, ask, run.session_id, ask, shown.sent_at);
+    return intervening.length ? undefined : event;
+  }
+
+  /** Record one eligible decision before calling the worker, so a retry reconciles the same question. */
   async answer(run: RunRow, sessionKey: string, callId: string, taskId: string, decision: "allow" | "deny", reason: string): Promise<unknown> {
     let task = this.#s.rows<Row>("SELECT * FROM tasks WHERE id = ?", taskId)[0];
     if (!task) throw new Error(`no task ${taskId} in this conversation's scope`);
@@ -1632,7 +1645,7 @@ export class Tasks implements Wakes {
     // Whether the question, as it was posted somewhere it can be changed, has been edited or
     // deleted by what is known here now: looked at again after anything that took time.
     const QUESTION_CHANGED = "the question as it was posted has since been changed or removed, so nobody can be taken to have approved this action; it can only be refused";
-    const CHANGED = "something here changed while GitHub was being asked; call this tool again";
+    const CHANGED = "something here changed while the decision was being checked; call this tool again";
     const questionTouched = () => {
       const ask = task.pending ? (JSON.parse(task.pending) as { ask?: string }).ask : undefined;
       const receipt = ask ? this.#s.rows<{ receipt: string | null }>("SELECT receipt FROM outbox WHERE idem = ?", ask)[0]?.receipt : undefined;
@@ -1697,7 +1710,7 @@ export class Tasks implements Wakes {
       if (task.status !== "needs_input" || !task.pending) throw new Error(`task ${taskId} is ${task.status}; it is not waiting for an answer`);
       const pending = JSON.parse(task.pending) as { id: string; code: string; asked_at: number; ask?: string; truncated?: boolean };
       // "Asked" means the message actually went out, not merely that it was queued.
-      const asked = pending.ask ? this.#s.rows<Row>("SELECT status, sent_at, receipt FROM outbox WHERE idem = ?", pending.ask)[0] : undefined;
+      const asked = pending.ask ? this.#s.rows<Row>("SELECT status, sent_at, receipt, target, ask, guard, closed FROM outbox WHERE idem = ?", pending.ask)[0] : undefined;
       if (asked?.status !== "sent") throw new Error("the question has not been delivered to anyone in this conversation yet, so it cannot be answered");
       // A question posted where it can be edited has to be the one just confirmed unchanged.
       if (decision === "allow" && asked.receipt && pending.ask !== confirmedAsk) throw new Error("the question changed while it was being checked; call this tool again");
@@ -1705,6 +1718,26 @@ export class Tasks implements Wakes {
       // A push is approved by the person who asked for the work, and nobody else, wherever it is asked (see
       // docs/design/draft-prs.zh-CN.md; before, anyone here who may write to the repository could): the very push it
       // was put to them as (its repository, refs, and each commit before and after), held by the task until answered.
+      const candidate = () => this.#workerReply(run, sessionKey, task.requested_by, pending.ask!, pending.code, asked);
+      const raw = asked.closed ? undefined : candidate();
+      let interpreted: "allow" | "deny" | undefined;
+      if (raw && asked.ask) {
+        if (asked.guard) {
+          const visible = await this.#b.over(JSON.parse(asked.guard)).then(over => over === undefined, () => false);
+          requireOpenTurn();
+          if (!visible || !unchanged() || candidate()?.id !== raw.id || questionTouched()) throw new Error("The approval question is no longer available to read.");
+        }
+        const value = await interpretReply(this.#b.env, approvalPrompt(JSON.parse(asked.ask)), [], raw.text!, "worker").catch(() => "unreadable");
+        requireOpenTurn();
+        if (!unchanged() || candidate()?.id !== raw.id || questionTouched() ||
+            this.#s.rows("SELECT 1 FROM outbox WHERE idem=? AND status='sent' AND closed IS NULL", pending.ask).length !== 1) throw new Error(CHANGED);
+        interpreted = value === "approve" ? "allow" : value === "veto" ? "deny" : undefined;
+        if (!interpreted) {
+          const clarify = noticeFor("workerClarify", raw.text!);
+          this.#b.enqueue(`worker-clarify:${pending.ask}:${raw.id}`, run.session_id, null, clarify, undefined, undefined, { target: asked.target });
+          throw new Error("The worker is still waiting. The requester was asked to clarify by replying to the original approval question.");
+        }
+      }
       const shared = this.#s.scope().kind !== "user";
       const checks = decision === "allow" && shared && (pending as { source?: string }).source === "proxy";
       // The judgement, from what is stored as it is asked: made now, and made again once whoever approved has been asked about.
@@ -1720,6 +1753,7 @@ export class Tasks implements Wakes {
         return decidingReply(decision, pending, {
           replies,
           unresolved: received.unresolved,
+          workerReply: event => event.id === raw?.id && candidate()?.id === event.id ? interpreted : undefined,
           // A refusal from any member wins over an approval. That includes one that arrived after
           // this run started and is still waiting in the inbox.
           queued: () =>
@@ -2481,8 +2515,8 @@ export class ItemPaused extends Error {
 /** The text counterpart of a structured approval card, including deny-only questions. */
 export function approvalPrompt(q: ApprovalQuestion): string {
   const what = q.kind === "command" ? `run this command:\n${q.detail}` : q.detail + ".";
-  const how = q.can_approve ? `To approve, reply: approve ${q.code}` : "This is too long to show in full, so it cannot be approved.";
-  return `Task "${q.title}" is paused and needs approval to ${what}\n\n${how}\nTo refuse, reply: deny ${q.code}`;
+  const how = q.can_approve ? "Reply to this question to say whether the worker may proceed." : "This is too long to show in full, so it cannot be approved. Reply to this question to refuse.";
+  return `Task "${q.title}" is paused and needs approval to ${what}\n\n${how}`;
 }
 
 /** What a held request would do, in words. Built from the worker's structured report. */
@@ -2500,7 +2534,7 @@ function renderEnding(task: Row, kind: WorkerEventKind, body: Record<string, unk
   const head = `Task ${task.id} "${task.title}"`;
   if (kind === "needs_input") {
     const what = String(body.what ?? describeRequest(body));
-    const told = body.delivered ? `The people here have already been asked by the system, with the code ${body.code}. Do not ask again. When one of them replies, pass their decision on with answer_task.` : "The question could not be delivered to anyone here.";
+    const told = body.delivered ? `The people here have already been asked by the system about this action. Wait for their reply and use answer_task. If the answer is unclear, ask them to clarify by replying to the approval question.` : "The question could not be delivered to anyone here.";
     return `${head} is paused and needs approval to ${what} ${told}`;
   }
   if (kind === "result") return `${head} finished.${readsOf(body.github_reads)} The worker's own summary (unverified): ${clipResult(String(body.text ?? ""))}`;

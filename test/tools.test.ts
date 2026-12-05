@@ -2,7 +2,7 @@ import { runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { beforeEach, describe, expect, it } from "vitest";
 
-import { brain, call, installFakeModel, message, model, modelCalls, say, wake } from "./helpers";
+import { brain, call, installFakeModel, message, model, modelCalls, pendingWorkerCode, say, wake } from "./helpers";
 import { privateSessionKey } from "../src/events";
 import { pages, reads } from "./notes";
 
@@ -184,7 +184,7 @@ describe("a connector's tools", () => {
     await wake(stub);
     const id: string = (await stub.inspect()).tasks[0].id;
     await stub.taskEvent(id, 1, "needs_input", { source: "gate", id: "q-1", command: "rm -rf build" });
-    const code = (await stub.outboxSince("console", 0)).find((m: any) => m.text.includes("needs approval")).text.match(/approve ([A-Z0-9]{4})/)[1];
+    const code = await pendingWorkerCode(stub,id);
     // The person names that code in their private conversation. It stays there.
     await stub.ingest(own(`approve ${code}, and by the way my codename is HERON`, { data: { origin: ORIGIN, direct: true, route_by_code: true } }));
     const row = await runInDurableObject(stub, (_i: unknown, state: DurableObjectState) => state.storage.sql.exec("SELECT session_key, data FROM inbox WHERE text LIKE '%HERON%'").one());

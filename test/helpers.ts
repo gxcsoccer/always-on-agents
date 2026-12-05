@@ -4,6 +4,7 @@
  */
 import { alarmRPC } from "./do-timing";
 import { env } from "cloudflare:workers";
+import { runInDurableObject } from "cloudflare:test";
 import { afterEach, expect, vi } from "vitest";
 import { toolTableProblems } from "./strict-tool-schemas";
 
@@ -16,6 +17,7 @@ type Output = Record<string, unknown>;
 const script: (Output[] | { status: number; body: string })[] = [];
 /** The request bodies the Brain sent to the model. */
 export const modelCalls: any[] = [];
+let workerDecision: string | undefined;
 
 // Check every serialized variant, even in runs where the Brain catches provider errors.
 const validTables = new Set<string>();
@@ -32,6 +34,7 @@ export function toolOutputs(): any[] {
 
 export function installFakeModel() {
   script.length = 0;
+  workerDecision = undefined;
   modelCalls.length = 0;
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
@@ -49,6 +52,9 @@ export function installFakeModel() {
       }
     }
     modelCalls.push(body);
+    if (body.text?.format?.name === "worker_approval_reply") {
+      return Response.json({ status: "completed", output: [say(JSON.stringify({ decision: workerDecision ?? "uncertain" }))] });
+    }
     const next = script.shift();
     if (!next) throw new Error("the fake model was called more often than the test scripted");
     if (!Array.isArray(next)) return new Response(next.body, { status: next.status });
@@ -57,6 +63,7 @@ export function installFakeModel() {
 }
 
 export const model = {
+  workerReply(decision: "approve" | "veto" | "uncertain") { workerDecision = decision; },
   replies(...outputs: Output[][]) {
     script.push(...outputs);
   },
@@ -82,6 +89,11 @@ export const call = (name: string, args: Record<string, unknown>, id = `call_${+
 export const say = (text: string): Output => ({ type: "message", role: "assistant", content: [{ type: "output_text", text }] });
 
 let eventCounter = 0;
+export function pendingWorkerCode(stub: ReturnType<typeof brain>["stub"], id: string): Promise<string> {
+  return runInDurableObject(stub, (_instance, state) =>
+    state.storage.sql.exec<{code: string}>("SELECT json_extract(pending,'$.code') AS code FROM tasks WHERE id=?", id).one().code);
+}
+
 export function message(text: string, overrides: Partial<InboundEvent> & { user?: string } = {}): InboundEvent {
   const { user = "alice", ...rest } = overrides;
   // A message that names a subject is one that can be edited where it was written. It comes from
