@@ -1,4 +1,5 @@
 import type { ConnectorViewer } from "../connector-viewer";
+import { canonicalTurnIdSql } from "./turn-runs";
 import { mayStopTurn } from "./turn-stops";
 import { openOutcome, sameEntry } from "../run-panel";
 import { verifiedGithubEntry } from "../connectors/github-viewer";
@@ -33,7 +34,7 @@ import { webMessages, webQuote, webSessionKey, ensureWebTimeline } from "../web/
 import { workSpan } from "../work-trace";
 import { WORK_PAGE_SIZE, workOrder } from "../web/work-list";
 import { recordWorkSpan, listWorks, workTitle, workRow, workDetail, decisionFor } from "../web/works";
-import type { Env } from "../env";
+import { teamWorkflowsEnabled, type Env } from "../env";
 import { type InboundEvent, type Principal, scopeName, isPrivateSession, type Target, type WorkerEventKind } from "../events";
 import { messageText, respond } from "../model/openai";
 import { standsInChat } from "../connectors/feishu-docs";
@@ -319,6 +320,7 @@ export class BrainAgent extends DurableObject<Env> {
       actedFor: (runId) => this.#runner.actingFor(runId)?.person,
       showClosed: (ask) => this.#tasks.showClosed(ask),
       watchGate: async (row, window) => {
+        if (row.idem.startsWith("workflow-grant:")) return teamWorkflowsEnabled(this.env) && this.#workflows.recovery.deliverable(row.idem) && (!row.uncertain || (window && Date.now()-row.created_at < window)) ? "send" : "void";
         if (row.idem.startsWith("workflow:")) return await this.#workflows.runtime.outputStands(row.idem,row.target) && (!row.uncertain || (window && Date.now()-row.created_at<window)) ? "send" : "void";
         if (!/^workflow-(preview|guidance):/.test(row.idem)) return this.#watch.gate(row, window);
         if (row.uncertain && (!window || Date.now() - row.created_at >= window)) return "void";
@@ -327,7 +329,11 @@ export class BrainAgent extends DurableObject<Env> {
       },
       githubOperationVisible: (id) => this.#operationVisible(id),
       watchSent: (row, receipt) => this.#watch.sent(row, receipt),
-      noticeSent: (idem, subject, at) => idem.startsWith("workflow:") ? this.#workflows.runtime.delivered(idem) : confirmDelivered(this.#store, idem, subject, at),
+      noticeSent: (idem, subject, at) => {
+        if (idem.startsWith("workflow-grant:")) return this.#workflows.recovery.delivered(idem);
+        if (idem.startsWith("workflow:")) return this.#workflows.runtime.delivered(idem);
+        return confirmDelivered(this.#store, idem, subject, at);
+      },
       confirmGate: (idem) => this.#confirmGate(idem),
       reviewReceipt: (key) => key.startsWith("pr_review_batch:")
         ? import("./review-result").then(({ reviewResult }) => reviewResult(this.env, this.#store, key.slice("pr_review_batch:".length), {
@@ -953,8 +959,18 @@ export class BrainAgent extends DurableObject<Env> {
     const at = this.#timers.nextWakeAt(Date.now());
     if (at !== null) await this.#wakeBy(at);
   }
+  async resumeAuthorizationDependents(tenant:string, owner:string, account:string, generation:number, mark?:string) {
+    if (!teamWorkflowsEnabled(this.env) || tenant !== this.#store.scope().tenant) return;
+    await this.resumeAuthorizationTimers(tenant,owner,account,generation);
+    await this.#workflows.recovery.installed(tenant,{owner,account,generation,mark});
+    await this.#wakeBy(Date.now());
+  }
   async pauseRevokedGrant(tenant: string, grant: GrantImpact, revoked: RevokedGrant) {
-    return pauseGrantDependents(this.#store,this.ctx.storage,tenant,grant,revoked,id => this.#workflows.runtime.remove(id));
+    if (!teamWorkflowsEnabled(this.env)) return {timers:[],workflows:[]};
+    const affected = pauseGrantDependents(this.#store,this.ctx.storage,tenant,grant,revoked,
+      id => this.#workflows.runtime.remove(id),(id,generation,def) => this.#workflows.recovery.paused(id,generation,def));
+    if (affected.workflows.length) await this.#wakeBy(Date.now());
+    return affected;
   }
   async authorizationImpact(tenant: string, grant: GrantImpact) {
     return grantImpact(this.#store,tenant,grant);
@@ -1769,20 +1785,31 @@ export class BrainAgent extends DurableObject<Env> {
 
   async webPost(id: string, text: string, replyTo?: string) {
     ensureWebTimeline(this.#store);
-    const stored = () => this.#store.rows<{ text: string; reply: string | null }>("SELECT text, json_extract(data, '$.web_reply') AS reply FROM inbox WHERE source = 'web' AND source_id = ?", id)[0];
+    const stored = () => this.#store.rows<{ id: number; text: string; reply: string | null }>("SELECT id, text, json_extract(data, '$.web_reply') AS reply FROM inbox WHERE source = 'web' AND source_id = ?", id)[0];
     const matches = (row: ReturnType<typeof stored>) => row?.text === text && row.reply === (replyTo ?? null);
+    // A new input has its own queued turn. After coalescing, replay returns the main turn;
+    // the original panel still reports "merged" and stops on it do not stop the main turn.
+    const receipt = (row: ReturnType<typeof stored>) => {
+      if (!row) return this.#store.turns ? { accepted: true as const, run: null } : { accepted: true as const };
+      if (!matches(row)) return "conflict" as const;
+      if (!this.#store.turns) return { accepted: true as const };
+      const [{ turn_id }] = this.#store.rows<{ turn_id: string | null }>(
+        "SELECT " + canonicalTurnIdSql("inbound", "?") + " AS turn_id", String(row.id),
+      );
+      return { accepted: true as const, run: turn_id ? { turn_id, scope: this.#store.scopeName() } : null };
+    };
     const previous = stored();
-    if (previous) return matches(previous) ? "accepted" : "conflict";
+    if (previous) return receipt(previous);
     const quote = replyTo && webQuote(this.#store, replyTo);
     if (replyTo && !quote) return "missing";
-    const { duplicate } = await workSpan("brain.web.receive",{"aoa.message.id":id},()=>this.ingest({
+    await workSpan("brain.web.receive",{"aoa.message.id":id},()=>this.ingest({
       source: "web", source_id: id, kind: "message", session_key: webSessionKey,
       principal: { kind: "human", id: this.#store.scope().id, explicit: true }, text,
       data: { direct: true, ...(quote ? { web_reply: replyTo, replies_to: quote.subject, replied_directly: true, quote_preview: quote.text.slice(0, 500) } : {}) },
       reply_to: { connector: "web", address: { session: webSessionKey } },
     }),span=>recordWorkSpan(this.#store,id,span));
     // Ingest may await connector lookups before inserting. Compare the winning payload on a concurrent retry.
-    return duplicate && !matches(stored()) ? "conflict" : "accepted";
+    return receipt(stored());
   }
 
   /**

@@ -95,17 +95,18 @@ function state(chat: Chat) {
 function recordedTurns(chat: Chat) {
   return rowsOf(chat.stub, "SELECT state,steps,due FROM workflow_batches WHERE tenant=? ORDER BY rowid", TENANT);
 }
-async function receiveSummary(chat: Chat, text: string, sendReviews: () => Promise<void>) {
+async function receiveSummary(chat: Chat, text: string, sendReviews: () => Promise<void>, expectedBatches = 1) {
   // Hold the clock while delivering events and let the production scheduler set the batch deadline.
   vi.useFakeTimers({ toFake: ["Date"] });
   model.replies([say(text)]);
   await sendReviews();
   await rest(chat.stub);
   const batches = await recordedTurns(chat);
-  expect(batches).toMatchObject([{ state: "open", steps: 0 }]);
+  expect(batches).toHaveLength(expectedBatches);
+  expect(batches.at(-1)).toMatchObject({ state: "open", steps: 0 });
   expect(chat.heard()).not.toContain(text);
-  expect(batches[0].due).toBeGreaterThan(Date.now());
-  vi.setSystemTime(batches[0].due);
+  expect(batches.at(-1)!.due).toBeGreaterThan(Date.now());
+  vi.setSystemTime(batches.at(-1)!.due);
   await rest(chat.stub);
   expect(chat.heard().filter((message) => message === text)).toHaveLength(1);
 }
@@ -142,15 +143,15 @@ async function review(id: number, repository = PRIVATE, number = 7) {
   expect(response.ok).toBe(true);
 }
 
-async function grantFromChat(member: Member) {
+async function grantFromChat(member: Member, account = member.account, repository = PRIVATE) {
   const direct = member.at();
   const prior = direct.cards().length;
-  model.replies([opens(PRIVATE, "授权验证", "测试事项")], [say("")]);
-  await direct.saysViaFeishu("请在 " + PRIVATE + " 创建测试事项并引导我授权。");
+  model.replies([opens(repository, "授权验证", "测试事项")], [say("")]);
+  await direct.saysViaFeishu("请在 " + repository + " 创建测试事项并引导我授权。");
   const cards = direct.cards().slice(prior);
   expect(cards).toHaveLength(1);
   model.replies(...done("已创建测试事项。"));
-  expect((await consent(linkOn(cards[0]), member.account)).status).toBe(200);
+  expect((await consent(linkOn(cards[0]), account)).status).toBe(200);
   await direct.settle();
 }
 
@@ -227,11 +228,12 @@ async function activate(
   fixture: Awaited<ReturnType<typeof authorizeMember>>,
   repository: string,
   checkRefusals = false,
+  destination = fixture.group,
 ) {
   const { member, other, group } = fixture;
   const personal = repository === PRIVATE;
   const tools = personal ? ["github_read", "review.approve"] : ["github_read"];
-  const chat = member.at(group);
+  const chat = member.at(destination || undefined);
   if (checkRefusals) {
     const outsider = person();
     world.gone.add(group + ":" + outsider.openId);
@@ -282,7 +284,7 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
     vi.unstubAllGlobals();
   });
 
-  it("authorizes, confirms, summarizes two reviews once, revokes and stops", async () => {
+  it("summarizes reviews, announces revoke once, resumes the same account and stops", async () => {
     const fixture = await authorizeMember();
     const { member, key, row } = fixture;
     const chat = await activate(fixture, PRIVATE, true);
@@ -327,22 +329,34 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
     );
     expect(await recordedTurns(chat)).toHaveLength(1);
     expect(modelCalls).toHaveLength(delivered);
-    expect(world.sent.slice(beforeRevoke)).toEqual([]);
-    const paused = await state(chat);
-    const groupMessages = chat.heard().length;
+    const pauseNotice = chat.heard().at(-1)!;
+    expect(pauseNotice).toContain(name);
+    expect(pauseNotice).toMatch(/授权已撤销.*同一账号/);
+    expect(world.sent.slice(beforeRevoke).map(m => m.content.text)).toEqual([pauseNotice]);
+    const beforeRestore = world.sent.length;
+    vi.setSystemTime(Date.now()+1);
 
     await grantFromChat(member);
     expect(await authRows(key, member)).toMatchObject([
       { authorization: { state: "active", providerLogin: loginOf(member.account) } },
     ]);
-    expect(chat.heard()).toHaveLength(groupMessages);
-    expect(await state(chat)).toEqual(paused);
-    const afterReauthorization = modelCalls.length;
-    await review(106);
     await rest(chat.stub);
-    expect(await state(chat)).toEqual(paused);
-    expect(modelCalls).toHaveLength(afterReauthorization);
-    expect(await recordedTurns(chat)).toHaveLength(1);
+    expect(await state(chat)).toMatchObject([{state:"active",generation:3}]);
+    const restored = chat.heard().at(-1)!;
+    expect(restored).toMatch(/变更评审.*工作流已恢复/);
+    expect(world.sent.slice(beforeRestore).filter(m => m.content.text === restored)).toHaveLength(1);
+    if (env.RUN_OUTCOMES === "record") {
+      const workflow = await visibleWorkflow(fixture);
+      const detail = await (await agentRequest(key, member, "workflows/"+workflow.id)).json<WorkflowDetail>();
+      for (const [outcome,reason] of [["resumed","grant_restored"],["paused","grant_revoked"]]) {
+        const turn = detail.recentTurns.find(t => t.trigger === "authorization" && t.outcome === outcome);
+        expect(turn?.run).toMatchObject({turn_id:expect.any(String),scope:TENANT+":chat:"+fixture.group});
+        const run = turn!.run!;
+        const panel = await agentRequest(key, member, "runs/"+run.turn_id+"?scope="+encodeURIComponent(run.scope));
+        expect(await panel.json()).toMatchObject({outcome,reason_code:reason});
+      }
+    }
+    await receiveSummary(chat,"恢复后的新评审。",() => review(106),2);
 
     model.replies([call("team_workflow", { operation: "stop", workflowName: name })], [say("")]);
     await chat.saysViaFeishu("停止工作流：" + name);
@@ -352,10 +366,96 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
     const stopped = modelCalls.length;
     await review(104);
     await rest(chat.stub);
-    expect(await recordedTurns(chat)).toHaveLength(1);
+    expect(await recordedTurns(chat)).toHaveLength(2);
     expect(modelCalls).toHaveLength(stopped);
     expect(chat.heard().filter((t) => t === summary)).toHaveLength(1);
   }, 15_000);
+
+  it("asks once for a different account and only accepts the setter’s reply in the original group", async () => {
+    const fixture = await authorizeMember();
+    const { member, other, key, row, group } = fixture;
+    const chat = await activate(fixture, PRIVATE);
+    await revoke(key, member, row.id, row.authorization.version!, "change-account");
+    await rest(chat.stub);
+    world.repos.get(PRIVATE)!.members.push(other.account);
+    await grantFromChat(member, other.account);
+    await rest(chat.stub);
+    const offered = world.sent.filter(m => m.content.text?.includes("账号已更换"));
+    expect(offered).toHaveLength(1);
+    expect(chat.heard()).toContain(offered[0].content.text);
+    const parent = sentMessageId(world.sent.indexOf(offered[0]));
+    let promptPanel: string | undefined;
+    if (env.RUN_OUTCOMES === "record") {
+      const row = await visibleWorkflow(fixture);
+      expect(row.lastTurn?.outcome).toBe("waiting_confirmation");
+      expect(row.lastTurn?.run).toMatchObject({turn_id:expect.any(String),scope:TENANT+":chat:"+group});
+      const run = row.lastTurn!.run!;
+      promptPanel = "runs/"+run.turn_id+"?scope="+encodeURIComponent(run.scope);
+    }
+    await replyToPreview(other.at(group),parent,"同意");
+    expect(await state(chat)).toMatchObject([{state:"paused"}]);
+    await replyToPreview(chat,parent,"现在会恢复吗？");
+    expect(await state(chat)).toMatchObject([{state:"paused"}]);
+    await replyToPreview(chat,parent,"同意");
+    expect(await state(chat)).toMatchObject([{state:"active",generation:3}]);
+    expect(chat.heard().filter(text => text.includes("工作流已恢复"))).toHaveLength(1);
+    if (promptPanel) {
+      const result = await agentRequest(key,member,promptPanel);
+      expect(await result.json()).toMatchObject({outcome:"resumed",reason_code:"grant_restored"});
+    }
+    await replyToPreview(chat,parent,"同意");
+    expect(await state(chat)).toMatchObject([{state:"active",generation:3}]);
+    expect(chat.heard().filter(text => text.includes("工作流已恢复"))).toHaveLength(1);
+  },15_000);
+
+  it("delivers a direct workflow's pause to its original private conversation only", async () => {
+    const fixture = await authorizeMember();
+    const direct = await activate(fixture,PRIVATE,false,"");
+    const before = world.sent.length;
+    const {key,member,row} = fixture;
+    await revoke(key,member,row.id,row.authorization.version!,"private-only");
+    await rest(direct.stub);
+    const notice = direct.heard().at(-1)!;
+    expect(notice).toContain("GitHub 授权已撤销");
+    expect(world.sent.slice(before).map(m => m.content.text)).toEqual([notice]);
+    expect(member.at(fixture.group).heard()).not.toContain(notice);
+  },15_000);
+
+  it("accepts an adjacent ordinary reply from the setter after a provider-side revoke", async () => {
+    const fixture = await authorizeMember();
+    const {member,other} = fixture;
+    const chat = await activate(fixture,PRIVATE);
+    const owner = await member.grant();
+    await owner.drop(member.account);
+    await member.at().settle();
+    await rest(chat.stub);
+    expect((await visibleWorkflow(fixture)).pauseReason).toEqual({code:"grant_revoked"});
+    expect(chat.heard().filter(text => text.includes("GitHub 授权已撤销"))).toHaveLength(1);
+    world.repos.get(PRIVATE)!.members.push(other.account);
+    await grantFromChat(member,other.account);
+    await rest(chat.stub);
+    expect(chat.heard().at(-1)).toContain("账号已更换");
+    model.replies([call("team_workflow",{operation:"answer"})],[say("")]);
+    await chat.saysViaFeishu("同意");
+    expect(await state(chat)).toMatchObject([{state:"active",generation:3}]);
+  },15_000);
+
+  it.each(["membership","repository","budget"] as const)("keeps the workflow paused and explains a failed %s check once", async issue => {
+    const fixture = await authorizeMember();
+    const {member, group, key, row} = fixture;
+    const chat = await activate(fixture, PRIVATE);
+    await revoke(key, member, row.id, row.authorization.version!, "recheck-"+issue);
+    await rest(chat.stub);
+    if (issue === "membership") world.gone.add(group+":"+member.openId);
+    if (issue === "repository") world.hiddenFrom.add(PRIVATE+":"+member.account);
+    if (issue === "budget") await rowsOf(chat.stub,"INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)","tokens:"+new Date().toISOString().slice(0,10),"2000000000");
+    await grantFromChat(member,member.account,PUBLIC);
+    await rest(chat.stub);
+    expect(await state(chat)).toMatchObject([{state:"paused",generation:2}]);
+    const reason = {membership:"会话的成员", repository:"仓库权限", budget:"预算不足"}[issue];
+    expect(chat.heard().filter(text => text.includes(reason))).toHaveLength(1);
+    expect(world.sent.filter(m => m.content.text?.includes(reason))).toHaveLength(1);
+  },15_000);
 
   it("refuses another group member's stop request and delivers the refusal to the group", async () => {
     const fixture = await authorizeMember();
@@ -555,7 +655,16 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
     });
     const active = await browser(flow);
     expect(active.status).toBe(200);
-    expect(await active.json()).toMatchObject({ status: "active", recentTurns: [expect.anything()] });
+    const runningWorkflow = await active.json<WorkflowDetail>();
+    expect(runningWorkflow).toMatchObject({ status: "active", recentTurns: [expect.anything()] });
+    const turn = runningWorkflow.recentTurns[0];
+    if (env.RUN_OUTCOMES === "record") {
+      expect(turn.run).toMatchObject({ turn_id: expect.any(String), scope: expect.any(String) });
+      const ref = turn.run!;
+      const panel = await browser("runs/" + ref.turn_id + "?" + new URLSearchParams({ scope: ref.scope }));
+      expect(panel.status).toBe(200);
+      expect(await panel.json()).toMatchObject({ turn_id: ref.turn_id });
+    } else expect(turn).not.toHaveProperty("run");
     // The chat-side owner revokes. The unlinked web account can only observe its effect.
     expect((await revoke(key, member, row.id, row.authorization.version!, "member-revoke")).status).toBe(200);
     const beforeReview = modelCalls.length;

@@ -75,6 +75,7 @@ export function grantImpact(
     if (rows.length < 100) break;
     after = rows[rows.length - 1].id;
   }
+  if (revoked?.workflowsOnly) return affects;
   const generation: number = JSON.parse(grant.generation)[0];
   const accountKey = JSON.stringify([grant.name, grant.account]);
   if (revoked && Number(s.meta("timer-grant-restored:" + accountKey) ?? -1) > generation)
@@ -120,6 +121,7 @@ export function pauseGrantDependents(
   grant: GrantImpact,
   revoked: RevokedGrant,
   cleanup: (id: string) => void,
+  onPause: (id: string, generation: number, def: Confirmed) => void,
 ): Affects {
   if (tenant !== s.scope().tenant) throw Error("Grant belongs to a different tenant");
   return storage.transactionSync(() => {
@@ -129,11 +131,16 @@ export function pauseGrantDependents(
     const affected = grantImpact(s, tenant, grant, revoked);
     const pauseReason = {
       code: "grant_revoked",
-      authorization: { id: revoked.id, member: grant.entry.subject },
+      ...(revoked.id && { authorization: { id: revoked.id, member: grant.entry.subject } }),
     };
     for (const { id } of affected.workflows) {
       const def = JSON.parse(definitions(s, id)[0].value) as Confirmed;
-      const pauseAuthorization = { id: revoked.id, entry: grant.entry };
+      const priorPause = def.active.state === "paused" && def.pauseReason !== "grant_revoked";
+      const pauseAuthorization = {
+        id: revoked.id,
+        entry: grant.entry,
+        ...(priorPause && { previousPause: def.pauseReason ?? "manual" }),
+      };
       if (def.active.state === "paused") {
         s.sql.exec(
           "UPDATE team_workflows SET value=? WHERE tenant=? AND kind='definition' AND id=?",
@@ -147,6 +154,7 @@ export function pauseGrantDependents(
           tenant,
           id,
         );
+        if (!priorPause) onPause(id, def.active.generation, def);
         continue;
       }
       const authority = bindingAuthority(def.active.spec);
@@ -173,6 +181,7 @@ export function pauseGrantDependents(
             tenant,
             id,
           );
+          onPause(id, result.generation, def);
           cleanup(id);
           return true;
         },
@@ -202,6 +211,15 @@ export function pauseGrantDependents(
   });
 }
 
+export type AccountGrant = { owner: string; account: string; generation: number; mark?: string };
+
+// A new credential on this owner can restore a previous grant automatically only
+// if the provider's immutable account id still matches.
+export function restoredGrant(previous: AccountGrant, current: AccountGrant) {
+  if (previous.owner !== current.owner || previous.generation >= current.generation) return;
+  return previous.account === current.account ? "same" : "changed";
+}
+
 // A later giving of the same account restores only reminders paused on this grant.
 // An old pause RPC arriving after the restore sees the generation fence above.
 export function restoreAccountTimers(
@@ -220,18 +238,18 @@ export function restoreAccountTimers(
       !s.rows("SELECT 1 FROM sqlite_master WHERE type='table' AND name='timer_grant_pauses'").length
     )
       return;
-    s.sql.exec(
-      `UPDATE timers SET status='active',data=json_remove(data,'$.pauseReason') WHERE status='paused'
-      AND id IN (SELECT timer FROM timer_grant_pauses WHERE owner=? AND account=? AND generation<?)`,
+    const current = { owner, account, generation };
+    const paused = s.rows<AccountGrant & { timer: string }>(
+      "SELECT timer,owner,account,generation FROM timer_grant_pauses WHERE owner=?",
       owner,
-      account,
-      generation,
     );
-    s.sql.exec(
-      "DELETE FROM timer_grant_pauses WHERE owner=? AND account=? AND generation<?",
-      owner,
-      account,
-      generation,
-    );
+    for (const row of paused) {
+      if (restoredGrant(row, current) !== "same") continue;
+      s.sql.exec(
+        "UPDATE timers SET status='active',data=json_remove(data,'$.pauseReason') WHERE id=? AND status='paused'",
+        row.timer,
+      );
+      s.sql.exec("DELETE FROM timer_grant_pauses WHERE timer=?", row.timer);
+    }
   });
 }

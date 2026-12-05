@@ -1,6 +1,6 @@
 import type { Entry } from "./connectors/declarations";
 import type { ScopeKind } from "./events";
-import type { RunOutcome } from "./run-panel";
+import type { RunOutcome, RunReference } from "./run-panel";
 
 export type TurnOutcome = RunOutcome;
 export type WorkflowTurn = {
@@ -8,6 +8,7 @@ export type WorkflowTurn = {
   trigger: string;
   outcome: TurnOutcome;
   workId: string | null;
+  run?: RunReference | null;
   tokens: number | null;
 };
 export type WorkflowTrigger = {
@@ -31,7 +32,7 @@ export type WorkflowItem = {
   stoppedBy?: { memberId: string; name?: string };
   limits: { dailyTokens: number; hopLimit: number; windowMs: number };
   usageToday: { tokens: number; turns: number };
-  lastTurn?: Pick<WorkflowTurn, "at" | "outcome" | "workId">;
+  lastTurn?: Pick<WorkflowTurn, "at" | "outcome" | "workId" | "run">;
   trigger: WorkflowTrigger;
   runsAs: { kind: "personal" | "installation" | "public"; memberId?: string; name?: string };
   can: { stop: boolean };
@@ -42,5 +43,5 @@ export type Affects = {
   timers: { id: string; name: string }[];
   workflows: { id: string; name: string }[];
 };
-export type RevokedGrant = { id: string; version: string; at: number };
+export type RevokedGrant = { id?: string; version: string; at: number; workflowsOnly?: true };
 export type GrantImpact = { name: string; account: string; generation: string; entry: Entry };
