@@ -31,7 +31,7 @@ export function pinGithubSlot<S extends Exclude<Slot, "send">, F extends Native>
 /** Native ABIs for declaration dispatch carry host-owned values that cannot
  * cross the JSON SDK (a grant stub, an outbox claim, or a complete legacy receipt).
  * Only these stages can prepare a native executor, and only for their registered binding. */
-export function pinGithubDispatch<S extends "read.execute" | "lowWrite.execute" | "route.verify" | "freeze" | "recheck" | "readback" | "normalize" | "standing" | "deliver", F extends Native, H extends Native = F>(
+export function pinGithubDispatch<S extends "read.execute" | "lowWrite.execute" | "route.verify" | "freeze" | "recheck" | "readback" | "normalize" | "standing" | "deliver" | "match" | "validate" | "fingerprint", F extends Native, H extends Native = F>(
   name: string, slot: S, resolve: () => F, host?: () => H,
 ) {
   const pin = pinGithubSlot(name, slot, resolve);

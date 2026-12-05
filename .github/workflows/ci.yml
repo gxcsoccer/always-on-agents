@@ -83,6 +83,9 @@ jobs:
           - github-read-shadow
           - github-write-shadow
           - github-read,github-write
+          - github-triggers-shadow
+          - github-triggers
+          - github-read,github-write,github-triggers
         include:
           - declarations: ''
             workflows: shadow

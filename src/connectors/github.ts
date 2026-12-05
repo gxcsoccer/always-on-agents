@@ -1,3 +1,4 @@
+import { githubWatchMatchers, triggerMode } from "./github-trigger-dispatch";
 import { githubDispatch, githubDispatchMode, offeredGithubReads } from "./github-dispatch";
 /**
  * GitHub connector.
@@ -569,11 +570,12 @@ export async function handleGithubWebhook(request: Request, env: Env): Promise<R
       mentionUnavailable = setup[entry]?.state !== "ready";
     }
   }
-  const opened = openedOf(type, payload);
+  const watches = triggerMode(env) === "off" ? { opened: openedOf, update: updateOf } : await githubWatchMatchers(env, type, payload?.action === "opened");
+  const opened = watches.opened(type, payload);
   if (opened) await registry(env).takeOpened(tenant, opened, { ...opened, ...(installation ? { installation } : {}), ...(direct && !mentionUnavailable ? { mention: direct.reply_to!.address } : {}) });
   // Updates of what is there (RFC #231): comments, state changes, review requests and reviews; none of their words kept,
   // and nothing of what we did ourselves. And words an update was told from that were taken back.
-  const update = updateOf(type, payload, env.GITHUB_APP_ID || undefined);
+  const update = watches.update(type, payload, env.GITHUB_APP_ID || undefined);
   if (update) await registry(env).takeUpdate(tenant, update, { ...update, ...(installation ? { installation } : {}), ...(direct && !mentionUnavailable ? { mention: direct.reply_to!.address } : {}) });
   const gone = materialGoneOf(type, payload);
   if (gone) await registry(env).watchMaterialGone(tenant, gone.repo_id, gone.ref);

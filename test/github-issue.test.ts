@@ -7426,11 +7426,15 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
     await group.says("Track the review of " + PUBLIC + "#76 every ten minutes.");
     const [timer] = await rowsOf(group.stub, "SELECT t.id,p.resource AS probe,t.delegation FROM timers t JOIN timer_probes p ON p.timer=t.id");
     expect(JSON.parse(timer.probe)).toEqual(probe);
-    const tick = async (calls: number) => {
-      const before = modelCalls.length, messages = world.sent.length;
+    // Earlier rows can contain additional model fields. Only the declared projection is observed.
+    await rowsOf(group.stub, "UPDATE timer_probes SET resource=? WHERE timer=?",
+      JSON.stringify({ ...probe, extra: "legacy", resources: probe.resources.map(r => ({ ...r, extra: true })) }), timer.id);
+    const tick = async (calls: number, expectedReads = failed ? 1 : 3) => {
+      const before = modelCalls.length, messages = world.sent.length, providerCalls = reads;
       if (calls) model.replies([say("")]);
       await fire(group.stub);
       expect(modelCalls.length - before).toBe(calls);
+      expect(reads - providerCalls).toBe(expectedReads);
       if (calls === 0) expect(world.sent).toHaveLength(messages);
     };
     const fingerprint = () => JSON.parse(modelCalls.at(-1).input.at(-1).content.replace("Timer change probe fingerprints ", ""));
@@ -7452,7 +7456,7 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
     expect(fingerprint().previous).toBeNull();
     const before = reads;
     await rowsOf(group.stub, "UPDATE timers SET delegation=? WHERE id=?", JSON.stringify({ ...JSON.parse(timer.delegation), grants: [] }), timer.id);
-    await tick(1);
+    await tick(1, 0);
     expect(reads).toBe(before);
     await rowsOf(group.stub, "UPDATE timers SET delegation=? WHERE id=?", timer.delegation, timer.id);
     await tick(1);

@@ -1,3 +1,5 @@
+import { prepareGithubTriggers } from "../src/connectors/github-trigger-dispatch";
+import { githubDispatchModes } from "../src/connectors/github-dispatch-modes";
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { offeredFor, toolsOn } from "../src/connectors";
@@ -132,15 +134,23 @@ it("uses the selected plan and exposes metadata-only differences to the parity a
   expect(githubWriteMode(mixed)).toBe("github-write-shadow");
 });
 
-it("rejects invalid mode lists before either dispatcher runs a plan", () => {
-  const plan = vi.fn();
+it("falls back across the whole list and reports invalid configuration only once per isolate", async () => {
+  const error = vi.spyOn(console, "error").mockImplementation(() => {});
+  const native = vi.fn(() => "native"), declared = vi.fn(() => "declared");
   for (const value of ["unknown", "github-read,unknown", "github-write,", "github-read,,github-write",
-    "github-read,github-read-shadow", "github-write-shadow,github-write", "github-read,github-read"]) {
+    "github-read,github-read-shadow", "github-write-shadow,github-write", "github-triggers,github-triggers-shadow"]) {
     const config = settings(value);
-    expect(() => githubDispatch(config, "resolve", plan, plan)).toThrow("CONNECTOR_DECLARATIONS");
-    expect(() => githubWriteDispatch(config, "send", plan, plan)).toThrow("CONNECTOR_DECLARATIONS");
+    expect(await githubDispatch(config, "resolve", native, declared)).toBe("native");
+    expect(await githubWriteDispatch(config, "send", native, declared)).toBe("native");
+    expect(await prepareGithubTriggers(config)).toBeUndefined();
+    expect(githubDispatchModes(value)).toEqual({ read: "off", write: "off", triggers: "off" });
   }
-  expect(plan).not.toHaveBeenCalled();
+  for (const malformed of [null, false, {}, 42]) {
+    expect(githubDispatchModes(malformed)).toEqual({ read: "off", write: "off", triggers: "off" });
+  }
+  expect(declared).not.toHaveBeenCalled();
+  expect(error.mock.calls).toEqual([[JSON.stringify({ event: "invalid_connector_declarations", reason: "unknown_entry", fallback: "native" })]]);
+  expect(githubDispatchModes("github-triggers,github-write-shadow,github-read")).toEqual({ read: "github-read", write: "github-write-shadow", triggers: "github-triggers" });
 });
 
 it("honors the Worker binding for the whole existing suite", async () => {

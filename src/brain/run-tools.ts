@@ -1,3 +1,4 @@
+import { declaredSchedule, githubChangeProbe, prepareGithubTriggers, triggerMode, type GithubTriggers } from "../connectors/github-trigger-dispatch";
 import { checkLowApproval } from "./github-low-approvals";
 import { shadow } from "../connector-shadow";
 /**
@@ -1509,24 +1510,33 @@ export class RunTools {
       },
 
       setTimer: (callId, delaySeconds, note, repeat, stopAfterReminding = false, reads = [], acts = [], probe) => {
-        if (probe && (!repeat || typeof probe.connector !== "string" || !isOn(this.#b.env, probe.connector) ||
-            !reads.includes(probe.repository) || !connector(probe.connector)?.timerProbe?.validate(probe)))
-          throw new Error("a probe needs a supported resource in a recurring timer's own reads");
-        if (delaySeconds < 5 || delaySeconds > 366 * 86_400) throw new Error("delay_seconds must be between 5 and one year");
-        if (repeat !== null && repeat < 60) throw new Error("repeat_every_seconds must be at least 60");
-        const id = `tmr_${callId.replace(/[^A-Za-z0-9]/g, "").slice(-24)}`;
-        const fresh = this.#s.rows("SELECT 1 FROM timers WHERE id = ?", id).length === 0;
-        // What it is to read when it fires, settled before it is set (RFC #236): a repository not confirmed as the
-        // person's to read is not left to be found out when it fires; the reminder is not set, and they are asked now.
-        // (One that reads none, or a replayed call, is set at once, as ever.)
-        if (fresh && (reads.length > 0 || acts.length > 0))
-          return Promise.all([reads.length > 0 ? this.#readsOf(run, reads) : { names: [], grants: [] as ReminderGrant[], anchors: [], unconfirmed: [] }, acts.length > 0 ? writesForTimer(acts, { call: callId, note, repeats: repeat !== null }) : {}]).then(async ([settled, writes]) => {
-            // (What it writes on, it reads to find what to write: as anyone, or under this chat's link, where that is how
-            // it would be read; never in the setter's name for that alone. Each bound as any other item.)
-            const extra = await this.#writeReads(run, (writes as { writes?: WriteTuple[] }).writes ?? [], settled.grants ?? []);
-            return setIt(id, fresh, { ...settled, ...writes, grants: [...(settled.grants ?? []), ...extra] }, delaySeconds, note, repeat, stopAfterReminding, probe);
-          });
-        return setIt(id, fresh, { names: [], anchors: [], unconfirmed: [] }, delaySeconds, note, repeat, stopAfterReminding);
+        const save = (triggers?: GithubTriggers) => {
+          const cadence = repeat === null ? "once" : "recurring";
+          const schedule = triggers?.choose("timer", () => cadence, c => declaredSchedule(c, cadence).cadence) ?? cadence;
+          if (probe) {
+            const native = connector(probe.connector)?.timerProbe;
+            if (!repeat || schedule !== "recurring" || typeof probe.connector !== "string" || !isOn(this.#b.env, probe.connector) || !reads.includes(probe.repository) ||
+                !(triggers && probe.connector === "github" ? githubChangeProbe(triggers, probe, native)?.valid : native?.validate(probe)))
+              throw new Error("a probe needs a supported resource in a recurring timer's own reads");
+          }
+          if (delaySeconds < 5 || delaySeconds > 366 * 86_400) throw new Error("delay_seconds must be between 5 and one year");
+          if (repeat !== null && repeat < 60) throw new Error("repeat_every_seconds must be at least 60");
+          const id = `tmr_${callId.replace(/[^A-Za-z0-9]/g, "").slice(-24)}`;
+          const fresh = this.#s.rows("SELECT 1 FROM timers WHERE id = ?", id).length === 0;
+          // What it is to read when it fires, settled before it is set (RFC #236): a repository not confirmed as the
+          // person's to read is not left to be found out when it fires; the reminder is not set, and they are asked now.
+          // (One that reads none, or a replayed call, is set at once, as ever.)
+          if (fresh && (reads.length > 0 || acts.length > 0))
+            return Promise.all([reads.length > 0 ? this.#readsOf(run, reads) : { names: [], grants: [] as ReminderGrant[], anchors: [], unconfirmed: [] }, acts.length > 0 ? writesForTimer(acts, { call: callId, note, repeats: repeat !== null }) : {}]).then(async ([settled, writes]) => {
+              // (What it writes on, it reads to find what to write: as anyone, or under this chat's link, where that is how
+              // it would be read; never in the setter's name for that alone. Each bound as any other item.)
+              const extra = await this.#writeReads(run, (writes as { writes?: WriteTuple[] }).writes ?? [], settled.grants ?? []);
+              return setIt(id, fresh, { ...settled, ...writes, grants: [...(settled.grants ?? []), ...extra] }, delaySeconds, note, repeat, stopAfterReminding, probe);
+            });
+          return setIt(id, fresh, { names: [], anchors: [], unconfirmed: [] }, delaySeconds, note, repeat, stopAfterReminding);
+        };
+        return (reads.length || acts.length) && triggerMode(this.#b.env) !== "off"
+          ? prepareGithubTriggers(this.#b.env).then(save) : save();
       },
       listTimers: () => ({
         // The agent's own timers: not a task's watchdog, which is the system's and is told by the task it names.

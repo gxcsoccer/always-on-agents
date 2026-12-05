@@ -40,12 +40,18 @@ async function compileGithub() {
       throw new Error("missing GitHub write declaration");
     return tool;
   }
-  return { digest: entry.digest, channel, connection, read, write, pins, binding };
+  const triggers = Object.freeze(declarations.filter(d => d.kind === "trigger" && d.connection === connectionKey));
+  function trigger(key: string) {
+    const found = triggers.find(d => d.key === key);
+    if (!found || found.kind !== "trigger") throw Error("missing GitHub trigger declaration");
+    return found;
+  }
+  return { digest: entry.digest, channel, connection, read, write, pins, binding, triggers, trigger };
 }
 export type GithubCatalogue = Awaited<ReturnType<typeof compileGithub>>;
 let compiled: GithubCatalogue | undefined;
 // Cache only completed immutable definitions. In-flight work belongs to its Worker request.
-async function catalogue() { return compiled ?? (compiled = await compileGithub()); }
+export async function githubCatalogue() { return compiled ?? (compiled = await compileGithub()); }
 
 export function githubDispatchMode(env: Env) {
   return githubDispatchModes(env?.CONNECTOR_DECLARATIONS).read;
@@ -71,7 +77,7 @@ export function githubWriteDispatch<T>(env: Env, surface: string, native: () => 
 async function dispatch<T>(mode: ReturnType<typeof githubDispatchMode | typeof githubWriteMode>, surface: string,
   native: () => T | Promise<T>, declared: (c: GithubCatalogue) => T | Promise<T>, equal: (a: T, b: T) => boolean): Promise<T> {
   if (mode === "off") return native();
-  const fromBundle = async () => declared(await catalogue());
+  const fromBundle = async () => declared(await githubCatalogue());
   const [serve, compare] = (mode === "github-read" || mode === "github-write") ? [fromBundle, native] : [native, fromBundle];
   let result: T;
   try {
