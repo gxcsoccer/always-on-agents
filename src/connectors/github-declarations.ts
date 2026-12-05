@@ -2,7 +2,7 @@ import type { Binding, Json } from "./declarations";
 import type { Registration } from "./declarations/compile";
 import type { GitHubOperations } from "../brain/github-operations";
 import { redeemGithubSend } from "./github-claimed-send";
-import { githubConnector, normalize, verifySignature, commentStanding, deliverGithub } from "./github";
+import { githubConnector, normalize, verifySignature, commentStanding, nativeGithubDelivery } from "./github";
 import { appSetup, installationState, installationAllows, covers, installAddress } from "./github-app";
 import { freezeWrite, operationReadback, targetStands } from "./github-approved-write";
 import { watchRequirements, type Readiness } from "./github-capabilities";
@@ -11,14 +11,14 @@ import { GithubGrant, grantCallback, githubComment, githubCreateIssue, githubRea
 import { reviewSourcesVisible } from "./github-personal-review";
 import { classify, type Tier } from "./github-policy";
 import { githubProbe } from "./github-probe";
-import { apiAsked, bodyOf, githubApi, githubRead, readingIdentity, routeWrite } from "./github-read";
+import { apiAsked, bodyOf, githubApi, nativeApiRead, nativeGithubRead, readingIdentity, routeWrite } from "./github-read";
 import { attestReviewRead } from "./github-review-source";
 import { freezeSigned } from "./github-signed-commit";
 import { openedOf, updateOf } from "./github-watch";
 import type { ConnectorTool, ToolContext } from "./types";
 import { githubBundle } from "./github/bundle";
 import { githubRequirements, githubEventSources } from "./github-declaration-requirements";
-import { pinGithubSlot as pin } from "./github-declaration-invocation";
+import { pinGithubSlot as pin, pinGithubDispatch } from "./github-declaration-invocation";
 import { githubAdapterDigest } from "./github-adapter-digest";
 import instructions from "./github/skills/repository.md";
 import instructionsZh from "./github/skills/repository.zh-CN.md";
@@ -63,15 +63,6 @@ export function githubApiAction(repo: string, method: string, path: unknown, bod
   }
 }
 
-// The generic API also carries proposals and resumes. Its read slot accepts only the
-// same repository-scoped GET that the scheduled reader can make.
-function readApi(context: ToolContext, args: Record<string, unknown>) {
-  const method = String(args.method ?? "GET").toUpperCase();
-  if (context.resuming?.githubOperation || method !== "GET" || args.body != null ||
-      typeof args.repo !== "string" || githubApiAction(args.repo, method, args.path) !== "github_api")
-    throw new Error("expected a repository read");
-  return githubApi.run(context, args);
-}
 function editMembers(kind: "labels" | "assignees", verb: "add" | "remove"): ConnectorTool["run"] {
   return (context, args) => {
     if (context.resuming?.githubOperation || typeof args.repo !== "string") throw new Error("expected a membership edit");
@@ -107,8 +98,8 @@ export const githubPins = {
   usesPrivateInstallationRead: pin("usesPrivateInstallationRead", "when", () => (kind: Parameters<typeof watchRequirements>[0], hidden: boolean) => Object.keys(watchRequirements(kind, true, hidden).permissions).length > 0),
   readSource: pin("readSource", "source", () => attestReviewRead),
   mayShow: pin("mayShow", "audience", () => reviewSourcesVisible),
-  github_read: pin("github_read", "read.execute", () => githubRead.run),
-  github_api: pin("github_api", "read.execute", () => readApi),
+  github_read: pinGithubDispatch("github_read", "read.execute", () => nativeGithubRead),
+  github_api: pinGithubDispatch("github_api", "read.execute", () => nativeApiRead),
   github_create_issue: pin("github_create_issue", "lowWrite.execute", () => githubCreateIssue.run),
   github_comment: pin("github_comment", "lowWrite.execute", () => githubComment.run),
   github_ready_pr: pin("github_ready_pr", "lowWrite.execute", () => githubReadyPr.run),
@@ -126,10 +117,10 @@ export const githubPins = {
   operationReceipt: pin("operationReceipt", "readback", () => operationReadback),
   verifiedWebhook: pin("verifiedWebhook", "channel.verify", () => verifySignature),
   webhookKey: pin("webhookKey", "dedupe", () => normalize),
-  webhookEvents: pin("webhookEvents", "normalize", () => normalize),
+  webhookEvents: pinGithubDispatch("webhookEvents", "normalize", () => normalize),
   replyThread: pin("replyThread", "routeReply", () => normalize),
-  discussionStanding: pin("discussionStanding", "standing", () => commentStanding),
-  discussionDelivery: pin("discussionDelivery", "deliver", () => deliverGithub),
+  discussionStanding: pinGithubDispatch("discussionStanding", "standing", () => commentStanding),
+  discussionDelivery: pinGithubDispatch("discussionDelivery", "deliver", () => nativeGithubDelivery),
   boundRepository: pin("boundRepository", "resource", () => readingIdentity),
   openedMatch: pin("openedMatch", "match", () => openedOf),
   updateMatch: pin("updateMatch", "match", () => updateOf),
