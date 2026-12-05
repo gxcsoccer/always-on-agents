@@ -3,14 +3,13 @@ import type { Env } from "../env";
 import { scopeName } from "../events";
 import { registry } from "../registry";
 import { digest, randomToken, SESSION_SECONDS } from "./accounts";
+import { SESSION_COOKIE, WEB_TOKEN, validWebMutation, webCookie, webOriginConfigured } from "./session";
 
 import { workSpan } from "../work-trace";
 import { parseMemberChange } from "./members";
 
 const googleKeys = createRemoteJWKSet(new URL("https://www.googleapis.com/oauth2/v3/certs"));
-const SESSION = "__Host-aoa-session";
 const LOGIN = "__Host-aoa-login";
-const TOKEN = /^[a-f0-9]{64}$/;
 const MESSAGE = /^(p:(?:decision:ask:)?[a-f0-9-]{36}(?::\d{1,16})?|a:\d{1,16})$/;
 const COOKIE = "Path=/; HttpOnly; Secure; SameSite=Lax";
 
@@ -24,19 +23,8 @@ function json(data: unknown, status = 200, cookie?: string) {
   return Response.json(data, { status, headers });
 }
 const error = (message: string, status: number) => json({ error: message }, status);
-function cookie(request: Request, name: string): string {
-  const value =
-    request.headers
-      .get("Cookie")
-      ?.split(";")
-      .map((p) => p.trim())
-      .find((p) => p.startsWith(`${name}=`))
-      ?.slice(name.length + 1) ?? "";
-  return TOKEN.test(value) ? value : "";
-}
-
 async function login(request: Request, env: Env, credential: unknown) {
-  const challenge = cookie(request, LOGIN);
+  const challenge = webCookie(request, LOGIN);
   if (
     !challenge ||
     !env.WEB_GOOGLE_CLIENT_ID ||
@@ -77,7 +65,7 @@ async function login(request: Request, env: Env, credential: unknown) {
   const response = json(
     { ok: true },
     200,
-    `${SESSION}=${session.token}; ${COOKIE}; Max-Age=${SESSION_SECONDS}`,
+    `${SESSION_COOKIE}=${session.token}; ${COOKIE}; Max-Age=${SESSION_SECONDS}`,
   );
   response.headers.append("Set-Cookie", `${LOGIN}=; ${COOKIE}; Max-Age=0`);
   return response;
@@ -86,20 +74,11 @@ async function login(request: Request, env: Env, credential: unknown) {
 export async function handleWeb(request: Request, env: Env, path: string[]): Promise<Response> {
   const url = new URL(request.url);
   const route = path.join("/");
-  if (
-    !env.PUBLIC_ORIGIN ||
-    url.origin !== env.PUBLIC_ORIGIN.replace(/\/$/, "") ||
-    !env.WEB_GOOGLE_CLIENT_ID
-  )
+  if (!webOriginConfigured(request, env))
     return error("此部署尚未启用网页登录。", 503);
   if (!["GET", "POST"].includes(request.method)) return error("不支持该操作。", 405);
   const post = request.method === "POST";
-  if (
-    post &&
-    (request.headers.get("Origin") !== url.origin ||
-      request.headers.get("X-AOA-Web") !== "1" ||
-      request.headers.get("Content-Type")?.split(";")[0] !== "application/json")
-  )
+  if (post && !validWebMutation(request))
     return error("请从工作台页面重试。", 403);
   const data = post
     ? ((await request.json().catch(() => null)) as Record<string, unknown> | null)
@@ -115,7 +94,7 @@ export async function handleWeb(request: Request, env: Env, path: string[]): Pro
     );
   }
   if (route === "login" && post) return login(request, env, data.credential);
-  const token = cookie(request, SESSION);
+  const token = webCookie(request, SESSION_COOKIE) ?? "";
   const reg = registry(env);
   const member = token
     ? route === "session" && !post
@@ -126,12 +105,12 @@ export async function handleWeb(request: Request, env: Env, path: string[]): Pro
   if (route === "session" && !post) return json({ email: member.email, agents: member.agents });
   if (route === "logout" && post) {
     await reg.closeWebSession(token);
-    return json({ ok: true }, 200, `${SESSION}=; ${COOKIE}; Max-Age=0`);
+    return json({ ok: true }, 200, `${SESSION_COOKIE}=; ${COOKIE}; Max-Age=0`);
   }
   if (route === "invitations/accept" && post) {
     const agent =
       typeof data.invite === "string" &&
-      TOKEN.test(data.invite) &&
+      WEB_TOKEN.test(data.invite) &&
       (await reg.acceptWebOwner(token, data.invite));
     return agent ? json({ agent }) : error("邀请无效，或当前 Google 账号与邀请不符。", 403);
   }

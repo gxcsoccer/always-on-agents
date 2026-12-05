@@ -5,6 +5,7 @@ import { expect, it, vi } from "vitest";
 import type { Env } from "../src/env";
 import worker from "../src/index";
 import { registry } from "../src/registry";
+import { TurnRuns } from "../src/brain/turn-runs";
 import { call, installFakeModel, model, modelCalls, say, wake } from "./helpers";
 
 const origin = "https://agent.test";
@@ -666,4 +667,68 @@ it("reopens the requester's web work, forwards one note, and executes only the c
       )
     ).status,
   ).toBe(202);
+});
+
+it("checks the web session, live membership and CSRF on the agent API aliases", async () => {
+  const tenant = "connector-session";
+  const email = "connector-session@gmail.com";
+  const invitation = await invite(tenant, email);
+  const cookie = await member("connector-session-sub", email);
+  const base = "web/agents/" + tenant + "/connectors/github/";
+  const serverHeaders = {
+    Authorization: "Bearer test-admin",
+    "X-Aoa-Viewer": JSON.stringify({ viewerRole: "agentAdmin" }),
+  };
+  expect((await request(base + "readiness", undefined, "", serverHeaders)).status).toBe(401);
+  expect((await request(base + "readiness", undefined, cookie)).status).toBe(404);
+  expect((await request("web/invitations/accept", { invite: invitation }, cookie)).status).toBe(200);
+  expect((await request(base + "readiness", undefined, cookie)).status).toBe(200);
+  const missing = "a".repeat(32);
+  const remove = (extra: Record<string, string>) => exports.default.fetch(new Request(
+    origin + "/v1/" + base + "authorizations/" + missing, {
+      method: "DELETE",
+      headers: { Cookie: cookie, Origin: origin, "Content-Type": "application/json", "X-AOA-Web": "1", ...extra },
+    },
+  ));
+  for (const bad of [{ Origin: "https://other.test" }, { "X-AOA-Web": "" }, { "Content-Type": "text/plain" }])
+    expect((await remove(bad)).status).toBe(403);
+  expect((await remove({})).status).toBe(404);
+  const ownList = await request(base + "authorizations", undefined, cookie, serverHeaders);
+  expect(ownList.status).toBe(200);
+  expect(ownList.headers.get("vary")).toContain("Cookie");
+  expect(await ownList.json()).toMatchObject({ authorizations: [] });
+  await runInDurableObject(reg(), (_, state) => {
+    state.storage.sql.exec("UPDATE web_sessions SET expires=0 WHERE sub=?", "connector-session-sub");
+  });
+  for (const path of [base + "readiness", base.replace("web/", "") + "readiness"])
+    expect((await request(path, undefined, cookie, serverHeaders)).status).toBe(401);
+});
+
+it.runIf(env.RUN_OUTCOMES === "record")("reauthorizes a bookmarked run against the workbench session before a 304", async () => {
+  const tenant = "web-run-panel";
+  const sub = crypto.randomUUID();
+  const email = sub + "@gmail.com";
+  const invitation = await invite(tenant, email);
+  const cookie = await member(sub, email);
+  await request("web/invitations/accept", { invite: invitation }, cookie);
+  const account = await reg().webViewer(cookie.split("=")[1]);
+  if (!account) throw new Error("expected an active session");
+  const scope = tenant + ":user:run-fixture";
+  const id = await runInDurableObject(env.BRAIN.getByName(scope), (_, state) => {
+    const turns = new TurnRuns(state.storage.sql);
+    return turns.admit("fixture", "receipt", { kind: "workflow", entry: null }, Date.now(), "deciding");
+  });
+  const path = "web/agents/" + tenant + "/runs/" + id + "?scope=" + encodeURIComponent(scope);
+  expect((await request(path)).status).toBe(401);
+  expect((await request(path, undefined, cookie)).status).toBe(404);
+  await reg().setConnectorAdmins(tenant, [{ issuer: "web", realm: tenant, subject: account.person }]);
+  const panel = await request(path, undefined, cookie);
+  expect(panel.status).toBe(200);
+  const stop = "web/agents/" + tenant + "/runs/" + id + "/stop?scope=" + encodeURIComponent(scope);
+  expect((await request(stop, { expected_revision: 1 }, cookie, { Origin: "https://other.test" })).status).toBe(403);
+  expect((await request(stop, {}, cookie)).status).toBe(400);
+  const cached = { "If-None-Match": panel.headers.get("etag")! };
+  expect((await request(path, undefined, cookie, cached)).status).toBe(304);
+  await reg().setConnectorAdmins(tenant, []);
+  expect((await request(path, undefined, cookie, cached)).status).toBe(404);
 });

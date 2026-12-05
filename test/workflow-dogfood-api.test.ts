@@ -1,5 +1,7 @@
 import type { WorkflowDetail, WorkflowItem } from "../src/workflow-types";
 import { env, exports } from "cloudflare:workers";
+import { registry } from "../src/registry";
+import type { Env } from "../src/env";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   APP,
@@ -380,5 +382,65 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
     expect(await result.json()).toEqual({id:row.id,state:"revoked",affects});
     expect(await visibleWorkflow(fixture)).toMatchObject({id,status:"paused"});
   });
-  it.todo("workbench web-session credentials on readiness, authorizations and workflows");
+  it("uses workbench web-session credentials on readiness, authorizations and workflows", async () => {
+    const fixture = await authorizeMember();
+    const { key, member, row } = fixture;
+    const db = registry(env as unknown as Env);
+    const sub = crypto.randomUUID();
+    const email = sub + "@gmail.com";
+    const invite = await db.inviteWebOwner(TENANT, email);
+    const session = await db.openWebSession({ sub, email, nonce: crypto.randomUUID(), expires: Date.now() + 60_000 });
+    if (!invite || !session || !("token" in session)) throw new Error("expected an invited web account");
+    expect(await db.acceptWebOwner(session.token, invite)).toBe(TENANT);
+    const account = await db.webViewer(session.token);
+    if (!account) throw new Error("expected an active session");
+    const webEntry = { issuer: "web", realm: TENANT, subject: account.person };
+    const origin = env.PUBLIC_ORIGIN!;
+    const browser = (path: string, method = "GET", headers: Record<string, string> = {}) =>
+      exports.default.fetch(new Request(origin + "/v1/web/agents/" + TENANT + "/" + path, {
+        method,
+        headers: { Cookie: "__Host-aoa-session=" + session.token, Origin: origin,
+          "X-AOA-Web": "1", "Content-Type": "application/json", ...headers },
+      }));
+
+    // A web owner and a Feishu grant holder on the same tenant remain distinct entries.
+    const github = "connectors/github/";
+    const auth = github + "authorizations";
+    const claimedOwner = { Authorization: "Bearer " + key,
+      "X-Aoa-Viewer": JSON.stringify({ entry: entry(member), viewerRole: "member" }) };
+    expect((await browser(github + "readiness")).status).toBe(200);
+    expect((await browser(github + "readiness?repository=" + encodeURIComponent(PRIVATE))).status).toBe(404);
+    expect(await (await browser(auth, "GET", claimedOwner)).json()).toMatchObject({ authorizations: [] });
+    expect((await browser(auth + "/" + row.id, "GET", claimedOwner)).status).toBe(404);
+
+    await activate(fixture, PRIVATE);
+    expect(await (await browser("workflows")).json()).toMatchObject({ items: [] });
+
+    await db.setConnectorAdmins(TENANT, [webEntry]);
+    const detail = await browser(auth + "/" + row.id);
+    expect(detail.status).toBe(200);
+    const grant = await detail.json<Row>();
+    expect(grant.authorization).toMatchObject({ member: entry(member), providerLogin: loginOf(member.account) });
+    expect(grant.authorization).not.toHaveProperty("version");
+    expect((await browser(auth + "/" + row.id, "DELETE", {
+      ...claimedOwner, "If-Match": '"' + row.authorization.version + '"', "Idempotency-Key": "web-revoke",
+    })).status).toBe(404);
+    expect((await authRows(key, member))[0].id).toBe(row.id);
+    const list = await browser("workflows");
+    expect(list.status).toBe(200);
+    const { items } = await list.json<{ items: { id: string; name: string }[] }>();
+    expect(items).toHaveLength(1);
+    expect(items[0].name).toBe(name);
+    const flow = "workflows/" + items[0].id;
+    const current = await browser(flow);
+    expect(current.status).toBe(200);
+    const stop = { "If-Match": current.headers.get("ETag")!, "Idempotency-Key": "web-stop" };
+    expect((await browser(flow + "/stop", "POST", { ...stop, Origin: "https://other.test" })).status).toBe(403);
+    const stopped = await browser(flow + "/stop", "POST", stop);
+    expect(stopped.status).toBe(200);
+    expect(await stopped.json()).toMatchObject({ id: items[0].id, status: "stopped" });
+    await db.setConnectorAdmins(TENANT, []);
+    expect((await browser(flow)).status).toBe(404);
+    expect((await browser(flow + "/stop", "POST", stop)).status).toBe(404);
+  }, 15_000);
 });
