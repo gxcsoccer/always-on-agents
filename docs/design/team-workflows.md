@@ -109,6 +109,8 @@ Within the connector console, **Running** (`/running`) links to **Team playbooks
 
 ## 8. Delivery, acceptance and confirmed owner decisions
 
+The private [definition owner](../../src/brain/team-workflows.ts) implements 3A in `TEAM_WORKFLOWS=shadow` mode. Leave the flag unset for the default path. A trusted host binds the tenant, catalogue, scope rights, grant checks and verified message receipts. Publish pins the bundled text and its registered playbook class. An explicit fork starts a new scoped history. Editing a candidate leaves the active revision running. Preview returns the exact text, bound triggers, destination, tool effects, authority, estimate and limits. Confirm records the activation and all registration intents atomically after checking the reply to the delivered preview. Pause, stop and delete check the current generation. Dispatch belongs to 3B and chat orchestration to Step 4.
+
 | Delivery slice | Evidence required to proceed |
 | --- | --- |
 | 3A · Definitions, forks and lifecycle | Publish a bundled revision and fork it into a scoped team skill with no code change. Edit the fork while the original runs. A stale reply, a revoked grant and an unauthorized member activate nothing. A replayed confirmation creates exactly one generation. |

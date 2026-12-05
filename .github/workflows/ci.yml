@@ -72,7 +72,7 @@ jobs:
           key: ${{ steps.restore.outputs.cache-primary-key }}
 
   connector-declarations:
-    name: check (${{ matrix.declarations }})
+    name: check (${{ matrix.declarations || 'team-workflows' }})
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
@@ -83,11 +83,15 @@ jobs:
           - github-read-shadow
           - github-write-shadow
           - github-read,github-write
+        include:
+          - declarations: ''
+            workflows: shadow
     env:
       CONNECTOR_DECLARATIONS: ${{ matrix.declarations }}
+      TEAM_WORKFLOWS: ${{ matrix.workflows }}
     steps:
       - name: Record the local reproduction command
-        run: echo "Re-run with \`CONNECTOR_DECLARATIONS=$CONNECTOR_DECLARATIONS pnpm check\`." >> "$GITHUB_STEP_SUMMARY"
+        run: echo "Re-run with \`${CONNECTOR_DECLARATIONS:+CONNECTOR_DECLARATIONS=$CONNECTOR_DECLARATIONS }${TEAM_WORKFLOWS:+TEAM_WORKFLOWS=$TEAM_WORKFLOWS }pnpm check\`." >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4

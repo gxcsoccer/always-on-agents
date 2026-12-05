@@ -28,6 +28,27 @@ export interface OperationJournal<R extends OperationRow> {
   save(id: string, outcome: Result["outcome"], encoded: string): void;
 }
 
+// Both effect claims and workflow activations record a decision inside the transaction of their owner.
+export function recordDurableDecision<R extends OperationRow>(
+  journal: Pick<OperationJournal<R>, "row" | "transition">, id: string, verdict: Verdict,
+  winner: string | undefined, record: (result: Phase | "uncertain") => void, current: () => boolean,
+) {
+  const row = journal.row(id);
+  if (!row || !active(row)) return row?.phase === "claimed" ? "late" : "closed";
+  if (!current()) return "closed";
+  let phase = row.phase;
+  if (verdict === "veto") {
+    phase = "refused";
+    journal.transition(id, phase);
+  } else if (verdict === "approve" && winner && phase === "pending") {
+    phase = "approved";
+    journal.transition(id, phase, winner);
+  }
+  const result = verdict === "uncertain" ? verdict : phase;
+  record(result);
+  return result;
+}
+
 export class DurableOperations<R extends OperationRow> {
   constructor(readonly journal: OperationJournal<R>) {}
 
@@ -41,22 +62,7 @@ export class DurableOperations<R extends OperationRow> {
 
   decide(id: string, verdict: Verdict, winner: string | undefined, record: (result: Phase | "uncertain") => void,
     current: () => boolean = () => true) {
-    return this.journal.transaction(() => {
-      const row = this.journal.row(id);
-      if (!row || !active(row)) return row?.phase === "claimed" ? "late" : "closed";
-      if (!current()) return "closed";
-      let phase = row.phase;
-      if (verdict === "veto") {
-        phase = "refused";
-        this.journal.transition(id, phase);
-      } else if (verdict === "approve" && winner && phase === "pending") {
-        phase = "approved";
-        this.journal.transition(id, phase, winner);
-      }
-      const result = verdict === "uncertain" ? verdict : phase;
-      record(result);
-      return result;
-    });
+    return this.journal.transaction(() => recordDurableDecision(this.journal, id, verdict, winner, record, current));
   }
 
   async claim<T>(id: string, verify: (row: R, winner: string) => Promise<Checked<T>>,
