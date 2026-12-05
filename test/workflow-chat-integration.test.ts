@@ -1,6 +1,16 @@
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { offered, PUBLIC, rowsOf, setupGithubWorld, someone, useGithubInstallation, world } from "./github-world";
+import {
+  offered,
+  PUBLIC,
+  TENANT,
+  registry,
+  rowsOf,
+  setupGithubWorld,
+  someone,
+  useGithubInstallation,
+  world,
+} from "./github-world";
 import { handleGithubWebhook } from "../src/connectors/github";
 import { call, model, modelCalls, say, wake } from "./helpers";
 
@@ -131,5 +141,17 @@ describe("Feishu workflow conversations", () => {
       { interval: 120, timeout: 8500 },
     );
     expect((await rowsOf(chat.stub, "SELECT tick FROM workflow_jobs"))[0].tick).toBeGreaterThan(Date.now());
+
+    await registry().setLimits(TENANT, { scope_daily_tokens: 0, scope_control_daily_tokens: 0 });
+    const beforeStop = modelCalls.length;
+    await chat.saysViaFeishu("stop workflow Monday notes");
+    expect(modelCalls).toHaveLength(beforeStop);
+    expect(
+      await rowsOf(
+        chat.stub,
+        "SELECT json_extract(value,'$.active.state') AS state FROM team_workflows WHERE kind='definition'",
+      ),
+    ).toEqual([{ state: "stopped" }]);
+    expect(await rowsOf(chat.stub, "SELECT id FROM workflow_jobs")).toEqual([]);
   }, 20000);
 });
