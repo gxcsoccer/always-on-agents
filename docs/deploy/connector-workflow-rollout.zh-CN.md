@@ -38,7 +38,7 @@ stage() {
 | 5 · 调度已确认的工作流 | `stage "$LIVE" dispatch off` | 48 小时，覆盖 UTC 跨日。生产开启调度前，先在隔离测试 Worker 验收评审和 CI 工作流。核对同一时间窗里重复的评审加一次 CI 失败只启动一个逻辑轮次，每次失败最多有一项获准修复，停止后不再发送，并核对回执与跨日额度记账。 | `stage "$LIVE" shadow off` |
 | 6 · 记录运行并开放停止接口 | `stage "$LIVE" dispatch record` | 在测试群完成一次请求，再由有权者从运行面板停止另一条可停止的运行。核对两条运行各自的结果、停止后的执行状态，以及无权者读取时的 404。 | `stage "$LIVE" dispatch off` |
 
-第 6 阶段单独启用 `RUN_OUTCOMES=record`。退回 `off` 后，后续请求不再生成新的运行记录，运行详情和停止接口都返回 404。工作流仍处于 `dispatch`；已受理的停止继续生效，未完成的取消请求继续处理。[运行与停止接口](../../src/run-panel-route.ts) · [停止与回退测试](../../test/turn-stop.test.ts)
+第 6 阶段单独启用 `RUN_OUTCOMES=record`。退回 `off` 后，后续请求不再生成新的运行记录，运行详情和停止接口都返回 404。工作流仍处于 `dispatch`；已受理的停止继续生效，未完成的取消请求继续处理。已有运行和 span 仍会按 30 天期限清理，包括仅有工作流记录的会话。[运行与停止接口](../../src/run-panel-route.ts) · [停止与回退测试](../../test/turn-stop.test.ts)
 
 回退会改变后续工作的处理路径。已经发出的消息、仓库写入和回执会保留。操作已被认领或投递结果未知时，先由原处理方查询平台回执，再决定下一步。保留操作记录和工作流代次。[声明模式与回退](../design/connector-manifest.zh-CN.md) · [工作流生命周期](../design/team-workflows.zh-CN.md)
 

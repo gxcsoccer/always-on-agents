@@ -1,0 +1,110 @@
+# Console channel directory and cross-place work
+
+[简体中文](console-channels.zh-CN.md)
+
+## What the sidebar opens
+
+The live-membership pilot supports Feishu groups of up to **100 members**. Larger groups are omitted from the sidebar, 全部工作 and the badge even for their members. The sidebar shows every pilot viewer the same fixed line, 「部分大群暂不在这里显示」 (“Some large groups are omitted here”). It appears even when the viewer belongs to no such group and carries no group name, ID or count.
+
+**全部工作** shows individual runs and tasks across the viewer’s places. Its badge counts outstanding decisions this person can answer. A new comment, a failed run or a long-running task can appear in the list without increasing the badge. Today the web handler serves the signed-in web member’s private work through one Brain. A task and its linked turn represent one list item. Independent firings remain separate items. [Web route](../../src/web/http.ts) · [Current work rows](../../src/web/works.ts) · [Existing list order](../../src/web/work-list.ts)
+
+**工作流** shows standing bindings across the agent. One type filter selects all, **定时** or **事件触发**. The first label identifies a timer record and the second a team workflow. A workflow with a schedule fallback keeps its workflow kind and describes its triggers in detail. Each row shows its place, setter when visible, active/paused/stopped standing, known pause reason, available budget and last visible run. Opening a place shows the same bindings filtered to that place. Selecting a visible run reference opens its detail panel in place. Timer and workflow owners retain their own detail, stop and authorization paths.
+
+The remaining sidebar entries open Feishu groups, private conversations, GitHub, webhooks and web. Slack makes private channel membership the boundary for private channel content. GitHub lets people filter the inbox by the reason a notification reached them, including a review request. For this console, the operator-approved membership and decision rules below determine which rows and counts can be shown. [Slack channel visibility](https://slack.com/help/articles/360017938993-What-is-a-channel) · [GitHub inbox filters](https://docs.github.com/en/subscriptions-and-notifications/reference/inbox-filters)
+
+## Who can open a place
+
+Resolve the current tenant, agent, primary authenticated entry and verified identity links once through `connectorViewer` for both web and Bearer reads. Place access determines which IDs, names, rows, references, counts and badges can leave the server. An agent admin can discover this agent’s group-owned sources and bindings and the admin’s own private conversation. Other people’s one-to-one Feishu and web conversations and everything that would identify their existence stay outside even the admin directory. A separately known run still uses its existing detail and stop authorization. [Viewer resolution](../../src/connector-viewer.ts) · [Run routes](../../src/run-panel-route.ts)
+
+| Place | Read condition |
+| --- | --- |
+| Web-private or Feishu one-to-one | Match the primary entry’s issuer, realm and subject to the owner and channel. Stage A of identity linking unions eligible groups, sources and bindings. The linked counterpart’s private chat, work, runs, titles, source names, IDs and badge contributions remain invisible until a separately approved stage B. [Identity linking RFC](https://github.com/gxcsoccer/always-on-agents/issues/320) |
+| Feishu group | A member needs live positive `standsInChat` evidence for an eligible entry in this app and tenant. The agent’s verified admin role permits group directory access. Unknown membership for a membership-based read hides the entire group, its children and their contributions to every count. |
+| GitHub or webhook source, timer or workflow binding | Check its owning group or private entry, including the private-channel restriction for admins. A repository bound to two groups has two separately authorized placements. Omit unowned or unresolved placements. Timers inherit their originating place. |
+
+Membership is live and uncached across requests. A leave takes effect on the next read. During a read, collect owner projections first, reuse one final membership verdict per audience within that request, then compare the observed membership and link generations just before serializing. Discard affected projections and counts if a change arrives in flight. If a leave occurs after the final live check and before its event is observed, the in-flight response can reflect that check. The next request checks again. A future cache would extend this window by its TTL and needs a separate decision. New members enter the reverse index through a membership event or their own verified interaction. [Membership reader](../../src/connectors/feishu-docs.ts)
+
+The scoped resolver for `bindings?place=`, `works?place=`, new detail lookups and stale cursors uses one viewer-scoped lookup and one opaque miss response, HTTP 404 with `{"error":"unavailable"}`, identical headers and no cache validator. Unknown, hidden, revoked and expired handles follow the same miss path without an existence lookup, provider call keyed by the submitted ID, redirect or diagnostic. Resolve final membership by authorized candidate audience, independently of guessed IDs. On a stale cursor the UI offers a fresh first page. Test status, response bytes, call trace and latency distributions for a real hidden ID and an invented ID. Existing direct routes keep their own contracts.
+
+Shared-group members may see another person’s authorized public title, outcome and timing. Use a neutral kind for titles derived from private input. Preserve run-panel trimming for reason subject, stop actor, evidence, delivery attempts and steps. During first dogfood, other members receive no steps. [Workflow visibility](../../src/brain/workflow-console.ts) · [Run panel](../../src/run-panel.ts)
+
+## Directory and work indexes
+
+The registry stores tenant-scoped candidate places, owning audiences and an agent-wide binding index keyed by `(tenant, kind, id, place)`. Workflows reuse their workflow-to-scope entries. Timer owners publish creation, rescheduling, pause, resume and stop. Each owner commits its mutation and a pending update together with a stable mutation ID and a monotonic revision. An alarm retries to acknowledgement. Tombstones reject older replay. Candidates contain no private titles, prompts, credentials or request bodies. Fetch approved display fields in batches from their owner. [Workflow directory](../../src/workflow-index.ts) · [Registry](../../src/registry.ts)
+
+Register a place on verified activity or installation. Maintain reverse keys by eligible person, group audience and inherited placement. Admin group access uses a separate group-only reverse set. Unlinking or leaving invalidates the relevant entries and generation. A resumable alarm backfills at most 12 owners per pass, repeats ranges changed during scanning, and reports per-tenant completion and replay lag.
+
+Stage 2 adds work keys, owner revisions, place, source, coarse status, update time and decision addressees. A task and its linked turn share one row and scoped run reference. Distinct firings keep distinct keys. Merge postings only from the viewer’s admitted reverse sets under the private-channel rules. Authorize candidate audiences before inspecting their work keys. Never scan the tenant feed and discard hidden activity. A new hidden item consumes zero candidate slots, changes no cursor position and cannot shorten a page or manufacture an empty continuation. If membership cannot be established, omit that audience and all derived counts. A page delayed by quota uses an activity-independent retry response, without a partial list or a candidate-derived continuation.
+
+## Read budgets and paging
+
+These are proposed dogfood ceilings per HTTP request, including its internal retries. The list default is eight rows. Concurrency is four at most and a work page includes at most four rows per place. Each route batches owner reads. No request walks all Brains.
+
+| Route | Returned rows | Visible candidate keys | Distinct live group checks | Physical Feishu calls | Brain batch calls |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `places` | 20 | 32 | 2 | 6 | 4 |
+| `bindings` | 20 | 48 | 2 | 6 | 6 |
+| `works?view=all` | 20 | 64 | 4 | 12 | 8 |
+| `works/badge` | 1 result | 64 | 2 | 6 | 4 |
+
+A one-page proof usually takes three IM calls. Today `personInChat` can read 50 pages and restart from the beginning once on token expiry, so a single check may cost roughly 104 calls including chat facts. Pass the same request budget from `standsInChat` through `chatFactsFor`, `personInChat` and their HTTP and token helpers. Atomically reserve each physical request before dispatch, including the parallel chat-facts pair, extra member pages, token acquisition and the token-expiry retry. A retry receives the remaining budget. Exhaustion returns unknown. A request reuses a verdict only within that request.
+
+The pilot supports membership proofs for groups of at most 100 people (one complete member-list page). In the pilot, `personInChat` reads at most one member page per attempt. If the page says there are more members or cannot certify completeness, return unknown for this group and its children, including counts. This applies equally to a viewer found on the first page. Feishu’s `is_in_chat` checks the identity represented by the access token. With this connector’s tenant token it proves bot presence. The member-list API accepts a page size up to 100. Larger groups require a separately reviewed proof or rollout change. [Chat information](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/chat/get.md) · [Bot membership](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/chat-members/is_in_chat.md) · [Group members](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/chat-members/get.md)
+
+Size the pilot for **two concurrent enrolled viewers per app and tenant**, across web and Bearer. Allow each six route starts per rolling minute with burst four, plus a physical budget of 48 calls per rolling minute across tabs and background work. Opening the four surfaces costs at most 6 + 6 + 12 + 6 = 30. A further work page and a badge refresh use at most 12 + 6, totaling 48. Two viewers use at most 96 of the console’s 100 calls/minute. One shared scheduler paces all underlying calls to five per rolling second, including the initial two opens. At worst those opens need 60 calls, about 12 seconds of service time. Queue admitted opens and draw each surface as it resolves. Coalesce duplicate tab loads and badge refreshes. Extra navigation or background retries consume the remaining allowance and may be deferred. Use no cross-request membership cache. The app/tenant aggregate limiter runs across viewers and workers and is lowered to any smaller assigned quota. Feishu documents 1,000/minute and 50/second for each of the three IM endpoints. The aggregate console cap consumes at most one tenth of either published limit even if every call hits the same endpoint. Confirm assigned endpoint quotas and background use before rollout. Ordinary bot replies, message reads and card updates use different endpoints. Honor provider backoff and charge auth requests to their own quota. Rate-limited reads use 429 with a fixed retry interval of 10 seconds. [Feishu request paths](../../src/connectors/feishu-api.ts) · [Chat information](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/chat/get.md) · [Bot membership](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/chat-members/is_in_chat.md) · [Group members](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/chat-members/get.md)
+
+Order by snapshot waiting-on-viewer first, update time descending, then place and work ID ascending. Pin the order on page one. A decision resolved between pages stays in its snapshot position with its current standing and answerability. New items enter on refresh. A random server-side cursor handle contains no client-visible keys. Bind server state to tenant, agent, primary viewer, link generation, filters, snapshot and next eligible position. Revisit an eligible row deferred at a per-place limit on a later page. Expire after 15 minutes. A change of linked identity generation, eviction or expiry uses the common miss and a fresh page one. Bound historical storage per authorized audience to 4,096 old revisions/tombstones and per viewer to eight active cursors; prune at 15 minutes or either cap, invalidating the oldest affected snapshot before dropping a required revision. A burst in an unrelated private audience cannot evict this viewer’s cursor.
+
+Count only distinct decisions addressed to this viewer that the owner still allows them to answer in a visible place. Omit counterpart-private decisions at stage A. Reading does not clear a decision. Answer, cancellation or expiry updates the decision owner. Return the exact count when proven or `100+` after 100 verified visible decisions. Poll once on opening and at most once every 60 seconds while visible. Coalesce invalidations and requests by viewer and generation. A `pending` computation may advance every 10 seconds up to 60 seconds within the same quotas. Check counted audiences live before publishing. If quota, membership or expiry prevents proof, discard partial/old numbers and omit the badge until the next scheduled computation. A membership or identity change invalidates any result. Only the current web-private `attentionFor` count is rendered through stage 2 shadow. Stage 2 read switches once to the server badge, including its pending/empty state. Rollback restores the legacy single source. [Current badge calculation](../../apps/console/src/main.tsx) · [Attention rule](../../apps/console/src/work.ts)
+
+## After the pilot
+
+General availability requires a membership proof that covers groups larger than one page without a provider round trip on every request. The proposed direction is an index fed by the provider’s join and leave events. Consult it first, apply a leave event immediately and check live only when an entry is missing or older than the agreed freshness bound. Five minutes is a proposed upper bound for review, including how to recover missed events. The pilot keeps its live checks. Before widening it, design and review how this removes the two-viewer and 100-member limits and the current cost of up to 30 provider calls per viewer on open (about 12 seconds to serve two simultaneous opens).
+
+## Read contracts and rollout
+
+Apply the same ≤100-member Feishu group limit to membership-based directory, binding, work and badge reads. The sidebar and cross-place results omit larger groups and their children even for members. The sidebar renders the fixed pilot notice from the rollout flag alone. Test identical notice text and presence for viewers with zero, one and several large groups before enabling either read switch.
+
+Both `/v1/web/agents/{agent}/…` and `/v1/agents/{agent}/…` share these contracts. List routes accept an opaque cursor and optional filters. `GET bindings` accepts kind and place. `GET works?view=all` accepts channel, status and place. A timer is a work source and binding kind. The only sidebar destination for definitions is 工作流. `Person.ref` is an optional opaque internal route handle scoped to this viewer, omitted when no target is available. It never carries a provider ID. Timer budget is optional. A visible last run exposes outcome and time in the binding list even without a detail link. Hidden or absent last-run metadata yields null for the whole summary. Pause-reason fields follow the native viewer projection, including the restricted delivery notice. For a group member who does not own the revoked grant, omit the whole authorization object, both `id` and `member`. The existing native admin or matching grant-owner projection applies within authorized places. [Native projection](../../src/brain/workflow-console.ts) [Native workflow type](../../src/workflow-types.ts) · [Scoped run reference](../../src/run-panel.ts)
+
+```ts
+import type { RunReference, RunOutcome } from "../../src/run-panel"
+import type { WorkflowItem } from "../../src/workflow-types"
+
+type Channel = "feishu_group" | "feishu_dm" | "github" | "webhook" | "timer" | "web"
+type Place = { id: string; channel: Exclude<Channel, "timer">; name: string }
+type Person = { name: string; ref?: string }
+type BindingSummary = Readonly<{
+  kind: "timer" | "workflow"
+  id: string
+  name: string
+  place: Place
+  setter: Person | null
+  standing: "active" | "paused" | "stopped"
+  pauseReason?: WorkflowItem["pauseReason"]
+  budget?: { dailyTokens: number; usedToday: number }
+  lastRun: { run: RunReference | null; outcome: RunOutcome; at: number } | null
+}>
+type WorkSummary = {
+  id: string
+  source: Channel
+  place: Place
+  title: string
+  outcome: RunOutcome | null
+  status: "open" | "waiting" | "finished"
+  updatedAt: number
+  startedAt: number | null
+  endedAt: number | null
+  needsMe: boolean
+  run: RunReference | null
+}
+type Page<T> = { items: T[]; nextCursor: string | null }
+type Badge = { count: number } | { atLeast: 100 } | { pending: true }
+```
+
+After backend and console architecture approval, roll out two per-agent switches independently.
+
+1. `CONSOLE_CHANNEL_DIRECTORY=off|shadow|read` covers directory and binding capture, backfill, then `GET places`, `GET bindings` and their sidebar. Shadow compares native rows, replay lag and permission decisions with no public routes or UI change.
+2. After stage 1 shadow review and directory read, `CONSOLE_CROSS_PLACE_WORKS=off|shadow|read` enables work-key publication in shadow, then `works?view=all` and `works/badge` plus the UI read switch. Compare visible rows, duplicates, exact badges, membership churn, cost and provider throttling before promotion. Disable stage 2 reads before stage 1. Capture may stop separately within either stage. Both flags off preserve the existing status, headers, body bytes and calls; new routes are unavailable.
+
+Acceptance includes web and Bearer parity, unrelated admin DMs and linked counterpart privacy including IDs and badge counts, an unknown group with inherited children, group leave during a read, cursor reset after unlink, and stable order under changing waits or revision caps. Add an unrelated busy private audience and compare the visible page sequence, badge and response call counts. Exercise 200 candidate groups, group sizes 100 and 101, token expiry on the last permitted call, repeated initial loads and polling with two simultaneous viewers. Measure real provider-call counts, first-paint timing and that a third viewer consumes no pilot quota. Replay timer updates and verify rollout/rollback against current web-private results.
