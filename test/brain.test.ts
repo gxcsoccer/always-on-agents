@@ -2020,6 +2020,9 @@ describe("tasks and approvals", () => {
     await stub.ingest(message("@agent never mind", { user: "bob", session_key: "chat" }));
     await wake(stub);
     expect((await stub.inspect()).tasks[0].status).toBe("cancelled");
+    const approval = (await stub.inspect()).outbox.find((row: {kind:string}) => row.kind === "ask");
+    const closed = (await stub.outboxSince("console",0)).find((row: {id:number}) => row.id === approval.id);
+    expect(closed.text).toBe("Private question details are no longer shown.");
     expect(await closures(stub)).toEqual([{ state: "withdrawn" }]);
   });
 

@@ -300,6 +300,22 @@ export class Requests implements Wakes {
     return this.#choiceText(this.#b.notice("which", session), candidates);
   }
 
+  /** The tenant reads a console group at its original broadcast address. A private or
+   * directed question, or one with two competing recipients, has no group projection. */
+  groupConsoleChoice(question: string, target: string): string | undefined {
+    const address = (JSON.parse(target) as Target).address;
+    if (!address || typeof address !== "object" || Array.isArray(address) || Object.keys(address).length !== 0) return;
+    const bindings = this.#s.rows<{session:string; session_key:string; target:string|null; person:string}>(`
+      SELECT s.id AS session, s.session_key,s.target, substr(m.key,length('asked_which:'||s.id||':')+1) AS person
+      FROM meta m JOIN sessions s ON substr(m.key,1,length('asked_which:'||s.id||':'))='asked_which:'||s.id||':'
+      WHERE m.key GLOB 'asked_which:*' AND json_extract(CASE WHEN json_valid(m.value) THEN m.value END,'$.question')=?
+        AND json_extract(CASE WHEN json_valid(m.value) THEN m.value END,'$.chose') IS NULL LIMIT 2`,question);
+    if (bindings.length !== 1) return;
+    const binding = bindings[0];
+    if (!binding.person || binding.target !== target || (binding.session_key !== "chat" && !binding.session_key.startsWith("thread:"))) return;
+    return this.activeChoice(question, binding.session, binding.person);
+  }
+
   #choiceText(intro: string, candidates: Continuation[]): string {
     return intro + "\n" + this.#labels(candidates).map((label, index) => `${index + 1}. "${label}"`).join("\n");
   }

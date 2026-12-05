@@ -177,6 +177,45 @@ describe("requests that wait, by themselves", () => {
     });
   });
 
+  it("rebuilds only the uniquely bound public question at its original console group address", () =>
+    runInDurableObject(env.BRAIN.getByName("acme:chat:" + crypto.randomUUID()), async (brain,state) => {
+      const {store, request, message} = bench(state);
+      const target = JSON.stringify({connector:"console",address:{}});
+      const direct = JSON.stringify({connector:"console",address:{visible_to:"alice"}});
+      store.sql.exec("UPDATE sessions SET session_key='chat',target=? WHERE id=?",target,SESSION);
+      const person = "alice";
+      const labels = ["Edit example", "Review example"];
+      for (const [index,text] of labels.entries()) {
+        const event = message(text,{},null,person);
+        request(String(index),{person,connector:"console",target,events:JSON.stringify({said:[event]})});
+      }
+      const binding = {question:"which:fixture",ids:["0","1"]};
+      const meta = `asked_which:${SESSION}:${person}`;
+      store.setMeta(meta, JSON.stringify(binding));
+      store.sql.exec("INSERT INTO outbox(idem,target,text,status,private,next_at,created_at) VALUES (?,?, '', 'sent',1,0,0)",binding.question,target);
+      const read = async () => (await brain.outboxSince("console",0))[0].text;
+      const hidden = "Private question details are no longer shown.";
+      expect(await read()).toContain('1. "Edit example"\n2. "Review example"');
+      for (const status of ["dead", "unverified"]) {
+        store.sql.exec("UPDATE outbox SET status=?,text='private words' WHERE idem=?",status,binding.question);
+        expect(await read()).toBe(hidden);
+      }
+      store.sql.exec("UPDATE outbox SET status='sent',text='' WHERE idem=?",binding.question);
+      store.setMeta(meta, JSON.stringify({...binding,chose:1}));
+      expect(await read()).toBe(hidden);
+      store.setMeta(meta, JSON.stringify(binding));
+      store.setMeta(`asked_which:${SESSION}:other`, JSON.stringify(binding));
+      expect(await read()).toBe(hidden);
+      store.sql.exec("DELETE FROM meta WHERE key=?",`asked_which:${SESSION}:other`);
+      store.sql.exec("UPDATE sessions SET session_key='dm' WHERE id=?",SESSION);
+      expect(await read()).toBe(hidden);
+      store.sql.exec("UPDATE sessions SET session_key='chat',target=? WHERE id=?",direct,SESSION);
+      store.sql.exec("UPDATE outbox SET target=? WHERE idem=?",direct,binding.question);
+      expect(await read()).toBe(hidden);
+      store.sql.exec("UPDATE outbox SET status='pending',text='private words' WHERE idem=?",binding.question);
+      expect(await read()).toBe(hidden);
+    }));
+
   it("ends a request once, says so once, and never reopens one that has ended", async () => {
     await within(({ requests, request, kept, audited }) => {
       for (const status of ["waiting", "resuming", "answering"]) request(`r_${status}`, { status });
