@@ -2443,7 +2443,7 @@ export class Tasks implements Wakes {
     const turns = this.#s.turns;
     if (closed && turns) {
       const turn = turns.from("outbox",ask);
-      if (turn && turns.get(turn)?.outcome === "waiting_confirmation" && !turns.workerWait(turn))
+      if (turn && turns.get(turn)?.outcome === "waiting_confirmation" && !turns.recordWorkerWait(turn))
         turns.decide(turn,"deciding","wait_resumed");
     }
     this.#s.sql.exec("DELETE FROM unsettled WHERE ask = ?", ask);
