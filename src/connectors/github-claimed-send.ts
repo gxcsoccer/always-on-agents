@@ -27,6 +27,14 @@ export async function redeemGithubSend(invocation: unknown, request: string): Pr
 
 /** Called by the owner after its existing durable claim succeeds. The one-use object
  * never leaves this call; invoking this helper cannot mint a transferable send handle. */
-export function sendAfterGithubClaim(request: string, send: () => Promise<OperationReceipt>) {
-  return redeemGithubSend(new ClaimedSend(request, send), request);
+export function sendAfterGithubClaim(request: string, send: () => Promise<OperationReceipt>,
+  binding?: Extract<import("./declarations").Binding, {slot: "send"}>) {
+  if (!binding) return redeemGithubSend(new ClaimedSend(request, send), request);
+  return (async () => {
+    let full: OperationReceipt | undefined;
+    const invocation = new ClaimedSend(request, async () => (full = await send()));
+    const receipt = await binding.run(invocation, { id: request });
+    if (!full || receipt.outcome !== full.state) throw Error("unverified claimed send receipt");
+    return full;
+  })();
 }

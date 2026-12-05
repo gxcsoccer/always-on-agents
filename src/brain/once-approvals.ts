@@ -12,7 +12,7 @@ export interface ApprovalScope {
 
 // Bind only after the owner has resolved the current entry and grant. Never key a receipt by a linked person,
 // a display name or an event supplied by the model. Changing any frozen coordinate produces a different key.
-export function bindOnceApproval(store: BrainStore, scope: ApprovalScope): OnceApproval | undefined {
+export function bindOnceApproval(store: BrainStore, scope: ApprovalScope): (OnceApproval & { scopeKey: string }) | undefined {
   const { ctx, conversation, tool, revision, executor } = scope;
   if (executor.kind === "anonymous" || ctx.place !== executor.place || ctx.resource !== executor.resource ||
       ctx.entry.issuer !== executor.entry.issuer || ctx.entry.realm !== executor.entry.realm ||
@@ -25,6 +25,7 @@ export function bindOnceApproval(store: BrainStore, scope: ApprovalScope): OnceA
   const call = ctx.event, identity = executor.kind;
   const gate = (layer: string, version: string, route: Route) => JSON.stringify([layer, version, route.via, route.as]);
   return {
+    scopeKey: key,
     holds(at, layer, version, route) {
       return at === call && route.as === identity && store.rows(
         "SELECT 1 FROM connector_once_approvals WHERE scope=? AND gate=?", key, gate(layer, version, route),

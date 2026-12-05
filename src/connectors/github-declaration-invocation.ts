@@ -28,15 +28,15 @@ export function pinGithubSlot<S extends Exclude<Slot, "send">, F extends Native>
   return { binding, forOwner };
 }
 
-/** Native ABIs for the read/channel cutover carry host-owned values that cannot
+/** Native ABIs for declaration dispatch carry host-owned values that cannot
  * cross the JSON SDK (a grant stub, an outbox claim, or a complete legacy receipt).
  * Only these stages can prepare a native executor, and only for their registered binding. */
-export function pinGithubDispatch<S extends "read.execute" | "normalize" | "standing" | "deliver", F extends Native>(
-  name: string, slot: S, resolve: () => F,
+export function pinGithubDispatch<S extends "read.execute" | "lowWrite.execute" | "route.verify" | "freeze" | "recheck" | "readback" | "normalize" | "standing" | "deliver", F extends Native, H extends Native = F>(
+  name: string, slot: S, resolve: () => F, host?: () => H,
 ) {
   const pin = pinGithubSlot(name, slot, resolve);
   return { ...pin, nativeForOwner(selected: Binding) {
     if (!Object.is(selected, pin.binding)) throw new Error("unexpected GitHub binding for " + slot);
-    return resolve();
+    return (host ?? resolve)() as H;
   } };
 }

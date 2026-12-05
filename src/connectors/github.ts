@@ -57,6 +57,7 @@ export const githubConnector: Connector = {
   },
   // (What a request waits on is one of two things of this connector's: a person's authorisation, or its chat being linked to a repository.)
   holds: (env, scope, condition, generation) => {
+    if (condition.startsWith("github|once|")) return env.BRAIN.getByName(scopeName(scope)).githubLowHolds(condition);
     const under = /^github\|under\|([\w.-]+\/[\w.-]+)\|(link:[\w-]+|unknown)$/.exec(condition);
     if (under) return underHolds(env, scope, under[1], under[2]);
     if (condition.startsWith("github|lent|")) return lentHolds(env, scope, condition);

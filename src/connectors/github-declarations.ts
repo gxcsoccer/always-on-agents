@@ -1,13 +1,13 @@
 import type { Binding, Json } from "./declarations";
 import type { Registration } from "./declarations/compile";
-import type { GitHubOperations } from "../brain/github-operations";
+import { callerDecision, repositoryDecision } from "./github-high-dispatch";
 import { redeemGithubSend } from "./github-claimed-send";
 import { githubConnector, normalize, verifySignature, commentStanding, nativeGithubDelivery } from "./github";
 import { appSetup, installationState, installationAllows, covers, installAddress } from "./github-app";
 import { freezeWrite, operationReadback, targetStands } from "./github-approved-write";
 import { watchRequirements, type Readiness } from "./github-capabilities";
 import { ciSignal } from "./github-ci-events";
-import { GithubGrant, grantCallback, githubComment, githubCreateIssue, githubReadyPr, githubRequestReviewers, githubUndo } from "./github-grant";
+import { GithubGrant, nativeLowWrites, grantCallback, githubComment, githubCreateIssue, githubReadyPr, githubRequestReviewers, githubUndo } from "./github-grant";
 import { reviewSourcesVisible } from "./github-personal-review";
 import { classify, type Tier } from "./github-policy";
 import { githubProbe } from "./github-probe";
@@ -100,21 +100,21 @@ export const githubPins = {
   mayShow: pin("mayShow", "audience", () => reviewSourcesVisible),
   github_read: pinGithubDispatch("github_read", "read.execute", () => nativeGithubRead),
   github_api: pinGithubDispatch("github_api", "read.execute", () => nativeApiRead),
-  github_create_issue: pin("github_create_issue", "lowWrite.execute", () => githubCreateIssue.run),
-  github_comment: pin("github_comment", "lowWrite.execute", () => githubComment.run),
-  github_ready_pr: pin("github_ready_pr", "lowWrite.execute", () => githubReadyPr.run),
-  github_request_reviewers: pin("github_request_reviewers", "lowWrite.execute", () => githubRequestReviewers.run),
-  github_undo: pin("github_undo", "lowWrite.execute", () => githubUndo.run),
-  "labels.add": pin("labels.add", "lowWrite.execute", () => editMembers("labels", "add")),
-  "labels.remove": pin("labels.remove", "lowWrite.execute", () => editMembers("labels", "remove")),
-  "assignees.add": pin("assignees.add", "lowWrite.execute", () => editMembers("assignees", "add")),
-  "assignees.remove": pin("assignees.remove", "lowWrite.execute", () => editMembers("assignees", "remove")),
-  freezeOperation: pin("freezeOperation", "freeze", () => freezeWrite),
-  freezeCommit: pin("freezeCommit", "freeze", () => freezeSigned),
-  callerDecision: pin("callerDecision", "route.verify", () => (owner: GitHubOperations, ...args: Parameters<GitHubOperations["chat"]>) => owner.chat(...args)),
-  repositoryDecision: pin("repositoryDecision", "route.verify", () => (owner: GitHubOperations, ...args: Parameters<GitHubOperations["discussion"]>) => owner.discussion(...args)),
-  operationStands: pin("operationStands", "recheck", () => targetStands),
-  operationReceipt: pin("operationReceipt", "readback", () => operationReadback),
+  github_create_issue: pinGithubDispatch("github_create_issue", "lowWrite.execute", () => githubCreateIssue.run, () => nativeLowWrites["github_create_issue"]),
+  github_comment: pinGithubDispatch("github_comment", "lowWrite.execute", () => githubComment.run, () => nativeLowWrites["github_comment"]),
+  github_ready_pr: pinGithubDispatch("github_ready_pr", "lowWrite.execute", () => githubReadyPr.run, () => nativeLowWrites["github_ready_pr"]),
+  github_request_reviewers: pinGithubDispatch("github_request_reviewers", "lowWrite.execute", () => githubRequestReviewers.run, () => nativeLowWrites["github_request_reviewers"]),
+  github_undo: pinGithubDispatch("github_undo", "lowWrite.execute", () => githubUndo.run, () => nativeLowWrites["github_undo"]),
+  "labels.add": pinGithubDispatch("labels.add", "lowWrite.execute", () => editMembers("labels", "add"), () => nativeLowWrites["labels.add"]),
+  "labels.remove": pinGithubDispatch("labels.remove", "lowWrite.execute", () => editMembers("labels", "remove"), () => nativeLowWrites["labels.remove"]),
+  "assignees.add": pinGithubDispatch("assignees.add", "lowWrite.execute", () => editMembers("assignees", "add"), () => nativeLowWrites["assignees.add"]),
+  "assignees.remove": pinGithubDispatch("assignees.remove", "lowWrite.execute", () => editMembers("assignees", "remove"), () => nativeLowWrites["assignees.remove"]),
+  freezeOperation: pinGithubDispatch("freezeOperation", "freeze", () => freezeWrite),
+  freezeCommit: pinGithubDispatch("freezeCommit", "freeze", () => freezeSigned),
+  callerDecision: pinGithubDispatch("callerDecision", "route.verify", () => callerDecision),
+  repositoryDecision: pinGithubDispatch("repositoryDecision", "route.verify", () => repositoryDecision),
+  operationStands: pinGithubDispatch("operationStands", "recheck", () => targetStands),
+  operationReceipt: pinGithubDispatch("operationReceipt", "readback", () => operationReadback),
   verifiedWebhook: pin("verifiedWebhook", "channel.verify", () => verifySignature),
   webhookKey: pin("webhookKey", "dedupe", () => normalize),
   webhookEvents: pinGithubDispatch("webhookEvents", "normalize", () => normalize),

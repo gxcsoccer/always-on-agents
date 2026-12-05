@@ -1,4 +1,5 @@
-import { signedInput, freezeSigned, type SignedInput } from "../../connectors/github-signed-commit";
+import { freezeCommit } from "../../connectors/github-high-dispatch";
+import { signedInput, type SignedInput } from "../../connectors/github-signed-commit";
 import { operationRoutes } from "../../connectors/github-propose-operation";
 import { getWith } from "../../connectors/github-reviewers";
 import { hex } from "../../connectors/github-grant";
@@ -1278,7 +1279,7 @@ export class TaskSandbox extends DurableObject<Env> {
     );
     if (routes.needsGrant || held) {
       if (!routes.needsGrant) return { error: "the original signed authorisation request changed" };
-      const target = await freezeSigned(getWith(token), routes.repoId, number, input);
+      const target = await freezeCommit(this.env, getWith(token), routes.repoId, number, input);
       if (!target) return { error: "the original work branch or its sources changed" };
       const draft: OperationAuth = {
         id: draftId,
@@ -1308,7 +1309,7 @@ export class TaskSandbox extends DurableObject<Env> {
       .exec("SELECT ready FROM signed_input WHERE id=?", id)
       .toArray()[0];
     if (prev?.ready === 1) return { id, repoBrain };
-    const op = await freezeSigned(getWith(token), repoId, number, input);
+    const op = await freezeCommit(this.env, getWith(token), repoId, number, input);
     if (!op)
       return {
         error:
@@ -1367,7 +1368,7 @@ export class TaskSandbox extends DurableObject<Env> {
       .toArray()[0];
     if (!row) return;
     const input: SignedInput = JSON.parse(row.payload);
-    const op = await freezeSigned(getWith(context.token), draft.repoId, draft.number, input);
+    const op = await freezeCommit(this.env, getWith(context.token), draft.repoId, draft.number, input);
     if (!op || JSON.stringify(op) !== JSON.stringify(draft.target)) return;
     this.#signedAuthor(input, personal, login);
     this.ctx.storage.sql.exec(

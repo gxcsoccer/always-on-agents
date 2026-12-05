@@ -3,7 +3,7 @@ import { runInDurableObject } from "cloudflare:test";
 import { afterEach, expect, it, vi } from "vitest";
 import { GitHubOperations } from "../src/brain/github-operations";
 import { BrainStore } from "../src/brain/store";
-import { evaluatePolicy } from "../src/connector-policy";
+import { comparePolicy, evaluatePolicy } from "../src/connector-policy";
 import { shadow } from "../src/connector-shadow";
 import { grantName } from "../src/connectors/github-grant";
 import { githubApi, githubRead } from "../src/connectors/github-read";
@@ -23,10 +23,10 @@ import {
 
 vi.mock("../src/connector-policy", async (original) => {
   const real = await original<typeof import("../src/connector-policy")>();
-  return { ...real, evaluatePolicy: vi.fn(real.evaluatePolicy) };
+  return { ...real, comparePolicy: vi.fn(real.comparePolicy), evaluatePolicy: vi.fn(real.evaluatePolicy) };
 });
-function breakEvaluator() {
-  vi.mocked(evaluatePolicy).mockImplementationOnce(() => {
+function breakObserver() {
+  vi.mocked(comparePolicy).mockImplementationOnce(() => {
     throw new Error("sensitive observation");
   });
 }
@@ -64,15 +64,21 @@ it("keeps a valid offer pending and returns its one native claim ticket when bot
     GITHUB_GRANTS: { getByName: () => ({ sees: async () => ({ ...personal, push: true }) }) },
   } as any;
   await runInDurableObject((env as any).BRAIN.getByName("op:repo:acme/demo"), async (_, ctx) => {
-    const ops = new GitHubOperations(new BrainStore(ctx), bindings);
-    breakEvaluator();
+    const store = new BrainStore(ctx);
+    const live = new GitHubOperations(store, { ...bindings, CONNECTOR_DECLARATIONS: "github-write" });
+    vi.mocked(evaluatePolicy).mockImplementationOnce(() => { throw Error("unavailable policy"); });
+    await expect(live.open(request)).rejects.toThrow("unavailable policy");
+    expect(live.row(request.id)).toBeUndefined();
+    log.mockClear();
+    const ops = new GitHubOperations(store, bindings);
+    breakObserver();
     expect(await ops.open(request)).toBe(true);
     expect(ops.row(request.id).phase).toBe("pending");
     expect(log.mock.calls).toEqual([[diagnostic]]);
     expect(
       await ops.chat({ id: request.id, ...request.origin, event: "card:press", button: "approve" }),
     ).toBe("approved");
-    breakEvaluator();
+    breakObserver();
     const book = vi.fn(() => true);
     expect(await ops.claim(request.id, async () => ({ ok: "original ticket" }), book)).toEqual({
       ok: "original ticket",
@@ -85,7 +91,7 @@ it("keeps a valid offer pending and returns its one native claim ticket when bot
   });
 });
 
-it("keeps the single label write, its native receipt and the public issue read when evaluation throws", async () => {
+it("keeps the single label write, its native receipt and the public issue read when the policy comparison throws", async () => {
   await setupGithubWorld();
   const ann = someone();
   await authorised(ann);
@@ -103,13 +109,13 @@ it("keeps the single label write, its native receipt and the public issue read w
     outcome: vi.fn(),
   } as ToolContext;
   const log = vi.spyOn(console, "warn").mockImplementation(() => {});
-  breakEvaluator();
+  breakObserver();
   const path = "/repos/" + PUBLIC + "/issues/5/labels";
   const result = await githubApi.run(ctx, { repo: PUBLIC, method: "POST", path, body: { labels: ["p1"] } });
   expect(result).toMatchObject({ done: true, number: 5, added: ["p1"] });
   expect(world.editWrites).toEqual([{ method: "POST", path, body: { labels: ["p1"] } }]);
   expect(log.mock.calls).toEqual([[diagnostic]]);
-  breakEvaluator();
+  breakObserver();
   const read = await githubRead.run({ ...ctx, callId: "read" }, { repo: PUBLIC, what: "issue", number: 5 });
   expect(read).toMatchObject({ number: 5, title: "Original title" });
   expect(world.editWrites).toHaveLength(1);

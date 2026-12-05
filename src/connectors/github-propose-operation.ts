@@ -1,3 +1,4 @@
+import { freezeOperation } from "./github-high-dispatch";
 import { parseScope, scopeName } from "../events";
 import { structured } from "../model/openai";
 import { registry } from "../registry";
@@ -8,7 +9,7 @@ import { readingIdentity } from "./github-read";
 import { getWith } from "./github-reviewers";
 import { githubTokenFor } from "./github-app";
 import { standsInChat } from "./feishu-docs";
-import { freezeWrite, type RequestedWrite } from "./github-approved-write";
+import { type RequestedWrite } from "./github-approved-write";
 import type { Env } from "../env";
 
 /** Only the initiating person's own language can supply authority. Referenced material can identify details. */
@@ -252,7 +253,7 @@ export async function proposeOperation(
         (!token || token.installation !== identity.repository.installation)
       )
         return { error: "the original chat link is unavailable" };
-      const first = await freezeWrite(
+      const first = await freezeOperation(env,
         getWith(token?.token),
         repo,
         repoId,
@@ -293,13 +294,13 @@ export async function proposeOperation(
       : identity.kind === "personal" && reader
         ? await broker.freezeOperation(reader, repo, repoId, number, asked)
         : identity.kind === "public"
-          ? await freezeWrite(getWith(undefined), repo, repoId, number, asked)
+          ? await freezeOperation(env, getWith(undefined), repo, repoId, number, asked)
           : await (async () => {
               const token =
                 installation &&
                 (await githubTokenFor(env, scope.tenant, repo, "read", installation, repoId));
               return token && token.installation === installation
-                ? freezeWrite(getWith(token.token), repo, repoId, number, asked)
+                ? freezeOperation(env, getWith(token.token), repo, repoId, number, asked)
                 : { not: "the bound installation is unavailable" };
             })();
   if ("not" in frozen) return { error: frozen.not };

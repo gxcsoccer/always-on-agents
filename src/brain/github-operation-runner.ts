@@ -1,3 +1,6 @@
+import { githubWriteMode } from "../connectors/github-dispatch";
+import { operationContext } from "../connectors/github-authority-shadow";
+import { recheckOperation, readOperation, sendBinding } from "../connectors/github-high-dispatch";
 import { sendAfterGithubClaim } from "../connectors/github-claimed-send";
 import { signedPayload } from "../connectors/github-signed-commit";
 import type { Env } from "../env";
@@ -5,9 +8,7 @@ import { githubTokenFor } from "../connectors/github-app";
 import { getWith } from "../connectors/github-reviewers";
 import { operationPlaceStands } from "../connectors/github-propose-operation";
 import {
-  operationReadback,
   sendApprovedWrite,
-  targetStands,
   type WriteTicket,
   type OperationReceipt,
 } from "../connectors/github-approved-write";
@@ -82,8 +83,12 @@ export class OperationRunner {
       }
     }
   }
-  private finish(r: OperationRequest, result: OperationReceipt) {
-    this.approvals.lifecycle.settle(() => ({ id: r.id, outcome: result.state, encoded: JSON.stringify(result) }));
+  private async finish(r: OperationRequest, result: OperationReceipt, nonce?: string | null) {
+    const receipt = { id: r.id, outcome: result.state, encoded: JSON.stringify(result) };
+    if (nonce && githubWriteMode(this.env) === "github-write") {
+      const ports = this.approvals.ports({ receipt: () => receipt });
+      await ports.settle(operationContext(r), { ticket: nonce }, { outcome: result.state, evidence: [] });
+    } else this.approvals.lifecycle.settle(() => receipt);
   }
   private async step(j: Job) {
     const r = JSON.parse(j.proposal) as OperationRequest;
@@ -111,9 +116,9 @@ export class OperationRunner {
         why: "the previous send has no verifiable receipt",
       };
       if (ticket.credential === "personal" && r.personal) {
-        this.finish(
+        await this.finish(
           r,
-          await this.env.GITHUB_GRANTS.getByName(r.personal.grant).readOperationResult(r, ticket),
+          await this.env.GITHUB_GRANTS.getByName(r.personal.grant).readOperationResult(r, ticket), j.nonce,
         );
         return;
       }
@@ -127,16 +132,16 @@ export class OperationRunner {
           r.installation,
           r.repoId,
         ));
-      this.finish(
+      await this.finish(
         r,
         read && read.installation === r.installation
-          ? await operationReadback(getWith(read.token), r, ticket)
-          : unknown,
+          ? await readOperation(this.env, getWith(read.token), r, ticket)
+          : unknown, j.nonce,
       );
       return;
     }
     if (j.expires <= Date.now() || ["refused", "withdrawn"].includes(j.phase)) {
-      this.finish(r, {
+      await this.finish(r, {
         state: "refused",
         why:
           j.phase === "refused"
@@ -147,17 +152,16 @@ export class OperationRunner {
     }
     if (j.phase === "pending") {
       if (j.question_started === 2 && !r.personal)
-        this.finish(r, { state: "refused", why: "the GitHub approval question was refused" });
+        await this.finish(r, { state: "refused", why: "the GitHub approval question was refused" });
       else if (!j.github_question && r.installation) await this.approvals.askGithub(r.id);
       return;
     }
     if (j.phase !== "approved" || !j.winner) return;
     const winner = JSON.parse(j.winner) as OperationDecision;
-    const person = winner.via === "feishu",
-      nonce = crypto.randomUUID();
+    const person = winner.via === "feishu";
     let token: string | undefined;
-    const claimed = await this.approvals.claim<WriteTicket>(
-      r.id,
+    const claimed = await this.approvals.claimForSend<WriteTicket>(
+      r,
       async (frozen, by) => {
         if (!(await operationPlaceStands(this.env, frozen)))
           return { not: "requester's conversation or repository access changed" };
@@ -191,7 +195,7 @@ export class OperationRunner {
           if (
             !credential ||
             credential.installation !== frozen.installation ||
-            !(await targetStands(
+            !(await recheckOperation(this.env,
               getWith(credential.token),
               frozen,
               await signedPayload(this.env, frozen),
@@ -211,7 +215,7 @@ export class OperationRunner {
           },
         };
       },
-      ticket => this.approvals.lifecycle.journal.book(r.id, nonce, {
+      ticket => ({
         target: r.op.kind === "signed" ? r.repoId + ":ref:" + r.op.ref : r.repoId + ":" + r.number,
         expires: j.expires, due: ticket.until, encodedTicket: JSON.stringify(ticket),
       }),
@@ -225,9 +229,10 @@ export class OperationRunner {
           "personal grant changed",
           "request or reply changed",
           "discussion changed",
+          "approval no longer covers this operation",
         ].includes(claimed.not)
       )
-        this.finish(r, { state: "refused", why: claimed.not });
+        await this.finish(r, { state: "refused", why: claimed.not });
       return;
     }
     // The owner has just won the durable claim. Keep the native send bound to this
@@ -237,18 +242,18 @@ export class OperationRunner {
         ? await this.env.GITHUB_GRANTS.getByName(r.personal.grant).sendClaimedOperation(
             this.store.scopeName(),
             r.id,
-            nonce,
+            claimed.ok.nonce,
           )
         : token
           ? await sendApprovedWrite(
               token,
               r,
-              claimed.ok,
+              claimed.ok.ticket,
               await signedPayload(this.env, r),
               async () => !!(await signedPayload(this.env, r)),
             )
-          : { state: "unknown" as const, why: "execution credential unavailable" }
+          : { state: "unknown" as const, why: "execution credential unavailable" }, await sendBinding(this.env, r)
     );
-    this.finish(r, result);
+    await this.finish(r, result, claimed.ok.nonce);
   }
 }

@@ -23,6 +23,11 @@ CREATE INDEX IF NOT EXISTS inbox_status ON inbox (status, id);
 CREATE TABLE IF NOT EXISTS connector_once_approvals (
   scope TEXT NOT NULL, gate TEXT NOT NULL, approval_call TEXT NOT NULL, evidence TEXT NOT NULL, PRIMARY KEY(scope,gate)
 );
+CREATE TABLE IF NOT EXISTS github_low_questions (
+  id TEXT PRIMARY KEY, scope TEXT NOT NULL, prompt TEXT NOT NULL, person TEXT NOT NULL, session TEXT NOT NULL,
+  app TEXT NOT NULL, org TEXT NOT NULL, expires INTEGER NOT NULL, decision TEXT, event TEXT, digest TEXT, decided INTEGER
+);
+CREATE INDEX IF NOT EXISTS github_low_question_expiry ON github_low_questions(expires);
 -- The repository owns the immutable proposal and the single execution claim.
 CREATE TABLE IF NOT EXISTS github_operations (
   id TEXT PRIMARY KEY, repo_id INTEGER NOT NULL, number INTEGER NOT NULL, proposal TEXT NOT NULL,
