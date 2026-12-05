@@ -66,15 +66,20 @@ A stop targets one scoped turn and its expected revision. Every entry calls one 
 
 For queued work, suppress dispatch. For an active model call or read, abort where supported and discard late output at the fence while settling usage. Check the fence before each new tool, handoff, write claim and send. Cancel owned queued tasks and request cancellation of accepted tasks through their existing owner. Show unconfirmed child cancellation until that owner supplies evidence. An already claimed write or send retains its original receipt and readback path. Stopping the turn never repeats or reverses it. Resumed waits, alarm retries and late task callbacks must respect the fence. Other turns and future firings remain independent.
 
-**Panel read contract.** Both readers receive the same row revision. `RunOutcome` is the enum in §2, `ReasonCode` is the writer’s fixed reason, and `DeliveryReceipt` is the attempt’s native receipt. Times are Unix milliseconds. Return null for an absent or redacted subject and for a missing root trace. Filter deliveries, attempts, steps and references for the viewer before paging or counting.
+**Panel read contract.** Both readers receive the same row revision. `RunOutcome` is the enum in §2, `ReasonCode` is the writer’s fixed reason, and `DeliveryReceipt` is the attempt’s native receipt. Times are Unix milliseconds. Return null for an absent or redacted subject and for a missing root trace. Filter deliveries, attempts, steps and references for the viewer before paging or counting. Land the nine v1 writers and read path first. A run with no captured spans returns `steps: []`. `not_reached` lists only stages the owner knows were not reached. Missing or hidden spans cannot establish that. Compute `can.stop` with the stop policy. Supply a subject link and evidence chips only when individually authorized. An operation-only step returns `detail_hidden: true` and empty evidence.
 
 ```ts
+type Stage = "inbound" | "assistant" | "executor" | "receipt"
+
 type PanelResponse = {
   turn_id: string
   outcome: RunOutcome
   reason_code: ReasonCode
-  subject: { kind: "person" | "authorization" | "workflow"; label: string } | null
+  subject: { kind: "person" | "authorization" | "workflow"; label: string; ref?: string } | null
+  started_at: number | null
   decided_at: number
+  not_reached: Stage[]
+  can: { stop: boolean }
   revision: number
   root_trace_id: string | null
   deliveries: Array<{
@@ -85,6 +90,11 @@ type PanelResponse = {
   steps: Array<{
     trace_id: string
     span_id: string
+    stage: Stage
+    state: "done" | "active" | "problem"
+    duration_ms: number | null
+    detail_hidden: boolean
+    evidence: Array<{ kind: "repository" | "count" | "output"; label: string; ref?: string }>
     title: string
     summary: string | null
     started_at: number

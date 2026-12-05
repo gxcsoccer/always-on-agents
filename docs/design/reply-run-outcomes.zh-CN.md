@@ -66,15 +66,20 @@
 
 排队中的工作取消派发。进行中的读取或模型调用尽量中止，晚到的输出按代次丢弃，已用额度照常结算。每次调用新工具、交办、认领写入和发送前都检查代次。取消所属的排队任务，已被执行端接单的任务通过原任务所属对象请求取消，直到收到证据才确认子任务已停。已认领的写入和发送保留原回执与读回路径。停止不会重发或撤回已经认领的动作。恢复等待、闹钟重试和晚到的子任务回调都须遵守停止标记。其他轮次和以后到期的定时触发各自运行。
 
-**面板读取契约。** 两个读端读取同一个版本。`RunOutcome` 即 §2 的枚举，`ReasonCode` 来自决定方的固定原因，`DeliveryReceipt` 引用该尝试的原生回执。时间为 Unix 毫秒。原因对象缺失或裁剪均返回 null。根 span 尚未采集时 `root_trace_id` 为空。先对投递、尝试、步骤和引用鉴权，之后再分页或计数。
+**面板读取契约。** 两个读端读取同一个版本。`RunOutcome` 即 §2 的枚举，`ReasonCode` 来自决定方的固定原因，`DeliveryReceipt` 引用该尝试的原生回执。时间为 Unix 毫秒。原因对象缺失或裁剪均返回 null。根 span 尚未采集时 `root_trace_id` 为空。先对投递、尝试、步骤和引用鉴权，之后再分页或计数。 首版九个写入点和读取路径先落地，尚未采集 span 时正常返回 `steps: []`。`not_reached` 只列所属对象能证明确实未到的站；缺 span 或受权限裁剪不表示没走到。`can.stop` 来自同一停止策略，开放主体链接和证据标签都须逐项鉴权。若只能展示操作标题，返回 `detail_hidden: true` 且证据列表为空。
 
 ```ts
+type Stage = "inbound" | "assistant" | "executor" | "receipt"
+
 type PanelResponse = {
   turn_id: string
   outcome: RunOutcome
   reason_code: ReasonCode
-  subject: { kind: "person" | "authorization" | "workflow"; label: string } | null
+  subject: { kind: "person" | "authorization" | "workflow"; label: string; ref?: string } | null
+  started_at: number | null
   decided_at: number
+  not_reached: Stage[]
+  can: { stop: boolean }
   revision: number
   root_trace_id: string | null
   deliveries: Array<{
@@ -85,6 +90,11 @@ type PanelResponse = {
   steps: Array<{
     trace_id: string
     span_id: string
+    stage: Stage
+    state: "done" | "active" | "problem"
+    duration_ms: number | null
+    detail_hidden: boolean
+    evidence: Array<{ kind: "repository" | "count" | "output"; label: string; ref?: string }>
     title: string
     summary: string | null
     started_at: number
