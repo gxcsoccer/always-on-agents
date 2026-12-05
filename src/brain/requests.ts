@@ -288,6 +288,22 @@ export class Requests implements Wakes {
     return words.map((each, index) => (words.filter((other) => other === each).length > 1 ? `${each} → ${textsIn(JSON.parse(records[index].args)).join(" ")}` : each));
   }
 
+  /** Read only the question still assigned to this person in this conversation. */
+  activeChoice(question: string, session: string, person: string): string | undefined {
+    const which = this.#s.meta(askedWhich(session, person));
+    if (!which) return;
+    const choice = JSON.parse(which) as { ids: string[]; question: string; chose?: number };
+    if (choice.question !== question || choice.chose !== undefined) return;
+    const open = new Map(this.cancellable(session, person).filter(record => record.status !== "waiting" || record.until > Date.now()).map(record => [record.id, record]));
+    const candidates = choice.ids.map(id => open.get(id));
+    if (!candidates.length || !candidates.every((record): record is Continuation => !!record)) return;
+    return this.#choiceText(this.#b.notice("which", session), candidates);
+  }
+
+  #choiceText(intro: string, candidates: Continuation[]): string {
+    return intro + "\n" + this.#labels(candidates).map((label, index) => `${index + 1}. "${label}"`).join("\n");
+  }
+
   /**
    * Keeps a request a tool could not carry out yet, and puts what the person has to do in front
    * of them. One step: the record, and the message that shows the way in, exist together or not
@@ -1153,7 +1169,7 @@ export class Requests implements Wakes {
     // which message asked, about which requests, and when it reached the person. Its opening
     // words are the model's, so that it is in the person's language; the list is their own words.
     const key = `which:${by}`;
-    this.#b.enqueueMessage(key, run.session_id, null, `${ask.trim() || this.#b.notice("which", run.session_id)}\n${this.#labels(candidates).map((label, index) => `${index + 1}. "${label}"`).join("\n")}`, undefined, undefined, { run: run.id, private: true });
+    this.#b.enqueueMessage(key, run.session_id, null, this.#choiceText(ask.trim() || this.#b.notice("which", run.session_id), candidates), undefined, undefined, { run: run.id, private: true });
     this.#s.setMeta(which, JSON.stringify({ ids: candidates.map((each) => each.id), question: key }));
     throw new Error(`more than one request could be meant, so none was cancelled. The person has been asked which one, by the system itself; do not ask again. They could mean: ${describe(candidates)}`);
   }

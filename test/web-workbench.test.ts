@@ -3,7 +3,7 @@ import { runInDurableObject } from "cloudflare:test";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { expect, it, vi } from "vitest";
 import type { Env } from "../src/env";
-import type { ChatMessage } from "../src/web/history";
+import { webSessionKey, type ChatMessage } from "../src/web/history";
 import worker from "../src/index";
 import { registry } from "../src/registry";
 import { TurnRuns } from "../src/brain/turn-runs";
@@ -907,4 +907,42 @@ it.runIf(env.RUN_OUTCOMES === "record")("keeps original queued turn references u
   expect(await post(inputs[1])).toEqual(first);
 
   expect(modelCalls).toHaveLength(1);
+});
+
+it("shows active private cancellation choices only to their addressee and hides them after a choice", async () => {
+  const tenant = "web-private-choice";
+  const email = "private-choice-fixture@gmail.com";
+  const token = await invite(tenant, email);
+  const owner = await member("private-choice-owner", email);
+  expect((await request("web/invitations/accept", { invite: token }, owner)).status).toBe(200);
+  const person = (await reg().webViewer(owner.split("=")[1]))!.person;
+  const brain = (env as unknown as Env).BRAIN.getByName(tenant + ":user:" + person);
+  const target = JSON.stringify({ connector: "web", address: { session: webSessionKey } });
+  const key = "asked_which:session:" + person;
+  const choice = { question: "which:call", ids: ["draft", "publish"] };
+  await runInDurableObject(brain, (_, state) => {
+    const sql = state.storage.sql;
+    sql.exec("INSERT INTO sessions(id,session_key,target,created_at,updated_at) VALUES ('session',?,?,1,1)", webSessionKey, target);
+    for (const id of choice.ids) {
+      const event = sql.exec<{id:number}>("INSERT INTO inbox(source,source_id,kind,session_key,principal,text,received_at) VALUES ('web',?,'message',?,'{}',?,1) RETURNING id", id,webSessionKey,"example " + id).one();
+      sql.exec(`INSERT INTO continuations(id,session_id,events,connector,tool,args,target,subject,condition,generation,interaction,until,status,created_at,person)
+        VALUES (?,'session',?,'web','example','{}',?,'subject','condition',1,?,?,'waiting',1,?)`,
+        id, JSON.stringify({said:[event.id]}),target,id,Date.now()+60000,person);
+    }
+    sql.exec("INSERT INTO meta(key,value) VALUES (?,?)",key,JSON.stringify(choice));
+    sql.exec("INSERT INTO outbox(idem,target,text,private,status,next_at,sent_at,created_at) VALUES (?,?, '',1,'sent',0,2,2)",choice.question,target);
+  });
+  const read = async () => {
+    const response = await request(`web/agents/${tenant}/messages`, undefined, owner);
+    expect(response.status).toBe(200);
+    return ((await response.json()) as {messages:ChatMessage[]}).messages.find(message => message.author === "agent")?.text;
+  };
+  expect(await read()).toContain('1. "example draft"\n2. "example publish"');
+  const closed = JSON.stringify({ ...choice, chose: 1 });
+  await runInDurableObject(brain, (_, state) => state.storage.sql.exec("UPDATE meta SET value=? WHERE key=?",closed,key));
+  expect(await read()).toBe("此问题的详情已隐藏。");
+  // The same conversation cannot display a current question assigned to a different person.
+  await runInDurableObject(brain, (_, state) => state.storage.sql.exec("UPDATE meta SET key=?,value=? WHERE key=?", "asked_which:session:other",JSON.stringify(choice),key));
+  expect(await read()).toBe("此问题的详情已隐藏。");
+  expect((await brain.inspect()).outbox.find(row => row.kind === "which")?.text).toBe("");
 });
