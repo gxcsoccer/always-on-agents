@@ -27,9 +27,7 @@ export async function githubAuthorizations(request: Request, url: URL, viewer: C
     const [link] = await db.githubAuthorizationBindings(viewer.tenant, { id, owner: ownName });
     // The owner's DO also knows completed revocations after the index row is removed.
     const owner = env.GITHUB_GRANTS.getByName(ownName);
-    const basis = link && await owner.consoleImpactBasis(viewer.tenant,link);
-    const affects = await authorizationImpact(env,viewer.tenant,basis);
-    const outcome = await owner.revokeAuthorization({ id, version, key, who, link, affects });
+    const outcome = await owner.revokeAuthorization({ id, version, key, who, link });
     if (outcome === "missing") return invisible();
     if (outcome === "changed") return apiError(412, "version_mismatch", "The authorization changed. Read it again.");
     if (outcome === "key_conflict") return apiError(409, "idempotency_conflict", "This key was used for another revocation.");

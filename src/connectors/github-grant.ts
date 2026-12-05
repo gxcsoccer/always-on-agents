@@ -1,4 +1,5 @@
-import type { Affects, GrantImpact } from "../brain/workflow-console";
+import { queueRevocation, deliverRevocation, retryRevocations } from "./github-revoke-impact";
+import type { Affects, GrantImpact } from "../workflow-types";
 import { freezeOperation, recheckOperation, readOperation } from "./github-high-dispatch";
 import { runLowWrite, type LowKey } from "./github-write-dispatch";
 import { permitsGithubRead, type ReadEntry } from "./github-dispatch";
@@ -485,9 +486,9 @@ interface Stored {
 const CONSOLE_USE_INTERVAL_MS = 5 * 60_000;
 type ConsoleUse = { generation: number; stamp: string | number; at: number };
 type ConsoleBinding = { account: string; binding: string };
-type RevokeRequest = { id: string; key: string; version: string; who: Who; link?: ConsoleBinding; affects?: Affects };
+type RevokeRequest = { id: string; key: string; version: string; who: Who; link?: ConsoleBinding };
 type FormerGrant = Pick<Stored, "who" | "bound" | "binding" | "generation">;
-type RevokeReceipt = { id: string; version: string; former: FormerGrant; affects?: Affects };
+type RevokeReceipt = { id: string; version: string; former: FormerGrant };
 type RevokeOutcome = { affects: Affects } | "missing" | "changed" | "key_conflict";
 const matchesBinding = (s: Stored | undefined, link: ConsoleBinding | undefined): s is Stored =>
   !!s && !!link && s.bound !== undefined && String(s.bound) === link.account && (s.binding ?? "") === link.binding;
@@ -695,16 +696,15 @@ export class GithubGrant extends DurableObject<Env> {
     };
   }
 
-  async consoleImpactBasis(tenant: string, link: ConsoleBinding): Promise<GrantImpact | undefined> {
+  async consoleImpactBasis(tenant: string, link: ConsoleBinding) {
     const stored = await this.#load();
-    if (!matchesBinding(stored,link) || stored.who.tenant !== tenant || !stored.grant || !this.#usable(stored.grant)) return;
-    const who = stored.who;
-    return {name:await grantName(who),account:link.account,generation:JSON.stringify([stored.generation,stored.grant.mark ?? null]),
-      entry:{issuer:"feishu",realm:JSON.stringify([who.chat_app_id,who.tenant_key]),subject:who.open_id}};
+    return matchesBinding(stored,link) && stored.who.tenant === tenant ? this.#impactBasis(stored,link.account) : undefined;
   }
 
-  async revokedWorkflowAuthorization(generation: string) {
-    return this.ctx.storage.get<string>("console-ended:" + generation);
+  async #impactBasis(stored: Stored, account: string): Promise<GrantImpact> {
+    const who = stored.who;
+    return {name:await grantName(who),account,generation:JSON.stringify([stored.generation,stored.grant?.mark ?? null]),
+      entry:{issuer:"feishu",realm:JSON.stringify([who.chat_app_id,who.tenant_key]),subject:who.open_id}};
   }
 
   /** Both the console and the existing chat/provider revocation end the same local grant. */
@@ -718,7 +718,7 @@ export class GithubGrant extends DurableObject<Env> {
       if (request && key) {
         const previous = await tx.get<RevokeReceipt>(key);
         if (previous && same(previous.former.who, request.who)) {
-          if (previous.id === request.id && previous.version === request.version) return { state: "revoked" as const, former: previous.former, affects:previous.affects };
+          if (previous.id === request.id && previous.version === request.version) return { state: "revoked" as const, former: previous.former };
           return { state: request.link || previous.id === request.id ? "key_conflict" as const : "missing" as const };
         }
       }
@@ -734,11 +734,12 @@ export class GithubGrant extends DurableObject<Env> {
       await tx.delete("console-use");
       this.#queueStops(tx, await tx.list<number>({ prefix: "lent:" }));
       if (request && key) {
-        await tx.put(key, { id:request.id, version:request.version, former, affects:request.affects } satisfies RevokeReceipt);
-        if (stored.grant?.mark) await tx.put("console-ended:" + JSON.stringify([stored.generation,stored.grant.mark]),request.id);
+        await tx.put(key, { id:request.id, version:request.version, former } satisfies RevokeReceipt);
+        await queueRevocation(tx,stored.who.tenant,await this.#impactBasis(stored,String(stored.bound)),
+          {id:request.id,version:request.version,at:Date.now()});
       }
       await tx.setAlarm(Date.now());
-      return { state: "revoked" as const, former, affects: request?.affects };
+      return { state: "revoked" as const, former };
     });
     if (outcome.former) {
       // A retry after an interrupted Registry call repeats only this conditional cleanup.
@@ -746,7 +747,9 @@ export class GithubGrant extends DurableObject<Env> {
       await registry(this.env).releaseGithubPerson(await grantName(was.who), was.bound === undefined ? undefined : String(was.bound),
         was.bound === undefined ? undefined : was.binding, was.generation);
     }
-    return outcome.state === "revoked" ? { affects:outcome.affects ?? {timers:[],workflows:[]} } : outcome.state;
+    if (outcome.state !== "revoked") return outcome.state;
+    const affects = request ? await deliverRevocation(this.env,this.ctx.storage,request.version) : {timers:[],workflows:[]};
+    return {affects};
   }
 
   /**
@@ -3190,12 +3193,13 @@ export class GithubGrant extends DurableObject<Env> {
 
   /** What is due: work lent a token that is gone is stopped, and each conversation that is owed word is told, until each has been. */
   async alarm(): Promise<void> {
+    const pendingPauses = await retryRevocations(this.env,this.ctx.storage).catch(() => true);
     const left = await this.#halt();
     const next = await this.#tell();
     const settling = await this.#settleDueReviewers().catch(() => LAND_MS);
     const sets = await this.#settleDueSets().catch(() => LAND_MS);
     const undos = await this.#settleDueUndos().catch(() => LAND_MS);
-    const waits = [...(left ? [15_000] : []), ...(next === undefined ? [] : [next]), ...(settling === undefined ? [] : [settling]), ...(sets === undefined ? [] : [sets]), ...(undos === undefined ? [] : [undos])];
+    const waits = [...(left || pendingPauses ? [15_000] : []), ...(next === undefined ? [] : [next]), ...(settling === undefined ? [] : [settling]), ...(sets === undefined ? [] : [sets]), ...(undos === undefined ? [] : [undos])];
     if (waits.length > 0) void this.ctx.storage.setAlarm(Date.now() + Math.min(...waits));
   }
 

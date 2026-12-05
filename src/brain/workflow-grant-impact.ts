@@ -1,0 +1,190 @@
+import type { Affects, GrantImpact, RevokedGrant } from "../workflow-types";
+import { grantName } from "../connectors/github-grant";
+import { delegationOf, delegationStands, writesStand } from "./delegation";
+import { itemState } from "./reminder-confirm";
+import { standingOfMark } from "./revisions";
+import type { BrainStore } from "./store";
+import { BindingControls } from "./synthetic-work";
+import { bindingAuthority, sameValue } from "./workflow-definition";
+import { definitions, workflowName, type Confirmed } from "./workflow-records";
+
+export async function legacyWorkflowIndex(s: BrainStore) {
+  const ids: string[] = [],
+    grants = new Set<string>();
+  let after = "";
+  for (;;) {
+    const rows = definitions(s, undefined, after);
+    for (const row of rows) {
+      ids.push(row.id);
+      const def = JSON.parse(row.value) as Confirmed;
+      for (const g of def.active.spec.grants)
+        if (g.connector === "github" && g.kind === "personalOAuth") grants.add(g.grant);
+    }
+    if (rows.length < 100) break;
+    after = rows[rows.length - 1].id;
+  }
+  for (const { id } of s.rows<{ id: string }>(
+    "SELECT id FROM timers WHERE status='active' AND delegation IS NOT NULL",
+  )) {
+    const d = delegationOf(s, id);
+    if (d?.connector !== "feishu" || !d.person || !d.origin?.app_id || !d.origin.tenant_key)
+      continue;
+    if (d.grants?.some((g) => g.basis.kind === "personal") || d.writes?.some((w) => w.basis))
+      grants.add(
+        await grantName({
+          tenant: s.scope().tenant,
+          chat_app_id: d.origin.app_id,
+          tenant_key: d.origin.tenant_key,
+          open_id: d.person,
+        }),
+      );
+  }
+  return { ids, grants: [...grants] };
+}
+
+export function grantImpact(
+  s: BrainStore,
+  tenant: string,
+  grant: GrantImpact,
+  revoked?: RevokedGrant,
+): Affects {
+  const affects: Affects = { timers: [], workflows: [] };
+  if (tenant !== s.scope().tenant) return affects;
+  let after = "";
+  for (;;) {
+    const rows = definitions(s, undefined, after);
+    for (const row of rows) {
+      const def = JSON.parse(row.value) as Confirmed;
+      const { active } = def;
+      const depends =
+        active.state === "active" || (active.state === "paused" && !def.pauseAuthorization);
+      if (
+        depends &&
+        active.spec.grants.some(
+          (g) =>
+            g.connector === "github" &&
+            g.kind === "personalOAuth" &&
+            g.grant === grant.name &&
+            g.account === grant.account &&
+            g.generation === grant.generation &&
+            sameValue(g.entry, grant.entry),
+        )
+      )
+        affects.workflows.push({ id: row.id, name: workflowName(s, row.id) });
+    }
+    if (rows.length < 100) break;
+    after = rows[rows.length - 1].id;
+  }
+  for (const { id, note } of s.rows<{ id: string; note: string }>(
+    "SELECT id,note FROM timers WHERE status='active' AND delegation IS NOT NULL AND created_at<=? ORDER BY id",
+    revoked?.at ?? Number.MAX_SAFE_INTEGER,
+  )) {
+    const d = delegationOf(s, id);
+    if (
+      !d ||
+      d.connector !== "feishu" ||
+      d.person !== grant.entry.subject ||
+      JSON.stringify([d.origin.app_id, d.origin.tenant_key]) !== grant.entry.realm
+    )
+      continue;
+    const generation: number = JSON.parse(grant.generation)[0];
+    const bound = (basis: { account: number; generation: number }) =>
+      String(basis.account) === grant.account && basis.generation <= generation;
+    const reads =
+      delegationStands(s, id) === "live" &&
+      d.grants?.some(
+        (g) =>
+          g.basis.kind === "personal" &&
+          bound(g.basis) &&
+          g.setter === d.person &&
+          !g.paused &&
+          !g.withdrawn &&
+          (!g.confirmed_by || standingOfMark(s, g.confirmed_by) === "stands") &&
+          itemState(s, id, g.repo) === "granted",
+      );
+    if (reads || writesStand(s, id).some((w) => w.basis && bound(w.basis)))
+      affects.timers.push({ id, name: note });
+  }
+  return affects;
+}
+
+// All local state and the acknowledgement commit together. Replaying after a
+// lost RPC response returns the first result, including names from that time.
+export function pauseGrantDependents(
+  s: BrainStore,
+  storage: DurableObjectStorage,
+  tenant: string,
+  grant: GrantImpact,
+  revoked: RevokedGrant,
+  cleanup: (id: string) => void,
+): Affects {
+  if (tenant !== s.scope().tenant) throw Error("Grant belongs to a different tenant");
+  return storage.transactionSync(() => {
+    const key = "workflow-revocation:" + revoked.version;
+    const recorded = s.meta(key);
+    if (recorded) return JSON.parse(recorded) as Affects;
+    const affected = grantImpact(s, tenant, grant, revoked);
+    const pauseReason = {
+      code: "grant_revoked",
+      authorization: { id: revoked.id, member: grant.entry.subject },
+    };
+    for (const { id } of affected.workflows) {
+      const def = JSON.parse(definitions(s, id)[0].value) as Confirmed;
+      const pauseAuthorization = { id: revoked.id, entry: grant.entry };
+      if (def.active.state === "paused") {
+        s.sql.exec(
+          "UPDATE team_workflows SET value=? WHERE tenant=? AND kind='definition' AND id=?",
+          JSON.stringify({
+            ...def,
+            preview: undefined,
+            pauseReason: pauseReason.code,
+            pausedAt: revoked.at,
+            pauseAuthorization,
+          }),
+          tenant,
+          id,
+        );
+        continue;
+      }
+      const authority = bindingAuthority(def.active.spec);
+      const binding = JSON.stringify(["team-workflow", tenant, id]);
+      const controls = new BindingControls(storage, binding, (_actor, held) =>
+        sameValue(held, authority),
+      );
+      const receipt = controls.control(
+        authority,
+        binding,
+        def.active.generation,
+        "pause",
+        (result) => {
+          s.sql.exec(
+            "UPDATE team_workflows SET value=? WHERE tenant=? AND kind='definition' AND id=?",
+            JSON.stringify({
+              ...def,
+              preview: undefined,
+              pauseReason: pauseReason.code,
+              pausedAt: revoked.at,
+              pauseAuthorization,
+              active: { ...def.active, ...result },
+            }),
+            tenant,
+            id,
+          );
+          cleanup(id);
+          return true;
+        },
+      );
+      if (!receipt) throw Error("Workflow binding could not acknowledge revocation");
+    }
+    for (const { id } of affected.timers) {
+      s.sql.exec(
+        "UPDATE timers SET status='paused',data=json_set(coalesce(data,'{}'),'$.pauseReason',json(?)) WHERE id=? AND status='active'",
+        JSON.stringify(pauseReason),
+        id,
+      );
+    }
+    if (affected.timers.length || affected.workflows.length)
+      s.setMeta(key, JSON.stringify(affected));
+    return affected;
+  });
+}

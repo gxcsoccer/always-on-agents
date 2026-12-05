@@ -273,6 +273,8 @@ export class WorkflowChat {
         );
         return !!now && spec.grants.every((g) => g.resource === now.grant.resource);
       },
+      beforeConfirm: spec => registry(this.env).indexWorkflowPlace(this.store.scopeName(),[spec.revision.pin.id],
+        spec.grants.flatMap(g => g.connector === "github" && g.kind === "personalOAuth" ? [g.grant] : [])),
       changed: (id, receipt, spec) => this.runtime.changed(id, receipt, { ...source, actor: spec.setter }, draft),
       currentControl: opts.valid,
       currentReply: (id) => !!opts.answer && id === String(opts.answer.id) && !!this.source(this.event(opts.answer.id)),
@@ -371,6 +373,7 @@ export class WorkflowChat {
       if (frozen.workflow !== existing.id || frozen.op !== op) return unclear;
       const done = await owner.control(actor, existing.id, frozen.generation, op);
       if (!done) return unavailable;
+      if (op === "delete") await registry(this.env).retireWorkflowPlace(this.store.scopeName(),existing.id);
       return this.store.transaction(() => {
         this.close(existing.id, op === "delete");
         const result = { operation: op, state: done.state };
@@ -624,8 +627,6 @@ export class WorkflowChat {
     )
       return unclear;
     const owner = this.owner(source, c, draft, { answer: event, ref: p.ref });
-    // Every confirmed workflow is discoverable even if the hourly scope announcement was interrupted.
-    await registry(this.env).noteScope(this.store.scopeName());
     const done = await owner.confirm(p.ref, p.hash, String(event.id));
     if (!done && !(await owner.declined(source.actor, p.ref))) return unclear;
     this.store.sql.exec("UPDATE workflow_chat_previews SET closed=? WHERE ref=?", done ? 2 : 1, p.ref);

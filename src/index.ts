@@ -53,7 +53,10 @@ export default {
         try {
           const viewer = await connectorViewer(request,env,path[2],false);
           if (viewer instanceof Response) return viewer;
-          return await workflowsApi(request,url,viewer,env,path.slice(4));
+          const response = await workflowsApi(request,url,viewer,env,path.slice(4));
+          if (viewer.role === "agentAdmin" && (!viewer.entry || !await registry(env).isConnectorAdmin(viewer.tenant,viewer.entry)))
+            return apiError(403,"forbidden","This entry cannot use the agent admin view.");
+          return response;
         } catch {
           return apiError(503,"temporarily_unavailable","Workflow information is temporarily unavailable.");
         }

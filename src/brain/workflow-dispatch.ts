@@ -378,7 +378,7 @@ export class WorkflowDispatcher {
           q.save("delivery", turn, { key: deliveryKey, ...receipt });
           q.save("effect", receipt.receipt, { hops: Math.max(...view.members.map((e) => e.hops)) });
         }
-        if (receipt.state === "refused") q.save("delivery", turn, { key: deliveryKey, state: receipt.state });
+        if (receipt.state === "refused" || receipt.state === "unknown") q.save("delivery", turn, { key: deliveryKey, state: receipt.state });
         if (!valid()) return;
         if (receipt.state === "unknown" || (receipt.state === "delivered" && !receipt.receipt)) {
           release("sealed");

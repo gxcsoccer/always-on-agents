@@ -501,6 +501,26 @@ GitLab 在目录中将 webhook 渠道声明为 `delivery: "none"`，保留入站
 
 第五步可先交就绪、授权与绑定，再交运行中，最后交写入记录。设计原型与 web-workbench 实现共用数据契约。[现有管理路由](../../src/index.ts) · [现有连接器端点](../../src/connectors/github.ts)
 
+### 工作流列表、详情、停止与撤销授权的影响
+
+控制台后端使用租户 Bearer 和 GitHub 授权接口已有的 `X-Aoa-Viewer` 传入已验证的身份。路径中的 Agent 必须属于该租户。成员可以查看自己创建或当前设置的工作流，以及经核实仍在群内的群工作流。租户连接器管理员白名单内的身份可以请求 Agent 管理员视图。工作流隐藏或不存在时返回 404。成员能看见工作流但无权停止时，停止请求返回 403。
+
+| 请求，相对于 `/v1/agents/{agent}` | 结果 |
+| --- | --- |
+| `GET /workflows` | 返回 `{ items, nextCursor? }`，每页最多 20 条可见工作流。将游标原样作为下一页的 `?cursor=…`。 |
+| `GET /workflows/{id}` | 在列表字段上增加 `etag`（HTTP 响应头 `ETag` 也返回带引号的同一值）和按时间从新到旧排列的 `recentTurns`，最多 20 条。 |
+| `POST /workflows/{id}/stop` | 当前设置者或 Agent 管理员传入 `If-Match: "<etag>"` 和 `Idempotency-Key`。成功返回 `{ id, status: "stopped", generation }`。同一身份重试原请求会收到原结果。缺请求头返回 428，格式错误返回 400，版本变化返回 412，同一个键用于另一条停止命令返回 409。 |
+
+列表每项含 `id`、`name`、`playbook`、`status`（`active`、`paused`、`stopped`）、`generation`、`scope: {kind,id,name}`、`createdBy: {memberId,name}`、`limits: {dailyTokens,hopLimit,windowMs}` 和 `usageToday: {tokens,turns}`。会话种类为 `user`、`chat` 或 `repo`。群名称缺失时使用会话标识，创建人姓名无法核实时省略 `createdBy.name`。Token 按模型调用预留预算时的 UTC 日期记账。每个批次算一轮，重试沿用同一轮。详情的 ETag 对应工作流代次，新增一轮不会使停止请求过期。
+
+`lastTurn?: {at,outcome,workId}` 和 `recentTurns: [{at,trigger,outcome,workId,tokens}]` 的时间使用 Unix 毫秒。结果沿用运行记录的开放枚举。已确认送达为 `delivered`，明确拒收为 `send_failed`，发送结果待确认为 `delivery_unconfirmed`，执行租约有效为 `executing`，因预算暂停为 `paused`。仅知道批次已经结束时返回 `unknown`。后续正式运行记录可以补充 `execution_error`、`incomplete`、`nothing_to_report` 或 `merged`。没有对应工作记录、缺少历史 Token 数或无法还原时间时，相应字段为 `null`。早期已结束批次沿用记录的完成时间。绑定有效时状态为 `active`，预算等待或绑定暂停时为 `paused`，已终止为 `stopped`。暂停原因码为 `budget`、`grant_revoked`、`hop_limit` 和 `manual`。暂停时返回 `pausedAt`，历史时间缺失时为 `null`。停止时返回 `stoppedAt`，停止者本人和白名单管理员还可以看到有记录的 `stoppedBy: {memberId}`。暂停原因可含 `pauseReason: {code,authorization?:{id,member}}`，其中授权引用和持有人的成员标识仅本人及 Agent 管理员可见。
+
+`trigger` 包含 `kind`（`event`、`schedule`、`mixed` 或 `unknown`）、`events` 和当前身份可见的 `repository: {fullName}`。省略仓库时，`trigger.repositoryHidden` 为 `true`。`runsAs.kind` 的取值为 `personal`、`installation` 或 `public`。个人凭据的持有人和白名单管理员还可看到 `memberId`。`can.stop` 反映当前访问者在当前工作流状态下能否执行停止。
+
+`GET` 和 `DELETE /connectors/github/authorizations/{id}` 均在顶层返回 `affects: {timers:[{id,name}],workflows:[{id,name}]}`。GET 列出预计会暂停的工作，DELETE 返回实际进入或保持撤权暂停的工作。成员可以查看本人授权的影响，Agent 管理员可以查看租户授权的影响，全局 operator 的摘要返回空清单。服务检查工作流固定的个人授权和仍在运行的定时器委托。定时器按绑定的账号匹配，工作流还核对授权代次和标记。服务先提交撤销，再暂停受影响的工作，完成后返回成功。投递失败的暂停指令会持久保留并重试。同一撤销请求重试时返回已记录的影响清单。
+
+
+
 ## 10. 小步迁移、风险与验收
 
 每个实现 PR 均须让 `pnpm check` 以 0 退出。以冻结的 GitHub 基线同时保住成功与拒绝行为。迁移对比公开工具结构、相同权限下可见的工具、用户看见的消息、外部调用次数、回执、披露和持久状态转换。可复用[审批竞争](../../test/github-operations.test.ts)、[冻结评审](../../test/github-frozen-review.test.ts)、[订阅更新](../../test/repo-watch-updates.test.ts)、[定时授权](../../test/github-scheduled-authority.test.ts)和[定时器](../../test/timers.test.ts)等原测试。以下是后续实现的验收标准。

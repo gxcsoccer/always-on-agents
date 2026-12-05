@@ -69,7 +69,9 @@ import type { Dest, Mentioned, Opened, SetterEvent, Update } from "../connectors
 import { type Continuation, HAND_OVER, Requests } from "./requests";
 import { currentRevisionFeishu, deliveredReplyText } from "../connectors/feishu";
 import type { ConnectorViewer } from "../connector-viewer";
-import { workflowPage, stopWorkflow, grantImpact, type StopInput, type GrantImpact } from "./workflow-console";
+import { workflowPage, stopWorkflow, type StopInput } from "./workflow-console";
+import { grantImpact, legacyWorkflowIndex, pauseGrantDependents } from "./workflow-grant-impact";
+import type { GrantImpact, RevokedGrant } from "../workflow-types";
 import { WorkflowChat } from "./workflow-chat";
 import { BudgetControl } from "./budget-control";
 import { RunTools, unheard } from "./run-tools";
@@ -914,11 +916,17 @@ export class BrainAgent extends DurableObject<Env> {
     return turns.panel(current,member && owner,false,viewer.entry);
   }
 
+  async legacyWorkflowIndex() {
+    return legacyWorkflowIndex(this.#store);
+  }
   async consoleWorkflows(viewer: ConnectorViewer, id?: string, after?: string, limit?: number) {
     return workflowPage(this.env,this.#store,viewer,id,after,limit);
   }
   async consoleStop(viewer: ConnectorViewer, input: StopInput) {
     return stopWorkflow(this.env,this.#store,this.ctx.storage,viewer,input,id => this.#workflows.runtime.remove(id));
+  }
+  async pauseRevokedGrant(tenant: string, grant: GrantImpact, revoked: RevokedGrant) {
+    return pauseGrantDependents(this.#store,this.ctx.storage,tenant,grant,revoked,id => this.#workflows.runtime.remove(id));
   }
   async authorizationImpact(tenant: string, grant: GrantImpact) {
     return grantImpact(this.#store,tenant,grant);

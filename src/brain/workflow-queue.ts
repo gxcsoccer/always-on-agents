@@ -233,6 +233,7 @@ export class WorkflowQueue {
   }
   release(id: string, lease: string, state: "done" | "parked" | "sealed") {
     if (!this.held(id, lease)) return;
+    if (state === "parked") this.save("parkedAt",id,Date.now());
     this.db.exec(
       "UPDATE workflow_batches SET state=?,lease=NULL,until_at=0,due=?,items=CASE WHEN ?='done' THEN '[]' ELSE items END WHERE id=?",
       state,

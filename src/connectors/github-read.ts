@@ -339,7 +339,9 @@ export async function reminderGrant(env: Env, scope: Scope, origin: Record<strin
   const app = await registry(env).feishuApp(origin.app_id ?? "").catch(() => "unreachable" as const);
   if (app === "unreachable") return "later";
   if (!app || app.tenant !== scope.tenant || !origin.tenant_key) return "no";
-  const grant = env.GITHUB_GRANTS.getByName(await grantName({ tenant: scope.tenant, chat_app_id: app.app_id, tenant_key: origin.tenant_key, open_id: setter }));
+  const owner = await grantName({ tenant: scope.tenant, chat_app_id: app.app_id, tenant_key: origin.tenant_key, open_id: setter });
+  await registry(env).indexWorkflowPlace(scopeName(scope),[],[owner]);
+  const grant = env.GITHUB_GRANTS.getByName(owner);
   const sees = await grant.sees(repo, identity.repository.id, true).catch(() => "unreachable" as const);
   if (sees === "later" || sees === "unreachable") return "later";
   if (typeof sees !== "object") return "no";
@@ -615,7 +617,9 @@ export async function personalProof(env: Env, scope: Scope, origin: Record<strin
   const app = await registry(env).feishuApp(origin.app_id ?? "").catch(() => "unreachable" as const);
   if (app === "unreachable") return "later";
   if (!app || app.tenant !== scope.tenant || !origin.tenant_key) return "no";
-  const grant = env.GITHUB_GRANTS.getByName(await grantName({ tenant: scope.tenant, chat_app_id: app.app_id, tenant_key: origin.tenant_key, open_id: setter }));
+  const owner = await grantName({ tenant: scope.tenant, chat_app_id: app.app_id, tenant_key: origin.tenant_key, open_id: setter });
+  await registry(env).indexWorkflowPlace(scopeName(scope),[],[owner]);
+  const grant = env.GITHUB_GRANTS.getByName(owner);
   const sees = await grant.sees(repo, repoId).catch(() => "unreachable" as const);
   if (sees === "later" || sees === "unreachable") return "later";
   if (typeof sees !== "object") return "no";

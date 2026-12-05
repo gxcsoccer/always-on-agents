@@ -68,7 +68,7 @@ export function delegationStands(store: BrainStore, timer: string, made?: number
   if (!d || (made !== undefined && d.created_at !== made)) return "none";
   const status = store.rows<{ status: string }>("SELECT status FROM timers WHERE id = ?", timer)[0]?.status;
   if (status === undefined) return "none";
-  if (status === "cancelled") return "cancelled";
+  if (status === "cancelled" || status === "paused") return "cancelled";
   if (d.made_from.some((mark) => standingOfMark(store, mark) !== "stands")) return "withdrawn";
   return "live";
 }
@@ -85,7 +85,7 @@ export function firingStands(store: BrainStore, timer: string, made?: number): "
   if (!d || (made !== undefined && d.created_at !== made)) return "none";
   const status = store.rows<{ status: string }>("SELECT status FROM timers WHERE id = ?", timer)[0]?.status;
   if (status === undefined) return "none";
-  return status === "cancelled" ? "cancelled" : "live";
+  return status === "cancelled" || status === "paused" ? "cancelled" : "live";
 }
 
 /** The writes a timer still stands to make (RFC #243): the timer itself standing, and each one's own messages standing. */

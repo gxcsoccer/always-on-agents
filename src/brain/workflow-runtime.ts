@@ -73,6 +73,7 @@ export class WorkflowRuntime {
   }
   changed(id: string, receipt: BindingReceipt, source: ChatSource, draft: ChatDraft) {
     if (this.env.TEAM_WORKFLOWS !== "dispatch") return;
+    this.tables();
     this.remove(id);
     if (receipt.state !== "active") return;
     const now = Date.now(),
@@ -90,7 +91,7 @@ export class WorkflowRuntime {
     );
   }
   remove(id: string) {
-    this.tables();
+    if (!this.store.rows("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workflow_jobs'").length) return;
     this.store.sql.exec("DELETE FROM workflow_jobs WHERE id=?", id);
     this.store.sql.exec("DELETE FROM workflow_output WHERE job=?", id);
   }

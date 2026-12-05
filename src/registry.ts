@@ -223,6 +223,10 @@ export class Registry extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS tenants (id TEXT PRIMARY KEY, name TEXT NOT NULL, created_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS connector_admins (tenant TEXT NOT NULL, issuer TEXT NOT NULL, realm TEXT NOT NULL, subject TEXT NOT NULL,
         PRIMARY KEY (tenant, issuer, realm, subject));
+      CREATE TABLE IF NOT EXISTS workflow_locations (tenant TEXT, id TEXT, scope TEXT NOT NULL, retired INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(tenant,id));
+      CREATE INDEX IF NOT EXISTS workflow_places ON workflow_locations(tenant,retired,scope,id);
+      CREATE TABLE IF NOT EXISTS grant_places (tenant TEXT, owner TEXT, scope TEXT, PRIMARY KEY(tenant,owner,scope));
+      CREATE TABLE IF NOT EXISTS workflow_scanned_places (scope TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS workflow_stop_keys (tenant TEXT, actor TEXT, key TEXT, target TEXT NOT NULL, PRIMARY KEY(tenant,actor,key));
       CREATE TABLE IF NOT EXISTS api_keys (hash TEXT PRIMARY KEY, tenant TEXT NOT NULL, created_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS budget_waiters (tenant TEXT NOT NULL, scope TEXT NOT NULL, stamp TEXT NOT NULL, day TEXT NOT NULL, PRIMARY KEY(tenant,scope));
@@ -271,6 +275,7 @@ export class Registry extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS github_people (tenant TEXT NOT NULL, account TEXT NOT NULL, grant_name TEXT NOT NULL, PRIMARY KEY (tenant, account));
       CREATE INDEX IF NOT EXISTS github_people_account ON github_people (account);
       CREATE TABLE IF NOT EXISTS scopes (name TEXT PRIMARY KEY, tenant TEXT NOT NULL, kind TEXT NOT NULL, first_at INTEGER NOT NULL, noted_at INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS scope_directory_tenant ON scopes(tenant,name);
       CREATE TABLE IF NOT EXISTS tenant_usage (tenant TEXT NOT NULL, day TEXT NOT NULL, tokens INTEGER NOT NULL, PRIMARY KEY (tenant, day));
     `);
     // Rows saying a conversation no longer holds a message (written by an earlier version, also one run again between
@@ -497,6 +502,34 @@ export class Registry extends DurableObject<Env> {
     this.ctx.storage.sql.exec("INSERT INTO scopes (name, tenant, kind, first_at, noted_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET noted_at = excluded.noted_at", name, tenant, kind, now, now);
   }
 
+  // Candidate locations contain no display data. The Brain owns lifecycle and visibility.
+  // Publishing candidates before confirmation prevents a crash between a local commit and discovery.
+  async indexWorkflowPlace(scope: string, ids: string[], grants: string[], backfilled = false) {
+    const tenant = scope.split(":")[0];
+    const db = this.ctx.storage.sql;
+    this.ctx.storage.transactionSync(() => {
+      for (const id of ids) db.exec("INSERT OR IGNORE INTO workflow_locations(tenant,id,scope) VALUES(?,?,?)",tenant,id,scope);
+      for (const owner of grants) db.exec("INSERT OR IGNORE INTO grant_places VALUES(?,?,?)",tenant,owner,scope);
+      if (backfilled) db.exec("INSERT OR IGNORE INTO workflow_scanned_places VALUES(?)",scope);
+    });
+  }
+
+  async retireWorkflowPlace(scope:string,id:string) {
+    this.ctx.storage.sql.exec("INSERT INTO workflow_locations VALUES(?,?,?,1) ON CONFLICT(tenant,id) DO UPDATE SET retired=1 WHERE scope=excluded.scope",scope.split(":")[0],id,scope);
+  }
+  async unindexedWorkflowPlaces(tenant:string) {
+    return this.ctx.storage.sql.exec<{name:string}>(`SELECT name FROM scopes WHERE tenant=?
+      AND NOT EXISTS(SELECT 1 FROM workflow_scanned_places WHERE scope=name) ORDER BY name LIMIT 12`,tenant).toArray();
+  }
+  async workflowPlaces(tenant:string, options:{id?:string;grant?:string;after?:string;inclusive?:boolean}) {
+    const {id,grant,after="",inclusive=false} = options;
+    const db = this.ctx.storage.sql;
+    if (id) return db.exec<{scope:string}>("SELECT scope FROM workflow_locations WHERE tenant=? AND id=?",tenant,id).toArray();
+    const cmp = inclusive ? ">=" : ">";
+    return grant ? db.exec<{scope:string}>("SELECT scope FROM grant_places WHERE tenant=? AND owner=? AND scope "+cmp+" ? ORDER BY scope LIMIT 64",tenant,grant,after).toArray()
+      : db.exec<{scope:string}>("SELECT DISTINCT scope FROM workflow_locations WHERE tenant=? AND retired=0 AND scope "+cmp+" ? ORDER BY scope LIMIT 64",tenant,after).toArray();
+  }
+
   async workflowStopKey(tenant: string, actor: string, key: string, target?: string) {
     const db = this.ctx.storage.sql;
     if (target) db.exec("INSERT OR IGNORE INTO workflow_stop_keys VALUES(?,?,?,?)",tenant,actor,key,target);
@@ -512,10 +545,10 @@ export class Registry extends DurableObject<Env> {
    * a tenant or a kind. `next` is where to go on from, where there are more. (By name, which does
    * not change, so that every one of them is reached however many are told of meanwhile.)
    */
-  async scopes(of: { tenant?: string; kind?: string; after?: string; inclusive?: boolean; limit?: number } = {}): Promise<{ scopes: { name: string; tenant: string; kind: string; first_at: number; noted_at: number }[]; next: string | null }> {
+  async scopes(of: { tenant?: string; kind?: string; after?: string; limit?: number } = {}): Promise<{ scopes: { name: string; tenant: string; kind: string; first_at: number; noted_at: number }[]; next: string | null }> {
     const limit = Math.max(1, Math.min(500, of.limit ?? 500));
     const found = this.ctx.storage.sql
-      .exec<{ name: string; tenant: string; kind: string; first_at: number; noted_at: number }>("SELECT name, tenant, kind, first_at, noted_at FROM scopes WHERE (?1 IS NULL OR tenant = ?1) AND (?2 IS NULL OR kind = ?2) AND (name > ?3 OR (?5 AND name = ?3)) ORDER BY name LIMIT ?4", of.tenant ?? null, of.kind ?? null, of.after ?? "", limit + 1, of.inclusive ? 1 : 0)
+      .exec<{ name: string; tenant: string; kind: string; first_at: number; noted_at: number }>("SELECT name, tenant, kind, first_at, noted_at FROM scopes WHERE (?1 IS NULL OR tenant = ?1) AND (?2 IS NULL OR kind = ?2) AND name > ?3 ORDER BY name LIMIT ?4", of.tenant ?? null, of.kind ?? null, of.after ?? "", limit + 1)
       .toArray();
     return { scopes: found.slice(0, limit), next: found.length > limit ? found[limit - 1].name : null };
   }
