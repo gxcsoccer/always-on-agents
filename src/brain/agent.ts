@@ -34,7 +34,7 @@ import { webMessages, webQuote, webSessionKey, ensureWebTimeline } from "../web/
 import { workSpan } from "../work-trace";
 import { WORK_PAGE_SIZE, workOrder } from "../web/work-list";
 import { recordWorkSpan, listWorks, workTitle, workRow, workDetail, decisionFor } from "../web/works";
-import type { Env } from "../env";
+import { teamWorkflowsEnabled, type Env } from "../env";
 import { type InboundEvent, type Principal, scopeName, isPrivateSession, type Target, type WorkerEventKind } from "../events";
 import { messageText, respond } from "../model/openai";
 import { standsInChat } from "../connectors/feishu-docs";
@@ -320,6 +320,7 @@ export class BrainAgent extends DurableObject<Env> {
       actedFor: (runId) => this.#runner.actingFor(runId)?.person,
       showClosed: (ask) => this.#tasks.showClosed(ask),
       watchGate: async (row, window) => {
+        if (row.idem.startsWith("workflow-grant:")) return teamWorkflowsEnabled(this.env) && this.#workflows.recovery.deliverable(row.idem) && (!row.uncertain || (window && Date.now()-row.created_at < window)) ? "send" : "void";
         if (row.idem.startsWith("workflow:")) return await this.#workflows.runtime.outputStands(row.idem,row.target) && (!row.uncertain || (window && Date.now()-row.created_at<window)) ? "send" : "void";
         if (!/^workflow-(preview|guidance):/.test(row.idem)) return this.#watch.gate(row, window);
         if (row.uncertain && (!window || Date.now() - row.created_at >= window)) return "void";
@@ -328,7 +329,11 @@ export class BrainAgent extends DurableObject<Env> {
       },
       githubOperationVisible: (id) => this.#operationVisible(id),
       watchSent: (row, receipt) => this.#watch.sent(row, receipt),
-      noticeSent: (idem, subject, at) => idem.startsWith("workflow:") ? this.#workflows.runtime.delivered(idem) : confirmDelivered(this.#store, idem, subject, at),
+      noticeSent: (idem, subject, at) => {
+        if (idem.startsWith("workflow-grant:")) return this.#workflows.recovery.delivered(idem);
+        if (idem.startsWith("workflow:")) return this.#workflows.runtime.delivered(idem);
+        return confirmDelivered(this.#store, idem, subject, at);
+      },
       confirmGate: (idem) => this.#confirmGate(idem),
       reviewReceipt: (key) => key.startsWith("pr_review_batch:")
         ? import("./review-result").then(({ reviewResult }) => reviewResult(this.env, this.#store, key.slice("pr_review_batch:".length), {
@@ -954,8 +959,18 @@ export class BrainAgent extends DurableObject<Env> {
     const at = this.#timers.nextWakeAt(Date.now());
     if (at !== null) await this.#wakeBy(at);
   }
+  async resumeAuthorizationDependents(tenant:string, owner:string, account:string, generation:number, mark?:string) {
+    if (!teamWorkflowsEnabled(this.env) || tenant !== this.#store.scope().tenant) return;
+    await this.resumeAuthorizationTimers(tenant,owner,account,generation);
+    await this.#workflows.recovery.installed(tenant,{owner,account,generation,mark});
+    await this.#wakeBy(Date.now());
+  }
   async pauseRevokedGrant(tenant: string, grant: GrantImpact, revoked: RevokedGrant) {
-    return pauseGrantDependents(this.#store,this.ctx.storage,tenant,grant,revoked,id => this.#workflows.runtime.remove(id));
+    if (!teamWorkflowsEnabled(this.env)) return {timers:[],workflows:[]};
+    const affected = pauseGrantDependents(this.#store,this.ctx.storage,tenant,grant,revoked,
+      id => this.#workflows.runtime.remove(id),(id,generation,def) => this.#workflows.recovery.paused(id,generation,def));
+    if (affected.workflows.length) await this.#wakeBy(Date.now());
+    return affected;
   }
   async authorizationImpact(tenant: string, grant: GrantImpact) {
     return grantImpact(this.#store,tenant,grant);
