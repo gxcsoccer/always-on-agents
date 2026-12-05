@@ -108,17 +108,6 @@ export function Chat({
                   }
                   actions={
                     <>
-                      {m.run &&
-                        links.get(m.id)?.map(({ work, label }) => (
-                          <button
-                            type="button"
-                            className="message-reply"
-                            key={work.id}
-                            onClick={() => openWork(work.id)}
-                          >
-                            {label}
-                          </button>
-                        ))}
                       {!m.run &&
                         links
                           .get(m.id)
@@ -132,13 +121,26 @@ export function Chat({
                               onDetails={() => openWork(work.id)}
                             />
                           ))}
-                      <button
-                        className="message-reply"
-                        aria-label="引用回复"
-                        onClick={() => setQuote(m)}
-                      >
-                        <WorkbenchIcon name="reply" size={14} /> 回复
-                      </button>
+                      <div className="reply-actions">
+                        {m.run &&
+                          links.get(m.id)?.map(({ work, label }) => (
+                            <button
+                              type="button"
+                              className="message-reply"
+                              key={work.id}
+                              onClick={() => openWork(work.id)}
+                            >
+                              {label}
+                            </button>
+                          ))}
+                        <button
+                          className="message-reply"
+                          aria-label="引用回复"
+                          onClick={() => setQuote(m)}
+                        >
+                          <WorkbenchIcon name="reply" size={14} /> 回复
+                        </button>
+                      </div>
                     </>
                   }
                 >

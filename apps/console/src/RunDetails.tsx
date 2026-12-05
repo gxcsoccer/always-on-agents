@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { AttemptReceipt, Stage } from "../../../src/run-panel";
 import { api, ApiError } from "./api";
 import { useWorkFeed } from "./WorkFeed";
-import { Button, Steps, type Step } from "./ui";
+import { Button, Dialog, Steps, type Step } from "./ui";
 import { WorkbenchIcon } from "./components/WorkbenchIcon";
 import {
   dateTime,
@@ -130,6 +130,7 @@ export function RunDetails({
   }, [panel, target.scope, onRead]);
   const stopController = useRef<AbortController | null>(null);
   useEffect(() => () => stopController.current?.abort(), []);
+  const confirmedRevision = useRef<number>(0);
   async function stop() {
     if (!panel?.can.stop || stopping || stopController.current) return;
     const controller = new AbortController();
@@ -140,7 +141,7 @@ export function RunDetails({
     try {
       const next = await api<RunPanel>(
         url + "/stop" + scope,
-        { expected_revision: panel.revision },
+        { expected_revision: confirmedRevision.current },
         controller.signal,
       );
       if (!controller.signal.aborted) {
@@ -225,9 +226,23 @@ export function RunDetails({
                 actions: (
                   <>
                     {panel.can.stop && (
-                      <Button disabled={stopping || submitted === panel} onClick={stop}>
-                        {stopping ? "正在停止…" : "停止"}
-                      </Button>
+                      <Dialog
+                        title="停止这次处理？"
+                        description="已完成的步骤和投递回执会保留。"
+                        confirm="确认停止"
+                        irreversible
+                        onConfirm={stop}
+                        trigger={
+                          <Button
+                            disabled={stopping || submitted === panel}
+                            onClick={() => {
+                              confirmedRevision.current = panel.revision;
+                            }}
+                          >
+                            {stopping ? "正在停止…" : "停止"}
+                          </Button>
+                        }
+                      />
                     )}
                     {panel.outcome === "merged" && panel.merged_into && (
                       <Button
@@ -276,7 +291,10 @@ export function RunDetails({
                     </div>
                     {delivery.attempts.length > 1 && (
                       <details>
-                        <summary>{delivery.attempts.length} 次投递</summary>
+                        <summary>
+                          <WorkbenchIcon name="disclosure" size={14} />
+                          {delivery.attempts.length} 次投递
+                        </summary>
                         {delivery.attempts.map((a, j) => (
                           <p key={a.attempt_ref}>
                             第 {j + 1} 次 · {receiptText(a.receipt)}
