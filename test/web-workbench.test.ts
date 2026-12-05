@@ -828,6 +828,21 @@ it.runIf(env.RUN_OUTCOMES === "record")("opens a delivered message's run with it
   expect(await stopped.json()).toMatchObject({ turn_id: ref.turn_id, outcome: "delivered", revision: detail.revision });
 });
 
+it("preserves the accepted receipt when ingest does not retain a web input", async () => {
+  const stub = env.BRAIN.getByName("no-inbox-row:user:member");
+  await runInDurableObject(stub, async (brain, state) => {
+    const ingest = vi.spyOn(brain, "ingest").mockResolvedValue({ accepted: true, duplicate: false });
+    try {
+      const receipt = await brain.webPost(crypto.randomUUID(), "Check the receipt.");
+      expect(receipt).toEqual(env.RUN_OUTCOMES === "record" ? { accepted: true, run: null } : { accepted: true });
+      expect(ingest).toHaveBeenCalledOnce();
+      expect(state.storage.sql.exec("SELECT id FROM inbox").toArray()).toEqual([]);
+    } finally {
+      ingest.mockRestore();
+    }
+  });
+});
+
 it.runIf(env.RUN_OUTCOMES === "record")("keeps original queued turn references usable after two web inputs coalesce", async () => {
   installFakeModel();
   const tenant = "web-coalescing";

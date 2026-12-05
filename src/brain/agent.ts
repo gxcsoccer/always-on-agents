@@ -1775,7 +1775,8 @@ export class BrainAgent extends DurableObject<Env> {
     // A new input has its own queued turn. After coalescing, replay returns the main turn;
     // the original panel still reports "merged" and stops on it do not stop the main turn.
     const receipt = (row: ReturnType<typeof stored>) => {
-      if (!row || !matches(row)) return "conflict" as const;
+      if (!row) return this.#store.turns ? { accepted: true as const, run: null } : { accepted: true as const };
+      if (!matches(row)) return "conflict" as const;
       if (!this.#store.turns) return { accepted: true as const };
       const [{ turn_id }] = this.#store.rows<{ turn_id: string | null }>(
         "SELECT " + canonicalTurnIdSql("inbound", "?") + " AS turn_id", String(row.id),
