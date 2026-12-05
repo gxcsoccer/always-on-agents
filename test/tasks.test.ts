@@ -2901,7 +2901,7 @@ describe("tasks, by themselves", () => {
       const turns = store.turns!;
       const person = {issuer:"fixture",realm:"team",subject:"alice"};
       const id = turns.admit("task","t1",{kind:"chat",entry:person},10,"deciding");
-      const panel = () => turns.panel(turns.get(id)!,true,true,person);
+      const panel = () => turns.panel(turns.get(id)!,true,true,{entry:person});
       task("t1");
       turns.task("t1","executing","task_accepted");
       const question = await asks("t1",1);
@@ -2910,7 +2910,7 @@ describe("tasks, by themselves", () => {
       expect(turns.taskWaitEntry(id,"different-question")).toBeNull();
       turns.decide(id,"waiting_confirmation","question_shown",recipient);
       expect(panel()).toMatchObject({outcome:"waiting_confirmation",wait:{on:{ref:"self"},deadline_at:null}});
-      expect(turns.panel(turns.get(id)!,false,false,{...person,realm:"other"}).wait?.on).toBeNull();
+      expect(turns.panel(turns.get(id)!,false,false,{entry:{...person,realm:"other"}}).wait?.on).toBeNull();
       reply(`approve ${question.code}`);
       expect(await answer("t1","allow")).toMatchObject({ok:true,decision:"allow"});
       expect(worker.answered).toHaveLength(1);

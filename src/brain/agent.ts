@@ -947,7 +947,7 @@ export class BrainAgent extends DurableObject<Env> {
     const linkedInput = ownStop && represented && inputs.some(input => ownedBy({entry:represented},input.entry));
     const attribution = linkedInput ? actingFor(audience,represented) :
       ownStop ? {actor:viewer.entry} : adminAttribution(viewer,viewer.entry);
-    return { detailed:member && owner, canControl:ownStop || (admin && inputs.length>0), ownStop, attribution, inputs };
+    return { audience, detailed:member && owner, canControl:ownStop || (admin && inputs.length>0), ownStop, attribution, inputs };
   }
 
   async readTurnPanel(id: string, viewer: ConnectorViewer) {
@@ -955,7 +955,7 @@ export class BrainAgent extends DurableObject<Env> {
     const turns = this.#store.turns;
     const record = turns?.get(id);
     if (!access || !turns || !record) return null;
-    return turns.panel(record,access.detailed,access.canControl,viewer.entry);
+    return turns.panel(record,access.detailed,access.canControl,access.audience);
   }
 
   async stopTurn(id: string, viewer: ConnectorViewer, revision: number) {
@@ -968,7 +968,7 @@ export class BrainAgent extends DurableObject<Env> {
     const result = this.#store.stops.stop(id,revision,access.attribution,request=>this.#requests.endRequest(request,"cancelled","the turn was stopped"));
     const record = this.#store.turns.get(id)!;
     if (result === "stopped") await this.#wakeBy(Date.now());
-    return {result, panel:this.#store.turns.panel(record,access.detailed,false,viewer.entry)};
+    return {result, panel:this.#store.turns.panel(record,access.detailed,false,access.audience)};
   }
 
   async legacyWorkflowIndex() {

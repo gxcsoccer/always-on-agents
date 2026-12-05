@@ -75,16 +75,21 @@ async function visibleWorkflow({key,member,group}:Awaited<ReturnType<typeof auth
   return row!;
 }
 async function listWorkflows(read: (path: string) => Promise<Response>) {
+  return (await workflowListing(read)).items;
+}
+async function workflowListing(read: (path: string) => Promise<Response>) {
   const items: WorkflowItem[] = [];
+  let incomplete: true | undefined;
   let cursor: string | undefined;
   do {
     const response = await read(cursor ? "workflows?cursor=" + encodeURIComponent(cursor) : "workflows");
     expect(response.status).toBe(200);
-    const page = await response.json<{ items: WorkflowItem[]; nextCursor?: string }>();
+    const page = await response.json<{ items: WorkflowItem[]; nextCursor?: string; incomplete?:true }>();
+    incomplete ||= page.incomplete;
     items.push(...page.items);
     cursor = page.nextCursor;
   } while (cursor);
-  return items;
+  return {items,incomplete};
 }
 async function authRows(key: string, who: Member, role = "member") {
   const response = await consoleRequest(key, who, "authorizations", role);
@@ -1311,9 +1316,7 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
     await activate(fixture, PRIVATE, false, missing);
     const { browser, connect } = await linkedBrowser(fixture.member);
     connect();
-    const known = await (
-      await browser("workflows")
-    ).json<{ items: WorkflowItem[]; incomplete?: true }>();
+    const known = await workflowListing(browser);
     expect(known.incomplete).toBeUndefined();
     const good = known.items.find((item) => item.scope.id === fixture.group)!;
     const unavailable = known.items.find((item) => item.scope.id === missing)!;
@@ -1325,15 +1328,10 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
     ).json<{ affects: { hasHiddenDependents?: true } }>();
     expect(visible.affects.hasHiddenDependents).toBeUndefined();
     world.left.add(missing); // Feishu says the bot is no longer in this specific chat.
-    const chatMember = await agentRequest(fixture.key, fixture.other, "workflows");
-    expect(await chatMember.json()).toMatchObject({
-      incomplete: true,
-      items: expect.arrayContaining([expect.objectContaining({ id: good.id })]),
-    });
+    const chatMember = await workflowListing(url => agentRequest(fixture.key,fixture.other,url));
+    expect(chatMember).toMatchObject({incomplete:true,items:expect.arrayContaining([expect.objectContaining({id:good.id})])});
     expect((await agentRequest(fixture.key, fixture.other, path)).status).toBe(503);
-    const list = await browser("workflows");
-    expect(list.status).toBe(200);
-    const body = await list.json<{ items: WorkflowItem[]; incomplete?: true }>();
+    const body = await workflowListing(browser);
     expect(body.incomplete).toBe(true);
     expect(body.items.map((item) => item.id)).toContain(good.id);
     expect(JSON.stringify(body)).not.toContain(missing);

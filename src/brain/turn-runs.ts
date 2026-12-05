@@ -1,6 +1,7 @@
+import { ownedBy, type ViewerIdentity } from "../person-identity";
 import type { Entry } from "../connectors/declarations";
 import { privateSessionKey, type InboundEvent, type Scope } from "../events";
-import { canTransition, openOutcome, outcomeReasons, sameEntry, type ReasonCode, type AttemptReceipt, type PanelStep, type RunOutcome, type RunPanel, type Stage, type TurnAuthority } from "../run-panel";
+import { canTransition, openOutcome, outcomeReasons, type ReasonCode, type AttemptReceipt, type PanelStep, type RunOutcome, type RunPanel, type Stage, type TurnAuthority } from "../run-panel";
 
 type Turn = {
   id: string; outcome: RunOutcome; reason: ReasonCode; revision: number; started: number; decided: number;
@@ -279,7 +280,7 @@ export class TurnRuns {
       if (typeof row.run_id === "string") this.settleChat(row.run_id);
     }
   }
-  panel(turn: Turn, detailed: boolean, canStop: boolean, viewer: Entry | null, repository: string | null = null): RunPanel {
+  panel(turn: Turn, detailed: boolean, canStop: boolean, viewer: ViewerIdentity, repository: string | null = null): RunPanel {
     const spans = this.db.exec<Span>("SELECT * FROM spans WHERE turn_id=? ORDER BY started_at,rowid",turn.id).toArray();
     const deliveries = new Map<string,RunPanel["deliveries"][number]>();
     const steps: PanelStep[] = [];
@@ -301,12 +302,12 @@ export class TurnRuns {
     }
     const who: Entry | null = turn.subject ? JSON.parse(turn.subject) : null;
     const viewerRef = { label: "你", ref: "self" };
-    const subject = sameEntry(who, viewer) ? viewerRef : null;
+    const subject = ownedBy(viewer, who) ? viewerRef : null;
     const authority: TurnAuthority = JSON.parse(turn.authority);
     const input = detailed && turn.input_ref ? this.db.exec<{text:string|null}>("SELECT text FROM inbox WHERE id=? AND kind='message'",turn.input_ref).toArray()[0] : null;
     return {turn_id:turn.id,outcome:turn.outcome,reason_code:turn.reason,
       title:input?.text?.split(/\r?\n/,1)[0]?.slice(0,160) || null,
-      origin:{kind:authority.kind,label:null},requested_by:detailed && sameEntry(authority.entry, viewer) ? viewerRef : null,
+      origin:{kind:authority.kind,label:null},requested_by:detailed && ownedBy(viewer, authority.entry) ? viewerRef : null,
       repository:detailed ? repository : null, ended_at:turn.ended,
       wait:(turn.outcome === "waiting_grant" || turn.outcome === "waiting_confirmation") ? {deadline_at:turn.deadline,on:subject} : null,
       stopped_by:turn.outcome === "stopped" ? subject : null,stopped_at:turn.outcome === "stopped" ? turn.decided : null,

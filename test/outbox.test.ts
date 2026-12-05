@@ -825,7 +825,7 @@ describe("the outbox, by itself", () => {
       outbox.enqueue(key, SESSION, null, "Please decide", {code:"ABCD"} as never);
       expect(turns.get(id)?.outcome).toBe("deciding");
       await outbox.flush();
-      expect(turns.panel(turns.get(id)!,true,true,person)).toMatchObject({
+      expect(turns.panel(turns.get(id)!,true,true,{entry:person})).toMatchObject({
         outcome:"waiting_confirmation", wait:{on:{ref:"self"},deadline_at:null},
       });
     }));
