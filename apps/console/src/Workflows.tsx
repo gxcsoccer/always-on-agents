@@ -192,8 +192,7 @@ function WorkflowView({ agent, id, params, navigate, onExpired, works }: Props &
       }
     }
   }
-  const turns: (WorkflowDetail["recentTurns"][number] & { run?: RunTarget | null })[] =
-    item?.recentTurns ?? [];
+  const turns = item?.recentTurns ?? [];
   const linked = new Set(turns.filter((t) => sameRun(t.run, run)).map((t) => t.workId));
   return (
     <div className="run-layout" data-open={!!run || undefined}>
