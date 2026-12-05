@@ -2,10 +2,11 @@ import type { Entry } from "../connectors/declarations";
 import { openOutcome, sameEntry, type TurnAuthority } from "../run-panel";
 import type { BrainStore } from "./store";
 
+/** Tenant agent admins may stop any admitted turn, including non-workflow webhook events, which are admin-only. */
 export function mayStopTurn(actor: Entry, inputs: TurnAuthority[], member: boolean, admin: boolean, workflowControl: boolean) {
-  return inputs.length > 0 && inputs.every(input => {
-    if (input.kind === "chat" && admin) return true;
-    if (!member) return false;
+  if (!inputs.length) return false;
+  if (admin) return true;
+  return member && inputs.every(input => {
     if (input.kind === "workflow") return workflowControl;
     return (input.kind === "chat" || input.kind === "timer") && sameEntry(actor, input.entry);
   });

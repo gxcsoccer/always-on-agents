@@ -17,7 +17,12 @@ it("requires authority for all inputs and the workflow owner's independent contr
   expect(mayStopTurn(other,[chat],true,false,false)).toBe(false);
   expect(mayStopTurn(other,[chat],false,true,false)).toBe(true);
   const workflow = {kind:"workflow",entry:asker} as const;
-  expect(mayStopTurn(other,[workflow],false,true,false)).toBe(false);
+  expect(mayStopTurn(other,[workflow],false,true,false)).toBe(true);
+  expect(mayStopTurn(asker,[workflow],true,false,false)).toBe(false);
+  expect(mayStopTurn(other,[],false,true,false)).toBe(false);
+  const event = {kind:"event",entry:asker} as const;
+  expect(mayStopTurn(asker,[chat,event],true,false,true)).toBe(false);
+  expect(mayStopTurn(other,[chat,event,workflow],false,true,false)).toBe(true);
   expect(mayStopTurn(other,[workflow],true,false,true)).toBe(true);
   expect(mayStopTurn(asker,[{kind:"timer",entry:asker}],true,false,false)).toBe(true);
 });

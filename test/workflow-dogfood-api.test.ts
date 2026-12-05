@@ -1,5 +1,8 @@
 import type { WorkflowDetail, WorkflowItem } from "../src/workflow-types";
 import { env, exports } from "cloudflare:workers";
+import { runInDurableObject } from "cloudflare:test";
+import { BrainStore } from "../src/brain/store";
+import type { RunPanel } from "../src/run-panel";
 import { registry } from "../src/registry";
 import type { Env } from "../src/env";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -217,7 +220,7 @@ async function authorizeMember() {
     ]),
   });
 
-  return { key, member, other, row, group };
+  return { key, member, adminMember, other, row, group };
 }
 
 async function activate(
@@ -370,6 +373,60 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
   });
 
   it.todo("a registered agent admin can stop another setter's workflow from chat");
+
+  it.runIf(env.RUN_OUTCOMES === "record").each([
+    "originator", "other member", "admin in group", "admin outside group", "nonmember",
+  ] as const)("agrees on panel and stop permissions for every turn kind for %s", async (role) => {
+    const fixture = await authorizeMember();
+    const { key, member, adminMember, other, group } = fixture;
+    const chat = await activate(fixture, PRIVATE);
+    await review(10_000 + member.account, PRIVATE, 10_000 + member.account);
+    await rest(chat.stub);
+    const [firing] = await rowsOf(chat.stub, "SELECT turn FROM turn_origins WHERE kind='workflow'");
+    expect(firing).toBeDefined();
+
+    const scope = TENANT + ":chat:" + group;
+    const ids = await runInDurableObject(env.BRAIN.getByName(scope), (_brain, state) => {
+      const turns = new BrainStore(state,"record").turns!;
+      const admit = (kind: "chat" | "timer" | "event") => turns.admit("fixture",kind,
+        { kind, entry: kind === "event" ? null : entry(member) },Date.now());
+      return { chat: admit("chat"), timer: admit("timer"), event: admit("event"), workflow: firing.turn as string };
+    });
+    const admin = role === "admin in group" || role === "admin outside group";
+    const caller = admin ? adminMember : role === "originator" ? member : other;
+    const inGroup = role !== "admin outside group" && role !== "nonmember";
+    if (!inGroup) world.gone.add(group + ":" + caller.openId);
+    const query = "?scope=" + encodeURIComponent(scope);
+    for (const [kind, id] of Object.entries(ids)) {
+      const path = "runs/" + id;
+      // A webhook event has no originating member entry.
+      const visible = admin || (inGroup && kind !== "event");
+      const allowed = admin || (role === "originator" && kind !== "event");
+      const viewerRole = admin ? "agentAdmin" : "member";
+      const panel = await agentRequest(key, caller, path + query, viewerRole);
+      expect(panel.status, kind).toBe(visible ? 200 : 404);
+      let revision = 1;
+      if (visible) {
+        const current = await panel.json<RunPanel>();
+        expect(current.can.stop, kind).toBe(allowed);
+        if (!inGroup) expect(current).toMatchObject({title:null, requested_by:null, root_trace_id:null});
+        revision = current.revision;
+      }
+      const stop = await agentRequest(key, caller, path + "/stop" + query, viewerRole, {
+        method: "POST", headers: {"content-type":"application/json"}, body: JSON.stringify({expected_revision:revision}),
+      });
+      expect(stop.status, kind).toBe(allowed ? 200 : 404);
+      const [stored] = await rowsOf(chat.stub, "SELECT outcome,subject FROM turn_runs WHERE id=?", id);
+      if (allowed) {
+        expect(await stop.json()).toMatchObject({outcome:"stopped", can:{stop:false}, stopped_by:{ref:"self"}});
+        expect(JSON.parse(stored.subject)).toEqual(entry(caller));
+      } else {
+        expect(stored.outcome).toBe("queued");
+        expect(stored.subject).toBeNull();
+      }
+    }
+    expect(await state(chat)).toMatchObject([{state:"active", generation:1}]);
+  });
 
   it("keeps the reviewed public-read workflow active when an unrelated personal grant is revoked", async () => {
     const fixture = await authorizeMember();
