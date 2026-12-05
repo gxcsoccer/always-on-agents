@@ -476,6 +476,7 @@ interface Stored {
   owed?: { event: string; attempts: number; to: string[] };
 }
 
+const CONSOLE_USE_INTERVAL_MS = 5 * 60_000;
 type ConsoleUse = { generation: number; stamp: string | number; at: number };
 type ConsoleBinding = { account: string; binding: string };
 type RevokeRequest = { id: string; key: string; version: string; who: Who; link?: ConsoleBinding };
@@ -2882,14 +2883,17 @@ export class GithubGrant extends DurableObject<Env> {
   async #token(): Promise<Acting | "later" | undefined> {
     const held = await this.#currentToken();
     if (!held || held === "later") return held;
-    const current = await this.ctx.storage.transaction(async tx => {
-      const stored = await tx.get<Stored>("grant");
-      if (stored?.grant?.version !== held.version) return false;
-      // A read of a repository updates a small timestamp, never rewrites the sealed OAuth record.
-      await tx.put("console-use", { generation: stored.generation, stamp: stored.grant.mark ?? stored.grant.since, at: Date.now() } satisfies ConsoleUse);
-      return true;
+    return this.ctx.storage.transaction(async tx => {
+      const [stored, last] = await Promise.all([tx.get<Stored>("grant"), tx.get<ConsoleUse>("console-use")]);
+      if (!stored?.grant) return undefined;
+      // A replacement already exists. Let the caller retry under it rather than starting OAuth again.
+      if (stored.grant.version !== held.version) return "later";
+      const stamp = stored.grant.mark ?? stored.grant.since;
+      const at = Date.now();
+      if (!last || last.generation !== stored.generation || last.stamp !== stamp || at - last.at > CONSOLE_USE_INTERVAL_MS)
+        await tx.put("console-use", { generation: stored.generation, stamp, at } satisfies ConsoleUse);
+      return held;
     });
-    return current ? held : undefined;
   }
 
   async #renew(version: string): Promise<Acting | "later" | undefined> {
