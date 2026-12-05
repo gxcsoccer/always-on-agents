@@ -7,10 +7,9 @@ import { digest, snapshot } from "../connectors/declarations/content";
 import { standsInChat } from "../connectors/feishu-docs";
 import { chatFactsFor } from "../connectors/feishu-api";
 import { chatIs } from "../connectors/feishu-docs";
-import { githubEntry, linkedGroupVisible, verifiedGithubEntry } from "../connectors/github-viewer";
+import { githubEntry, verifiedGithubEntry, workflowPlaceVisible } from "../connectors/github-viewer";
 import { teamWorkflowsEnabled, type Env } from "../env";
 import { registry } from "../registry";
-import type { Scope } from "../events";
 import type { BrainStore } from "./store";
 import { BindingControls } from "./synthetic-work";
 import { activity } from "./workflow-activity";
@@ -47,10 +46,6 @@ async function viewerAuthority(env: Env, viewer: ConnectorViewer): Promise<Viewe
   const chat = viewerChatEntry(viewer);
   const who = await verifiedGithubEntry(env, viewer.tenant, chat);
   return { viewer, chat, who, admin: await liveViewerAdmin(env,viewer) };
-}
-async function sourceVisible(env: Env, scope: Scope, authority: ViewerAuthority) {
-  if (!authority.viewer.linked || authority.admin) return true;
-  return linkedGroupVisible(env, scope, authority.who);
 }
 function canControl(authority: ViewerAuthority, setter: Entry) {
   return authority.admin || (!!authority.who && ownedBy(authority.viewer, setter));
@@ -92,7 +87,7 @@ export async function workflowPage(
   const authority = await viewerAuthority(env, viewer);
   const { who, admin, chat } = authority;
   // The web session has no consent to open chat DMs in stage A.
-  if (!await sourceVisible(env,scope,authority)) return [];
+  if (!await workflowPlaceVisible(env, scope, viewer, who, admin)) return [];
   const repos = new Map<string, { fullName: string } | undefined>();
   const items: (WorkflowItem & Partial<Pick<WorkflowDetail, "etag" | "recentTurns">>)[] = [];
   let standing: boolean | undefined = viewer.linked && !admin ? true : undefined;
@@ -258,7 +253,7 @@ export async function stopWorkflow(
   const db = registry(env);
   const role = await viewerAuthority(env, viewer);
   const scope = s.scope();
-  if (!await sourceVisible(env,scope,role)) return "missing";
+  if (!await workflowPlaceVisible(env, scope, viewer, role.who, role.admin)) return "missing";
   const actor = JSON.stringify(snapshot(viewer.entry));
   const receiptKey = JSON.stringify([actor, key]);
   const receipt = () =>

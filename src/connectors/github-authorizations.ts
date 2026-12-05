@@ -5,7 +5,7 @@ import { teamWorkflowsEnabled, type Env } from "../env";
 import { registry } from "../registry";
 import { actingFor } from "../person-identity";
 import { grantName } from "./github-grant";
-import { linkedGroupVisible, verifiedGithubEntry } from "./github-viewer";
+import { verifiedGithubEntry, workflowPlaceVisible } from "./github-viewer";
 
 const pageSize = 20;
 const refPattern = /^[0-9a-f]{32}$/;
@@ -51,9 +51,7 @@ export async function githubAuthorizations(request: Request, url: URL, viewer: C
     if (!authorization) return null;
     if (id === undefined) return {id:link.id,authorization};
     const basis = !teamWorkflowsEnabled(env) || viewer.role === "operator" ? undefined : await env.GITHUB_GRANTS.getByName(link.name).consoleImpactBasis(viewer.tenant,link);
-    const visible = viewer.linked && !viewMembers
-      ? (scope: string) => linkedGroupVisible(env, parseScope(scope), who)
-      : undefined;
+    const visible = (scope: string) => workflowPlaceVisible(env, parseScope(scope), viewer, who, viewMembers);
     return {id:link.id,authorization,affects:await authorizationImpact(env,viewer.tenant,basis,visible)};
   }));
   if (viewer.linked && !await linkIsCurrent(env,viewer)) return invisible();

@@ -8,7 +8,7 @@ export async function authorizationImpact(
   env: Env,
   tenant: string,
   grant?: GrantImpact,
-  visible?: (scope: string) => Promise<boolean>,
+  visible?: (scope: string) => boolean | Promise<boolean>,
 ): Promise<Affects> {
   const affects: Affects = { timers: [], workflows: [] };
   if (grant)

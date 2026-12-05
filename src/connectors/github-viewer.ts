@@ -1,3 +1,4 @@
+import type { ViewerIdentity } from "../person-identity";
 import type { Entry } from "./declarations";
 import type { Env } from "../env";
 import type { Scope } from "../events";
@@ -23,4 +24,17 @@ export async function verifiedGithubEntry(env: Env, tenant: string, entry: Entry
 export async function linkedGroupVisible(env: Env, scope: Scope, who: ReturnType<typeof githubEntry>) {
   return !!who && scope.tenant === who.tenant && scope.kind === "chat" &&
     await standsInChat(env, who.chat_app_id, scope.id, who.open_id, who.tenant_key) === "yes";
+}
+
+/** Workflow and dependency lists expose a place's id, name and recent turns.
+ * Knowing a specific run id confers no right to discover the containing private place. */
+export function workflowPlaceVisible(
+  env: Env, scope: Scope, viewer: ViewerIdentity, who: ReturnType<typeof githubEntry>, admin: boolean,
+): boolean | Promise<boolean> {
+  if (scope.kind === "user") {
+    const actual = viewer.entry;
+    if (actual?.issuer === "web") return actual.realm === scope.tenant && actual.subject === scope.id;
+    return actual?.issuer === "feishu" && !!who && who.tenant === scope.tenant && who.open_id === scope.id;
+  }
+  return !viewer.linked || admin || linkedGroupVisible(env, scope, who);
 }
