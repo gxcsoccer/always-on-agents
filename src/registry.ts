@@ -1,3 +1,5 @@
+import { directoryPilot, directoryPilots } from "./channel-directory-config";
+import { ChannelDirectoryIndex, type DirectoryChange } from "./channel-directory-index";
 import { WorkflowEvents, type WorkflowEffect, type WorkflowFact } from "./workflow-events";
 import type { Entry } from "./connectors/declarations";
 /**
@@ -164,6 +166,7 @@ export interface Tenant {
 const SLOT_TTL_MS = 3 * 60 * 60 * 1_000;
 
 export class Registry extends DurableObject<Env> {
+  #directory?: ChannelDirectoryIndex;
   #guidance?: GithubGuidance;
   get #setup() { return this.#guidance ??= new GithubGuidance(this.env, this.ctx.storage); }
 
@@ -486,6 +489,11 @@ export class Registry extends DurableObject<Env> {
     this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS operator_contacts (connector TEXT NOT NULL, app_id TEXT NOT NULL, open_id TEXT NOT NULL, PRIMARY KEY (connector, app_id, open_id))");
     // One card for each gap of the App and each contact: whether it went, its message, and how many chats it said waited.
     this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS setup_cards (gap TEXT NOT NULL, contact TEXT NOT NULL, state TEXT NOT NULL, message_id TEXT, shown TEXT NOT NULL DEFAULT '', started INTEGER NOT NULL DEFAULT 0, tries INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL, made INTEGER NOT NULL DEFAULT 0, dirty INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (gap, contact))");
+    if (directoryPilots(env).size) {
+      this.#directory = new ChannelDirectoryIndex(ctx.storage);
+      const next = this.#directoryNext();
+      if (next !== null) ctx.waitUntil(this.#seeTo(Math.max(next,Date.now()+1000)));
+    }
   }
 
   /** Adds a column to a table made by an earlier deploy. A no-op once it exists. Whether it was added now. */
@@ -507,6 +515,67 @@ export class Registry extends DurableObject<Env> {
     if (!tenant || !kind || name.length > 500) return;
     const now = Date.now();
     this.ctx.storage.sql.exec("INSERT INTO scopes (name, tenant, kind, first_at, noted_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET noted_at = excluded.noted_at", name, tenant, kind, now, now);
+    if (this.#directory && directoryPilot(this.env,tenant) && this.#directory.pending(tenant,1).length)
+      await this.#seeTo(now + 1_000);
+  }
+
+  async publishDirectory(owner: string, changes: DirectoryChange[], lag: number) {
+    if (!this.#directory || !directoryPilot(this.env,owner.split(":")[0])) return false;
+    this.#directory.publish(owner,changes);
+    this.#directory.sql.exec("INSERT OR REPLACE INTO directory_progress VALUES(?,?,?)",owner.split(":")[0],Date.now(),lag);
+    return true;
+  }
+
+  async directoryMembership(owner: string, realm: string, op: "joined"|"left"|"installed"|"removed", people: string[], at: number) {
+    const tenant = owner.split(":")[0];
+    if (!this.#directory || !directoryPilot(this.env,tenant)) return;
+    this.#directory.membership(owner,realm,op,people,at);
+  }
+
+  async directoryProgress(tenant: string) {
+    if (!directoryPilot(this.env,tenant) || !this.#directory) return null;
+    const row = this.#directory.sql.exec<{remaining:number;oldest:number|null}>(`SELECT count(*) AS remaining,min(first_at) AS oldest
+      FROM directory_owners WHERE tenant=? AND NOT EXISTS(SELECT 1 FROM directory_scanned WHERE owner=name)`,tenant).one();
+    const status = this.#directory.sql.exec<{last_ack_at:number;replay_lag_ms:number}>("SELECT last_ack_at,replay_lag_ms FROM directory_progress WHERE tenant=?",tenant).toArray()[0];
+    return {remaining:row.remaining, oldestUnscannedAt:row.oldest, lastAckAt:status?.last_ack_at ?? null, lastReplayLagMs:status?.replay_lag_ms ?? null};
+  }
+
+  #directoryNext() {
+    if (!this.#directory) return null;
+    let next: number|null = null;
+    for (const tenant of directoryPilots(this.env).keys()) {
+      const at = this.#directory.sql.exec<{at:number|null}>(`SELECT min(max(coalesce(b.retry,0),coalesce(d.checked+3600000,0))) AS at FROM directory_owners s
+        LEFT JOIN directory_backfill b ON b.owner=s.name LEFT JOIN directory_scanned d ON d.owner=s.name
+        WHERE s.tenant=?`,tenant).one().at;
+      if (at !== null) next = Math.min(next ?? Infinity,at);
+    }
+    return next;
+  }
+
+  async #backfillDirectory() {
+    if (!this.#directory) return null;
+    let left = 12;
+    for (const tenant of directoryPilots(this.env).keys()) {
+      for (const {name} of this.#directory.pending(tenant,left)) {
+        left--;
+        this.#directory.registerLinkedGroup(name);
+        const brain = this.env.BRAIN.getByName(name);
+        // Place a retry before the RPC. An unavailable owner cannot strand the rest of the scan.
+        this.#directory.sql.exec("INSERT OR REPLACE INTO directory_backfill VALUES(?,?)",name,Date.now()+60_000);
+        try {
+          const snapshot = await brain.directoryPrepare();
+          if (!snapshot) continue;
+          const {changes,lag} = snapshot;
+          await this.publishDirectory(name,changes,lag);
+          if (await brain.directoryAck(changes)) {
+            this.#directory.sql.exec("INSERT OR REPLACE INTO directory_scanned VALUES(?,?)",name,Date.now());
+            this.#directory.sql.exec("DELETE FROM directory_backfill WHERE owner=?",name);
+          } else this.#directory.sql.exec("UPDATE directory_backfill SET retry=? WHERE owner=?",Date.now()+1_000,name);
+        } catch { /* The recorded retry remains due. */ }
+      }
+      if (left === 0) break;
+    }
+    return this.#directoryNext();
   }
 
   // Candidate locations contain no display data. The Brain owns lifecycle and visibility.
@@ -1158,6 +1227,10 @@ export class Registry extends DurableObject<Env> {
       as.tenant_key ?? null,
       as.repo_id !== undefined ? "verified" : null,
     );
+    if (this.#directory && directoryPilot(this.env,tenant)) {
+      this.#directory.registerLinkedGroup(scopeName({tenant,kind:"chat",id:chat}));
+      await this.#seeTo(Date.now()+1_000);
+    }
     return { version, made: true };
   }
 
@@ -1510,6 +1583,7 @@ export class Registry extends DurableObject<Env> {
     const next = sql.exec<{ at: number | null }>("SELECT MIN(at) AS at FROM (SELECT MIN(give_back_at) AS at FROM chat_link_tokens UNION ALL SELECT MIN(created_at) + ? FROM chat_link_visits UNION ALL SELECT MIN(tell_at) FROM chat_link_invitations UNION ALL SELECT MIN(next_at) FROM watch_handoffs UNION ALL SELECT MIN(received_at) FROM watch_intake WHERE done = 0)", CHAT_LINK_VISIT_MS).one().at;
     // (And the waiting watches' own times, apart: SQLite takes only so many parts in one compound SELECT.)
     const waits = [
+      this.#directory ? await this.#backfillDirectory() : null,
       guidanceEnabled(this.env) ? this.#setup.next() : null,
       sql.exec<{ at: number | null }>("SELECT MIN(next_at) AS at FROM installation_checks").one().at,
       sql.exec<{ at: number | null }>("SELECT MIN(next_at) AS at FROM watch_notices").one().at,

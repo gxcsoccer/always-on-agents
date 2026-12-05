@@ -102,6 +102,8 @@ type Page<T> = { items: T[]; nextCursor: string | null }
 type Badge = { count: number } | { atLeast: 100 } | { pending: true }
 ```
 
+The directory foundation accepts a per-agent JSON binding, for example `CONSOLE_CHANNEL_DIRECTORY={"pilot-agent":{"mode":"shadow","viewers":[]}}`. Unset or `off` disables it. Shadow captures verified native places and binding revisions and backfills twelve owners per registry alarm. The internal `directoryProgress(agent)` RPC reports remaining owners, last acknowledgement and the last observed replay lag in milliseconds. The foundation serves existing HTTP routes for both modes. Generic webhooks currently have no verified owner record and are omitted.
+
 After backend and console architecture approval, roll out two per-agent switches independently.
 
 1. `CONSOLE_CHANNEL_DIRECTORY=off|shadow|read` covers directory and binding capture, backfill, then `GET places`, `GET bindings` and their sidebar. Shadow compares native rows, replay lag and permission decisions with no public routes or UI change.

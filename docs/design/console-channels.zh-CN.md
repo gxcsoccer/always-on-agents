@@ -102,6 +102,8 @@ type Page<T> = { items: T[]; nextCursor: string | null }
 type Badge = { count: number } | { atLeast: 100 } | { pending: true }
 ```
 
+目录基础层接受按智能体配置的 JSON，例如 `CONSOLE_CHANNEL_DIRECTORY={"pilot-agent":{"mode":"shadow","viewers":[]}}`。未设置或设为 `off` 时关闭。影子模式采集经过验证的原生地点和绑定版本，注册表每次定时唤醒最多回填十二个所有者。内部 `directoryProgress(agent)` RPC 返回待回填数、最近一次确认时间和当时的重放延迟（毫秒）。基础层在两种模式下都沿用现有 HTTP 路由。通用 webhook 缺少经过验证的归属记录，暂时省略。
+
 后端和控制台架构均批准后，按智能体分两阶段启用。
 
 1. `CONSOLE_CHANNEL_DIRECTORY=off|shadow|read` 负责会话及绑定的采集、回填，随后开放 `GET places`、`GET bindings` 和相应侧栏。shadow 核对原生行、重放延迟和鉴权，不开放新读取或界面。
