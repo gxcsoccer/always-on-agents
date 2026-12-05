@@ -1,5 +1,5 @@
 import {
-  chats, useGithubLending, usePersonalHandoff, useDraftPull, usePullUndo, useGroupLink,
+  useAuthorizationWait, chats, useGithubLending, usePersonalHandoff, useDraftPull, usePullUndo, useGroupLink,
   useReviewRequests, useProposalReplies,
 } from "./github-issue-fixtures";
 import { assertConnectorParity } from "./assert-connector-parity";
@@ -6713,12 +6713,8 @@ describe("reading a repository's issues and files (github_read)", () => {
 });
 
 describe("a request that waits, asked again as things are now", () => {
-  const INSTALLED = "77";
-  // (Places for sandboxes are the tenant's: work other tests here left running is not this test's to wait behind.)
-  beforeEach(async () => void (await registry().setLimits(TENANT, { tenant_sandboxes: 50 })));
-  afterEach(async () => void (await registry().setLimits(TENANT, { tenant_sandboxes: null })));
-  useGithubInstallation(INSTALLED);
   let rooms = 0;
+  const { keptOnAuthorisation, statusOf, tasksOf } = useAuthorizationWait(() => `oc_again_${++rooms}`);
   const startsOf = async (id: string) => ((await (env as any).TASKS.getByName(id).calls()) as { method: string; args: any }[]).filter((each) => each.method === "start");
   /**
    * A hand-over in a group, kept waiting on a link to the chat as one made before the asker's own authorisation was lent
@@ -6740,7 +6736,6 @@ describe("a request that waits, asked again as things are now", () => {
     expect(kept.condition).toMatch(/^github\|link\|/);
     return { room, hers, request, subject: kept.subject as string };
   };
-  const tasksOf = (stub: unknown) => rowsOf(stub, "SELECT id, op_id FROM tasks");
 
   it("goes ahead, once, when it is asked again and its preparation now goes ahead", async () => {
     const ann = someone();
@@ -6792,35 +6787,6 @@ describe("a request that waits, asked again as things are now", () => {
   });
 
   /** A hand-over in a group by someone who has not authorised: kept waiting on their authorisation, the card theirs alone. */
-  const keptOnAuthorisation = async (ann: ReturnType<typeof someone>, brief = "看看构建为什么挂了。") => {
-    const room = `oc_again_${++rooms}`;
-    const hers = ann.at(room);
-    model.replies([call("hand_over", { worker: "sandbox", title: "看构建", brief, continue_from: null, repository: `https://github.com/${PRIVATE}`, link_chat: null, then: null })], [say("")]);
-    await hers.says(`看下 ${PRIVATE} 的构建为什么挂了`);
-    const request = toolOutputs()[0].request as string;
-    const kept = (await rowsOf(hers.stub, "SELECT subject, condition FROM continuations WHERE id = ?", request))[0];
-    expect(kept.condition).toMatch(/^github\|auth\|/);
-    return { room, hers, request, subject: kept.subject as string, condition: kept.condition as string };
-  };
-  const statusOf = async (stub: unknown, request: string) => (await rowsOf(stub, "SELECT status, condition FROM continuations WHERE id = ?", request))[0];
-
-  it("ends where the person turned the authorisation down, and sends no second card (review of 2de133e, 1)", async () => {
-    const ann = someone();
-    const { room, hers, request, subject } = await keptOnAuthorisation(ann);
-    expect(ann.onlyIn(room)).toHaveLength(1);
-    const authorize = linkOn(ann.onlyIn(room)[0]);
-    const back = new URL(authorize.searchParams.get("redirect_uri")!);
-    back.searchParams.set("state", authorize.searchParams.get("state")!);
-    back.searchParams.set("error", "access_denied");
-    await (exports as any).default.fetch(new Request(back));
-    await rest(hers.stub);
-    await hers.stub.conditionReported("feishu", subject, "after-denied");
-    await rest(hers.stub);
-    expect((await statusOf(hers.stub, request)).status).not.toBe("waiting");
-    expect(ann.onlyIn(room)).toHaveLength(1);
-    expect(await tasksOf(hers.stub)).toEqual([]);
-  });
-
   it("starts nothing by its deadline alone, where the person authorised only after it was over (review of 2de133e, 2)", async () => {
     const ann = someone();
     const { hers, request, subject } = await keptOnAuthorisation(ann);

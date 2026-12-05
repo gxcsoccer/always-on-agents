@@ -1,12 +1,12 @@
 import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { env, exports } from "cloudflare:workers";
-import { beforeEach, expect } from "vitest";
+import { afterEach, beforeEach, expect } from "vitest";
 import { lendForStart, type PersonLend } from "../src/connectors/github-lend";
 import { privateSessionKey, scopeName } from "../src/events";
-import { call, say } from "./helpers";
+import { call, model, say } from "./helpers";
 import {
   TENANT, CHAT_APP, ORG, PRIVATE, world, registry, someone, STANDS, authorised,
-  useGithubInstallation,
+  useGithubInstallation, rowsOf, toolOutputs,
 } from "./github-world";
 
 export function useGithubLending() {
@@ -160,4 +160,25 @@ export function useProposalReplies({ requests }: { requests: ReturnType<typeof u
   const carries = (proposal: string, text = "我建议这样安排：") => call("send_message", { text, proposal });
   const lastSent = () => `om_sent_${world.sent.length}`;
   return { proposes, nulls, fromProposal, carries, lastSent };
+}
+
+export function useAuthorizationWait(nextRoom: () => string) {
+  const INSTALLED = "77";
+  // (Places for sandboxes are the tenant's: work other tests here left running is not this test's to wait behind.)
+  beforeEach(async () => void (await registry().setLimits(TENANT, { tenant_sandboxes: 50 })));
+  afterEach(async () => void (await registry().setLimits(TENANT, { tenant_sandboxes: null })));
+  useGithubInstallation(INSTALLED);
+  const tasksOf = (stub: unknown) => rowsOf(stub, "SELECT id, op_id FROM tasks");
+  const keptOnAuthorisation = async (ann: ReturnType<typeof someone>, brief = "看看构建为什么挂了。") => {
+    const room = nextRoom();
+    const hers = ann.at(room);
+    model.replies([call("hand_over", { worker: "sandbox", title: "看构建", brief, continue_from: null, repository: `https://github.com/${PRIVATE}`, link_chat: null, then: null })], [say("")]);
+    await hers.says(`看下 ${PRIVATE} 的构建为什么挂了`);
+    const request = toolOutputs()[0].request as string;
+    const kept = (await rowsOf(hers.stub, "SELECT subject, condition FROM continuations WHERE id = ?", request))[0];
+    expect(kept.condition).toMatch(/^github\|auth\|/);
+    return { room, hers, request, subject: kept.subject as string, condition: kept.condition as string };
+  };
+  const statusOf = async (stub: unknown, request: string) => (await rowsOf(stub, "SELECT status, condition FROM continuations WHERE id = ?", request))[0];
+  return { keptOnAuthorisation, statusOf, tasksOf };
 }
