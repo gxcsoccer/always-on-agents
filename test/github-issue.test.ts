@@ -2507,89 +2507,74 @@ describe("doing for a person what they asked to have done once some work has bee
     expect(world.commentWrites).toEqual([]);
   });
 
-  it("opens one only if none was found, where that was the condition, by what the work's searching shows and not by its word", async () => {
-    const ann = someone();
-    const alone = await authorised(ann);
+  const search = (each: Record<string, { pages: number[]; last: boolean; incomplete: boolean; cut?: boolean; unsure?: boolean }>, more: Record<string, unknown> = {}) => ({ search: { by_status: { "200": 1 }, read: 1, more: 0, none: 0, incomplete: 0, each, ...more }, other: { by_status: {} } });
+  it.each([
+    { name: "no evidence", reads: undefined, error: "made no search of the repository's issues that was read" },
+    { name: "only other reads", reads: { search: { by_status: {}, read: 0, more: 0, none: 0, incomplete: 0 }, other: { by_status: { "200": 1 } } }, error: "made no search" },
+    { name: "search refused", reads: { search: { by_status: { "403": 1, "200": 1 }, read: 1, more: 0, none: 1, incomplete: 0, each: { b: { pages: [1], last: true, incomplete: false } } }, other: { by_status: {} } }, error: "made a search that was refused or failed" },
+    { name: "transport failure", reads: { search: { by_status: { failed: 1, "200": 1 }, read: 1, more: 0, none: 1, incomplete: 0, each: { b: { pages: [1], last: true, incomplete: false } } }, other: { by_status: {} } }, error: "made a search that was refused or failed" },
+    { name: "incomplete results", reads: search({ a: { pages: [1], last: true, incomplete: true } }), error: "was not complete" },
+    { name: "missing last page", reads: search({ a: { pages: [1], last: true, incomplete: false }, b: { pages: [1], last: false, incomplete: false } }), error: "was not read to its last page" },
+    { name: "missing middle page", reads: search({ a: { pages: [1, 3], last: true, incomplete: false } }), error: "not every page was read" },
+    { name: "untracked searches", reads: search({ a: { pages: [1], last: true, incomplete: false } }, { others: true }), error: "more searches than were told apart" },
+    { name: "invalid search", reads: { search: { by_status: { "422": 1, "200": 1 }, read: 1, more: 0, none: 1, incomplete: 0, each: { b: { pages: [1], last: true, incomplete: false } } }, other: { by_status: {} } }, error: "made a search that was refused or failed" },
+    { name: "result cap", reads: search({ a: { pages: [1], last: true, incomplete: false, cut: true } }), error: "found more than GitHub gives of one search" },
+    { name: "page tracking cap", reads: search({ a: { pages: [1], last: true, incomplete: false, unsure: true } }), error: "more pages than could be kept track of" },
+    { name: "all pages read", reads: { search: { by_status: { rejected: 1, "200": 3 }, read: 3, more: 1, none: 1, incomplete: 0, each: { a: { pages: [1, 2], last: true, incomplete: false }, b: { pages: [1], last: true, incomplete: false } } }, other: { by_status: {} } }, error: null },
+  ])("opens one only if none was found — $name", async ({ reads, error }) => {
+    const alone = await authorised(someone());
     const before = world.writes.length;
-    const IF_NONE = ["github_create_issue:if_none_found", "github_comment"];
-    const search = (each: Record<string, { pages: number[]; last: boolean; incomplete: boolean }>, more: Record<string, unknown> = {}) => ({ search: { by_status: { "200": 1 }, read: 1, more: 0, none: 0, incomplete: 0, each, ...more }, other: { by_status: {} } });
-    const tried = async (reads: unknown) => {
-      const [id] = await asks(alone, looks(IF_NONE));
-      model.replies([opens(PUBLIC, "提醒时间没有按用户时区换算", "提醒按 UTC 触发。")], ...done("看结果"));
-      await alone.stub.taskEvent(id, 1, "result", { text: NONE, ...(reads === undefined ? {} : { github_reads: reads }) });
-      await rest(alone.stub);
-      return toolOutputs()[0];
-    };
-    // No word from where its requests went out; no search at all; one cut short; one not read to its last page; one with a page left out; more searches than were told apart.
-    expect((await tried(undefined)).error).toContain("made no search of the repository's issues that was read");
-    expect((await tried({ search: { by_status: {}, read: 0, more: 0, none: 0, incomplete: 0 }, other: { by_status: { "200": 1 } } })).error).toContain("made no search");
-    // One search refused (in no page that was read), another read whole: not all looked through.
-    expect((await tried({ search: { by_status: { "403": 1, "200": 1 }, read: 1, more: 0, none: 1, incomplete: 0, each: { b: { pages: [1], last: true, incomplete: false } } }, other: { by_status: {} } })).error).toContain("made a search that was refused or failed");
-    expect((await tried({ search: { by_status: { failed: 1, "200": 1 }, read: 1, more: 0, none: 1, incomplete: 0, each: { b: { pages: [1], last: true, incomplete: false } } }, other: { by_status: {} } })).error).toContain("made a search that was refused or failed");
-    expect((await tried(search({ a: { pages: [1], last: true, incomplete: true } }))).error).toContain("was not complete");
-    expect((await tried(search({ a: { pages: [1], last: true, incomplete: false }, b: { pages: [1], last: false, incomplete: false } }))).error).toContain("was not read to its last page");
-    expect((await tried(search({ a: { pages: [1, 3], last: true, incomplete: false } }))).error).toContain("not every page was read");
-    expect((await tried(search({ a: { pages: [1], last: true, incomplete: false } }, { others: true }))).error).toContain("more searches than were told apart");
-    expect(world.writes).toHaveLength(before);
-    // Two searches, each read from its first page to its last, one of them over two pages (a query put right after a refusal is no search): opened.
-    // What GitHub itself refused as it was written may be something that could not be seen: not looked through. Nor one it found more of than it gives, nor one with more pages than were kept track of.
-    expect((await tried({ search: { by_status: { "422": 1, "200": 1 }, read: 1, more: 0, none: 1, incomplete: 0, each: { b: { pages: [1], last: true, incomplete: false } } }, other: { by_status: {} } })).error).toContain("made a search that was refused or failed");
-    expect((await tried(search({ a: { pages: [1], last: true, incomplete: false, cut: true } as never }))).error).toContain("found more than GitHub gives of one search");
-    expect((await tried(search({ a: { pages: [1], last: true, incomplete: false, unsure: true } as never }))).error).toContain("more pages than could be kept track of");
-    expect(world.writes).toHaveLength(before);
-    expect(await tried({ search: { by_status: { rejected: 1, "200": 3 }, read: 3, more: 1, none: 1, incomplete: 0, each: { a: { pages: [1, 2], last: true, incomplete: false }, b: { pages: [1], last: true, incomplete: false } } }, other: { by_status: {} } })).toMatchObject({ created: true });
-    expect(world.writes).toHaveLength(before + 1);
+    const [id] = await asks(alone, looks(["github_create_issue:if_none_found", "github_comment"]));
+    model.replies([opens(PUBLIC, "提醒时间没有按用户时区换算", "提醒按 UTC 触发。")], ...done("看结果"));
+    await alone.stub.taskEvent(id, 1, "result", { text: NONE, ...(reads === undefined ? {} : { github_reads: reads }) });
+    await rest(alone.stub);
+    const result = toolOutputs()[0];
+    if (error) {
+      expect(result.error).toContain(error);
+      expect(world.writes).toHaveLength(before);
+    } else {
+      expect(result).toMatchObject({ created: true });
+      expect(world.writes.slice(before)).toEqual([expect.objectContaining({ repo: PUBLIC })]);
+    }
   });
 
-  it("holds what follows work done under a chat's link to its condition by what the work is seen to have done, which is kept with the result though the work's words are not", async () => {
+  it.each([
+    { name: "no evidence", reads: undefined, error: "made no search of the repository's issues that was read" },
+    { name: "other repository failed or capped", reads: { search: { by_status: { "503": 1, "200": 1 }, read: 1, more: 0, none: 1, incomplete: 0, failed_of: { "acme/elsewhere": 1 }, each: { "repo:acme/core 时区": { pages: [1], last: true, incomplete: false, repo: PRIVATE }, "repo:acme/elsewhere 时区": { pages: [1], last: true, incomplete: false, cut: true, repo: "acme/elsewhere" } } }, other: { by_status: {} } }, error: null },
+    { name: "other repository untracked", reads: { search: { by_status: { "200": 41 }, read: 41, more: 0, none: 1, incomplete: 0, others_of: { "acme/elsewhere": true }, each: { "repo:acme/core 时区": { pages: [1], last: true, incomplete: false, repo: PRIVATE } } }, other: { by_status: {} } }, error: null },
+    { name: "target searches untracked", reads: { search: { by_status: { "200": 41 }, read: 41, more: 0, none: 1, incomplete: 0, others_of: { "acme/core": true }, each: { "repo:acme/core 时区": { pages: [1], last: true, incomplete: false, repo: PRIVATE } } }, other: { by_status: {} } }, error: "more searches than were told apart" },
+    { name: "unknown repository untracked", reads: { search: { by_status: { "200": 41 }, read: 41, more: 0, none: 1, incomplete: 0, others: true, each: { "repo:acme/core 时区": { pages: [1], last: true, incomplete: false, repo: PRIVATE } } }, other: { by_status: {} } }, error: "more searches than were told apart" },
+    { name: "target search failed", reads: { search: { by_status: { "503": 1, "200": 1 }, read: 1, more: 0, none: 1, incomplete: 0, failed_of: { "acme/core": 1 }, each: { "repo:acme/core 时区": { pages: [1], last: true, incomplete: false, repo: PRIVATE } } }, other: { by_status: {} } }, error: "refused or failed" },
+    { name: "unattributed failure", reads: { search: { by_status: { "503": 1, "200": 1 }, read: 1, more: 0, none: 1, incomplete: 0, each: { "repo:acme/core 时区": { pages: [1], last: true, incomplete: false, repo: PRIVATE } } }, other: { by_status: {} } }, error: "refused or failed" },
+    { name: "only another repository searched", reads: { search: { by_status: { "200": 1 }, read: 1, more: 0, none: 1, incomplete: 0, each: { "repo:acme/elsewhere 时区": { pages: [1], last: true, incomplete: false, repo: "acme/elsewhere" } } }, other: { by_status: {} } }, error: "made no search of the repository's issues that was read" },
+    { name: "target inferred from query", reads: { search: { by_status: { "200": 1 }, read: 1, more: 0, none: 1, incomplete: 0, each: { "repo:acme/core 时区 内部代号": { pages: [1], last: true, incomplete: false } } }, other: { by_status: {} } }, error: null },
+    { name: "explicit target", reads: { search: { by_status: { "200": 1 }, read: 1, more: 0, none: 1, incomplete: 0, each: { "repo:acme/core 时区": { pages: [1], last: true, incomplete: false, repo: PRIVATE } } }, other: { by_status: {} } }, error: null },
+  ])("holds what follows work done under a chat's link to its condition — $name", async ({ reads, error }) => {
     const ann = someone();
     await authorised(ann);
     world.repos.get(PRIVATE)!.members.push(ann.account);
-    const room = "oc_cond";
+    const room = `oc_cond_${ann.openId}`;
     await registry().linkChatRepo(TENANT, room, PRIVATE, { repo_id: 102, app_id: CHAT_APP, tenant_key: ORG });
     const here = ann.at(room);
     const before = world.writes.length;
-    const tried = async (reads: unknown) => {
-      model.replies([call("hand_over", { worker: "sandbox", title: "查时区相关的 issue", brief: "在这个仓库的 issue 里找和提醒时区有关的。", continue_from: null, repository: `https://github.com/${PRIVATE}`, then: ["github_create_issue:if_none_found"] })], [say("")]);
-      await here.says(`看看 ${PRIVATE} 有没有时区相关的 issue，没有就提一个`);
-      const id = toolOutputs()[0].work_id as string;
-      left.push({ stub: here.stub, id });
-      model.replies([call("work_status", { work_id: id })], [opens(PRIVATE, "提醒时间没有按用户时区换算", "提醒按 UTC 触发。")], ...done("看结果"));
-      await here.stub.taskEvent(id, 1, "result", { text: NONE, ...(reads === undefined ? {} : { github_reads: reads }) });
-      await rest(here.stub);
-      return toolOutputs().at(-1);
-    };
-    // No search is seen to have been made: not opened, whatever the work says.
-    expect((await tried(undefined)).error).toContain("made no search of the repository's issues that was read");
-    expect(world.writes).toHaveLength(before);
-    // One search, read from its first page to its last, with nothing found: opened, as her.
-    // A search of another repository of the work's that failed, or found more than GitHub gives, beside this one's read
-    // whole: this one's evidence stands (review of 174ed29, 3).
-    expect(await tried({ search: { by_status: { "503": 1, "200": 1 }, read: 1, more: 0, none: 1, incomplete: 0, failed_of: { "acme/elsewhere": 1 }, each: { "repo:acme/core 时区": { pages: [1], last: true, incomplete: false, repo: PRIVATE }, "repo:acme/elsewhere 时区": { pages: [1], last: true, incomplete: false, cut: true, repo: "acme/elsewhere" } } }, other: { by_status: {} } })).toMatchObject({ created: true });
-    world.writes.pop();
-    // More searches of another repository than could be told apart, beside this one's read whole: this one's stands (review of 9ac9218, 1).
-    expect(await tried({ search: { by_status: { "200": 41 }, read: 41, more: 0, none: 1, incomplete: 0, others_of: { "acme/elsewhere": true }, each: { "repo:acme/core 时区": { pages: [1], last: true, incomplete: false, repo: PRIVATE } } }, other: { by_status: {} } })).toMatchObject({ created: true });
-    world.writes.pop();
-    // (Of this one, or of none said: not all told apart.)
-    expect((await tried({ search: { by_status: { "200": 41 }, read: 41, more: 0, none: 1, incomplete: 0, others_of: { "acme/core": true }, each: { "repo:acme/core 时区": { pages: [1], last: true, incomplete: false, repo: PRIVATE } } }, other: { by_status: {} } })).error).toContain("more searches than were told apart");
-    expect((await tried({ search: { by_status: { "200": 41 }, read: 41, more: 0, none: 1, incomplete: 0, others: true, each: { "repo:acme/core 时区": { pages: [1], last: true, incomplete: false, repo: PRIVATE } } }, other: { by_status: {} } })).error).toContain("more searches than were told apart");
-    // (One failed of this one, or of none said: not all looked through.)
-    expect((await tried({ search: { by_status: { "503": 1, "200": 1 }, read: 1, more: 0, none: 1, incomplete: 0, failed_of: { "acme/core": 1 }, each: { "repo:acme/core 时区": { pages: [1], last: true, incomplete: false, repo: PRIVATE } } }, other: { by_status: {} } })).error).toContain("refused or failed");
-    expect((await tried({ search: { by_status: { "503": 1, "200": 1 }, read: 1, more: 0, none: 1, incomplete: 0, each: { "repo:acme/core 时区": { pages: [1], last: true, incomplete: false, repo: PRIVATE } } }, other: { by_status: {} } })).error).toContain("refused or failed");
-    // A search of another repository of the work's, read whole: no evidence of this one (review of 4714843, 3).
-    expect((await tried({ search: { by_status: { "200": 1 }, read: 1, more: 0, none: 1, incomplete: 0, each: { "repo:acme/elsewhere 时区": { pages: [1], last: true, incomplete: false, repo: "acme/elsewhere" } } }, other: { by_status: {} } })).error).toContain("made no search of the repository's issues that was read");
-    expect(world.writes).toHaveLength(before);
-    expect(await tried({ search: { by_status: { "200": 1 }, read: 1, more: 0, none: 1, incomplete: 0, each: { "repo:acme/core 时区 内部代号": { pages: [1], last: true, incomplete: false } } }, other: { by_status: {} } })).toMatchObject({ created: true });
-    expect(world.writes).toHaveLength(before + 1);
-    // (And one said to be of this repository: the same.)
-    expect(await tried({ search: { by_status: { "200": 1 }, read: 1, more: 0, none: 1, incomplete: 0, each: { "repo:acme/core 时区": { pages: [1], last: true, incomplete: false, repo: PRIVATE } } }, other: { by_status: {} } })).toMatchObject({ created: true });
-    world.writes.pop();
-    expect(world.writes).toHaveLength(before + 1);
-    expect(world.writes.at(-1)).toMatchObject({ repo: PRIVATE });
-    // (What was searched for is not kept with the event: only that a search was made, and how it fared.)
-    const kept = JSON.stringify(await rowsOf(here.stub, "SELECT data FROM inbox WHERE source = 'worker'"));
-    expect(kept).toContain("github_reads");
-    expect(kept).not.toContain("内部代号");
+    model.replies([call("hand_over", { worker: "sandbox", title: "查时区相关的 issue", brief: "在这个仓库的 issue 里找和提醒时区有关的。", continue_from: null, repository: `https://github.com/${PRIVATE}`, then: ["github_create_issue:if_none_found"] })], [say("")]);
+    await here.says(`看看 ${PRIVATE} 有没有时区相关的 issue，没有就提一个`);
+    const id = toolOutputs()[0].work_id as string;
+    left.push({ stub: here.stub, id });
+    model.replies([call("work_status", { work_id: id })], [opens(PRIVATE, "提醒时间没有按用户时区换算", "提醒按 UTC 触发。")], ...done("看结果"));
+    await here.stub.taskEvent(id, 1, "result", { text: NONE, ...(reads === undefined ? {} : { github_reads: reads }) });
+    await rest(here.stub);
+    const result = toolOutputs().at(-1);
+    if (error) {
+      expect(result.error).toContain(error);
+      expect(world.writes).toHaveLength(before);
+    } else {
+      expect(result).toMatchObject({ created: true });
+      expect(world.writes.slice(before)).toEqual([expect.objectContaining({ repo: PRIVATE })]);
+      const kept = JSON.stringify(await rowsOf(here.stub, "SELECT data FROM inbox WHERE source = 'worker'"));
+      expect(kept).toContain("github_reads");
+      expect(kept).not.toContain("内部代号");
+    }
   });
 
   it("comments in the repository the work was done on, whatever other one the person has spoken of", async () => {
