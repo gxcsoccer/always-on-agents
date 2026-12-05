@@ -1,9 +1,9 @@
-import type { ReasonCode, RunOutcome } from "../run-panel";
+import type { ReasonCode, RunOutcome, WebRunReference } from "../run-panel";
 import type { BrainStore } from "../brain/store";
 import { privateSessionKey } from "../events";
 
 export const webSessionKey = privateSessionKey("web", {});
-export type WebRunReference = { turn_id: string; scope: string; outcome: RunOutcome; reason_code: ReasonCode; started_at: number; ended_at: number | null };
+export type { WebRunReference } from "../run-panel";
 export interface ChatMessage {
   id: string;
   author: "person" | "agent";

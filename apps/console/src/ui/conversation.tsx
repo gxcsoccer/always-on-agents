@@ -9,7 +9,7 @@ type Status = {
   label: string;
   level?: Attention;
   duration?: string;
-  onDetails: () => void;
+  onDetails: (source: HTMLButtonElement) => void;
   detailLabel?: string;
   context?: string;
 };
@@ -25,7 +25,11 @@ export function ReplyStatus({ label, level, duration, onDetails, detailLabel, co
         </>
       )}
       <span aria-hidden="true">·</span>
-      <button type="button" aria-label={detailLabel} onClick={onDetails}>
+      <button
+        type="button"
+        aria-label={detailLabel}
+        onClick={(event) => onDetails(event.currentTarget)}
+      >
         详情
       </button>
     </div>
@@ -39,6 +43,8 @@ export function Message({
   quote,
   status,
   actions,
+  selected,
+  onOpenDetails,
   children,
 }: {
   speaker: "agent" | "mine" | "member";
@@ -48,10 +54,16 @@ export function Message({
   quote?: string;
   status?: Status;
   actions?: ReactNode;
+  selected?: boolean;
+  onOpenDetails?: (source: HTMLElement) => void;
   children: ReactNode;
 }) {
   return (
-    <article aria-label={name} className={"aoa-msg aoa-msg--" + speaker}>
+    <article
+      data-selected={selected || undefined}
+      aria-label={name}
+      className={"aoa-msg aoa-msg--" + speaker}
+    >
       {speaker !== "mine" && (
         <span aria-hidden="true" className={"aoa-avatar aoa-avatar--" + speaker}>
           {avatar ? <img src={avatar} alt="" /> : name.slice(0, 1)}
@@ -62,7 +74,23 @@ export function Message({
           {name}
           {time && <time>{time}</time>}
         </div>
-        <div className={"aoa-bubble aoa-bubble--" + speaker}>
+        <div
+          className={"aoa-bubble aoa-bubble--" + speaker}
+          data-inspectable={!!onOpenDetails || undefined}
+          onClick={
+            onOpenDetails &&
+            ((event) => {
+              if (
+                !window.getSelection()?.isCollapsed ||
+                (event.target as Element).closest(
+                  "a, button, input, textarea, summary, [role=button]",
+                )
+              )
+                return;
+              onOpenDetails(event.currentTarget);
+            })
+          }
+        >
           {quote && <div className="aoa-quote">{quote}</div>}
           {children}
         </div>
@@ -106,30 +134,32 @@ export function Steps({
           {conclusion.actions && <div className="aoa-verdict__actions">{conclusion.actions}</div>}
         </header>
       )}
-      <ol className="aoa-timeline" aria-label="执行步骤">
-        {items.map((step) => (
-          <li className="aoa-tl" key={step.id} data-state={step.state} data-level={step.level}>
-            <div className="aoa-tl__head">
-              <b>{step.title}</b>
-              {step.time && <span>{step.time}</span>}
-            </div>
-            {step.reason && <p className="aoa-tl__desc">{step.reason}</p>}
-            {!!step.evidence?.length && (
-              <div className="aoa-tl__chips">
-                {step.evidence.map((item) =>
-                  item.href ? (
-                    <a href={item.href} key={item.label}>
-                      {item.label}
-                    </a>
-                  ) : (
-                    <span key={item.label}>{item.label}</span>
-                  ),
-                )}
+      {items.length > 0 && (
+        <ol className="aoa-timeline" aria-label="执行步骤">
+          {items.map((step) => (
+            <li className="aoa-tl" key={step.id} data-state={step.state} data-level={step.level}>
+              <div className="aoa-tl__head">
+                <b>{step.title}</b>
+                {step.time && <span>{step.time}</span>}
               </div>
-            )}
-          </li>
-        ))}
-      </ol>
+              {step.reason && <p className="aoa-tl__desc">{step.reason}</p>}
+              {!!step.evidence?.length && (
+                <div className="aoa-tl__chips">
+                  {step.evidence.map((item) =>
+                    item.href ? (
+                      <a href={item.href} key={item.label}>
+                        {item.label}
+                      </a>
+                    ) : (
+                      <span key={item.label}>{item.label}</span>
+                    ),
+                  )}
+                </div>
+              )}
+            </li>
+          ))}
+        </ol>
+      )}
     </div>
   );
 }

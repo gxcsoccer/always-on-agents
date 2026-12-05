@@ -8,6 +8,8 @@ import "./style.css";
 import "./components/components.css";
 import { Button, PageHeader, Panel, PanelRow } from "./ui";
 import { Chat, type Message } from "./Chat";
+import { RunDetails } from "./RunDetails";
+import { sameRun, type RunTarget, type RunPanel } from "./run-status";
 import { Members } from "./Members";
 import { canManageAgent, roleName, webRooms, type Agent, type Viewer } from "./workspace";
 import { Login } from "./Login";
@@ -35,7 +37,15 @@ function Conversation({
   works,
   openWork,
   active,
+  target,
+  openRun,
+  closeRun,
+  openTechnical,
 }: {
+  target?: RunTarget;
+  openRun: (run: RunTarget) => void;
+  closeRun: () => void;
+  openTechnical: (id: string) => void;
   agent: Agent;
   active: boolean;
   onExpired: () => void;
@@ -43,10 +53,50 @@ function Conversation({
   openWork: (id: string) => void;
 }) {
   const [messages, setMessages] = useState<Message[]>([]);
+  const [now, setNow] = useState(Date.now);
+  const returnTo = useRef<HTMLElement | null>(null);
+  const hasOpenRun = messages.some((m) => m.run && m.run.ended_at === null);
+  useEffect(() => {
+    if (!active || (!target && !hasOpenRun)) return;
+    const id = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [active, !!target, hasOpenRun]);
+  const panelOpen = active && !!target;
+  useEffect(() => {
+    if (!panelOpen && active && returnTo.current) {
+      returnTo.current.focus({ preventScroll: true });
+      returnTo.current = null;
+    }
+  }, [panelOpen, active]);
+  const updateRun = useCallback((scope: string, panel: RunPanel) => {
+    setMessages((list) =>
+      list.map((m) =>
+        !m.run || !sameRun(m.run, { turn_id: panel.turn_id, scope })
+          ? m
+          : {
+              ...m,
+              run: {
+                ...m.run,
+                outcome: panel.outcome,
+                reason_code: panel.reason_code,
+                ended_at: panel.ended_at,
+              },
+            },
+      ),
+    );
+  }, []);
+  const selectedIds = new Set(messages.filter((m) => sameRun(m.run, target)).map((m) => m.id));
+  const linkedWorks = works.filter((w) =>
+    [w.message, w.askMessage, w.resultMessage, ...w.replies].some(
+      (id) => id && selectedIds.has(id),
+    ),
+  );
   const [loaded, setLoaded] = useState(false);
   const [older, setOlder] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [error, setError] = useState("");
+  const messageList = useRef(messages);
+  messageList.current = messages;
   const latest = useRef<Message | undefined>(undefined);
   const [retry, setRetry] = useState(0);
   const url = `agents/${encodeURIComponent(agent.id)}/messages`;
@@ -55,6 +105,7 @@ function Conversation({
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
     let reading = false;
+    let checkedThrough = 0;
     async function refresh() {
       if (controller.signal.aborted || reading || document.hidden) return;
       reading = true;
@@ -80,6 +131,28 @@ function Conversation({
           }
           if (!current) break;
         } while (page.more && page.messages.length);
+        // History cursors follow deliveries. A receipt or stop can change a row in place.
+        const pending = messageList.current.filter(
+          (m) =>
+            m.run &&
+            (m.run.ended_at === null ||
+              m.run.outcome === "delivery_unconfirmed" ||
+              m.run.outcome === "unknown"),
+        );
+        const anchor = pending.find((m) => m.seq > checkedThrough) ?? pending[0];
+        if (anchor) {
+          const page = await api<Page>(
+            url + "?after=" + Math.max(0, anchor.seq - 1),
+            undefined,
+            controller.signal,
+          );
+          if (controller.signal.aborted) return;
+          const updates = new Map(page.messages.map((m) => [m.id, m.run]));
+          checkedThrough = page.messages.at(-1)?.seq ?? anchor.seq;
+          setMessages((list) =>
+            list.map((m) => (updates.has(m.id) ? { ...m, run: updates.get(m.id) } : m)),
+          );
+        }
         setLoaded(true);
         setError("");
       } catch (e) {
@@ -123,36 +196,61 @@ function Conversation({
           {error} <button onClick={() => setRetry((i) => i + 1)}>重试</button>
         </div>
       )}
-      {loaded ? (
-        <Chat
-          active={active}
-          works={works}
-          openWork={openWork}
-          name={agent.name}
-          avatar={avatar}
-          messages={messages}
-          older={
-            older && (
-              <button className="older" disabled={loadingOlder} onClick={earlier}>
-                加载更早的消息
-              </button>
-            )
-          }
-          send={async (text, id, replyTo) => {
-            try {
-              await api(url, { text, id, replyTo });
-              setRetry((i) => i + 1);
-            } catch (e) {
-              if (e instanceof ApiError && [401, 404].includes(e.status)) onExpired();
-              throw e;
+      <div className="run-layout" data-open={panelOpen || undefined}>
+        {loaded ? (
+          <Chat
+            now={now}
+            target={target}
+            openRun={(run, source) => {
+              returnTo.current =
+                source
+                  .closest("article")
+                  ?.querySelector<HTMLButtonElement>(".aoa-statusline button") ?? null;
+              openRun(run);
+            }}
+            active={active}
+            works={works}
+            openWork={openWork}
+            name={agent.name}
+            avatar={avatar}
+            messages={messages}
+            older={
+              older && (
+                <button className="older" disabled={loadingOlder} onClick={earlier}>
+                  加载更早的消息
+                </button>
+              )
             }
-          }}
-        />
-      ) : (
-        <p className="loading" role="status">
-          正在读取对话…
-        </p>
-      )}
+            send={async (text, id, replyTo) => {
+              try {
+                await api(url, { text, id, replyTo });
+                setRetry((i) => i + 1);
+              } catch (e) {
+                if (e instanceof ApiError && [401, 404].includes(e.status)) onExpired();
+                throw e;
+              }
+            }}
+          />
+        ) : (
+          <p className="loading" role="status">
+            正在读取对话…
+          </p>
+        )}
+        {active && target && (
+          <RunDetails
+            key={JSON.stringify([target.scope, target.turn_id])}
+            agent={agent.id}
+            target={target}
+            openMerged={openRun}
+            close={closeRun}
+            works={linkedWorks}
+            openTechnical={openTechnical}
+            onRead={updateRun}
+            now={now}
+            onExpired={onExpired}
+          />
+        )}
+      </div>
     </>
   );
 }
@@ -174,16 +272,17 @@ function App() {
   const [busy, setBusy] = useState(false);
   const [address, setAddress] = useState(location.pathname + location.search);
   const [path, query] = address.split("?");
-  const requestedPage = Number(new URLSearchParams(query).get("page"));
+  const params = new URLSearchParams(query);
+  const requestedPage = Number(params.get("page"));
   const view = new URLSearchParams(query).get("view");
   const pane = view === "trace" ? "链路" : view === "bench" ? "工作台" : "过程";
   const listPage = Number.isSafeInteger(requestedPage) && requestedPage > 0 ? requestedPage : 0;
   const [collapsed, collapse] = useState(false);
   const [drawer, openDrawer] = useState(false);
-  const navigate = (to: string, replace = false) => {
+  const navigate = (to: string, replace = false, state: object | null = null) => {
     if (location.pathname + location.search !== to) {
-      if (replace) history.replaceState(null, "", to);
-      else history.pushState(null, "", to);
+      if (replace) history.replaceState(state, "", to);
+      else history.pushState(state, "", to);
     }
     setAddress(to);
     openDrawer(false);
@@ -530,6 +629,25 @@ function App() {
                 key={viewer.email + "/" + agent.id}
                 agent={agent}
                 active={!membersPage && !settingsHome && !worksPage}
+                target={
+                  params.get("turn") && params.get("scope")
+                    ? { turn_id: params.get("turn")!, scope: params.get("scope")! }
+                    : undefined
+                }
+                openRun={(run) => {
+                  const next = new URLSearchParams({ turn: run.turn_id, scope: run.scope });
+                  navigate("/a/" + agent.id + "?" + next, !!params.get("turn"), {
+                    fromConversation: !params.get("turn") || history.state?.fromConversation,
+                  });
+                }}
+                closeRun={() =>
+                  history.state?.fromConversation
+                    ? history.back()
+                    : navigate("/a/" + agent.id, true)
+                }
+                openTechnical={(id) =>
+                  navigate("/a/" + agent.id + "/works/" + encodeURIComponent(id) + "?view=trace")
+                }
                 onExpired={refreshIdentity}
                 works={works}
                 openWork={openWork}

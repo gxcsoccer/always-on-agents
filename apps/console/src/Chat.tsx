@@ -1,4 +1,5 @@
 import { Fragment, useEffect, useRef, useState } from "react";
+import { elapsed, runStatus, sameRun, type RunTarget, type WebRunReference } from "./run-status";
 import { Prose } from "./Prose";
 import { attentionFor, dayOf, type WorkSummary } from "./work";
 import { chatWorkLinks } from "./chat-work";
@@ -17,6 +18,7 @@ export interface Message {
   at: number;
   seq: number;
   quote?: string | null;
+  run?: WebRunReference | null;
 }
 
 export function Chat({
@@ -28,7 +30,13 @@ export function Chat({
   older,
   works,
   openWork,
+  target,
+  openRun,
+  now,
 }: {
+  target?: RunTarget;
+  openRun?: (run: RunTarget, source: HTMLElement) => void;
+  now?: number;
   name: string;
   avatar: string;
   messages: Message[];
@@ -86,25 +94,53 @@ export function Chat({
                   avatar={avatar}
                   time={clock.format(m.at)}
                   quote={m.quote ?? undefined}
+                  selected={sameRun(m.run, target)}
+                  onOpenDetails={m.run && openRun ? (source) => openRun(m.run!, source) : undefined}
+                  status={
+                    m.run && openRun
+                      ? {
+                          ...runStatus(m.run.outcome),
+                          duration: elapsed(m.run, now ?? Date.now()),
+                          onDetails: (source) => openRun(m.run!, source),
+                          detailLabel: "查看这次处理的详情",
+                        }
+                      : undefined
+                  }
                   actions={
                     <>
-                      {links.get(m.id)?.map(({ work, label }, _, siblings) => (
-                        <ReplyStatus
-                          key={work.id}
-                          label={work.state}
-                          level={attentionFor(work)}
-                          context={siblings.length > 1 ? work.title : undefined}
-                          detailLabel={label + "，" + work.title}
-                          onDetails={() => openWork(work.id)}
-                        />
-                      ))}
-                      <button
-                        className="message-reply"
-                        aria-label="引用回复"
-                        onClick={() => setQuote(m)}
-                      >
-                        <WorkbenchIcon name="reply" size={14} /> 回复
-                      </button>
+                      {!m.run &&
+                        links
+                          .get(m.id)
+                          ?.map(({ work, label }, _, siblings) => (
+                            <ReplyStatus
+                              key={work.id}
+                              label={work.state}
+                              level={attentionFor(work)}
+                              context={siblings.length > 1 ? work.title : undefined}
+                              detailLabel={label + "，" + work.title}
+                              onDetails={() => openWork(work.id)}
+                            />
+                          ))}
+                      <div className="reply-actions">
+                        {m.run &&
+                          links.get(m.id)?.map(({ work, label }) => (
+                            <button
+                              type="button"
+                              className="message-reply"
+                              key={work.id}
+                              onClick={() => openWork(work.id)}
+                            >
+                              {label}
+                            </button>
+                          ))}
+                        <button
+                          className="message-reply"
+                          aria-label="引用回复"
+                          onClick={() => setQuote(m)}
+                        >
+                          <WorkbenchIcon name="reply" size={14} /> 回复
+                        </button>
+                      </div>
                     </>
                   }
                 >
