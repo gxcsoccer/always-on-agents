@@ -346,6 +346,7 @@ describe("a first personal grant for a group operation", () => {
     "edited",
     "different head",
     "expired",
+    "expired after edit",
   ])("%s", async (mode) => {
     const person = someone(),
       room = "oc_first_review_" + person.openId,
@@ -439,7 +440,9 @@ describe("a first personal grant for a group operation", () => {
       verdict: "REQUEST_CHANGES",
     });
     expect(votes).toBe(0);
-    if (mode === "expired") {
+    const expired = mode.startsWith("expired");
+    if (expired) {
+      if (mode === "expired after edit") world.received.get(message)!.body.content = JSON.stringify({text:"Please wait."});
       await rowsOf(
         group.stub,
         "UPDATE continuations SET until=? WHERE id=?",
@@ -469,7 +472,7 @@ describe("a first personal grant for a group operation", () => {
       world.received.get(message)!.body.content = JSON.stringify({ text: "Please wait." });
     if (mode === "different head") current = "b".repeat(40);
     const result = await consent(link, mode === "other account" ? other.account : person.account);
-    if (mode !== "expired") expect(result.status).toBe(mode === "other account" ? 403 : 200);
+    if (!expired) expect(result.status).toBe(mode === "other account" ? 403 : 200);
     await group.settle();
     const repoBrain = (env as any).BRAIN.getByName(TENANT + ":repo:" + PUBLIC);
     const questions = await approval();
@@ -482,7 +485,13 @@ describe("a first personal grant for a group operation", () => {
         group.stub,
         "SELECT idem,text FROM outbox WHERE (idem LIKE 'refused:%' OR idem LIKE 'settled:%' OR idem LIKE 'unverified_message:%' OR idem LIKE 'over:%' OR idem LIKE 'operation-stopped:%') AND status='sent'",
       );
-      expect(notices).toHaveLength(mode === "expired" ? 0 : 1);
+      expect(notices).toHaveLength(expired ? 0 : 1);
+      if (expired) {
+        await rest(group.stub);
+        const expiry = await rowsOf(group.stub, "SELECT text,status FROM outbox WHERE idem=?", "operation-expired:" + before.id);
+        const notice = mode === "expired" ? {text:"这次 GitHub 请求的审批已过期，操作未执行。",status:"sent"} : {text:"",status:"void"};
+        expect(expiry).toEqual(env.RUN_OUTCOMES === "record" ? [notice] : []);
+      }
       if (mode === "other account") expect(notices[0].text).toContain("GitHub 账号");
       return;
     }

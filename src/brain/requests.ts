@@ -741,8 +741,10 @@ export class Requests implements Wakes {
     if (!before || before.status !== "waiting") return drop();
     const operation = before.tool === "github_api" && !!JSON.parse(before.events).githubOperation;
     if (operation && before.until <= Date.now()) {
-      this.endRequest(id, "expired", "the operation authorisation wait expired");
-      return drop();
+      return this.#s.transaction(() => {
+        this.#expireOperation(before);
+        return drop();
+      });
     }
     let answer: Holds;
     try {
@@ -772,7 +774,7 @@ export class Requests implements Wakes {
       const say = (which: NoticeKey) => void this.#b.enqueueMessage(`over:${id}`, now.session_id, null, this.#b.notice(which, now.session_id), undefined, undefined, { target: now.target });
       const tell = (which: "underWayOver" | "underWayGone" | "underWayRefused") => void (promised() && say(which));
       if (operation && now.until <= Date.now()) {
-        this.endRequest(id, "expired", "the operation authorisation wait expired");
+        this.#expireOperation(now);
         return drop();
       }
       if (answer.state === "gone") {
@@ -852,6 +854,36 @@ export class Requests implements Wakes {
     if (answer.state !== "holds") return "what it waited for no longer holds";
     // Time went by while the owner was asked.
     return Date.now() - (record.claimed_at ?? 0) > HANDLING_LIMIT_MS ? "it was not finished in time" : undefined;
+  }
+
+  /** Called in the transaction that consumes the wake. Keep the expiry and its single notice together. */
+  #expireOperation(record: Continuation): void {
+    this.endRequest(record.id, "expired", "the operation authorisation wait expired");
+    if (this.#b.env.RUN_OUTCOMES === "record" && record.target) {
+      this.#b.enqueueMessage(`operation-expired:${record.id}`, record.session_id, null,
+        this.#b.notice("operationExpired", record.session_id), undefined, undefined, { target: record.target });
+    }
+  }
+
+  async #expiryNoticeGate(row: Row): Promise<"send" | "void" | "unasked"> {
+    const id = String(row.idem).slice("operation-expired:".length);
+    const record = this.#s.rows<Continuation>("SELECT * FROM continuations WHERE id=? AND status='expired' AND target=?", id, row.target)[0];
+    if (!record?.person || !this.#b.noticeIs("operationExpired", row.text)) return "void";
+    const kept = JSON.parse(record.events);
+    if (record.tool !== "github_api" || !kept.githubOperation) return "void";
+    const basis = this.#basisOf(record);
+    const anchor = this.#anchor(basis, kept.bound ?? []);
+    const acting = this.#b.actingOn(basis, kept.recent, kept.anchors);
+    if (!anchor.sure || anchor.target !== row.target || !acting || acting.person !== record.person) return "void";
+    const scope = this.#s.scope();
+    if (scope.kind === "chat") {
+      const member = await this.#b.standsFor(acting.connector, acting.origin, acting.person);
+      if (member !== "yes") return member === "unknown" ? "unasked" : "void";
+    } else if (scope.kind !== "user" || scope.id !== acting.person) return "void";
+    const platform = await this.#b.platformStands([id]);
+    if (platform !== "yes") return platform === "later" ? "unasked" : "void";
+    const held = await requestsHold(this.#s, [id], () => this.#b.settleHolders());
+    return held === "yes" ? "send" : held === "later" ? "unasked" : "void";
   }
 
   /** Whether the person was ever told that what this request asked for is under way: it was handed over, whatever it waits on now. */
@@ -959,6 +991,7 @@ export class Requests implements Wakes {
    *     person has written here that has not been handled yet: they may be calling it off.
    */
   async gate(row: Row): Promise<"send" | "hold" | "wait" | "void" | "unasked"> {
+    if (String(row.idem).startsWith("operation-expired:")) return this.#expiryNoticeGate(row).catch(() => "unasked");
     if (row.interaction) return this.#s.rows("SELECT 1 FROM continuations WHERE interaction = ? AND status = 'waiting' AND until > ? LIMIT 1", row.interaction, Date.now()).length > 0 ? "send" : "void";
     // Word of how a way in fared is for a request that still waits on it, and for no other.
     const about = toldOf(String(row.idem));
