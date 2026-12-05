@@ -1,3 +1,4 @@
+import type { WebIdentityResponse } from "../../../src/person-identity";
 import { useEffect, useRef, useState } from "react";
 import { AlertDialog } from "radix-ui";
 import { api, ApiError } from "./api";
@@ -15,7 +16,6 @@ import {
   type AuthorizationList,
   type GrantDetail,
   type GrantReceipt,
-  type IdentityStatus,
   type RepositoryReadiness,
 } from "./github-access";
 
@@ -60,7 +60,10 @@ export function MyAuthorizations({
   id,
 }: { id?: string } & Props) {
   const list = useWorkFeed(id ? null : grants(agent), onExpired, myAuthorizations);
-  const identity = useWorkFeed<IdentityStatus>(id ? null : root(agent) + "/identity", onExpired);
+  const identity = useWorkFeed<WebIdentityResponse>(
+    id ? null : root(agent) + "/identity",
+    onExpired,
+  );
   if (id)
     return (
       <AuthorizationDetail
@@ -103,16 +106,27 @@ export function MyAuthorizations({
         <Panel title="GitHub">
           {!identity.data && !identity.error ? (
             <PanelRow title="正在核对聊天身份…" />
-          ) : identity.data?.chat_identity_linked === true ? (
+          ) : identity.data?.link?.state === "linked" ? (
             <PanelRow
               title="你现在没有 GitHub 授权"
               description={"需要时，" + name + "会在飞书里给你一张授权卡片。"}
             />
-          ) : identity.data?.chat_identity_linked === false ? (
+          ) : !identity.error &&
+            identity.data?.linking === "available" &&
+            (identity.data.link?.state === "none" || identity.data.link?.state === "pending") ? (
             <PanelRow
-              title="先关联聊天身份"
-              description="当前网页账号还没有对应的飞书身份，关联后可查看你的授权。"
+              title={identity.data.link.state === "pending" ? "聊天身份正在关联" : "先关联聊天身份"}
+              description="关联后，可以在这里查看你在聊天中授予的权限。"
+              action={
+                <Button
+                  onClick={() => navigate("/a/" + agent + "/settings/account?section=identity")}
+                >
+                  {identity.data.link.state === "pending" ? "继续关联" : "关联聊天身份"}
+                </Button>
+              }
             />
+          ) : identity.data?.linking === "unavailable" ? (
+            <PanelRow title="暂无个人授权" description="当前工作台尚未开放聊天身份关联。" />
           ) : (
             <PanelRow
               title="尚未查到你的授权"

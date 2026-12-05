@@ -1,3 +1,4 @@
+import { ChatIdentityPanel } from "./ChatIdentityPanel";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Dialog } from "radix-ui";
@@ -649,6 +650,15 @@ function App() {
                     }
                   />
                 </Panel>
+              )}
+              {accountSettings && agent && (
+                <ChatIdentityPanel
+                  key={agent.id}
+                  agent={agent.id}
+                  name={agent.name}
+                  focus={params.get("section") === "identity"}
+                  onExpired={refreshIdentity}
+                />
               )}
               <Panel title="账号">
                 <PanelRow
