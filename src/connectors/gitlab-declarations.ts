@@ -121,9 +121,6 @@ const bindings: Binding[] = [
     const { event, resource, revision } = fields(verified);
     return event === "mergeRequest.changed" && ref(resource) && sha(revision) ? [{ event, resource, revision }] : [];
   } },
-  { name: "noRoute", slot: "routeReply", run: async () => null },
-  { name: "noStanding", slot: "standing", run: async () => false },
-  { name: "noDelivery", slot: "deliver", run: async () => ({ outcome: "refused", evidence: [] }) },
   { name: "mergeRequest", slot: "resource", run: async (_ports, ctx, input) => mergeRequest(ctx.resource, input) },
   { name: "changed", slot: "match", run: async (_ports, event, resource, revision) => revision === 1 &&
     fields(event).event === "mergeRequest.changed" && fields(event).resource === resource && sha(fields(event).revision) },

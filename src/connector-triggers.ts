@@ -1,8 +1,9 @@
-import type { Json, Schema, Trigger } from "./connectors/declarations";
+import { shadow } from "./connector-shadow";
+import type { DeclarationRef, Json, Schema, Trigger, VerifiedEvent } from "./connectors/declarations";
 import type { Immutable } from "./connectors/declarations/content";
 
 export type TriggerDefinition = Immutable<Trigger>;
-export type Definition = { connector: string; key: string; revision: number; digest: string };
+export type Definition = DeclarationRef;
 export type TriggerArgs = { input: Json; schedule?: { expression: string; timeZone: string; probeInput?: Json } };
 export type BoundTrigger = {
   definition: Definition;
@@ -11,7 +12,7 @@ export type BoundTrigger = {
 } & ({ source: "event"; channel: string; event: string } |
   { source: "schedule"; cadence: "once" | "recurring"; changeProbe?: { readTool: string; validate: string; fingerprint: string } });
 
-export type VerifiedEvent = { connector: string; channel: string; event: string; trigger: string; resource: string };
+export type { VerifiedEvent } from "./connectors/declarations";
 type EventBinding = { connector: string; key: string; resource: string; channel: string; event: string };
 export function eventMatches(binding: EventBinding, event: VerifiedEvent): boolean {
   return binding.connector === event.connector && binding.key === event.trigger &&
@@ -55,12 +56,14 @@ export function turnBudget(ordinaryOpen: boolean, verifiedControl: boolean, cont
 // Run the whole projection inside the guard, including lookup/decoding. Diagnostics cannot affect the owning transaction.
 export function compareTrigger(site: "timer" | "probe" | "watch" | "budget", live: string | boolean,
   project: () => string | boolean, log: (event: string, fields: { site: string }) => void): void {
-  let failure: string;
-  try {
-    if (project() === live) return;
-    failure = "trigger_shadow_mismatch";
-  } catch {
-    failure = "trigger_shadow_error";
-  }
-  try { log(failure, { site }); } catch { /* diagnostic sink unavailable */ }
+  void shadow(() => {
+    let failure: string;
+    try {
+      if (project() === live) return;
+      failure = "trigger_shadow_mismatch";
+    } catch {
+      failure = "trigger_shadow_error";
+    }
+    log(failure, { site });
+  });
 }

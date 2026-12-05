@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { declarationBundles } from "../src/agent.config";
-import { compileCatalog, type Registration } from "../src/connectors/declarations/compile";
+import { compileCatalog, compileDestination, type Registration } from "../src/connectors/declarations/compile";
 import type { Binding, Channel, Connection, Schema, Skill, Tool, Trigger } from "../src/connectors/declarations";
 import { bundle, bindings, files } from "./fixtures/connector-adapters/sample/adapter";
 
@@ -30,6 +30,30 @@ describe("v1 connector declaration catalogue", () => {
     expect(catalog.digest).toMatch(/^[a-f0-9]{64}$/);
     const deployment = await compileCatalog(declarationBundles);
     expect(deployment.bundles.some(b => b.bundle.connector === registration.bundle.connector)).toBe(false);
+  });
+
+  it("compiles passive ingress and rejects its use as a destination before binding", async () => {
+    const catalog = await compileCatalog(declarationBundles);
+    const reference = (connector: string, key: string) => ({ connector, key, revision: 1, kind: "resourceThread" as const,
+      digest: catalog.bundles.find(b => b.bundle.connector === connector)!.digest });
+    const input = reference("gitlab", "projectEvents");
+    expect(() => compileDestination(catalog, input)).toThrow(/receive-only/);
+    const output = reference("github", "repository");
+    expect(compileDestination(catalog, output)).toHaveProperty("deliver");
+    expect(() => compileDestination(catalog, { ...output, kind: "direct" })).toThrow(/place/);
+    expect(() => compileDestination(catalog, { ...output, digest: input.digest })).toThrow(/unknown pinned/);
+    expect(() => compileDestination(catalog, { ...output, revision: 2 })).toThrow(/unknown pinned/);
+  });
+
+  it.each(["routeReply", "standing", "deliver"] as const)("validates %s against the channel direction", async field => {
+    const f = fixture();
+    const channel = f.channel as Extract<Channel, { deliver: string }>;
+    const { routeReply, standing, deliver } = channel;
+    Reflect.deleteProperty(channel, field);
+    await expect(compileCatalog([f.registration])).rejects.toThrow(/missing field/);
+    for (const key of ["routeReply", "standing", "deliver"]) Reflect.deleteProperty(channel, key);
+    Object.assign(channel, { delivery: "none", [field]: { routeReply, standing, deliver }[field] });
+    await expect(compileCatalog([f.registration])).rejects.toThrow(/unknown field/);
   });
 
   it("produces the same digest independently of registration, declaration, binding and property order", async () => {

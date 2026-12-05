@@ -100,10 +100,12 @@ export type Channel = Header & {
   verify: Handler;
   dedupe: Handler;
   normalize: Handler;
+} & ({ delivery: "none" } | {
+  delivery?: never;
   routeReply: Handler;
   standing: Handler;
   deliver: Handler;
-};
+});
 export type Skill = Header & {
   kind: "skill";
   description: Text;
@@ -199,7 +201,21 @@ export type Result = {
 export type Claim = {
   readonly ticket: Ref;
 }; // resolved against durable state before sending
+export type DeclarationRef = { connector: Key; key: Key; revision: number; digest: string };
+export type ChannelDestination = DeclarationRef & { kind: Place };
+export type BindingAuthority = { setter: Ref; place: Ref; grant: Ref };
+export type BindingReceipt = { generation: number; state: "active" | "paused" | "stopped" };
+export type VerifiedEvent = { connector: Key; channel: Key; event: Key; trigger: Key; resource: Ref };
+export type EventBindingPort = {
+  preview(authority: BindingAuthority, trigger: DeclarationRef, input: Json, destination: ChannelDestination,
+    expectedGeneration: number | null): Promise<{ ref: Ref; digest: string } | undefined>;
+  bind(actor: BindingAuthority, preview: Ref, digest: string, confirmation: Ref): Promise<BindingReceipt | undefined>;
+  recheckBeforeHandoff(generation: number, signal: VerifiedEvent & { delivery: Ref }, place: Ref):
+    Promise<"claimed" | "already_claimed" | "void" | undefined>;
+  control(actor: BindingAuthority, generation: number, op: "pause" | "stop"): Promise<BindingReceipt | undefined>;
+};
 export type HostPorts = {
+  eventBindings: EventBindingPort;
   provider(operation: Key, input: Json): Promise<{
     data: Json;
     evidence: Ref;

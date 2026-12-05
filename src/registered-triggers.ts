@@ -1,5 +1,6 @@
 import { declarationBundles } from "./agent.config";
-import type { Trigger } from "./connectors/declarations";
+import type { Catalog } from "./connectors/declarations/compile";
+import type { DeclarationRef, Trigger } from "./connectors/declarations";
 
 // Read the static registration only inside a shadow invocation. Importing a declaration creates no subscriptions.
 export function registeredTrigger(connector: string, key: string): Trigger {
@@ -16,4 +17,11 @@ export function registeredProbe(connector: string, readTool: string | undefined)
     d.cadence === "recurring" && d.changeProbe && d.changeProbe.readTool === readTool);
   if (matches?.length !== 1 || matches[0].kind !== "trigger") throw Error("unresolved legacy probe");
   return matches[0];
+}
+
+export function pinnedTrigger(catalog: Catalog, ref: DeclarationRef) {
+  const entry = catalog.bundles.find(b => b.bundle.connector === ref.connector && b.digest === ref.digest);
+  const trigger = entry?.bundle.declarations.find(d => d.kind === "trigger" && d.key === ref.key && d.revision === ref.revision);
+  if (trigger?.kind !== "trigger") throw Error("unknown pinned trigger");
+  return trigger;
 }
