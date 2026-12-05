@@ -265,7 +265,9 @@ export class OperationRunner {
         this.finish(r, { state: "refused", why: claimed.not });
       return;
     }
-    const result =
+    // The owner has just won the durable claim. Keep the native send bound to this
+    // request in this isolate; a serialized ticket cannot recreate the invocation.
+    const invocation = new ClaimedSend(r.id, async () =>
       person && r.personal
         ? await this.env.GITHUB_GRANTS.getByName(r.personal.grant).sendClaimedOperation(
             this.store.scopeName(),
@@ -280,7 +282,34 @@ export class OperationRunner {
               await signedPayload(this.env, r),
               async () => !!(await signedPayload(this.env, r)),
             )
-          : { state: "unknown" as const, why: "execution credential unavailable" };
+          : { state: "unknown" as const, why: "execution credential unavailable" }
+    );
+    const result = await redeemGithubSend(invocation, r.id);
     this.finish(r, result);
   }
+}
+
+class ClaimedSend {
+  async provider(): Promise<never> { throw new Error("a claimed send has no generic provider access"); }
+  readonly #request: string;
+  #send: (() => Promise<OperationReceipt>) | undefined;
+  constructor(request: string, send: () => Promise<OperationReceipt>) {
+    this.#request = request;
+    this.#send = send;
+  }
+  static owns(value: unknown): value is ClaimedSend {
+    return typeof value === "object" && value !== null && #request in value;
+  }
+  redeem(request: string): Promise<OperationReceipt> {
+    const send = this.#send;
+    if (request !== this.#request || !send) return Promise.resolve({ state: "refused", why: "claim does not cover this send" });
+    this.#send = undefined;
+    return send();
+  }
+}
+
+/** The same send capability used by the owner. The constructor stays inside this module. */
+export async function redeemGithubSend(invocation: unknown, request: string): Promise<OperationReceipt> {
+  if (!ClaimedSend.owns(invocation)) return { state: "refused", why: "a live owner claim is required" };
+  return invocation.redeem(request);
 }
