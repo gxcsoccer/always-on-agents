@@ -92,6 +92,21 @@ curl --fail-with-body -X POST "$PUBLIC_ORIGIN/v1/admin/tenants/$TENANT_ID/web-ow
 
 在对话中把任务交给云端沙盒，再点消息下方的「查看」。关窗后，可从侧栏或「全部工作」回到同一件工作。展开连续进展可以查看单个步骤；窄屏可在页首切换「过程」「工作台」和「链路」。工作进行时，可在过程底部补充要求。沙盒需要确认时，先核对所显示的操作，按 A 或 B 选中，再按 Enter 确认，也可以用鼠标操作。「决定已提交」表示网页已接收选择，随后出现的「确认回执」给出处理结果。每位成员只能打开自己在网页交办的工作。
 
+### 浏览器会话访问 agent 接口
+
+控制台向同源的 `/v1/web/agents/{agent}` 发请求，浏览器自动携带已有的 HttpOnly Cookie `__Host-aoa-session`。服务端核验会话及当前成员关系后，使用 `{issuer: "web", realm: agent, subject: web_accounts.person}` 作为访问身份。这里的 `web/<uuid>` 与网页私聊使用的身份相同。租户的 `connector_admins` 名单可以包含这个完整身份，赋予其连接器管理员视图。网页成员目录里的管理员角色仅管理该目录。
+
+| 相对于 agent 的资源 | 方法 |
+| --- | --- |
+| `connectors/github/readiness` | GET，可带 `?repository=owner/repo` |
+| `connectors/github/authorizations`、`connectors/github/authorizations/{id}` | GET 列表或详情，DELETE 撤销当前身份持有的授权 |
+| `workflows`、`workflows/{id}`、`workflows/{id}/stop` | GET 列表或详情，POST 停止 |
+| `runs/{id}?scope=…`、`runs/{id}/stop?scope=…` | GET 已记录的运行，POST 停止时提供正整数 `expected_revision` |
+
+目前网页和飞书是两个独立身份。未关联飞书身份的普通网页成员看到的 GitHub 授权列表为空，访问需要飞书成员资格的资源会收到 404。列入名单的网页管理员可以查看租户授权的持有人和 GitHub 登录名。撤销授权仍要求当前身份是持有人。
+
+POST 和 DELETE 都要发送 `X-AOA-Web: 1` 和 `Content-Type: application/json`，浏览器提供与 `PUBLIC_ORIGIN` 一致的 `Origin`。继续按接口要求发送并发控制头，例如撤销授权和停止工作流所需的 `If-Match` 和 `Idempotency-Key`。会话缺失或过期返回 401，CSRF 校验失败返回 403，无权访问的 agent 或资源返回 404，当前来源未配置网页登录返回 503。可信后端继续在 `/v1/agents/{agent}` 使用 Bearer 和 `X-Aoa-Viewer`。使用网页会话时，服务端忽略客户端声明的访问身份和角色。
+
 ## 管理接口
 
 每个请求都带 `authorization: Bearer $ADMIN_KEY`。管理密钥只有一个，下面的事它都能做，请按这个分量保管。

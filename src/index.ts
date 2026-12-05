@@ -41,6 +41,9 @@ export default {
       }
       if (path[0] !== "v1") return json({ error: "not found" }, 404);
 
+      // Both URL forms use the same handlers. Keep the original request for authentication.
+      if (path[1] === "web" && path[2] === "agents" && ["connectors", "workflows", "runs"].includes(path[4]))
+        path.splice(1, 1);
       if (path[1] === "admin") {
         if (!env.ADMIN_KEY || !(await sameSecret(bearer(request), env.ADMIN_KEY))) return json({ error: "missing or wrong admin key" }, 401);
         // Awaited here, so that something going wrong in it is answered as that below, not left to the platform.

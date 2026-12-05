@@ -92,6 +92,21 @@ Operators can authenticate with the admin credential and use `GET /v1/admin/tena
 
 Ask the agent to hand a task to the cloud sandbox, then open **查看** below the message. Reopen the same work later from the sidebar or **全部工作**. Expand a group of progress updates to inspect an individual step. On narrow screens, switch between **过程**, **工作台** and **链路** above the report. Add instructions at the bottom of the process pane while the sandbox is working. When a decision appears, review the operation, select A or B and press Enter to confirm, or use the buttons. The process records submission and the subsequent outcome separately. Each member can reopen only the work they requested in their own web conversation.
 
+### Agent APIs in a browser session
+
+The console uses same-origin requests under `/v1/web/agents/{agent}`. The browser sends its existing `__Host-aoa-session` HttpOnly cookie. The server verifies the session and current membership for this agent. Its viewer entry is `{issuer: "web", realm: agent, subject: web_accounts.person}`, the same stable `web/<uuid>` used by the private web conversation. This exact entry can be on the tenant's `connector_admins` allowlist to receive the agent-admin view. Web directory roles only govern the member directory.
+
+| Resource relative to the agent | Methods |
+| --- | --- |
+| `connectors/github/readiness` | GET, optionally with `?repository=owner/repo` |
+| `connectors/github/authorizations`, `connectors/github/authorizations/{id}` | GET list or detail, DELETE a grant the viewer owns |
+| `workflows`, `workflows/{id}`, `workflows/{id}/stop` | GET list or detail, POST to stop |
+| `runs/{id}?scope=…`, `runs/{id}/stop?scope=…` | GET a recorded run, POST to stop with a positive `expected_revision` |
+
+A web entry and a Feishu entry have separate ownership today. An ordinary unlinked web member sees an empty GitHub authorization list and gets 404 for resources requiring Feishu membership. An allowlisted web admin can inspect tenant grant details, including the holder and provider login. Revocation still requires ownership of that grant.
+
+For POST and DELETE, send `X-AOA-Web: 1` and `Content-Type: application/json`. The browser supplies an `Origin` matching `PUBLIC_ORIGIN`. Preserve each endpoint's concurrency headers, such as `If-Match` and `Idempotency-Key` for revocation and workflow stop. A missing or expired session returns 401, failed CSRF checks return 403, and an inaccessible agent or resource returns 404. An unavailable web sign-in configuration returns 503. Trusted backends use the original `/v1/agents/{agent}` routes with Bearer credentials and `X-Aoa-Viewer`. Requests authenticated by a web session ignore caller-supplied viewer and role assertions.
+
 ## The admin API
 
 Every request carries `authorization: Bearer $ADMIN_KEY`. There is one admin key and it can do everything below; treat it accordingly.
