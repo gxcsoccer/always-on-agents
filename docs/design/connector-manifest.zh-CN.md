@@ -342,6 +342,7 @@ type Readiness = { state: "ready" | "operator" | "installation_owner" | "syncing
 type Result = { outcome: "done" | "reached" | "refused" | "unknown"; evidence: Ref[] }
 type Claim = { readonly ticket: Ref }          // resolved against durable state before sending
 type HostPorts = {
+  eventBindings: EventBindingPort  // preview, bind, recheckBeforeHandoff, control (§8)
   provider(operation: Key, input: Json): Promise<{ data: Json; evidence: Ref }>
   resolve(ctx: Ctx, connection: Key, eligible: Identity[]): Promise<Frozen | null>
   stands(ctx: Ctx, frozen: Frozen): Promise<boolean>

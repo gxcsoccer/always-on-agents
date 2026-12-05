@@ -249,6 +249,11 @@ describe.each([{ name: "GitHub", setup: github }, { name: "GitLab", setup: gitla
     vi.spyOn(b.provider, "mayShow").mockImplementationOnce(async () => { b.revoke(); return true; });
     expect(await b.deliver()).toBe("void");
   }));
+  it("drops a delivery when the personal grant is withdrawn during the audience lookup", () => within(async b => {
+    await b.activate();
+    vi.spyOn(b.provider, "mayShow").mockImplementationOnce(async () => { b.provider.removeGrant(); return true; });
+    expect(await b.deliver()).toBe("void");
+  }));
   it("binds disclosure to the frozen place and current audience", () => within(async b => {
     await b.activate();
     const current = vi.spyOn(b.provider, "mayShow");
