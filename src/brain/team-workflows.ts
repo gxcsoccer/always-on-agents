@@ -57,6 +57,13 @@ export function teamWorkflowDispatcher(env: Env, storage: Store, tenant: string,
   });
 }
 
+export function activeWorkflow(storage: Store, tenant: string, id: string) {
+  const row = storage.sql.exec<{value:string}>("SELECT value FROM team_workflows WHERE tenant=? AND kind='definition' AND id=?",tenant,id).toArray()[0];
+  if (!row) return;
+  const def: Definition = JSON.parse(row.value);
+  return !def.deleted && def.active?.state === "active" ? def.active : undefined;
+}
+
 class Definitions {
   constructor(private storage: Store, private tenant: string, private host: WorkflowHost) {
     storage.sql.exec("CREATE TABLE IF NOT EXISTS team_workflows (tenant TEXT, kind TEXT, id TEXT, value TEXT NOT NULL, PRIMARY KEY(tenant,kind,id))");
@@ -96,8 +103,7 @@ class Definitions {
   }
 
   active(id: string) {
-    const def=this.get<Definition>("definition",id);
-    return def && !def.deleted && def.active?.state==="active" ? def.active : undefined;
+    return activeWorkflow(this.storage,this.tenant,id);
   }
 
   async suspend(id: string, generation: number, reason: string) {
@@ -107,6 +113,7 @@ class Definitions {
       const def=this.get<Definition>("definition",id);
       if (!def?.active || def.active.state!=="active" || def.active.generation!==generation) return false;
       this.put("definition",id,{...def,preview:undefined,pauseReason:reason,active:{...def.active,...receipt}});
+      this.host.changed?.(id,receipt,active.spec);
       return true;
     });
   }
@@ -288,6 +295,7 @@ class Definitions {
           (def.active?.generation ?? null) !== spec.expectedGeneration || this.get("confirmation", event)) return false;
       if (this.host.currentReply?.(event) === false || this.decision(ref, shown, "approve", event) !== "approved") return false;
       this.put("definition", pin.id, { ...def, active: { ...receipt, spec, confirmation: event }, preview: undefined, pauseReason: undefined });
+      this.host.changed?.(pin.id,receipt,spec);
       this.put("confirmation", event, { ref, receipt });
       return true;
     });
@@ -319,6 +327,7 @@ class Definitions {
       if (op === "delete") {
         this.retire(id,current.scope,receipt.generation);
       } else this.put("definition", id, { ...current, preview: undefined, active: { ...current.active, ...receipt } });
+      this.host.changed?.(id,receipt,active.spec);
       this.put("control", command, receipt);
       return true;
     };

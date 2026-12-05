@@ -1,4 +1,4 @@
-import type { BindingAuthority, ChannelDestination, DeclarationRef, Entry, Frozen, Tier } from "../connectors/declarations";
+import type { BindingReceipt, BindingAuthority, ChannelDestination, DeclarationRef, Entry, Frozen, Tier } from "../connectors/declarations";
 import type { Catalog } from "../connectors/declarations/compile";
 import { snapshot } from "../connectors/declarations/content";
 import type { BindingOwnerPorts, TriggerProposal } from "./synthetic-work";
@@ -38,6 +38,7 @@ export interface WorkflowHost {
   stands(spec: WorkSpec, resource?: string): Promise<boolean>;
   canControl(actor: WorkflowActor, spec: WorkSpec): Promise<boolean>;
   shown(preview: string, digest: string): Promise<{ message: string; place: string; at: number } | undefined>;
+  changed?(id: string, receipt: BindingReceipt, spec: WorkSpec): void;
   currentControl?(): boolean;
   currentReply?(event: string): boolean;
   reply(event: string): Promise<{ actor: WorkflowActor; parent: string; text: string; at: number } | undefined>;
