@@ -975,19 +975,24 @@ describe("a new issue or pull request said in a chat that watches the repository
   });
 
   it("says nothing of what was opened before the chat watched it, nor of a kind it watched only later", async () => {
-    const chat = newChat();
-    const before = opened("acme/site", "issue", {}, Date.now() - 60_000);
-    await watch(chat, "acme/site", ["issue"]);
-    const prBefore = opened("acme/site", "pr");
-    await new Promise((resolve) => setTimeout(resolve, 1_100));
-    const issueBetween = opened("acme/site", "issue");
-    // (A second on: pull requests are watched from a later second than the issue was opened in.)
-    await new Promise((resolve) => setTimeout(resolve, 1_100));
-    await watch(chat, "acme/site", ["issue", "pr"]);
-    for (const each of [before, prBefore, issueBetween]) await signed(each.event, each.payload);
-    await settle(chat);
-    // (The issue opened while issues were watched is said: adding pull requests did not move when issues began.)
-    expect(textsTo(chat)).toEqual([expect.stringContaining(issueBetween.item.title)]);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const chat = newChat();
+      const before = opened("acme/site", "issue", {}, Date.now() - 60_000);
+      await watch(chat, "acme/site", ["issue"]);
+      const prBefore = opened("acme/site", "pr");
+      vi.setSystemTime(Date.now() + 1_100);
+      const issueBetween = opened("acme/site", "issue");
+      // (A second on: pull requests are watched from a later second than the issue was opened in.)
+      vi.setSystemTime(Date.now() + 1_100);
+      await watch(chat, "acme/site", ["issue", "pr"]);
+      for (const each of [before, prBefore, issueBetween]) await signed(each.event, each.payload);
+      await settle(chat);
+      // (The issue opened while issues were watched is said: adding pull requests did not move when issues began.)
+      expect(textsTo(chat)).toEqual([expect.stringContaining(issueBetween.item.title)]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("drops only the one where what was opened is no longer there, and goes on watching", async () => {

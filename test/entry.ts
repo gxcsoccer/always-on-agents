@@ -93,6 +93,13 @@ export class FakeTask extends DurableObject {
   async claimed() {
     return this.ctx.storage.kv.get("started") === true ? "there" : "none";
   }
+  #answerGate?: ReturnType<typeof Promise.withResolvers<void>>;
+  holdAnswer() { this.#answerGate = Promise.withResolvers<void>(); }
+  releaseAnswer() {
+    this.#answerGate?.resolve();
+    this.#answerGate = undefined;
+  }
+
   async answer(decision: string, reason: string, questionId?: string, standing = false) {
     this.#record("answer", { decision, reason, questionId, standing });
     // Like the real task: the first answer to a question stands, with the reach it was given.
@@ -100,8 +107,7 @@ export class FakeTask extends DurableObject {
     answers[questionId ?? ""] ??= { decision, standing: decision === "allow" && standing };
     this.ctx.storage.kv.put("answers", answers);
     // A test can have the answer take a while to be confirmed once it has taken effect, so that other things happen meanwhile.
-    const delay = (this.#policy() as { answerDelayMs?: number }).answerDelayMs;
-    if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+    if (this.#answerGate) await this.#answerGate.promise;
     // A test can have the answer take effect and the word of it never get back.
     if ((this.#policy() as { answerUnheard?: boolean }).answerUnheard) throw new Error("connection lost");
     return { ok: true, ...answers[questionId ?? ""] };
@@ -123,7 +129,7 @@ export class FakeTask extends DurableObject {
     return { ok: true };
   }
   // --- the side the outbound proxy talks to; answers are whatever the test configured ---
-  async configure(policy: { pushTokens?: Record<string, string>; pushWithdrawn?: boolean; branch?: string; answerDelayMs?: number; answerUnheard?: boolean; forgotten?: boolean; repository?: string; verdicts?: { state: string; reason: string }[]; modelCalls?: number; ended?: boolean; running?: boolean; tokenWithdrawnAfter?: number; unlent?: boolean; lendingFails?: boolean; endsWhileLending?: boolean; noPublicToken?: boolean; others?: string[]; pullAnswer?: { status: number; body: unknown } }) {
+  async configure(policy: { pushTokens?: Record<string, string>; pushWithdrawn?: boolean; branch?: string; answerUnheard?: boolean; forgotten?: boolean; repository?: string; verdicts?: { state: string; reason: string }[]; modelCalls?: number; ended?: boolean; running?: boolean; tokenWithdrawnAfter?: number; unlent?: boolean; lendingFails?: boolean; endsWhileLending?: boolean; noPublicToken?: boolean; others?: string[]; pullAnswer?: { status: number; body: unknown } }) {
     this.ctx.storage.kv.put("policy", policy);
   }
   #policy() {

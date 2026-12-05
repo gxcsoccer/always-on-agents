@@ -332,6 +332,7 @@ describe("whose GitHub account it is", () => {
   it("is one account for a person until they give it up themselves, which they can do in their own chat", async () => {
     const ann = await (async (p) => (await authorised(p), p))(someone());
     const alone = ann.at();
+    const replacement = someone().account;
     // The token is turned away, and she comes back as another account: not taken.
     for (const [token, each] of world.tokens) world.tokens.set(token, { ...each, good: false });
     world.refreshes.clear();
@@ -341,7 +342,7 @@ describe("whose GitHub account it is", () => {
     });
     model.replies([opens(PUBLIC, "换号")], [say("")]);
     await alone.says(`在 ${PUBLIC} 提个 issue：换号`);
-    expect((await consent(linkOn(alone.cards().at(-1)), 9_002)).status).toBe(403);
+    expect((await consent(linkOn(alone.cards().at(-1)), replacement)).status).toBe(403);
     await alone.settle();
     expect(world.issues.map((each) => each.title)).not.toContain("换号");
     // She gives the first one up, and the other can then be hers.
@@ -353,9 +354,9 @@ describe("whose GitHub account it is", () => {
     model.replies([opens(PUBLIC, "换号之后")], [say("")]);
     await alone.says(`在 ${PUBLIC} 提个 issue：换号之后`);
     model.replies(...done("建好了"));
-    expect((await consent(linkOn(alone.cards().at(-1)), 9_002)).status).toBe(200);
+    expect((await consent(linkOn(alone.cards().at(-1)), replacement)).status).toBe(200);
     await alone.settle();
-    expect(world.issues.at(-1)).toMatchObject({ title: "换号之后", user: { id: 9_002 } });
+    expect(world.issues.at(-1)).toMatchObject({ title: "换号之后", user: { id: replacement } });
   });
 
   it("keeps what it holds when GitHub cannot be asked to renew it, and says that as what it is", async () => {
@@ -5562,7 +5563,7 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
       for (let at = 1; at <= 52; at++) {
         model.replies([say("")]);
         await alone.stub.taskEvent(last, 1, "result", { text: `${at - 1} 好了。` });
-        await rest(alone.stub);
+        // The result is already recorded. Drain its notification together with the next request.
         model.replies([call("hand_over", { worker: "sandbox", title: String(at), brief: "接着看。", continue_from: last, repository: null, then: null })], [say("")]);
         await alone.says("接着看");
         last = toolOutputs().at(-1).work_id as string;

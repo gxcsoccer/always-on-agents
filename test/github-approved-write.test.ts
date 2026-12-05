@@ -105,8 +105,14 @@ describe("only a frozen close or merge can be sent", () => {
     const get = async (path: string) => path.endsWith("/pulls/7")
       ? { status: 200, body: { ...pull(), mergeable: values[Math.min(read++, values.length - 1)] } }
       : api()(path);
-    const ok = phase === "claim" ? await targetStands(get, r) : !!(await freezeWrite(get, repo, 33, 7, asked)).ok;
-    expect(ok).toBe(allowed);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const pending = phase === "claim" ? targetStands(get, r) : freezeWrite(get, repo, 33, 7, asked).then(result => !!result.ok);
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(await pending).toBe(allowed);
+    } finally {
+      vi.useRealTimers();
+    }
     expect(read).toBe(reads);
     if (phase === "claim" && allowed) {
       const send = vi.fn(() => Promise.resolve(Response.json({ message: "cannot merge" }, { status: 405 })));

@@ -21,6 +21,15 @@ GitHub Actions records the predicted cache status in the check job summary and e
 
 CI also runs the full suite with `github-read`, `github-read-shadow`, `github-write-shadow`, `github-read,github-write`, `github-triggers-shadow`, `github-triggers` and `github-read,github-write,github-triggers`. Each job fails on an unexpected connector shadow mismatch. To reproduce a job, use its exact binding, for example `CONNECTOR_DECLARATIONS=github-read,github-write pnpm check`.
 
+### Timing Workers tests
+
+Set `AOA_TEST_TIMINGS` to a JSON report path to record Vitest's wall time for each test. The shared Brain alarm helper and the GitHub and Feishu history fixtures also log start and end timestamps for their alarm and storage RPCs. These spans include the round trip to the object. Both clocks are milliseconds. For example, this prints the 20 slowest cases from a fresh three-worker run.
+
+```sh
+CI=true VITEST_MAX_WORKERS=3 CONNECTOR_DECLARATIONS=github-read-shadow AOA_TEST_TIMINGS=/tmp/aoa-tests.json pnpm check > /tmp/aoa-tests.log 2>&1
+jq -r '[.testResults[] | .assertionResults[] | select(.duration != null)] | sort_by(-.duration)[:20][] | [.duration, .fullName] | @tsv' /tmp/aoa-tests.json
+```
+
 ### Rehearsing an upgrade and rollback
 
 From a checkout with the locked dependencies installed, fetch both revisions and run:

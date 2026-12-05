@@ -21,6 +21,15 @@ GitHub Actions 在检查摘要中记录预计是否命中缓存，每次仍实�
 
 CI 还会分别在 `github-read`、`github-read-shadow`、`github-write-shadow`、`github-read,github-write`、`github-triggers-shadow`、`github-triggers` 和 `github-read,github-write,github-triggers` 下跑全套测试。连接器对照出现意外差异时，对应检查会失败。在本地复现时使用该任务的完整配置，例如 `CONNECTOR_DECLARATIONS=github-read,github-write pnpm check`。
 
+### 测量 Workers 测试耗时
+
+把 `AOA_TEST_TIMINGS` 设为 JSON 报告路径，Vitest 会记录每个用例的实际耗时。共用的 Brain 闹钟助手和 GitHub、飞书测试夹具还会记录闹钟与存储 RPC 的开始、结束时间，包含到对象的往返时间，单位均为毫秒。下面的命令用三个 worker 跑一次完整检查，并列出最慢的 20 个用例。
+
+```sh
+CI=true VITEST_MAX_WORKERS=3 CONNECTOR_DECLARATIONS=github-read-shadow AOA_TEST_TIMINGS=/tmp/aoa-tests.json pnpm check > /tmp/aoa-tests.log 2>&1
+jq -r '[.testResults[] | .assertionResults[] | select(.duration != null)] | sort_by(-.duration)[:20][] | [.duration, .fullName] | @tsv' /tmp/aoa-tests.json
+```
+
 ### 在本机演练升级和回滚
 
 在已按锁文件安装依赖的工作树中，拉取两个待测版本并运行：
