@@ -1,5 +1,13 @@
 import { Fragment, useEffect, useRef, useState } from "react";
-import { elapsed, runStatus, sameRun, type RunTarget, type WebRunReference } from "./run-status";
+import {
+  awaitingHistory,
+  type AcceptedInput,
+  elapsed,
+  runStatus,
+  sameRun,
+  type RunTarget,
+  type WebRunReference,
+} from "./run-status";
 import { Prose } from "./Prose";
 import { attentionFor, dayOf, type WorkSummary } from "./work";
 import { chatWorkLinks } from "./chat-work";
@@ -44,8 +52,16 @@ export function Chat({
   older?: React.ReactNode;
   works: WorkSummary[];
   openWork: (id: string) => void;
-  send: (text: string, id: string, replyTo?: string) => Promise<void>;
+  send: (text: string, id: string, replyTo?: string) => Promise<RunTarget | null | undefined>;
 }) {
+  const [receipts, setReceipts] = useState<AcceptedInput[]>([]);
+  const pending = awaitingHistory(receipts, messages);
+  useEffect(() => {
+    setReceipts((old) => {
+      const left = awaitingHistory(old, messages);
+      return left.length === old.length ? old : left;
+    });
+  }, [messages]);
   const [quote, setQuote] = useState<Message>();
   const [initial, prefill] = useState<{ text: string }>();
   const links = chatWorkLinks(messages, works);
@@ -53,7 +69,7 @@ export function Chat({
   const pinned = useRef(true);
   useEffect(() => {
     if (active && pinned.current) end.current?.scrollIntoView({ block: "nearest" });
-  }, [active, messages.at(-1)?.id]);
+  }, [active, messages.at(-1)?.id, pending.at(-1)?.id]);
   return (
     <section className="aoa chat">
       <div
@@ -63,7 +79,7 @@ export function Chat({
           pinned.current = el.scrollHeight - el.clientHeight - el.scrollTop < 80;
         }}
       >
-        {messages.length === 0 ? (
+        {messages.length === 0 && pending.length === 0 ? (
           <div className="greeting">
             <img src={avatar} alt="" />
             <h2>我是「{name}」</h2>
@@ -152,6 +168,25 @@ export function Chat({
                 </ChatMessage>
               </Fragment>
             ))}
+            {pending.map((input) => (
+              <ChatMessage
+                key={input.id}
+                speaker="mine"
+                name="你"
+                selected={sameRun(input.run, target)}
+                status={
+                  openRun
+                    ? {
+                        label: "已提交",
+                        detailLabel: "查看这次处理的详情",
+                        onDetails: (source) => openRun(input.run, source),
+                      }
+                    : undefined
+                }
+              >
+                <p className="preserve">{input.text}</p>
+              </ChatMessage>
+            ))}
             <div ref={end} />
           </div>
         )}
@@ -164,7 +199,12 @@ export function Chat({
         clearQuote={() => setQuote(undefined)}
         send={async (text, id) => {
           pinned.current = true;
-          await send(text, id, quote?.id);
+          const run = await send(text, id, quote?.id);
+          if (run)
+            setReceipts((old) => [
+              ...old.filter((r) => r.id !== "p:" + id),
+              { id: "p:" + id, text, run },
+            ]);
           prefill(undefined);
         }}
       />

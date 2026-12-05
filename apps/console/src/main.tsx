@@ -64,7 +64,10 @@ function Conversation({
   const panelOpen = active && !!target;
   useEffect(() => {
     if (!panelOpen && active && returnTo.current) {
-      returnTo.current.focus({ preventScroll: true });
+      const button = returnTo.current.isConnected
+        ? returnTo.current
+        : document.querySelector<HTMLElement>(".chat textarea");
+      button?.focus({ preventScroll: true });
       returnTo.current = null;
     }
   }, [panelOpen, active]);
@@ -223,8 +226,13 @@ function Conversation({
             }
             send={async (text, id, replyTo) => {
               try {
-                await api(url, { text, id, replyTo });
+                const receipt = await api<{ accepted: true; run?: RunTarget | null }>(url, {
+                  text,
+                  id,
+                  replyTo,
+                });
                 setRetry((i) => i + 1);
+                return receipt.run;
               } catch (e) {
                 if (e instanceof ApiError && [401, 404].includes(e.status)) onExpired();
                 throw e;

@@ -1,10 +1,26 @@
-import type { ReasonCode, RunOutcome, RunPanel, WebRunReference } from "../../../src/run-panel";
+import type {
+  ReasonCode,
+  RunOutcome,
+  RunPanel,
+  RunReference,
+  WebRunReference,
+} from "../../../src/run-panel";
 import type { Attention } from "./ui/controls";
 
-export type RunTarget = Pick<WebRunReference, "turn_id" | "scope">;
+export type RunTarget = RunReference;
 export type { WebRunReference, RunPanel };
 export const sameRun = (a?: RunTarget | null, b?: RunTarget | null) =>
   !!a && !!b && a.turn_id === b.turn_id && a.scope === b.scope;
+
+export type AcceptedInput = { id: string; text: string; run: RunTarget };
+export function awaitingHistory(
+  receipts: AcceptedInput[],
+  messages: { id: string; run?: RunTarget | null }[],
+) {
+  return receipts.filter(
+    (receipt) => !messages.some((m) => m.id === receipt.id || sameRun(m.run, receipt.run)),
+  );
+}
 
 const labels: Record<RunOutcome, string> = {
   deciding: "判断中",
