@@ -6,15 +6,20 @@ export class ApiError extends Error {
     super(message);
   }
 }
-export async function api<T>(path: string, data?: object, signal?: AbortSignal): Promise<T> {
+export async function api<T>(
+  path: string,
+  data?: object,
+  signal?: AbortSignal,
+  mutation?: { method: "DELETE" | "POST"; headers: Record<string, string> },
+): Promise<T> {
   const response = await fetch("/v1/web/" + path, {
-    method: data ? "POST" : "GET",
+    method: mutation?.method ?? (data ? "POST" : "GET"),
     credentials: "same-origin",
     cache: "no-store",
     signal,
-    ...(data
+    ...(data || mutation
       ? {
-          headers: { "Content-Type": "application/json", "X-AOA-Web": "1" },
+          headers: { "Content-Type": "application/json", "X-AOA-Web": "1", ...mutation?.headers },
           body: JSON.stringify(data),
         }
       : {}),

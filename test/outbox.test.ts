@@ -24,8 +24,8 @@ function within<T>(use: (bench: ReturnType<typeof bench>) => T | Promise<T>, kin
   return runInDurableObject(env.BRAIN.getByName(`acme:${kind}:outbox-${++scopes}`), (_instance: unknown, state: DurableObjectState) => use(bench(state)));
 }
 
-function bench(state: DurableObjectState) {
-  const store = new BrainStore(state);
+function bench(state: DurableObjectState, recording?: string) {
+  const store = new BrainStore(state, recording);
   const delivered: { target: Target; message: OutboundMessage }[] = [];
   /** What the requests part was told about a way in: which message, and whether it reached the person. */
   const shown: [string, string][] = [];
@@ -812,6 +812,24 @@ describe("the outbox, by itself", () => {
     });
   });
 
+  it("publishes the task's own verified waiter only after its approval is delivered", () =>
+    runInDurableObject(env.BRAIN.getByName("acme:user:" + crypto.randomUUID()), async (_, state) => {
+      const { store, outbox } = bench(state, "record");
+      const turns = store.turns!;
+      const person = { issuer: "fixture", realm: "room", subject: "alice" };
+      const key = "ask:job:1";
+      const id = turns.admit("task", "job", {kind:"chat",entry:person}, 10, "deciding");
+      store.sql.exec(`INSERT INTO tasks(id,op_id,worker,title,brief,session_key,status,requested_by,pending,created_at,updated_at)
+        VALUES ('job','op','fixture','example','','room','needs_input','alice',?,1,1)`, JSON.stringify({ask:key}));
+      turns.link("outbox", key, id);
+      outbox.enqueue(key, SESSION, null, "Please decide", {code:"ABCD"} as never);
+      expect(turns.get(id)?.outcome).toBe("deciding");
+      await outbox.flush();
+      expect(turns.panel(turns.get(id)!,true,true,person)).toMatchObject({
+        outcome:"waiting_confirmation", wait:{on:{ref:"self"},deadline_at:null},
+      });
+    }));
+
   describe("an approval question that was closed", () => {
     it("holds the queue for the rest of the wake-up when it was closed while an attempt that failed was on its way, and leaves it at the next", async () => {
       await within(async ({ outbox, row, set, channel, sent }) => {
@@ -835,30 +853,30 @@ describe("the outbox, by itself", () => {
 
     it("is not sent at all if no attempt was ever begun, whatever back-off it is in", async () => {
       await within(async ({ outbox, row, set, sent }) => {
-        outbox.enqueue("q", SESSION, null, "may I?", { code: "A1" } as never);
+        outbox.enqueue("q", SESSION, null, "may I?", { code: "A1" } as never, undefined, { private: true });
         outbox.enqueue("m2", SESSION, null, "next");
         set("q", { closed: '{"how":"answered"}', next_at: Date.now() + 600_000 });
         await outbox.flush();
-        expect(row("q").status).toBe("withdrawn");
+        expect(row("q")).toMatchObject({ status: "withdrawn", text: "", ask: JSON.stringify({ code: "A1" }) });
         expect(sent()).toEqual(["m2"]);
       });
     });
 
     it("is found again under its own key if an attempt was begun, outside the queue, and then shown as closed", async () => {
       await within(async ({ outbox, row, set, channel, sent, closed }) => {
-        outbox.enqueue("q", SESSION, null, "may I?", { code: "A1" } as never);
+        outbox.enqueue("q", SESSION, null, "may I?", { code: "A1" } as never, undefined, { private: true });
         outbox.enqueue("m2", SESSION, null, "next");
         set("q", { closed: '{"how":"answered"}', started: 1, next_at: 0 });
         channel.q = fails(new Error("timeout"));
         await outbox.flush();
         // It holds nothing up, and its failing leaves it to be tried again by itself.
         expect(sent()).toEqual(["m2", "q"]);
-        expect(row("q")).toMatchObject({ status: "reconciling", attempts: 1 });
+        expect(row("q")).toMatchObject({ status: "reconciling", attempts: 1, text: "may I?", error: "delivery failed; the details are not kept" });
         expect(closed).toEqual([]);
         delete channel.q;
         set("q", { next_at: 0 });
         await outbox.flush();
-        expect(row("q").status).toBe("sent");
+        expect(row("q")).toMatchObject({ status: "sent", text: "", ask: JSON.stringify({ code: "A1" }), closed: JSON.stringify({ how: "answered" }) });
         expect(closed).toEqual(["q"]);
       });
     });

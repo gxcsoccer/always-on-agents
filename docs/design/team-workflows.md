@@ -24,6 +24,8 @@ A skill revision identifies immutable content. A workflow generation identifies 
 
 The setter or a verified member with equivalent rights to the **same place, resource and actions** may edit or stop. To keep the existing grants, the original setter confirms. To take over, the qualified member confirms their own displayed authority for the next generation. Pause, resume and delete also check the caller’s current rights, the exact binding and its generation. A stop uses the caller’s control rights. Only the agent administrator adjusts quotas. These are already settled decisions. [Manifest §11](connector-manifest.md#11-owner-decisions)
 
+The workspace sidebar places Workflows below All work. Visible workflows show the trigger, configuration state, current usage and the latest recorded run. Opening a scoped run from the detail page preserves the workflow on return. Stopping requires confirmation against the displayed version.
+
 ## 2. From a fire to a decision
 
 1. **Receive.** A channel verifies delivery, resolves the resource and normalizes an envelope. A schedule uses its binding and original due time. Match active trigger filters. The binding owner transactionally assigns the generation and arrival sequence. The unique key includes the workflow, generation and logical source event/revision or scheduled occurrence. Record all matching triggers on one envelope. Redelivery retains the original generation.

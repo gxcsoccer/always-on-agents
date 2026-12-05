@@ -355,7 +355,7 @@ export class Outbox implements Wakes {
         // has seen it and it is simply not sent. If one was begun, it may have reached people
         // although we never heard so: it is set aside to be found and shown as closed (below).
         if (row.ask && row.closed) {
-          this.#s.sql.exec("UPDATE outbox SET status = ?, error = NULL WHERE id = ? AND status = 'pending'", row.started ? "reconciling" : "withdrawn", row.id);
+          this.#s.sql.exec("UPDATE outbox SET status = ?, text = CASE WHEN private = 1 AND started = 0 THEN '' ELSE text END, error = NULL WHERE id = ? AND status = 'pending'", row.started ? "reconciling" : "withdrawn", row.id);
           continue;
         }
         // The system's words of a watched repository: looked at afresh and written just before each attempt, and never
@@ -595,7 +595,10 @@ export class Outbox implements Wakes {
         const sent = this.#s.rows<{ private: number; guard: string | null; reads: string | null }>("UPDATE outbox SET status = 'sent', sent_at = ?, error = NULL, receipt = ? WHERE id = ? AND (status = ? OR (status = 'unverified' AND started=1 AND error='turn_stopped_after_claim')) RETURNING private, guard, reads", sentAt, receipt ? JSON.stringify(receipt) : null, row.id, status)[0];
         // (The system's words of a watched repository: what they told is kept with the very step that keeps them sent.)
         if (sent && this.#s.turns) {
-          if (row.ask && !row.closed) this.#s.turns.decide(this.#s.turns.from("outbox",row.idem),"waiting_confirmation","question_shown");
+          if (row.ask && !row.closed) {
+            const turn = this.#s.turns.from("outbox",row.idem);
+            this.#s.turns.decide(turn,"waiting_confirmation","question_shown",this.#s.turns.taskWaitEntry(turn,row.idem));
+          }
           this.#s.turns.delivery(row,"accepted",sentAt);
         }
         if (sent && isWatchWords(row.idem)) this.#b.watchSent(row, receipt ?? undefined);

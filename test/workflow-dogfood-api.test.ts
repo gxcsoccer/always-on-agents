@@ -1013,6 +1013,17 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
       const panel = await browser("runs/" + ref.turn_id + "?" + new URLSearchParams({ scope: ref.scope }));
       expect(panel.status).toBe(200);
       expect(await panel.json()).toMatchObject({ turn_id: ref.turn_id });
+      // Let the dispatcher read back the accepted outbox receipt on its scheduled retry.
+      expect(await rowsOf(chat.stub, "SELECT a.turn FROM workflow_batches b JOIN turn_origins a ON a.kind='outbox' AND a.source=b.delivery WHERE b.tenant=?", TENANT)).toEqual([{turn:ref.turn_id}]);
+      const [batch] = await recordedTurns(chat);
+      vi.setSystemTime(batch.due);
+      await rest(chat.stub);
+      const ownerPanel = await agentRequest(key,member,"runs/" + ref.turn_id + "?" + new URLSearchParams({scope:ref.scope}));
+      expect(ownerPanel.status).toBe(200);
+      expect(await ownerPanel.json()).toMatchObject({
+        outcome:"delivered",can:{stop:false},
+        deliveries:expect.arrayContaining([expect.objectContaining({receipt:expect.objectContaining({state:"accepted"})})]),
+      });
     } else expect(turn).not.toHaveProperty("run");
     // The chat-side owner revokes. The unlinked web account can only observe its effect.
     expect((await revoke(key, member, row.id, row.authorization.version!, "member-revoke")).status).toBe(200);

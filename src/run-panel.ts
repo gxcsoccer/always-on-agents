@@ -40,7 +40,7 @@ export type RunPanel = {
   turn_id: string; outcome: RunOutcome; reason_code: ReasonCode; subject: ReasonSubject | null;
   title: string | null; origin: {kind:TurnAuthority["kind"]; label:string|null; ref?:string};
   requested_by: DisplayRef | null; repository: string | null; ended_at: number | null;
-  wait: {deadline_at:number; on:DisplayRef|null} | null;
+  wait: {deadline_at:number|null; on:DisplayRef|null} | null;
   stopped_by: DisplayRef|null; stopped_at:number|null; merged_into:string|null;
   decided_at: number; started_at: number; revision: number; root_trace_id: string | null;
   not_reached: Stage[]; can: { stop: boolean };
@@ -58,10 +58,10 @@ const active: RunOutcome[] = ["queued","deciding","executing","paused","waiting_
 export function openOutcome(state: RunOutcome) { return active.includes(state); }
 
 /** Evidence is checked by the source owner. These edges keep late or repeated owner callbacks from reopening work. */
-export function canTransition(from: RunOutcome, to: RunOutcome, checkpoint?: RunOutcome): boolean {
+export function canTransition(from: RunOutcome, to: RunOutcome, checkpoint?: RunOutcome, reason?: ReasonCode): boolean {
   if (from === to) return false;
   if (openOutcome(from) && (to === "stopped" || to === "unknown")) return true;
-  if (from === "unknown") return to === checkpoint || ["delivered","delivery_unconfirmed","send_failed","execution_error","incomplete","partial","no_reply","no_change","nothing_to_report","ineligible","merged","expired"].includes(to);
+  if (from === "unknown") return (to === "deciding" && reason === "input_admitted") || to === checkpoint || ["delivered","delivery_unconfirmed","send_failed","execution_error","incomplete","partial","no_reply","no_change","nothing_to_report","ineligible","merged","expired"].includes(to);
   if (from === "delivery_unconfirmed") return to === "delivered" || to === "send_failed";
   if (from === "delivered") return to === "answered";
   if (from === "queued") return ["deciding","merged","paused"].includes(to);
