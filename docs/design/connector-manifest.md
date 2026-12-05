@@ -55,6 +55,8 @@ For a high-impact effect the exit requires the owning Durable Object's live §27
 
 Show the diff before switching digests. Any increase in permissions, effects, data access or egress requires fresh admin authorisation and setter consent. Existing work stays pinned until explicitly migrated. Rollback selects a previously verified, still-consented digest for new work and cannot restore revoked grants. Revocation immediately closes exits and stops new calls. Uninstall also stops timers, watches and pending approvals, detaches this installation's grants and revokes credentials dedicated to it. Preserve unrelated grants and audit receipts. For a write that already left the host, use authorised host-side readback only. Record `unknown` if verification is unavailable.
 
+Stage A of the third-party path belongs to Step 1. Stages B–D (Loader isolation, signed private packages, public registry) are separate implementation milestones and are not prerequisites for Step 1.
+
 | Stage | Exit criterion |
 | --- | --- |
 | A · Reviewed first-party bundles shipped with v1 | Two connectors pass the public schema, pinned-digest and SDK-only import checks. Host exits own every authenticated provider call. |
@@ -509,11 +511,11 @@ Run `pnpm check` to exit zero on every implementation PR. Preserve both good out
 
 ## 11. Owner decisions
 
-| Decision | Recommended default |
+| Question | Decision |
 | --- | --- |
-| Reuse a grant across linked entries? | **No.** Keep it with the entry that granted it. Reauthorise at another entry if needed. Existing proposals and setter grants stay frozen. |
-| How are connector revisions distributed? | **Agreed.** v1 ships code-reviewed bundles. Installing third-party connectors is a supported long-term goal. v1 must preserve the path in §2. |
-| Which policy can the model relax? | Only its own optional `auto` prompt. Keep every code-enforced baseline and §27 operation-specific approval. |
-| Who may activate team work and manage quotas? | A verified setter holding the required authority confirms an exact preview. Agent admins adjust quotas. Team membership alone confers no grant or approval route. |
-| Who besides the setter may edit or stop a team workflow? | The setter and a verified person holding equivalent authority over the same resources and actions in that place. Re-preview every edit. Confirmation explicitly identifies whose grant will run the next generation; a stop needs no borrowed credential. |
-| When may old execution paths retire? | After zero unexplained parity differences, a mixed-version rollback test and evidence that each live old record still has exactly one owner and decoder. |
+| Reuse a grant across linked entries? | **Decided.** **No.** Keep it with the entry that granted it. Reauthorise at another entry if needed. Existing proposals and setter grants stay frozen. [#322](https://github.com/gxcsoccer/always-on-agents/issues/322) |
+| How are connector revisions distributed? | **Decided.** v1 ships code-reviewed bundles. Installing third-party connectors is a supported long-term goal. v1 must preserve the path in §2. [#322](https://github.com/gxcsoccer/always-on-agents/issues/322) |
+| Which policy can the model relax? | **Decided.** Only its own optional `auto` prompt. Keep every code-enforced baseline and §27 operation-specific approval. [#322](https://github.com/gxcsoccer/always-on-agents/issues/322) |
+| Who may activate team work and manage quotas? | **Decided.** A verified setter holding the required authority confirms an exact preview. Agent admins adjust quotas. Team membership alone confers no grant or approval route. [#322](https://github.com/gxcsoccer/always-on-agents/issues/322) |
+| Who besides the setter may edit or stop a team workflow? | **Decided.** The setter and a verified person holding equivalent authority over the same resources and actions in that place. Re-preview every edit. Confirmation explicitly identifies whose grant will run the next generation; a stop needs no borrowed credential. [#322](https://github.com/gxcsoccer/always-on-agents/issues/322) |
+| When may old execution paths retire? | **Decided.** After zero unexplained parity differences, a mixed-version rollback test and evidence that each live old record still has exactly one owner and decoder. [#322](https://github.com/gxcsoccer/always-on-agents/issues/322) |
