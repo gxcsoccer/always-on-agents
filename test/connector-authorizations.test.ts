@@ -1,5 +1,6 @@
 import { teamWorkflowsEnabled } from "../src/env";
 import { BrainStore } from "../src/brain/store";
+import { TurnRuns } from "../src/brain/turn-runs";
 import { Timers } from "../src/brain/timers";
 import { WorkflowQueue } from "../src/brain/workflow-queue";
 import { snapshot } from "../src/connectors/declarations/content";
@@ -489,12 +490,25 @@ describe("workflow console", () => {
     const detail = await (await flows(owner,"/"+id)).json<any>();
     expect(detail.usageToday).toEqual({tokens:31,turns:22});
     expect(detail.recentTurns).toHaveLength(20);
-    expect(detail.lastTurn).toEqual({at:midnight+22,outcome:"delivered",workId:work});
     // These historical batches predate the run recorder.
-    expect(detail.recentTurns[0]).toEqual({
-      ...detail.lastTurn, trigger:"event", tokens:31, ...(env.RUN_OUTCOMES === "record" ? {run:null} : {}),
-    });
+    expect(detail.lastTurn).toEqual({at:midnight+22,outcome:"delivered",workId:work,...(deployment.RUN_OUTCOMES === "record" && {run:null})});
+    expect(detail.recentTurns[0]).toEqual({...detail.lastTurn,trigger:"event",tokens:31});
     expect(detail.recentTurns[1]).toMatchObject({tokens:null,workId:null,outcome:"unknown"});
+    if (deployment.RUN_OUTCOMES === "record") {
+      const turn_id = await runInDurableObject(brain, (_, state) => {
+        const turns = new TurnRuns(state.storage.sql);
+        const authority = {kind:"workflow" as const,entry:entry(owner)};
+        const member = turns.admit("workflow","batch-22",authority,now);
+        const target = turns.admit("fixture","canonical",authority,now,"deciding");
+        turns.merge(member,target);
+        turns.decide(target,"nothing_to_report","explicit_quiet");
+        return target;
+      });
+      const linked = await (await flows(owner,"/"+id)).json<any>();
+      const outcome = teamWorkflowsEnabled(deployment) ? "nothing_to_report" : "delivered";
+      expect(linked.lastTurn).toMatchObject({outcome,run:{turn_id,scope}});
+      expect(linked.recentTurns[0]).toMatchObject(linked.lastTurn);
+    }
   });
 
   it.runIf(teamWorkflowsEnabled(deployment))("retries a failed pause after committing the revoke, without a trigger or duplicate generation advance", async () => {
