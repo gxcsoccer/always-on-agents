@@ -20,7 +20,7 @@ import { SidebarToggle } from "./components/SidebarToggle";
 import { IconButton } from "./components/IconButton";
 import { WorkList } from "./WorkPage";
 import { WorkView, useWorkFeed } from "./WorkFeed";
-import type { WorkSummary } from "./work";
+import { attentionFor, type WorkSummary } from "./work";
 
 interface Page {
   messages: Message[];
@@ -236,7 +236,7 @@ function App() {
   const worksPage = route?.[2]?.startsWith("/works") ?? false;
   const workId = route?.[3];
   const feed = useWorkFeed<{ works: WorkSummary[] }>(
-    agent && !membersPage && !settingsHome
+    agent
       ? "agents/" +
           agent.id +
           "/works" +
@@ -245,6 +245,7 @@ function App() {
     refreshIdentity,
   );
   const works = feed.data?.works ?? [];
+  const waitingCount = works.filter((work) => attentionFor(work) === "wait").length;
   const openWork = (id: string) => navigate("/a/" + agent!.id + "/works/" + encodeURIComponent(id));
   const allWorks = () => navigate("/a/" + agent!.id + "/works");
   const setListPage = (page: number) =>
@@ -343,8 +344,7 @@ function App() {
       membersPage={membersPage}
       path={path.replace(/\/$/, "")}
       rooms={webRooms(agent)}
-      workId={workId}
-      works={feed.data?.works}
+      waitingCount={waitingCount}
       navigate={navigate}
     />
   );

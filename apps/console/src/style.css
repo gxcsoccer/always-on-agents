@@ -22,7 +22,7 @@ button {
   padding: 6px 10px;
 }
 button:hover,
-:root[data-pointer-input] .menu [data-highlighted] {
+:root[data-pointer-input] .menu [data-highlighted]:where(:not([aria-current="true"])) {
   background: var(--aoa-hover);
 }
 button:active {
@@ -330,6 +330,10 @@ small,
   border-radius: var(--aoa-radius-row);
   padding: 7px 10px;
   cursor: pointer;
+}
+.menu [role="menuitem"][aria-current="true"] {
+  background: var(--aoa-selected);
+  color: var(--aoa-ink);
 }
 .page {
   padding: 40px;
@@ -1424,7 +1428,6 @@ blockquote {
 
 
 .workspace-channel { margin-block-start: var(--aoa-space-4); }
-.workspace-nav-meta { color: var(--aoa-secondary); font: var(--aoa-type-caption); white-space: nowrap; }
 .sidebar.aoa, .drawer.aoa { padding: 0; }
 :is(.sidebar, .drawer) > .aoa-sidebar {
   flex: 1;

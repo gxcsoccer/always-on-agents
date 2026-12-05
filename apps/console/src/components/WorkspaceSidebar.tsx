@@ -18,7 +18,6 @@ import {
   type Agent,
   type Viewer,
 } from "../workspace";
-import { WORK_PAGE_SIZE, attentionFor, updatedLabel, type WorkSummary } from "../work";
 
 export function WorkspaceSidebar({
   viewer,
@@ -28,8 +27,7 @@ export function WorkspaceSidebar({
   membersPage,
   rooms,
   path,
-  workId,
-  works,
+  waitingCount,
   navigate,
 }: {
   viewer: Viewer;
@@ -39,13 +37,11 @@ export function WorkspaceSidebar({
   membersPage?: boolean;
   rooms: WorkspaceRoom[];
   path: string;
-  workId?: string;
-  works?: Pick<WorkSummary, "id" | "title" | "state" | "needsMe" | "updatedAt">[];
+  waitingCount: number;
   navigate: (path: string) => void;
 }) {
   const base = agent ? "/a/" + agent.id : "";
   const managing = area === "settings";
-  const attention = works?.filter((work) => work.needsMe).length ?? 0;
   const [closed, setClosed] = useState<string[]>([]);
   const channels = groupRooms(rooms);
   const picker = viewer.agents.length > 0 && (
@@ -111,40 +107,19 @@ export function WorkspaceSidebar({
       onSettings={() => navigate(base + "/settings")}
     >
       {agent && (
-        <>
-          <SidebarRow
-            label="全部工作"
-            icon={IconFolder}
-            compact={compact}
-            current={area === "works" && !workId}
-            onClick={() => navigate(base + "/works")}
-            end={
-              works && (
-                <Badge
-                  count={works.length}
-                  label={`共 ${works.length} 件工作，${attention} 件待确认`}
-                  needsAttention={attention > 0}
-                />
-              )
-            }
-          />
-          {works?.slice(0, WORK_PAGE_SIZE).map((work) => (
-            <SidebarRow
-              key={work.id}
-              sub
-              compact={compact}
-              label={work.title}
-              description={work.title + "，" + work.state}
-              current={workId === work.id}
-              end={
-                <span className="workspace-nav-meta" data-level={attentionFor(work)}>
-                  {work.state === "已完成" ? updatedLabel(work.updatedAt) : work.state}
-                </span>
-              }
-              onClick={() => navigate(base + "/works/" + encodeURIComponent(work.id))}
-            />
-          ))}
-        </>
+        <SidebarRow
+          label="全部工作"
+          icon={IconFolder}
+          compact={compact}
+          current={area === "works"}
+          hint={waitingCount > 0 ? `${waitingCount} 件待你处理` : undefined}
+          onClick={() => navigate(base + "/works")}
+          end={
+            waitingCount > 0 && (
+              <Badge count={waitingCount} needsAttention label={`${waitingCount} 件待你处理`} />
+            )
+          }
+        />
       )}
       {channels.map((channel) => (
         <div className="workspace-channel" key={channel.id}>
