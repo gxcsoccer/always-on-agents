@@ -1,0 +1,587 @@
+import { useCallback, useState, type ReactNode } from "react";
+import {
+  IconBrandGithub,
+  IconChecklist,
+  IconDots,
+  IconMessages,
+  IconWebhook,
+} from "@tabler/icons-react";
+import agentAvatar from "../../../../brand/avatars-blob/png/manbo.png";
+import {
+  Badge,
+  Banner,
+  Button,
+  Composer,
+  Dialog,
+  EmptyState,
+  Filters,
+  IconButton,
+  Menu,
+  Message,
+  PageHeader,
+  Panel,
+  PanelRow,
+  PanelValue,
+  SearchField,
+  Sidebar,
+  SidebarRow,
+  Steps,
+  Surface,
+  Tabs,
+  Toast,
+  Toolbar,
+  WorkRows,
+  type Step,
+  type WorkRow,
+} from "../ui";
+import "./gallery.css";
+
+const work: WorkRow[] = [
+  {
+    id: "summary",
+    time: "09:26",
+    title: "发送回归摘要",
+    note: "摘要草稿已准备好。",
+    source: "发布协作",
+    result: "等你确认",
+    level: "wait",
+  },
+  {
+    id: "receipt",
+    time: "09:21",
+    title: "发送部署通知",
+    note: "发布系统尚未返回回执。",
+    source: "Webhook",
+    result: "送达未确认",
+    level: "unsure",
+  },
+  {
+    id: "tests",
+    time: "09:18",
+    title: "运行回归测试",
+    note: "测试环境缺少运行时。",
+    source: "GitHub",
+    result: "没有完成",
+    level: "fail",
+  },
+  { id: "report", time: "09:12", title: "回复巡检时间", source: "飞书私聊", result: "已送达" },
+];
+const receiptSteps: Step[] = [
+  {
+    id: "receive",
+    title: "收到了部署完成通知",
+    time: "09:21:00",
+    evidence: [{ label: "发布系统" }],
+  },
+  { id: "send", title: "把摘要发到预发群", time: "09:21:01" },
+  {
+    id: "receipt",
+    title: "回执超时，送达未确认",
+    time: "2 秒",
+    level: "unsure",
+    reason: "发布系统没有在时限内返回收件结果。",
+  },
+];
+const setting = "设置 / 渠道和工具 / Webhook";
+function WebhookSettings() {
+  return (
+    <Panel title={setting}>
+      <PanelValue label="渠道" value="发布系统" />
+      <PanelValue label="回执地址" value="尚待核对" />
+    </Panel>
+  );
+}
+function SettingsSample() {
+  const [destination, go] = useState<"home" | "account" | "webhook">("home");
+  if (destination === "home")
+    return (
+      <Panel title="设置">
+        <PanelRow
+          title="我的账号"
+          description="管理自己的授权和设备。"
+          action={
+            <Button variant="quiet" onClick={() => go("account")}>
+              查看账号
+            </Button>
+          }
+        />
+        <PanelRow
+          title="渠道和工具"
+          description="发布系统使用 Webhook 回传通知。"
+          action={
+            <Button variant="quiet" onClick={() => go("webhook")}>
+              管理 Webhook
+            </Button>
+          }
+        />
+      </Panel>
+    );
+  return (
+    <div className="gallery-stack">
+      <Button variant="quiet" onClick={() => go("home")}>
+        返回设置
+      </Button>
+      {destination === "webhook" ? (
+        <WebhookSettings />
+      ) : (
+        <Panel title="我的账号">
+          <PanelValue label="我的授权" value="暂无个人授权" />
+          <PanelValue label="设备" value="当前浏览器" />
+        </Panel>
+      )}
+    </div>
+  );
+}
+function SidebarExample() {
+  const [compact, setCompact] = useState(false);
+  const [page, setPage] = useState("全部工作");
+  const [channelsOpen, setChannelsOpen] = useState(false);
+  const [search, setSearch] = useState(false);
+  const [query, setQuery] = useState("");
+  const items = [
+    { label: "对话", icon: IconMessages },
+    { label: "全部工作", icon: IconChecklist },
+    { label: "Webhook", icon: IconWebhook },
+    { label: "GitHub", icon: IconBrandGithub },
+  ];
+  return (
+    <>
+      <Sidebar
+        name="工作空间"
+        compact={compact}
+        onToggle={() => setCompact(!compact)}
+        onSearch={() => {
+          setSearch(!search);
+          setCompact(false);
+        }}
+        onSettings={() => setPage("设置")}
+        settingsCurrent={page === "设置"}
+      >
+        {search && <SearchField label="搜索渠道或工作" value={query} onChange={setQuery} />}
+        {items
+          .filter((item) => !search || item.label.toLowerCase().includes(query.toLowerCase()))
+          .map((item) => (
+            <SidebarRow
+              {...item}
+              key={item.label}
+              compact={compact}
+              current={page === item.label}
+              end={
+                item.label === "全部工作" && <Badge needsAttention count={1} label="1 件待确认" />
+              }
+              onClick={() => setPage(item.label)}
+            />
+          ))}
+        {(!search || "飞书 发布协作".includes(query)) && (
+          <>
+            <SidebarRow
+              label="飞书"
+              icon={IconMessages}
+              compact={compact}
+              expanded={channelsOpen && !compact}
+              onClick={() => {
+                setCompact(false);
+                setChannelsOpen(!channelsOpen || compact);
+              }}
+            />
+            {channelsOpen && (
+              <SidebarRow
+                label="发布协作"
+                sub
+                compact={compact}
+                current={page === "发布协作"}
+                onClick={() => setPage("发布协作")}
+              />
+            )}
+          </>
+        )}
+      </Sidebar>
+      {page === "设置" ? (
+        <SettingsSample />
+      ) : (
+        <p role="status" className="gallery-caption">
+          当前页面 · {page}
+        </p>
+      )}
+    </>
+  );
+}
+function MessageExample() {
+  const [details, setDetails] = useState(false);
+  return (
+    <div className="gallery-stack">
+      <Message speaker="mine" name="你" time="09:21">
+        部署结果发到预发群了吗？
+      </Message>
+      <Message
+        speaker="agent"
+        name="安溥"
+        avatar={agentAvatar}
+        time="09:21"
+        status={{ label: "已送达", duration: "2 秒", onDetails: () => setDetails(!details) }}
+      >
+        <p>部署摘要已发出。发布系统还没有返回回执。</p>
+        <ul>
+          <li>接收方：预发群</li>
+          <li>发送时间：09:21</li>
+        </ul>
+      </Message>
+      {details && (
+        <Steps
+          items={[
+            { id: "question", title: "收到了关于部署结果的提问" },
+            { id: "read", title: "读取了发布系统的回执记录" },
+            { id: "reply", title: "回复已送达当前会话", time: "2 秒" },
+          ]}
+        />
+      )}
+    </div>
+  );
+}
+function ComposerExample() {
+  const [sent, setSent] = useState("");
+  return (
+    <div className="gallery-stack">
+      {sent && (
+        <Message speaker="mine" name="你">
+          {sent}
+        </Message>
+      )}
+      <Composer name="安溥" send={async (text) => setSent(text)} />
+    </div>
+  );
+}
+function WorkExample({ filter = false }: { filter?: boolean }) {
+  const [scope, setScope] = useState("all");
+  const [source, setSource] = useState("");
+  const [query, setQuery] = useState("");
+  const [selected, select] = useState<WorkRow>();
+  const [settings, showSettings] = useState(false);
+  if (settings)
+    return (
+      <div className="gallery-stack">
+        <Button variant="quiet" onClick={() => showSettings(false)}>
+          返回通知详情
+        </Button>
+        <WebhookSettings />
+      </div>
+    );
+  if (selected)
+    return (
+      <div className="gallery-stack">
+        <Button variant="quiet" onClick={() => select(undefined)}>
+          返回工作列表
+        </Button>
+        <Panel title="详情">
+          <PanelValue label="工作" value={selected.title} />
+          <PanelValue
+            label="结果"
+            value={<span data-level={selected.level}>{selected.result}</span>}
+          />
+        </Panel>
+        {selected.id === "receipt" && (
+          <>
+            <Steps items={receiptSteps} />
+            <Button onClick={() => showSettings(true)}>前往 Webhook 设置</Button>
+          </>
+        )}
+      </div>
+    );
+  const rows = work.filter(
+    (row) =>
+      (scope === "all" || row.level) &&
+      (!source || row.source === source) &&
+      row.title.includes(query),
+  );
+  return (
+    <div className="gallery-stack">
+      {filter && (
+        <Filters
+          label="工作范围"
+          options={[
+            { value: "all", label: "全部" },
+            { value: "attention", label: "需处理" },
+          ]}
+          value={scope}
+          onChange={setScope}
+        >
+          <select
+            aria-label="来源"
+            className="aoa-select"
+            value={source}
+            onChange={(e) => setSource(e.target.value)}
+          >
+            <option value="">全部来源</option>
+            {work.map((row) => (
+              <option key={row.source}>{row.source}</option>
+            ))}
+          </select>
+          <SearchField label="搜索标题" value={query} onChange={setQuery} />
+        </Filters>
+      )}
+      <WorkRows
+        rows={rows}
+        onOpen={select}
+        empty={
+          <EmptyState
+            title="没有匹配的工作"
+            reason="试试其他标题或来源。"
+            action={
+              <Button
+                onClick={() => {
+                  setQuery("");
+                  setSource("");
+                  setScope("all");
+                }}
+              >
+                清除筛选
+              </Button>
+            }
+          />
+        }
+      />
+    </div>
+  );
+}
+function FeedbackExample() {
+  const [saved, save] = useState(false);
+  const [notice, setNotice] = useState("");
+  const dismiss = useCallback(() => setNotice(""), []);
+  return (
+    <div className="gallery-stack">
+      {saved ? (
+        <p>草稿已保留。</p>
+      ) : (
+        <Banner
+          action={
+            <Button
+              onClick={() => {
+                save(true);
+                setNotice("已保留草稿");
+              }}
+            >
+              保留草稿
+            </Button>
+          }
+        >
+          摘要尚未发送。
+        </Banner>
+      )}
+      <Menu
+        trigger={<Button variant="quiet">草稿操作</Button>}
+        items={[{ label: "重新编辑", onSelect: () => save(false) }]}
+      />
+      {notice && <Toast message={notice} onDismiss={dismiss} />}
+    </div>
+  );
+}
+function DialogExample() {
+  const [paused, setPaused] = useState(false);
+  return paused ? (
+    <div className="gallery-stack">
+      <p>每日巡检已暂停。</p>
+      <Button onClick={() => setPaused(false)}>恢复巡检</Button>
+    </div>
+  ) : (
+    <Dialog
+      title="暂停每日巡检？"
+      description="明早的发布巡检会跳过一次。已生成的巡检记录仍可查看。"
+      trigger={<Button>暂停巡检</Button>}
+      confirm="暂停巡检"
+      onConfirm={() => setPaused(true)}
+    />
+  );
+}
+function ButtonsExample() {
+  const [draft, setDraft] = useState(true);
+  return (
+    <>
+      <div className="gallery-actions">
+        <Button variant="primary" disabled={!draft} onClick={() => setDraft(false)}>
+          发送摘要
+        </Button>
+        <Button onClick={() => setDraft(true)}>恢复草稿</Button>
+        <Button variant="quiet" onClick={() => setDraft(false)}>
+          收起草稿
+        </Button>
+      </div>
+      <p role="status" className="gallery-caption">
+        {draft ? "草稿可编辑" : "当前没有待发送的草稿"}
+      </p>
+    </>
+  );
+}
+function ToolbarExample() {
+  const [context, setContext] = useState("我的会话");
+  return (
+    <Toolbar
+      title="飞书"
+      context={context}
+      action={
+        <Menu
+          trigger={<IconButton label="切换会话" icon={IconDots} />}
+          items={["我的会话", "发布协作"].map((label) => ({
+            label,
+            onSelect: () => setContext(label),
+          }))}
+        />
+      }
+    />
+  );
+}
+function StepsExample() {
+  return (
+    <Tabs
+      label="执行示例"
+      defaultValue="receipt"
+      items={[
+        {
+          value: "receipt",
+          label: "送达未确认",
+          content: (
+            <Steps
+              conclusion={{
+                label: "送达未确认",
+                level: "unsure",
+                reason: "可以核对发布系统的回执地址，确认预发群是否收到通知。",
+              }}
+              items={receiptSteps}
+            />
+          ),
+        },
+        {
+          value: "wait",
+          label: "等你确认",
+          content: (
+            <Steps
+              conclusion={{
+                label: "等你确认",
+                level: "wait",
+                reason: "请先核对回归摘要，再决定是否发给发布群。",
+              }}
+              items={[
+                { id: "write", title: "整理了回归摘要" },
+                {
+                  id: "ask",
+                  title: "等你确认摘要",
+                  level: "wait",
+                  reason: "确认后发送给发布群成员。",
+                },
+              ]}
+            />
+          ),
+        },
+        {
+          value: "fail",
+          label: "没有完成",
+          content: (
+            <Steps
+              conclusion={{
+                label: "没有完成",
+                level: "fail",
+                reason: "请环境管理员补齐运行时，再重新运行测试。",
+              }}
+              items={[
+                {
+                  id: "run",
+                  title: "启动测试时没有找到运行时",
+                  level: "fail",
+                  evidence: [{ label: "退出码 127" }],
+                },
+                { id: "skip", title: "没有走到：生成用例报告", state: "none" },
+              ]}
+            />
+          ),
+        },
+      ]}
+    />
+  );
+}
+const examples: { id: string; label: string; render: () => ReactNode }[] = [
+  { id: "button", label: "按钮", render: () => <ButtonsExample /> },
+  {
+    id: "badge",
+    label: "计数与提醒",
+    render: () => (
+      <div className="gallery-actions">
+        全部工作 <Badge count={4} label="4 件工作" /> 待确认{" "}
+        <Badge count={1} needsAttention label="1 件待确认" /> 发布协作{" "}
+        <Badge label="有一件事等你确认" />
+      </div>
+    ),
+  },
+  { id: "sidebar", label: "侧栏", render: () => <SidebarExample /> },
+  { id: "toolbar", label: "顶栏", render: () => <ToolbarExample /> },
+  {
+    id: "page-header",
+    label: "页头",
+    render: () => <PageHeader title="全部工作" description="查看交给安溥的工作和结果。" />,
+  },
+  { id: "message", label: "消息与回执", render: () => <MessageExample /> },
+  { id: "composer", label: "消息输入框", render: () => <ComposerExample /> },
+  { id: "steps", label: "执行步骤", render: () => <StepsExample /> },
+  { id: "work-rows", label: "工作列表", render: () => <WorkExample /> },
+  { id: "filters", label: "筛选", render: () => <WorkExample filter /> },
+  {
+    id: "tabs",
+    label: "标签页",
+    render: () => (
+      <Tabs
+        label="会话范围"
+        defaultValue="rooms"
+        items={[
+          { value: "rooms", label: "群聊", content: "发布协作" },
+          { value: "dm", label: "私聊", content: "我的飞书私聊" },
+        ]}
+      />
+    ),
+  },
+  { id: "panel", label: "设置面板", render: () => <SettingsSample /> },
+  { id: "dialog", label: "确认弹窗", render: () => <DialogExample /> },
+  { id: "feedback", label: "横幅、菜单与提示", render: () => <FeedbackExample /> },
+  {
+    id: "empty",
+    label: "空状态",
+    render: () => (
+      <EmptyState
+        title="还没有巡检记录"
+        reason="首次巡检完成后，结果会出现在这里。可在设置里查看下次运行时间。"
+      />
+    ),
+  },
+];
+export function MoonGallery() {
+  return (
+    <main className="moon-gallery">
+      <header className="gallery-header">
+        <div>
+          <h1>月光组件</h1>
+          <p>在浅色与深色下试用工作台控件。</p>
+        </div>
+        <a href="?legacy">现有工作台样例</a>
+      </header>
+      <nav className="gallery-index" aria-label="组件目录">
+        {examples.map((item) => (
+          <a key={item.id} href={"#" + item.id}>
+            {item.label}
+          </a>
+        ))}
+      </nav>
+      {examples.map((item) => (
+        <section key={item.id} id={item.id} className="gallery-section">
+          <h2>{item.label}</h2>
+          <div className="gallery-pair">
+            {(["light", "dark"] as const).map((theme) => (
+              <Surface key={theme} theme={theme}>
+                <div className="gallery-sample">
+                  <p className="gallery-theme">{theme === "light" ? "浅色" : "深色"}</p>
+                  {item.render()}
+                </div>
+              </Surface>
+            ))}
+          </div>
+        </section>
+      ))}
+    </main>
+  );
+}

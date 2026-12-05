@@ -8,7 +8,7 @@
   border-top: 1px solid var(--aoa-line);
 }
 .component-preview > section > h2 {
-  font: 600 16px/24px var(--aoa-ui);
+  font: var(--aoa-type-decision);
   margin: 20px 0 12px;
 }
 .preview-controls {

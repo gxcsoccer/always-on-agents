@@ -23,7 +23,7 @@
 }
 .section-tabs > button[aria-selected="true"] {
   color: var(--aoa-ink);
-  font-weight: 500;
+  font: var(--aoa-type-body-strong);
 }
 .section-tabs > button[aria-selected="true"]::after {
   background: currentColor;
@@ -33,7 +33,7 @@
 }
 .section-tabs > button:focus-visible {
   outline-offset: -2px;
-  border-radius: 3px;
+  border-radius: var(--aoa-radius-tag);
 }
 .section-tabs > button:disabled {
   color: var(--aoa-secondary);
@@ -201,7 +201,7 @@ svg[data-icon] {
   height: 8px;
   min-width: 3px;
   background: var(--aoa-secondary);
-  border-radius: 2px;
+  border-radius: var(--aoa-radius-tag);
 }
 .trace-entry[data-state="error"] .trace-track i {
   background: var(--aoa-diff-del);
@@ -367,7 +367,7 @@ svg[data-icon] {
 }
 .sidebar-toggle,
 .drawer-close {
-  border-radius: 50%;
+  border-radius: var(--aoa-radius-pill);
 }
 .shortcut-tooltip {
   display: inline-flex;
@@ -379,7 +379,7 @@ svg[data-icon] {
   color: var(--aoa-on-ink);
   font: var(--aoa-type-label);
   box-shadow: var(--aoa-shadow-popover);
-  z-index: 45;
+  z-index: var(--aoa-z-toast);
 }
 .shortcut-tooltip kbd {
   padding: 1px 6px;

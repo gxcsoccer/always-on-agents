@@ -21,6 +21,7 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - run: pnpm check:styles
       - run: pnpm typecheck
       # brand/spec/moon.css and design/nsh-theme.json are generated from design/tokens.json
       - run: node design/build-tokens.mjs --check

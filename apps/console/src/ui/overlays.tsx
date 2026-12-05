@@ -1,0 +1,91 @@
+import { AlertDialog as RadixDialog, DropdownMenu } from "radix-ui";
+import type { ReactElement, ReactNode } from "react";
+import { useEffect } from "react";
+import { OverlaySurface } from "./Surface";
+import { Button } from "./controls";
+
+export function Dialog({
+  trigger,
+  title,
+  description,
+  confirm,
+  onConfirm,
+}: {
+  trigger: ReactElement;
+  title: string;
+  description: string;
+  confirm: string;
+  onConfirm: () => void;
+}) {
+  return (
+    <RadixDialog.Root>
+      <RadixDialog.Trigger asChild>{trigger}</RadixDialog.Trigger>
+      <RadixDialog.Portal>
+        <OverlaySurface>
+          <RadixDialog.Overlay className="aoa-scrim" />
+          <RadixDialog.Content className="aoa-dialog">
+            <RadixDialog.Title>{title}</RadixDialog.Title>
+            <RadixDialog.Description>{description}</RadixDialog.Description>
+            <div className="aoa-dialog__foot">
+              <RadixDialog.Cancel asChild>
+                <Button>取消</Button>
+              </RadixDialog.Cancel>
+              <RadixDialog.Action asChild>
+                <Button variant="danger" onClick={onConfirm}>
+                  {confirm}
+                </Button>
+              </RadixDialog.Action>
+            </div>
+          </RadixDialog.Content>
+        </OverlaySurface>
+      </RadixDialog.Portal>
+    </RadixDialog.Root>
+  );
+}
+export function Menu({
+  trigger,
+  items,
+}: {
+  trigger: ReactElement;
+  items: { label: string; onSelect: () => void }[];
+}) {
+  return (
+    <DropdownMenu.Root>
+      <DropdownMenu.Trigger asChild>{trigger}</DropdownMenu.Trigger>
+      <DropdownMenu.Portal>
+        <OverlaySurface>
+          <DropdownMenu.Content align="end" sideOffset={4} className="aoa-menu">
+            {items.map((item) => (
+              <DropdownMenu.Item
+                className="aoa-menu__item"
+                key={item.label}
+                onSelect={item.onSelect}
+              >
+                {item.label}
+              </DropdownMenu.Item>
+            ))}
+          </DropdownMenu.Content>
+        </OverlaySurface>
+      </DropdownMenu.Portal>
+    </DropdownMenu.Root>
+  );
+}
+export function Banner({ children, action }: { children: ReactNode; action: ReactNode }) {
+  return (
+    <aside className="aoa-banner">
+      <p>{children}</p>
+      {action}
+    </aside>
+  );
+}
+export function Toast({ message, onDismiss }: { message: string; onDismiss: () => void }) {
+  useEffect(() => {
+    const timer = window.setTimeout(onDismiss, 4000);
+    return () => window.clearTimeout(timer);
+  }, [message, onDismiss]);
+  return (
+    <div className="aoa-toast" role="status">
+      {message}
+    </div>
+  );
+}

@@ -2,15 +2,19 @@
 
 [简体中文](README.zh-CN.md)
 
-Run `pnpm --filter @aoa/console dev` from the repository root and open `/components.html` on the local URL printed in the terminal. The gallery renders the production React components with local fixtures. Sending a sample message echoes it on the page.
+Run `pnpm --filter @aoa/console dev` from the repository root and open `/components.html` on the local URL printed in the terminal. Each of the fifteen [Moon UI component families](../ui/index.ts) has a light and a dark interactive sample. Wrap new UI in `Surface` and load the generated Moon tokens. The sidebar header contains search and collapse. Settings is the sole footer destination, including account management. A contextual settings link opens the same destination and offers a return to the originating record. Panels, bubbles and dialogs use the 14px panel token.
+
+Run `pnpm check:styles` to check CSS and inline styles. The declaration-specific legacy exceptions in `design/console-style-exceptions.json` expire when their declarations change.
+
+The table below describes the existing workbench components, available at `/components.html?legacy`. Both galleries use local fixtures.
 
 | Component | Used in | Contract |
 | --- | --- | --- |
-| WorkspaceSidebar | Conversation, work and settings | The workspace menu shows each role. Workspace settings belong above the account. The account menu shows the full address. The same component serves the desktop sidebar, icon rail and mobile drawer. Conversation and All work are the two primary destinations. The total stays with All work. Shortcuts follow underneath, with pending decisions first, then the latest updates. Work titles share one leading edge. Completed rows show their timestamp, and other rows also show their status icon at the trailing edge. |
-| WorkspaceToolbar | All signed-in pages | Place the navigation toggle first. Use one page title, with optional work status and page action. In the chat show workspace context when the sidebar is hidden. |
+| WorkspaceSidebar | Conversation, work and settings | The workspace menu shows each role. The same component serves the desktop sidebar, icon rail and mobile drawer. Conversation and All work are the two primary destinations. The total stays with All work. Shortcuts follow underneath, with pending decisions first, then the latest updates. Work titles share one leading edge. Completed rows show their timestamp, and other rows also show their status icon at the trailing edge. |
+| WorkspaceToolbar | All signed-in pages | Use one page title, with optional work status and page action. In the chat show workspace context when the sidebar is hidden. |
 | SidebarToggle | Desktop toolbar and component gallery | A single Tabler split-pane glyph uses a circular keyboard outline. Its tooltip names the current action and shows ⇧⌘S on Mac or Ctrl+Shift+S on other desktop platforms. |
 | SectionTabs | Members, work detail and evidence | Place inside Radix Tabs.Root. Match values to panels. Supply an unavailable reason to disable an evidence tab and skip it during arrow-key navigation. |
-| WorkbenchIcon | Navigation, actions, status, timeline and trace | Choose a semantic name from the gallery. All interface glyphs come from Tabler Outline. Navigation uses 18px, actions 16px, inline indicators 14px and empty states 24px. Icons inherit text color. Their button or adjacent text provides the accessible name. |
+| WorkbenchIcon | Navigation, actions, status, timeline and trace | Choose a semantic name from the gallery. All interface glyphs come from Tabler Outline. For Moon UI use 16px for navigation and buttons, 14px inline, and a fixed 1.3px stroke. Icons inherit text color. Their button or adjacent text provides the accessible name. |
 | IconButton | Settings, sidebar, steps, pagination and quote dismissal | Supply a label for its accessible name and tooltip. The default button type is button. Icon controls have a 44px touch target. |
 | WorkStatus / WorkStatusIcon | Sidebar, work list and detail | Pass the work state and needsMe. Use inline in lists. Detail headers show badges for active or exceptional states and a plain metadata caption for completion. Icon-only rows supply the work name and status. |
 | OverflowTitle | Sidebar work rows | Place within a width-constrained button or link. The parent supplies one tooltip with the state followed by the full title. Truncated text pans once on hover or keyboard focus and stays still with reduced motion. |
@@ -24,7 +28,7 @@ The components use [Moon tokens](../../../../brand/spec/moon.css). [components.c
 
 Choose an official Outline glyph that communicates the action or state and register it by use in `workbenchIcons`. If the library lacks that shape, draw on the appropriate keyline of a 24×24 canvas. Center a 2-unit stroke on each path, round its caps and joins, leave at least 1 unit at the canvas edge, use 2-unit radii on rectangles and allow 2 units between separate elements. [Tabler icon design guide](https://docs.tabler.io/icons/design-guide)
 
-Export plain SVG paths with `fill="none"` and `stroke="currentColor"` on the root. Remove editor-generated groups, transforms and IDs. Render through `WorkbenchIcon` with the same stroke scaling as its neighbors. Compare in the gallery at the intended size, especially for 14px indicators in monochrome.
+Export plain SVG paths with `fill="none"` and `stroke="currentColor"` on the root. Remove editor-generated groups, transforms and IDs. Render new UI with `Glyph`, whose SVG shapes use non-scaling strokes. Compare in the gallery at the intended size, especially for 14px indicators in monochrome.
 
 **Checks**
 

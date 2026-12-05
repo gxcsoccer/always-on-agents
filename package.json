@@ -15,11 +15,12 @@
     "typecheck": "tsc --noEmit && pnpm --filter @aoa/console check",
     "test": "vitest run",
     "tasks": "pnpm --package=vite-plus@1.8.0 dlx vp run",
-    "check": "pnpm typecheck && vitest run",
+    "check": "pnpm check:styles && pnpm typecheck && vitest run",
     "eval": "node eval/run.mjs",
     "e2e": "node e2e/local.mjs",
     "tokens": "node design/build-tokens.mjs",
-    "console:build": "pnpm --filter @aoa/console build"
+    "console:build": "pnpm --filter @aoa/console build",
+    "check:styles": "node --test design/check-console-styles.test.mjs && node design/check-console-styles.mjs"
   },
   "dependencies": {
     "@cloudflare/sandbox": "1.0.3",
@@ -30,6 +31,7 @@
     "@cloudflare/workers-types": "^5.20261008.1",
     "typescript": "^6.0.3",
     "vitest": "^5.1.1",
-    "wrangler": "^4.148.0"
+    "wrangler": "^4.148.0",
+    "postcss": "8.5.33"
   }
 }

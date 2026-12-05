@@ -1,0 +1,107 @@
+import { IconLayoutSidebar, IconSearch, IconSettings } from "@tabler/icons-react";
+import type { TablerIcon } from "@tabler/icons-react";
+import type { ReactNode } from "react";
+import { Glyph, IconButton } from "./controls";
+
+export function SidebarRow({
+  label,
+  icon,
+  compact,
+  sub,
+  current,
+  expanded,
+  end,
+  onClick,
+}: {
+  label: string;
+  icon?: TablerIcon;
+  compact?: boolean;
+  sub?: boolean;
+  current?: boolean;
+  expanded?: boolean;
+  end?: ReactNode;
+  onClick: () => void;
+}) {
+  if (compact && sub) return null;
+  return (
+    <button
+      type="button"
+      className={"aoa-nav" + (sub ? " aoa-nav--sub" : "")}
+      aria-current={current ? "page" : undefined}
+      aria-expanded={expanded}
+      title={compact ? label : undefined}
+      onClick={onClick}
+    >
+      {icon && <Glyph icon={icon} />}
+      <span className="aoa-nav__label">{label}</span>
+      {end}
+    </button>
+  );
+}
+
+export function Sidebar({
+  name,
+  compact,
+  onToggle,
+  onSearch,
+  onSettings,
+  settingsCurrent,
+  children,
+}: {
+  name: string;
+  compact: boolean;
+  onToggle: () => void;
+  onSearch: () => void;
+  onSettings: () => void;
+  settingsCurrent?: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <nav className="aoa-sidebar" data-compact={compact} aria-label={name + "导航"}>
+      <div className="aoa-sidebar__head">
+        <span className="aoa-sidebar__name">{name}</span>
+        <IconButton label="搜索" icon={IconSearch} onClick={onSearch} />
+        <IconButton
+          label={compact ? "展开侧栏" : "收起侧栏"}
+          aria-expanded={!compact}
+          icon={IconLayoutSidebar}
+          onClick={onToggle}
+        />
+      </div>
+      <div className="aoa-sidebar__items">{children}</div>
+      <SidebarRow
+        label="设置"
+        icon={IconSettings}
+        compact={compact}
+        current={settingsCurrent}
+        onClick={onSettings}
+      />
+    </nav>
+  );
+}
+
+export function Toolbar({
+  title,
+  context,
+  action,
+}: {
+  title: string;
+  context?: string;
+  action?: ReactNode;
+}) {
+  return (
+    <header className="aoa-toolbar">
+      <span className="aoa-toolbar__title">{title}</span>
+      <span className="aoa-toolbar__sub">{context}</span>
+      {action}
+    </header>
+  );
+}
+export function PageHeader({ title, description }: { title: string; description?: string }) {
+  return (
+    <header className="aoa-pagehead">
+      <h1>{title}</h1>
+      {description && <p>{description}</p>}
+    </header>
+  );
+}

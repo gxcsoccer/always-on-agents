@@ -1,0 +1,168 @@
+import type { ReactNode } from "react";
+import { RadioGroup, Tabs as RadixTabs } from "radix-ui";
+import { IconSearch } from "@tabler/icons-react";
+import { Glyph, type Attention } from "./controls";
+
+export type WorkRow = {
+  id: string;
+  title: string;
+  note?: string;
+  time: string;
+  source: string;
+  result: string;
+  level?: Attention;
+};
+export function WorkRows({
+  rows,
+  onOpen,
+  empty,
+}: {
+  rows: WorkRow[];
+  onOpen: (row: WorkRow) => void;
+  empty: ReactNode;
+}) {
+  if (!rows.length) return <>{empty}</>;
+  return (
+    <div className="aoa-rows">
+      <div aria-hidden="true" className="aoa-rows__head">
+        <span>时间</span>
+        <span>工作</span>
+        <span>来源</span>
+        <span>结果</span>
+      </div>
+      {rows.map((row) => (
+        <button type="button" key={row.id} className="aoa-row" onClick={() => onOpen(row)}>
+          <span className="aoa-row__time">{row.time}</span>
+          <span className="aoa-row__main">
+            <span className="aoa-row__title" title={row.title}>
+              {row.title}
+            </span>
+            {row.note && <span className="aoa-row__note">{row.note}</span>}
+          </span>
+          <span className="aoa-row__where">{row.source}</span>
+          <span className="aoa-row__result" data-level={row.level}>
+            {row.result}
+          </span>
+        </button>
+      ))}
+    </div>
+  );
+}
+type Option = { value: string; label: string };
+export function Filters({
+  label,
+  options,
+  value,
+  onChange,
+  children,
+}: {
+  label: string;
+  options: Option[];
+  value: string;
+  onChange: (value: string) => void;
+  children?: ReactNode;
+}) {
+  return (
+    <div className="aoa-filters">
+      <RadioGroup.Root
+        className="aoa-seg"
+        aria-label={label}
+        value={value}
+        onValueChange={onChange}
+      >
+        {options.map((item) => (
+          <RadioGroup.Item key={item.value} value={item.value}>
+            {item.label}
+          </RadioGroup.Item>
+        ))}
+      </RadioGroup.Root>
+      {children}
+    </div>
+  );
+}
+export function SearchField({
+  label,
+  value,
+  onChange,
+}: {
+  label: string;
+  value: string;
+  onChange: (value: string) => void;
+}) {
+  return (
+    <label className="aoa-input">
+      <Glyph icon={IconSearch} inline />
+      <input
+        type="search"
+        aria-label={label}
+        placeholder={label}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+      />
+    </label>
+  );
+}
+export function Tabs({
+  label,
+  items,
+  defaultValue,
+}: {
+  label: string;
+  items: (Option & { content: ReactNode })[];
+  defaultValue: string;
+}) {
+  return (
+    <RadixTabs.Root defaultValue={defaultValue}>
+      <RadixTabs.List aria-label={label} className="aoa-tabs">
+        {items.map((item) => (
+          <RadixTabs.Trigger key={item.value} value={item.value}>
+            {item.label}
+          </RadixTabs.Trigger>
+        ))}
+      </RadixTabs.List>
+      {items.map((item) => (
+        <RadixTabs.Content className="aoa-tabbody" key={item.value} value={item.value}>
+          {item.content}
+        </RadixTabs.Content>
+      ))}
+    </RadixTabs.Root>
+  );
+}
+
+export function Panel({ title, children }: { title: string; children: ReactNode }) {
+  return (
+    <section aria-label={title}>
+      <div className="aoa-section">
+        <h2>{title}</h2>
+      </div>
+      <div className="aoa-panel">{children}</div>
+    </section>
+  );
+}
+export function PanelRow({
+  title,
+  description,
+  action,
+}: {
+  title: string;
+  description?: string;
+  action?: ReactNode;
+}) {
+  return (
+    <div className="aoa-panel__row">
+      <div className="aoa-panel__main">
+        <div className="aoa-panel__title">{title}</div>
+        {description && <p className="aoa-panel__note">{description}</p>}
+      </div>
+      {action}
+    </div>
+  );
+}
+export function PanelValue({ label, value }: { label: string; value: ReactNode }) {
+  return (
+    <dl className="aoa-panel__row aoa-panel__row--kv">
+      <dt>{label}</dt>
+      <dd>{value}</dd>
+    </dl>
+  );
+}
