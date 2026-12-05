@@ -66,6 +66,32 @@ Review coverage measures whether the sandbox read every changed file and hunk. T
 
 For a bare number such as `#63`, the agent checks recent visible repository references, the requester's own messages in the same conversation over the past day, and verified chat bindings. If the repository is ambiguous, the requester can reply to the question with `owner/repo`, or supply it as the next message within ten minutes. The original request and that answer are both checked before publication.
 
+## Web workbench pilot
+
+Create a Web application client in Google Auth Platform. Register the full user-facing origin (for example `https://agent.example.com`) under authorized JavaScript origins. For local use, also register `http://localhost:8787`. The sign-in popup uses a Google ID credential and requires only the public client ID.
+
+Set `WEB_GOOGLE_CLIENT_ID` and the deployment's `PUBLIC_ORIGIN` on the Worker. The normal `pnpm run deploy` includes the web assets. For local use set both variables in `.dev.vars`, use the localhost origin, and run `pnpm dev --port 8787`.
+
+Use the admin credential to issue a first-owner invitation for an existing tenant with no owner. Share the returned link privately with the designated Gmail recipient. It expires in seven days. Reissuing it invalidates earlier unclaimed invitations for that tenant. The recipient signs in with Google and accepts the invitation, then can chat, quote a reply, and reopen the conversation at `/a/<tenant ID>`.
+
+```bash
+curl --fail-with-body -X POST "$PUBLIC_ORIGIN/v1/admin/tenants/$TENANT_ID/web-owner-invitation" \
+  -H "Authorization: Bearer $ADMIN_KEY" -H "Content-Type: application/json" \
+  --data "$(jq -n --arg email "$OWNER_GMAIL" '{email: $email}')"
+```
+
+### Invite a tester
+
+An owner or administrator opens Settings → Members (`/a/<tenant ID>/settings/members`) and expands the inline invitation form to add a Gmail address, with the ordinary member role selected by default. Share the workbench link or the homepage with the recipient. On Google sign-in, the Worker matches the verified email against pending invitations and binds membership to the Google subject ID. A pending invitation lasts seven days and can be withdrawn. The same address can join multiple agents. Matching ignores case and preserves dots and plus tags. The workbench does not send email.
+
+The members page supports role changes and removal. Administrators can manage ordinary members and invite administrators. Only the owner can demote or remove an administrator. The owner is protected. Removal takes effect on the next read or write, including in an already-open session. Each member has their own private web conversation. First-owner claims still require their dedicated link. Uninvited Google accounts are denied sign-in. With basic Sign in with Google, the workbench maintains the invitation list. [Google audience settings](https://support.google.com/cloud/answer/15549945)
+
+Operators can authenticate with the admin credential and use `GET /v1/admin/tenants/:id/web-members` to list active and pending entries, or POST JSON to the same endpoint. For example, `{"action":"invite","email":"tester@gmail.com","role":"member"}` adds a pending invitation. Use `cancel`, `remove`, or `role` with the current entry's `id` to withdraw, remove or change a role. Role changes also take `role` (`member` or `admin`). Reload the directory on a conflict.
+
+### Follow work from the web
+
+Ask the agent to hand a task to the cloud sandbox, then open **查看** below the message. Reopen the same work later from the sidebar or **全部工作**. Expand a group of progress updates to inspect an individual step. On narrow screens, switch between **过程**, **工作台** and **链路** above the report. Add instructions at the bottom of the process pane while the sandbox is working. When a decision appears, review the operation, select A or B and press Enter to confirm, or use the buttons. The process records submission and the subsequent outcome separately. Each member can reopen only the work they requested in their own web conversation.
+
 ## The admin API
 
 Every request carries `authorization: Bearer $ADMIN_KEY`. There is one admin key and it can do everything below; treat it accordingly.

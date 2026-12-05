@@ -66,6 +66,32 @@ Cloudflare 默认允许活跃的 Durable Object 在部署后继续运行旧代�
 
 只写 `#63` 时，系统会核对当前对话里最近可见的仓库线索、请求人一天内在这里提过的仓库，以及已验证的群仓库绑定。如果仍有歧义，请求人可以回复机器人的追问，或在十分钟内紧接着发一条 `owner/repo`。发表前会同时复核原请求和这条补充消息。
 
+## 网页工作台试点
+
+在 Google Auth Platform 建立 Web 应用客户端，把用户访问的完整源（例如 `https://agent.example.com`）加入获授权的 JavaScript 来源。本地试用可同时登记 `http://localhost:8787`。工作台只请求 Google 身份凭据，网页弹窗模式无需客户端密钥或重定向 URI。
+
+给 Worker 设置公开的客户端 ID（`WEB_GOOGLE_CLIENT_ID`）以及该部署的 `PUBLIC_ORIGIN`。`pnpm run deploy` 会一并构建网页。本地在 `.dev.vars` 设置同名变量，将来源设为 `http://localhost:8787`，运行 `pnpm dev --port 8787`。
+
+使用管理凭证，为已有且尚无所有者的租户签发首位所有者邀请。把返回的链接私下交给指定的 Gmail 收件人。邀请七天有效，重新签发会使该租户之前未使用的邀请失效。收件人登录 Google、接受邀请后，可在网页私聊，引用回复，并通过 `/a/<租户 ID>` 重新打开对话。
+
+```bash
+curl --fail-with-body -X POST "$PUBLIC_ORIGIN/v1/admin/tenants/$TENANT_ID/web-owner-invitation" \
+  -H "Authorization: Bearer $ADMIN_KEY" -H "Content-Type: application/json" \
+  --data "$(jq -n --arg email "$OWNER_GMAIL" '{email: $email}')"
+```
+
+### 添加体验成员
+
+所有者或管理员从侧栏底部进入「设置」→「成员」（`/a/<租户 ID>/settings/members`），点「邀请…」，在名单上方填写对方用于 Google 登录的 Gmail，默认角色为一般成员。点「保存邀请」，再复制工作台链接发给对方，也可以直接分享首页。对方用受邀账号登录时，Worker 会核对 Google 验证过的邮箱，自动加入该 agent，并把成员身份绑定到 Google 账号 ID。待加入邀请七天有效，可以撤回，同一个邮箱可分别获邀加入多个 agent。邮箱按大小写不敏感的完整地址匹配，点号和加号别名分别处理。系统不自动发送邮件。
+
+成员管理页可以调整角色、撤回待加入邀请和移除已加入成员。管理员可管理一般成员、邀请管理员；只有所有者能降级或移除管理员。此页保留所有者。移除后，已打开的会话下次读取或发送即失去该 agent 的权限。每位成员的网页私聊分别保存。首次认领所有者仍需专属邀请链接。未获邀的 Google 账号登录时得到拒绝。当前只申请基础 Google 登录资料，邀请资格由工作台管理。[Google 受众规则](https://support.google.com/cloud/answer/15549945)
+
+运维可用管理凭证访问 `GET /v1/admin/tenants/:id/web-members` 查看已加入和待加入名单，或向同一路径 POST JSON。例如 `{"action":"invite","email":"tester@gmail.com","role":"member"}`。撤回、移除和调整角色分别使用 `cancel`、`remove`、`role`，并传入列表中该行的 `id`；调整角色还需 `role`（`member` 或 `admin`）。状态已变化时先重读名单。
+
+### 查看网页交办的工作
+
+在对话中把任务交给云端沙盒，再点消息下方的「查看」。关窗后，可从侧栏或「全部工作」回到同一件工作。展开连续进展可以查看单个步骤；窄屏可在页首切换「过程」「工作台」和「链路」。工作进行时，可在过程底部补充要求。沙盒需要确认时，先核对所显示的操作，按 A 或 B 选中，再按 Enter 确认，也可以用鼠标操作。「决定已提交」表示网页已接收选择，随后出现的「确认回执」给出处理结果。每位成员只能打开自己在网页交办的工作。
+
 ## 管理接口
 
 每个请求都带 `authorization: Bearer $ADMIN_KEY`。管理密钥只有一个，下面的事它都能做，请按这个分量保管。

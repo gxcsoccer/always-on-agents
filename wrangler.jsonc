@@ -2,6 +2,8 @@
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "always-on-agent",
   "main": "src/index.ts",
+  "build": { "command": "pnpm console:build", "watch_dir": ["src", "apps/console/src", "apps/console/index.html", "brand"] },
+  "assets": { "directory": "./apps/console/dist", "binding": "ASSETS", "run_worker_first": ["/", "/a/*", "/account/agents"] },
   // To serve the Worker from a domain of your own, add a route (or deploy with `--domain`).
   // Needed only if a Feishu app uses the webhook transport: Feishu's servers cannot reach workers.dev.
   // "routes": [{ "pattern": "agent.example.com", "custom_domain": true }],

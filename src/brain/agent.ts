@@ -25,6 +25,10 @@ import { guidanceEnabled } from "../connectors/github-capabilities";
 import { DurableObject } from "cloudflare:workers";
 
 import { placeKind, shows, unshown, amend, aside, closeInvitation, currentRevision, immutableInbox, holds, canRevisit, deliver, direct, offeredFor, pictures, quoted, received, standingOf, saysWhoWrites, stillIs, toolsOf, toolsOn, trusts, unreceived, wanted, writes } from "../connectors";
+import { webMessages, webQuote, webSessionKey, ensureWebTimeline } from "../web/history";
+import { workSpan } from "../work-trace";
+import { WORK_PAGE_SIZE, workOrder } from "../web/work-list";
+import { recordWorkSpan, listWorks, workTitle, workRow, workDetail, decisionFor } from "../web/works";
 import type { Env } from "../env";
 import { type InboundEvent, type Principal, scopeName, isPrivateSession, type Target, type WorkerEventKind } from "../events";
 import { messageText, respond } from "../model/openai";
@@ -1536,7 +1540,8 @@ export class BrainAgent extends DurableObject<Env> {
 
   /** Called by a worker to report: see Tasks.event. */
   async taskEvent(taskId: string, seq: number, kind: WorkerEventKind, report: Record<string, unknown>): Promise<{ ok: boolean }> {
-    return this.#tasks.event(taskId, seq, kind, report);
+    if (!this.#store.rows("SELECT 1 FROM tasks WHERE id=? AND session_key=?",taskId,webSessionKey).length) return this.#tasks.event(taskId,seq,kind,report);
+    return workSpan("brain.work.report",{"aoa.work.id":taskId,"aoa.event.seq":seq},()=>this.#tasks.event(taskId,seq,kind,report),span=>recordWorkSpan(this.#store,taskId,span));
   }
 
   /**
@@ -1610,6 +1615,100 @@ export class BrainAgent extends DurableObject<Env> {
   /** Records where this scope's messages go when an event does not say. Set by the first connector to reach it. */
   async setDefaultTarget(target: Target): Promise<void> {
     if (!this.#store.meta("default_target")) this.#store.setMeta("default_target", JSON.stringify(target));
+  }
+
+  async #webOutputReadable(id: string) {
+    return (await this.#tasks.guardsOf(id)).length === 0 && await this.#tasks.stands(id) === "holds";
+  }
+
+  async webWorks(page = 0) {
+    const works = workOrder(listWorks(this.#store));
+    const lastPage = Math.max(0, Math.ceil(works.length / WORK_PAGE_SIZE) - 1);
+    const start = Math.min(page, lastPage) * WORK_PAGE_SIZE;
+    // Only fetch worker grants for titles actually displayed in the sidebar or on this page.
+    const visible = new Set([
+      ...works.slice(0, WORK_PAGE_SIZE),
+      ...works.slice(start, start + WORK_PAGE_SIZE),
+    ]);
+    await Promise.all([...visible].map(async (work) => {
+      try {
+        if (await this.#webOutputReadable(work.id) && this.#tasks.materialAvailable(work.id)) {
+          work.title = workTitle(this.#store, work.id, work.title);
+        }
+      } catch {
+        // An unavailable worker leaves this item identified by the person's own request.
+      }
+    }));
+    return works;
+  }
+
+  async webWork(id: string) {
+    if (!workRow(this.#store, id)) return null;
+    // This pilot shows worker output for unguarded work. Grant-dependent content is
+    // withheld from the browser, including the contents of any approval question.
+    const show = await this.#webOutputReadable(id);
+    const row = workRow(this.#store, id);
+    return row ? workDetail(this.#store, row, show && this.#tasks.materialAvailable(id)) : null;
+  }
+
+  async webWorkNote(id: string, nonce: string, message: string) {
+    const row = workRow(this.#store, id);
+    if (!row) return "missing";
+    if (["queued","dispatching","unconfirmed"].includes(row.status)) return "waiting";
+    ensureWebTimeline(this.#store);
+    const key = "web-note:" + nonce;
+    this.#store.sql.exec("INSERT OR IGNORE INTO web_work_notes (id,task_id,text,at) VALUES (?,?,?,?)", key,id,message,Date.now());
+    const entry = this.#store.rows<{task_id:string;text:string}>("SELECT task_id,text FROM web_work_notes WHERE id=?", key)[0];
+    if (entry.task_id !== id || entry.text !== message) return "conflict";
+    try {
+      const receipt = await this.#tasks.tellFor(this.#store.scope().id,webSessionKey,key,id,message) as {ok:boolean};
+      return receipt.ok ? "taken" : "closed";
+    } catch {
+      return "unconfirmed";
+    }
+  }
+
+  async webWorkDecision(id: string, askId: string, option: "allow" | "deny") {
+    if (!workRow(this.#store, id)) return "missing";
+    const key = "decision:" + askId;
+    const prior = () => this.#store.rows<{text:string}>("SELECT text FROM inbox WHERE source='web' AND source_id=?",key)[0];
+    const same = (text:string) => text.startsWith(option === "allow" ? "approve " : "deny ");
+    const previous = prior();
+    if (previous) return same(previous.text) ? "accepted" : "stale";
+    if ((await this.#tasks.guardsOf(id)).length || await this.#tasks.stands(id) !== "holds") return "stale";
+    const row = workRow(this.#store,id);
+    const ask = row && decisionFor(row);
+    if (!this.#tasks.materialAvailable(id) || !ask || ask.id !== askId || (option === "allow" && !ask.canApprove)) return "stale";
+    // Like a channel card, record what the authenticated person actually chose. Tasks.answer
+    // still judges delivery, question revision, actor and the worker's final receipt.
+    await this.ingest({source:"web",source_id:key,kind:"message",session_key:webSessionKey,
+      principal:{kind:"human",explicit:true,id:this.#store.scope().id},
+      text:(option === "allow" ? "approve " : "deny ")+ask.code,
+      data:{direct:true,card:true,question:ask.id}, reply_to:{connector:"web",address:{session:webSessionKey}}});
+    const kept=prior();
+    return kept && same(kept.text) ? "accepted" : "stale";
+  }
+
+  async webHistory(direction: "after" | "before", cursor: number | null) {
+    return webMessages(this.#store, direction, cursor);
+  }
+
+  async webPost(id: string, text: string, replyTo?: string) {
+    ensureWebTimeline(this.#store);
+    const stored = () => this.#store.rows<{ text: string; reply: string | null }>("SELECT text, json_extract(data, '$.web_reply') AS reply FROM inbox WHERE source = 'web' AND source_id = ?", id)[0];
+    const matches = (row: ReturnType<typeof stored>) => row?.text === text && row.reply === (replyTo ?? null);
+    const previous = stored();
+    if (previous) return matches(previous) ? "accepted" : "conflict";
+    const quote = replyTo && webQuote(this.#store, replyTo);
+    if (replyTo && !quote) return "missing";
+    const { duplicate } = await workSpan("brain.web.receive",{"aoa.message.id":id},()=>this.ingest({
+      source: "web", source_id: id, kind: "message", session_key: webSessionKey,
+      principal: { kind: "human", id: this.#store.scope().id, explicit: true }, text,
+      data: { direct: true, ...(quote ? { web_reply: replyTo, replies_to: quote.subject, replied_directly: true, quote_preview: quote.text.slice(0, 500) } : {}) },
+      reply_to: { connector: "web", address: { session: webSessionKey } },
+    }),span=>recordWorkSpan(this.#store,id,span));
+    // Ingest may await connector lookups before inserting. Compare the winning payload on a concurrent retry.
+    return duplicate && !matches(stored()) ? "conflict" : "accepted";
   }
 
   /**
