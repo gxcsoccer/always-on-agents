@@ -14,7 +14,7 @@ Only what leaves the sandbox. Today that is `git push`.
 ## How a question is asked and answered
 
 1. The worker is stopped and reports a question. The question's id is made on the Worker's side; nothing the container supplies is used as an id.
-2. **The Brain itself** puts the question to the conversation the task belongs to. It shows exactly what would happen, literally (no Markdown rendering), with a four-character code that belongs to this one question. A code is never given to two questions in the same scope.
+2. **The Brain itself** shows the exact action in the task’s conversation. The requester can answer the question in their own words.
 3. Someone answers. The model calls `answer_task` with what it thinks they decided.
 4. Code reads the person's own message and checks every rule below. Only then is the decision passed to the worker.
 
@@ -26,9 +26,9 @@ In Feishu the question is a card with buttons. Pressing a button is the same as 
 
 | Rule | Enforced in |
 |---|---|
-| An approval is a message sent **after the question was actually delivered**, and it is the whole message: `approve CODE` (or `同意` / `批准` with the code). Anything more is not an approval, so "do not approve CODE" is not one. | `Tasks.answer`, `readDecision` |
-| The decision is read from the message itself, never from the model's account of it. | `readDecision` |
-| A message tied to one question (a press on its card, or a Feishu reply to the question's own message outside a topic) need not repeat the code: a bare yes word is enough. The same words anywhere else answer nothing. | `readTiedDecision`, `ingest` |
+| A reply must follow delivery of the approval question. The requester can reply to that question or answer at the same destination when they have one open worker question there. Acknowledgements and ordinary discussion leave it open. A later approval question or several open questions require a reply to the intended question. | `Tasks.answer` |
+| The model reads the original question and the requester’s actual words. A conditional or unclear answer leaves the worker waiting and prompts clarification. Code rechecks the person, question and message after the model call. | `interpretReply`, `Tasks.answer` |
+| Card buttons identify their own question. Existing questions still accept a typed `approve CODE` or `deny CODE`. | `ingest`, `decidingReply` |
 | If the action is too long to show in full, it can be refused but not approved. | `Tasks.event`, `Tasks.answer` |
 | One message approves one question. A question gets one decision; a retry re-sends that decision and cannot make a new one. | `Tasks.answer` |
 
@@ -36,7 +36,7 @@ In Feishu the question is a card with buttons. Pressing a button is the same as 
 
 | Rule | Enforced in |
 |---|---|
-| A refusal also has to be said: `deny CODE`, or any refusing word next to the code. An unrelated message is not a refusal. | `readDecision` |
+| Any eligible member can refuse in plain words under the question, or at the same destination when the question is unambiguous. For a separate message the model must identify a refusal of the actual worker action. Unrelated chat leaves the question open. If the reader is unavailable the worker waits. These checks also apply to queued replies and unacknowledged decisions. | `Tasks.answer`, `decidingReply` |
 | A refusal from **any** member wins over an approval, whichever came first, including one still waiting in the inbox. | `Tasks.answer` |
 | A refusal that arrives after the worker already acted on an approval is reported as too late, and the approval stays attributed to whoever gave it. | `Tasks.answer`, `TaskSandbox.answer` |
 

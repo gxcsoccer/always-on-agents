@@ -2493,11 +2493,11 @@ describe("tasks, by themselves", () => {
         expect(store.rows<{ code: string }>("SELECT code FROM used_codes").map((each) => each.code)).toEqual([pending.code]);
         const asked = question("ask:t1:3");
         expect(asked).toMatchObject({ run_id: null, target: TARGET, status: "pending", private: 1 });
-        expect(asked.text).toBe(`Task "Title of t1" is paused and needs approval to run this command:\nrm -rf build\n\nTo approve, reply: approve ${pending.code}\nTo refuse, reply: deny ${pending.code}`);
+        expect(asked.text).toBe(`Task "Title of t1" is paused and needs approval to run this command:\nrm -rf build\n\nReply to this question to say whether the worker may proceed.`);
         expect(JSON.parse(asked.ask)).toEqual({ id: "ask:t1:3", code: pending.code, title: "Title of t1", kind: "command", detail: "rm -rf build", can_approve: true });
         const [event] = events();
         expect(event).toMatchObject({ kind: "worker.needs_input", source_id: "t1:3" });
-        expect(event.text).toBe(`Task t1 "Title of t1" is paused and needs approval to run this command:\nrm -rf build The people here have already been asked by the system, with the code ${pending.code}. Do not ask again. When one of them replies, pass their decision on with answer_task.`);
+        expect(event.text).toBe(`Task t1 "Title of t1" is paused and needs approval to run this command:\nrm -rf build The people here have already been asked by the system about this action. Wait for their reply and use answer_task. If the answer is unclear, ask them to clarify by replying to the approval question.`);
         expect(woken).toHaveLength(1);
         // The task goes on: its slot is kept.
         expect(slots.released).toEqual([]);
@@ -2656,7 +2656,7 @@ describe("tasks, by themselves", () => {
         await tasks.event("t1", 1, "needs_input", { id: "q1", command: "long…", truncated: true });
         const code = pendingOf("t1").code;
         expect(JSON.parse(question("ask:t1:1").ask)).toMatchObject({ can_approve: false });
-        expect(question("ask:t1:1").text).toContain(`This is too long to show in full, so it cannot be approved.\nTo refuse, reply: deny ${code}`);
+        expect(question("ask:t1:1").text).toContain(`This is too long to show in full, so it cannot be approved. Reply to this question to refuse.`);
         expect(question("ask:t1:1").text).not.toContain("To approve");
       });
     });
@@ -3011,19 +3011,19 @@ describe("tasks, by themselves", () => {
       });
     });
 
-    it("takes as an approval only a message that says just that, by the code, or a plain yes tied to the question itself", async () => {
+    it("requires an eligible reply and uses clear direct words when its model reader is unavailable", async () => {
       await within(async ({ task, asks, reply, answer, worker }) => {
         task("t1");
         const open = await asks("t1", 1);
         reply("looks fine to me");
         reply(`approve ${open.code} if the tests pass`);
-        await expect(answer("t1", "allow")).rejects.toThrow(`no reply so far is an approval. An approval is a message whose only words are "approve ${open.code}"`);
+        await expect(answer("t1", "allow")).rejects.toThrow(`no reply so far is an approval. Ask the requester to reply directly`);
         // About another question: not about this one, whatever it says.
         reply("可以", { question: "ask:other:1" });
         await expect(answer("t1", "allow")).rejects.toThrow("no reply so far is an approval");
         reply("可以", { question: open.ask });
-        await expect(answer("t1", "allow")).resolves.toMatchObject({ decision: "allow", decided_by: "alice" });
-        expect(worker.answered).toHaveLength(1);
+        expect(await answer("t1", "allow")).toMatchObject({ decision: "allow", decided_by: "alice" });
+        expect(worker.answered).toEqual([["allow", "because", open.id, false]]);
       });
     });
 
@@ -3032,7 +3032,7 @@ describe("tasks, by themselves", () => {
         task("t1");
         const open = await asks("t1", 1);
         reply("hmm", { person: "bob" });
-        await expect(answer("t1", "deny")).rejects.toThrow(`no reply so far refuses this. A refusal is a message that says "deny ${open.code}"`);
+        await expect(answer("t1", "deny")).rejects.toThrow(`no reply so far refuses this. A member who wants to refuse`);
         const said = reply(`deny ${open.code}`, { person: "bob" });
         expect(await answer("t1", "deny")).toEqual({ ok: true, task_id: "t1", decision: "deny", decided_by: "bob" });
         expect(worker.answered).toEqual([["deny", "because", open.id, false]]);
@@ -3089,7 +3089,7 @@ describe("tasks, by themselves", () => {
         const open = await asks("t1", 1);
         reply(`approve ${open.code}`);
         reply("actually let me check something");
-        await expect(answer("t1", "allow")).rejects.toThrow(`alice said something after approving; ask them to confirm by sending just "approve ${open.code}" again`);
+        await expect(answer("t1", "allow")).rejects.toThrow(`alice said something after approving; ask them to confirm by replying directly to the question again`);
         reply(`approve ${open.code}`);
         await expect(answer("t1", "allow")).resolves.toMatchObject({ decision: "allow" });
       });
@@ -3407,7 +3407,7 @@ describe("tasks, by themselves", () => {
           reply("hold on");
           // The approval on record is dropped. Judged afresh, the same message cannot approve again,
           // and the refusal says why: not that it approved something else, but that it was set aside.
-          await expect(answer("t1", "allow", "call_2")).rejects.toThrow(`alice's earlier approval of this was set aside because of what was said since; ask them to confirm by sending just "approve ${open.code}" again`);
+          await expect(answer("t1", "allow", "call_2")).rejects.toThrow(`alice's earlier approval of this was set aside because of what was said since; ask them to confirm by replying directly to the question again`);
           expect(worker.answered).toHaveLength(1);
         });
         await within(async ({ task, asks, reply, answer, worker }) => {

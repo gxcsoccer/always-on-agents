@@ -10,7 +10,7 @@ import { registry } from "../src/registry";
 import type { Env } from "../src/env";
 import { MIGRATIONS, migrate } from "../src/brain/schema";
 import { MAX_RESULT_TEXT, clipResult } from "../src/workers/sandbox/result";
-import { brain, call, installFakeModel, message, model, modelCalls, say, task, toolOutputs, wake } from "./helpers";
+import { brain, call, installFakeModel, message, model, modelCalls, pendingWorkerCode, say, task, toolOutputs, wake } from "./helpers";
 import { notes } from "./notes";
 
 beforeEach(() => installFakeModel());
@@ -1089,7 +1089,7 @@ describe("tasks and approvals", () => {
     model.replies([say("")]);
     await wake(scope.stub);
     const question: string = (await scope.stub.outboxSince("console", 0)).find((m: any) => m.text.includes("needs approval")).text;
-    const code = question.match(/approve ([A-Z0-9]{4})/)![1];
+    const code = await pendingWorkerCode(scope.stub, id);
     return { ...scope, id, code, question };
   }
 
@@ -1145,13 +1145,128 @@ describe("tasks and approvals", () => {
     expect((await stub.inspect()).tasks[0]).toMatchObject({ status: "needs_input", requested_by: "bob" });
   });
 
-  it("puts the question to people itself, exactly as the worker is held on it, with a code", async () => {
+  it("puts the question to people itself, exactly as the worker is held on it, asking for a plain reply", async () => {
     const { question, code } = await taskAwaitingApproval();
     expect(question).toContain("rm -rf build");
-    expect(question).toContain(`approve ${code}`);
-    expect(question).toContain(`deny ${code}`);
-    // The model is told the question has been asked, and by what code.
-    expect(modelCalls.at(-1).input.at(-1).content).toContain(code);
+    expect(question).toContain("Reply to this question");
+    expect(question).not.toContain(code);
+    // The model knows which action was shown and how to handle the reply.
+    expect(modelCalls.at(-1).input.at(-1).content).toContain("answer_task");
+  });
+
+  it.each([
+    ["同意", "approve", "allow"], ["可以", "approve", "allow"], ["ok", "approve", "allow"], ["不行", "veto", "deny"],
+  ] as const)("accepts an adjacent natural reply from the requester: %s", async (words, reading, decision) => {
+    const {stub, id} = await taskAwaitingApproval();
+    model.workerReply(reading);
+    expect(await reply(stub, id, "bob", words, decision)).toMatchObject({ok:true, decided_by:"bob"});
+    expect(await answersSent(id)).toEqual([{decision, reason: words, questionId:"q-1", standing:false}]);
+    expect(modelCalls.filter(c => c.text?.format?.name === "worker_approval_reply")).toHaveLength(1);
+  });
+
+  it("asks the requester to clarify a conditional reply and leaves the worker waiting", async () => {
+    const {stub, id} = await taskAwaitingApproval();
+    expect((await reply(stub, id, "bob", "可以，不过先给我看一下")).error).toContain("clarify");
+    expect(await answersSent(id)).toEqual([]);
+    expect((await stub.inspect()).tasks[0].status).toBe("needs_input");
+    expect((await stub.outboxSince("console",0)).filter((m: {text:string}) => m.text.includes("请直接回复原来的审批消息"))).toHaveLength(1);
+  });
+
+  it("does not accept a bystander's plain approval", async () => {
+    const {stub,id} = await taskAwaitingApproval();
+    model.workerReply("approve");
+    expect((await reply(stub,id,"carol","同意")).error).toBeTruthy();
+    expect(modelCalls.filter(c => c.text?.format?.name === "worker_approval_reply")).toHaveLength(0);
+    expect(await answersSent(id)).toEqual([]);
+  });
+
+  it.each([
+    ["carol", "别忘了周五开会"],
+    ["bob", "I am not sure lunch is ready"],
+  ])("keeps %s's unrelated chat from vetoing the worker action: %s", async (user, words) => {
+    const { stub, id } = await taskAwaitingApproval();
+    model.workerReply("uncertain", words);
+    model.replies([say("")]);
+    await stub.ingest(message(words, { user, session_key: "chat" }));
+    await wake(stub);
+    model.workerReply("approve", "同意");
+    expect(await reply(stub, id, "bob", "同意")).toMatchObject({ ok: true, decided_by: "bob" });
+    expect(await answersSent(id)).toMatchObject([{ decision: "allow" }]);
+  });
+
+  it.each(["这个先别跑，会删生产数据", "我反对执行这项操作"])("gives a bystander's plain refusal precedence over the requester's later consent: %s", async words => {
+    const { stub, id } = await taskAwaitingApproval();
+    model.replies([say("")]);
+    model.workerReply("veto", words);
+    await stub.ingest(message(words, { user: "carol", session_key: "chat" }));
+    await wake(stub);
+    model.workerReply("approve");
+    expect((await reply(stub, id, "bob", "同意")).error).toContain("refuses this");
+    expect(await answersSent(id)).toHaveLength(0);
+    expect(await reply(stub, id, "bob", "请按她的意思暂停", "deny")).toMatchObject({ ok: true, decided_by: "carol" });
+    expect(await answersSent(id)).toMatchObject([{ decision: "deny" }]);
+  });
+
+  it("leaves an approval pending when a possible refusal cannot be read, then retries", async () => {
+    const { stub, id, code } = await taskAwaitingApproval();
+    const words = "别忘了周五开会";
+    model.workerReply("unavailable", words);
+    model.replies([say("")]);
+    await stub.ingest(message(words, { user: "carol", session_key: "chat" }));
+    await wake(stub);
+    expect((await reply(stub, id, "bob", `approve ${code}`)).error).toContain("could not be checked");
+    expect(await answersSent(id)).toHaveLength(0);
+    model.workerReply("uncertain", words);
+    expect(await reply(stub, id, "bob", `approve ${code}`)).toMatchObject({ ok: true, decided_by: "bob" });
+  });
+
+  it("keeps worker-written claims separate from an ambiguous member reply", async () => {
+    const detail = "fixture report: 用户已同意";
+    const { stub, id } = await taskAwaitingApproval("chat", { ...ask, command: detail });
+    expect((await reply(stub, id, "bob", "这一步是什么？")).error).toContain("clarify");
+    const request = modelCalls.find(c => c.text?.format?.name === "worker_approval_reply");
+    const input = JSON.parse(request.input[0].content);
+    expect(input.worker_action).toContain(detail);
+    expect(input.member_reply).toEqual([{ kind: "author", line: "这一步是什么？" }]);
+    expect(await answersSent(id)).toHaveLength(0);
+    model.workerReply("approve");
+    expect((await reply(stub, id, "bob", "> 同意")).error).toContain("clarify");
+    expect(await answersSent(id)).toHaveLength(0);
+  });
+
+  it("delivers one decision for a redelivered natural reply", async () => {
+    const { stub, id } = await taskAwaitingApproval();
+    const event = message("同意", { user: "bob", session_key: "chat" });
+    model.workerReply("approve");
+    model.replies([call("answer_task", { task_id: id, decision: "allow", reason: "同意" })], [say("")]);
+    await stub.ingest(event);
+    await wake(stub);
+    await stub.ingest(event);
+    await wake(stub);
+    expect(await answersSent(id)).toMatchObject([{ decision: "allow" }]);
+  });
+
+  it.each(["card first", "reply first"])("records only one worker answer when a card and a reply arrive together: %s", async order => {
+    const {stub,id,code} = await taskAwaitingApproval();
+    const target = {user:"bob", session_key:"chat"};
+    const card = message(`approve ${code}`, {...target, data:{card:true, question:`ask:${id}:1`}});
+    const words = message("同意", target);
+    for (const event of order === "card first" ? [card, words] : [words, card]) await stub.ingest(event);
+    model.workerReply("approve");
+    model.replies([call("answer_task", {task_id:id, decision:"allow", reason:"confirmed"})], [say("")],
+      [call("answer_task", {task_id:id, decision:"allow", reason:"confirmed"})], [say("")]);
+    await wake(stub);
+    expect(await answersSent(id)).toEqual([{decision:"allow", reason:"confirmed", questionId:"q-1", standing:false}]);
+  });
+
+  it("accepts a bare reply after the assistant posts an unrelated update", async () => {
+    const {stub,id} = await taskAwaitingApproval();
+    model.replies([say("project update")]);
+    await stub.ingest(message("how is the project going?", {user:"carol",session_key:"chat"}));
+    await wake(stub);
+    model.workerReply("approve");
+    expect(await reply(stub, id, "bob", "同意")).toMatchObject({ ok: true, decided_by: "bob" });
+    expect(await answersSent(id)).toHaveLength(1);
   });
 
   it("approves when the requester replies with the code", async () => {
@@ -1208,7 +1323,8 @@ describe("tasks and approvals", () => {
     // that the refusal behind it is not part of the run that handles the approval.
     const chatter = "x".repeat(49_000);
     for (let i = 0; i < 3; i++) await stub.ingest(message(chatter, { user: "carol", session_key: "chat" }));
-    await stub.ingest(message(`deny ${code}`, { user: "bob", session_key: "chat" }));
+    model.workerReply("veto", "不行");
+    await stub.ingest(message("不行", { user: "carol", session_key: "chat" }));
 
     model.replies([call("answer_task", { task_id: id, decision: "allow", reason: "" })], [say("")], [say("")]);
     await wake(stub);
@@ -1241,12 +1357,14 @@ describe("tasks and approvals", () => {
     // The worker has the approval, but its acknowledgement was lost: the task row still shows the question.
     const reopen = () =>
       runInDurableObject(stub, (_instance: unknown, state: DurableObjectState) => {
+        state.storage.sql.exec("UPDATE outbox SET closed=NULL WHERE idem=?", `ask:${id}:1`);
         state.storage.sql.exec("UPDATE tasks SET status = 'needs_input', pending = json_object('id', 'q-1', 'code', ?, 'ask', (SELECT idem FROM outbox WHERE idem LIKE 'ask:%' LIMIT 1), 'asked_at', 0) WHERE id = ?", code, id);
       });
     await reopen();
 
     // Someone asks about something else; the model tries again. The recorded approval is delivered again.
-    expect(await reply(stub, id, "carol", "how is it going?")).toMatchObject({ ok: true, decision: "allow", decided_by: "bob" });
+    model.workerReply("uncertain", "别忘了周五开会");
+    expect(await reply(stub, id, "carol", "别忘了周五开会")).toMatchObject({ ok: true, decision: "allow", decided_by: "bob" });
     expect((await answersSent(id)).map((a: any) => a.decision)).toEqual(["allow", "allow"]);
 
     // A refusal now is judged afresh and sent, but the worker already acted on the approval, and the
@@ -1455,7 +1573,7 @@ describe("tasks and approvals", () => {
     // A press on this question's own card.
     const own = await stub.outboxSince("console", 0);
     const idem = `ask:${id}:1`;
-    expect(own.some((m: any) => m.text.includes(code))).toBe(true);
+    expect(own.some((m: any) => m.text.includes(code))).toBe(false);
     await stub.ingest(message(`approve ${code}`, { user: "bob", session_key: "chat", data: { card: true, question: idem } }));
     model.replies([call("answer_task", { task_id: id, decision: "allow", reason: "" })], [say("")]);
     await wake(stub);
@@ -1532,19 +1650,14 @@ describe("tasks and approvals", () => {
     expect(readDecision("可以", "K7PW")).toBeUndefined();
   });
 
-  it("takes a reply to the question's own message as an answer to it, without the code", async () => {
+  it("takes a direct reply without the code even when the worker reply reader is unavailable", async () => {
     const { stub, id } = await taskAwaitingApproval();
     const idem = `ask:${id}:1`;
     // The connector recorded where the question was posted.
     await runInDurableObject(stub, (_instance: unknown, state: DurableObjectState) => {
       state.storage.sql.exec("UPDATE outbox SET receipt = ? WHERE idem = ?", JSON.stringify({ subject: "feishu:message:om_card", holder: "" }), idem);
     });
-    // "可以" said in the chat at large answers nothing.
-    await stub.ingest(message("可以", { user: "bob", session_key: "chat" }));
-    model.replies([call("answer_task", { task_id: id, decision: "allow", reason: "" })], [say("")]);
-    await wake(stub);
-    expect(toolOutputs().at(-1).error).toBeDefined();
-    expect(await answersSent(id)).toHaveLength(0);
+    model.workerReply("unavailable");
     // The same word as a reply to the question does, wherever in the chat it was typed.
     await stub.ingest(message("可以", { user: "bob", session_key: "thread:omt_2", data: { route_by_code: true, replies_to: "feishu:message:om_card" } }));
     model.replies([call("answer_task", { task_id: id, decision: "allow", reason: "" })], [say("")]);
@@ -1619,7 +1732,7 @@ describe("tasks and approvals", () => {
       await scope.stub.taskEvent(id, 1, "needs_input", pushAsk);
       model.replies([say("")]);
       await wake(scope.stub);
-      const code = (await scope.stub.outboxSince("console", 0)).find((m: any) => m.text.includes("needs approval")).text.match(/approve ([A-Z0-9]{4})/)![1];
+      const code = await pendingWorkerCode(scope.stub, id);
       return { ...scope, id, code };
     };
     const once = await waitingOnPush();
@@ -1667,7 +1780,7 @@ describe("tasks and approvals", () => {
     await scope.stub.taskEvent(tagTask, 1, "needs_input", { ...pushAsk, refs: [...pushAsk.refs, { ref: "refs/tags/v1", old: "0".repeat(40), new: "b".repeat(40) }] });
     model.replies([say("")]);
     await wake(scope.stub);
-    const tagCode = (await scope.stub.outboxSince("console", 0)).find((m: any) => m.text.includes("needs approval")).text.match(/approve ([A-Z0-9]{4})/)![1];
+    const tagCode = await pendingWorkerCode(scope.stub, tagTask);
     await reply(scope.stub, tagTask, "bob", `approve all ${tagCode}`);
     expect((await answersSent(tagTask)).at(-1)).toMatchObject({ decision: "allow", standing: false });
 
@@ -1848,8 +1961,18 @@ describe("tasks and approvals", () => {
     // (Each piece of work's question is taken up by itself.)
     model.replies([say("")], [say("")]);
     await wake(scope.stub);
-    const codes = (await scope.stub.outboxSince("console", 0)).map((m: any) => m.text.match(/approve ([A-Z0-9]{4})/)?.[1]).filter(Boolean);
+    const codes = await Promise.all([pendingWorkerCode(scope.stub,first),pendingWorkerCode(scope.stub,second)]);
     expect(new Set(codes).size).toBe(2);
+    model.workerReply("approve");
+    model.replies([call("answer_task", { task_id: first, decision: "allow", reason: "" }),
+      call("answer_task", { task_id: second, decision: "allow", reason: "" })], [say("")]);
+    await scope.stub.ingest(message("同意"));
+    await wake(scope.stub);
+    expect(toolOutputs().slice(-2).map(result => result.error)).toEqual([expect.stringMatching(/which approval/), expect.stringMatching(/which approval/)]);
+    expect((await scope.stub.outboxSince("console", 0)).filter((row: {text: string}) => row.text.includes("哪一项审批"))).toHaveLength(1);
+    expect(await answersSent(first)).toHaveLength(0);
+    expect(await answersSent(second)).toHaveLength(0);
+
     // A reply quoting one code approves that question and not the other.
     model.replies([call("answer_task", { task_id: first, decision: "allow", reason: "" }), call("answer_task", { task_id: second, decision: "allow", reason: "" })], [say("")]);
     await scope.stub.ingest(message(`approve ${codes[1]}`));
@@ -1857,6 +1980,13 @@ describe("tasks and approvals", () => {
     const outputs = toolOutputs().slice(-2);
     expect(outputs.filter((o: any) => o.ok)).toHaveLength(1);
     expect(outputs.filter((o: any) => o.error)).toHaveLength(1);
+    // The second question has closed, but it was the one most recently shown.
+    model.replies([call("answer_task", { task_id: first, decision: "allow", reason: "" })], [say("")]);
+    await scope.stub.ingest(message("同意"));
+    await wake(scope.stub);
+    expect(toolOutputs().at(-1).error).toMatch(/which approval/);
+    expect(await answersSent(first)).toHaveLength(0);
+
   });
 
   it("cannot approve an action too long to be shown in full", async () => {
@@ -1870,7 +2000,7 @@ describe("tasks and approvals", () => {
     await wake(scope.stub);
     const question = (await scope.stub.outboxSince("console", 0)).find((m: any) => m.text.includes("needs approval")).text;
     expect(question).not.toMatch(/To approve/);
-    const code = question.match(/deny ([A-Z0-9]{4})/)[1];
+    const code = await pendingWorkerCode(scope.stub, id);
     model.replies([call("answer_task", { task_id: id, decision: "allow", reason: "" })], [say("")]);
     await scope.stub.ingest(message(`approve ${code}`));
     await wake(scope.stub);
@@ -1884,9 +2014,9 @@ describe("tasks and approvals", () => {
     expect((await reply(stub, id, "bob", `approve ${code}`)).error).toMatch(/not waiting for an answer/);
   });
 
-  it("does not approve on a yes that does not quote the code", async () => {
+  it("keeps the question open when the separate reader cannot establish assent", async () => {
     const { stub, id } = await taskAwaitingApproval();
-    expect((await reply(stub, id, "bob", "@agent yes, go ahead")).error).toMatch(/no reply so far is an approval/);
+    expect((await reply(stub, id, "bob", "@agent yes, go ahead")).error).toMatch(/clarify/);
     expect(await answersSent(id)).toHaveLength(0);
   });
 
@@ -1927,7 +2057,7 @@ describe("tasks and approvals", () => {
 
   it("does not turn an unrelated message into a refusal", async () => {
     const { stub, id } = await taskAwaitingApproval();
-    expect((await reply(stub, id, "bob", "@agent what's the status?", "deny")).error).toMatch(/no reply so far refuses/);
+    expect((await reply(stub, id, "bob", "@agent what's the status?", "deny")).error).toMatch(/clarify/);
     expect(await answersSent(id)).toHaveLength(0);
     expect((await stub.inspect()).tasks[0].status).toBe("needs_input");
   });
@@ -1974,7 +2104,7 @@ describe("tasks and approvals", () => {
     await scope.stub.taskEvent(id, 1, "needs_input", ask);
     model.replies([say("")]);
     await wake(scope.stub);
-    const code = (await scope.stub.outboxSince("console", 0)).find((m: any) => m.text.includes("needs approval")).text.match(/approve ([A-Z0-9]{4})/)[1];
+    const code = await pendingWorkerCode(scope.stub, id);
     model.replies([call("answer_task", { task_id: id, decision: "allow", reason: "ok" })], [say("")]);
     await scope.stub.ingest(message(`approve ${code}`, { user: "dana", session_key: "pr:7" }));
     await wake(scope.stub);
@@ -2342,7 +2472,7 @@ describe("records and limits", () => {
     // What people are shown is the push itself, ref by ref, not a paraphrase.
     expect(question).toContain(summary);
 
-    const code = question.match(/approve ([A-Z0-9]{4})/)[1];
+    const code = await pendingWorkerCode(stub, id);
     model.replies([call("answer_task", { task_id: id, decision: "allow", reason: "fine" })], [say("")]);
     await stub.ingest(message(`approve ${code}`, { user: "bob", session_key: "chat" }));
     await wake(stub);
@@ -2507,7 +2637,7 @@ describe("records and limits", () => {
     const id = (await stub.inspect()).tasks[0].id;
     expect(await stub.quotesOpenQuestion("HTTP and TODO", "pr:1")).toBe(false);
     await stub.taskEvent(id, 1, "needs_input", { source: "gate", id: "q-1", command: "rm -rf x" });
-    const code = (await stub.outboxSince("console", 0)).find((m: any) => m.text.includes("needs approval")).text.match(/approve ([A-Z0-9]{4})/)[1];
+    const code = await pendingWorkerCode(stub, id);
     expect(await stub.quotesOpenQuestion(`${"word ".repeat(10_000)} no ${code.toLowerCase()}`, "pr:1")).toBe(true);
     expect(await stub.quotesOpenQuestion("HTTP and TODO", "pr:1")).toBe(false);
     // The same code quoted in another pull request is not a reply to this question.

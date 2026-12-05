@@ -39,7 +39,7 @@ describe("whose message decides an approval question", () => {
     });
 
     it("needs a message that says so", () => {
-      expect(() => decidingReply("deny", ASKED, facts([said("I am not sure"), said("approve ABCD")]))).toThrow('no reply so far refuses this. A refusal is a message that says "deny ABCD". Call this tool again whenever a new reply arrives');
+      expect(() => decidingReply("deny", ASKED, facts([said("I am not sure"), said("approve ABCD")]))).toThrow('no reply so far refuses this. A member who wants to refuse can reply directly to the approval question.');
     });
 
     it("takes a plain no that is tied to the question, and not one tied to another", () => {
@@ -93,7 +93,7 @@ describe("whose message decides an approval question", () => {
     });
 
     it("needs a message whose only words are the approval", () => {
-      expect(() => decidingReply("allow", ASKED, facts([said("sure, go ahead"), said("approve ABCD once CI is green")]))).toThrow('no reply so far is an approval. An approval is a message whose only words are "approve ABCD" (mentioning you in front of it is fine; anything after it, or any other wording, is not). Tell them that, and call this tool again whenever a new reply arrives');
+      expect(() => decidingReply("allow", ASKED, facts([said("sure, go ahead"), said("approve ABCD once CI is green")]))).toThrow('no reply so far is an approval. Ask the requester to reply directly to the approval question with a clear decision.');
     });
 
     it("takes a plain yes that is tied to the question", () => {
@@ -114,7 +114,7 @@ describe("whose message decides an approval question", () => {
       // On record for this very question, then set aside by what was said since. Still one message
       // for one question: it cannot approve again, and the reason says so truly.
       expect(() => decidingReply("allow", ASKED, facts([approval], { used: () => new Set([approval.event.id]), setAside: approval.event.id }))).toThrow(
-        'alice\'s earlier approval of this was set aside because of what was said since; ask them to confirm by sending just "approve ABCD" again',
+        'alice\'s earlier approval of this was set aside because of what was said since; ask them to confirm by replying directly to the question again',
       );
       const again = said("approve ABCD");
       expect(decidingReply("allow", ASKED, facts([approval, again], { used: () => new Set([approval.event.id]), setAside: approval.event.id }))).toMatchObject({ event: again.event });
@@ -140,7 +140,7 @@ describe("whose message decides an approval question", () => {
     it("has to be that person's last word", () => {
       const approval = said("approve ABCD");
       const more = said("actually, hold on a second");
-      expect(() => decidingReply("allow", ASKED, facts([approval, more]))).toThrow('alice said something after approving; ask them to confirm by sending just "approve ABCD" again');
+      expect(() => decidingReply("allow", ASKED, facts([approval, more]))).toThrow('alice said something after approving; ask them to confirm by replying directly to the question again');
       // Someone else speaking afterwards takes nothing back.
       expect(decidingReply("allow", ASKED, facts([approval, said("nice", { person: "bob" })]))).toMatchObject({ event: approval.event });
       // By the source's time: a remark that arrived later but was said earlier is not after it.
@@ -159,7 +159,7 @@ describe("whose message decides an approval question", () => {
     it("needs a fresh confirmation when they said something else in the same instant, as far as the source can tell", () => {
       const approval = said("approve ABCD", { subject: "c1", revision: 30_000 });
       const same = said("and thanks", { subject: "c2", revision: 30_000 });
-      expect(() => decidingReply("allow", ASKED, facts([same, approval]))).toThrow('alice said something else at the same moment as approving; ask them to confirm by sending just "approve ABCD" again');
+      expect(() => decidingReply("allow", ASKED, facts([same, approval]))).toThrow('alice said something else at the same moment as approving; ask them to confirm by replying directly to the question again');
       // Arrival times order themselves: two messages received at once are not "the same instant".
       const first = said("ok", { received_at: 60_000 });
       const second = said("approve ABCD", { received_at: 60_000 });

@@ -591,8 +591,8 @@ it("reopens the requester's web work, forwards one note, and executes only the c
   const { messages: activeMessages } = await (await request(root + "/messages", undefined, owner)).json() as {messages:ChatMessage[]};
   const prompt = activeMessages.find(message => message.id === delivered.askMessage)?.text;
   expect(prompt).toContain("git status");
-  expect(prompt).toMatch(/To approve, reply: approve [A-Z0-9]{4}/);
-  expect(prompt).toMatch(/To refuse, reply: deny [A-Z0-9]{4}/);
+  expect(prompt).toContain("Reply to this question to say whether the worker may proceed.");
+  expect(prompt).not.toMatch(/(?:approve|deny) [A-Z0-9]{4}/);
   const choice = { question, option: "allow" };
   expect((await request(url + "/decision", choice, owner)).status).toBe(202);
   expect((await request(url + "/decision", choice, owner)).status).toBe(202);

@@ -31,6 +31,9 @@ export interface Asked {
 export interface Facts {
   /** Members' messages since the question went out that a run has seen, up to date with their sources, in the order stored. */
   replies: Reply[];
+  /** The worker owner supplies the decision for eligible ordinary text. Cards and old codes use their original evidence. */
+  workerReply?: (event: InboxRow) => "allow" | "deny" | undefined;
+  workerVeto?: (event: InboxRow) => boolean;
   /** Whether one of those was edited and its new text has not arrived. */
   unresolved: boolean;
   /** Members' messages since the question went out that are still waiting in the inbox, likewise. */
@@ -76,20 +79,25 @@ export function decidingReply(decision: "allow" | "deny", asked: Asked, facts: F
   // One that is tied to this very question (a press on its card, a reply to its message) need
   // not repeat the code: "可以" under the question is an answer to it.
   const tied = (event: InboxRow) => isTiedTo(event, asked.ask);
-  const says = (event: InboxRow) => saysAbout(event, asked);
+  const says = (event: InboxRow) => {
+    const data = JSON.parse(event.data ?? "{}");
+    if (facts.workerVeto?.(event)) return "deny";
+    if (!facts.workerReply || data.card || quotes(event.text ?? "", asked.code)) return saysAbout(event, asked);
+    return facts.workerReply(event);
+  };
   const read = facts.replies.map((reply) => ({ ...reply, says: says(reply.event) }));
   let deciding: (typeof read)[number];
   if (decision === "deny") {
     // A refusal has to be said too: "deny <code>". An unrelated message is not one.
     const refusals = read.filter(({ says }) => says === "deny");
-    if (refusals.length === 0) throw new Error(`no reply so far refuses this. A refusal is a message that says "deny ${asked.code}". Call this tool again whenever a new reply arrives`);
+    if (refusals.length === 0) throw new Error(`no reply so far refuses this. A member who wants to refuse can reply directly to the approval question. Call this tool again whenever a new reply arrives`);
     deciding = refusals.at(-1)!;
   } else {
     if (asked.truncated) throw new Error("the action is too long to be shown in full, so it cannot be approved; it can only be refused");
     // A refusal from any member wins over an approval, whichever came first. That includes one
     // that arrived after this run started and is still waiting in the inbox.
     const queued = facts.queued();
-    const waiting = queued.events.some((event) => about(event) && (tied(event) || quotes(event.text ?? "", asked.code)) && says(event) !== "allow");
+    const waiting = queued.events.some((event) => facts.workerVeto?.(event) || about(event) && (tied(event) || quotes(event.text ?? "", asked.code)) && says(event) !== "allow");
     if (waiting || read.some(({ says }) => says === "deny")) throw new Error("a reply refuses this; pass on a denial, not an approval");
     // The same goes for a waiting reply that has been edited into something not yet seen.
     if (queued.unresolved) throw new Error("a reply here was edited and its new text has not arrived yet; call this tool again when it has");
@@ -99,10 +107,10 @@ export function decidingReply(decision: "allow" | "deny", asked: Asked, facts: F
     // group, #165) is never an approval: in a group that is given with a mention, a button or the
     // question's code. It still refuses, and still counts as its writer having said more, above and below.
     let approvals = read.filter(({ says, event }) => says === "allow" && !repliedToAgent(event));
-    if (approvals.length === 0) throw new Error(`no reply so far is an approval. An approval is a message whose only words are "approve ${asked.code}" (mentioning you in front of it is fine; anything after it, or any other wording, is not). Tell them that, and call this tool again whenever a new reply arrives`);
+    if (approvals.length === 0) throw new Error(`no reply so far is an approval. Ask the requester to reply directly to the approval question with a clear decision.`);
     // What said "approve" and was not taken, because its author could not be shown to be allowed to write there, is not taken later either.
     const voided = facts.voided?.() ?? new Set<number>();
-    const notTaken = `the approval given so far was not taken, because whoever gave it could not be shown to be allowed to write to that repository; it is not taken up again by itself. Whoever approves has to send "approve ${asked.code}" again (they, once they may; or someone else here who may)`;
+    const notTaken = `the approval given so far was not taken, because whoever gave it could not be shown to be allowed to write to that repository; it is not taken up again by itself. Whoever approves has to reply directly to the question again (they, once they may; or someone else here who may)`;
     // One message approves one question.
     const used = facts.used();
     const unused = approvals.filter(({ event }) => !used.has(event.id));
@@ -110,7 +118,7 @@ export function decidingReply(decision: "allow" | "deny", asked: Asked, facts: F
       // The message is the one this question's own approval rested on, until it was set aside.
       const own = approvals.find(({ event }) => event.id === facts.setAside);
       if (own && voided.has(own.event.id)) throw new Error(notTaken);
-      if (own) throw new Error(`${called(own.principal)}'s earlier approval of this was set aside because of what was said since; ask them to confirm by sending just "approve ${asked.code}" again`);
+      if (own) throw new Error(`${called(own.principal)}'s earlier approval of this was set aside because of what was said since; ask them to confirm by replying directly to the question again`);
       throw new Error("that reply was already used to approve another question");
     }
     approvals = unused;
@@ -131,7 +139,7 @@ export function decidingReply(decision: "allow" | "deny", asked: Asked, facts: F
     // Said in the same instant as far as the source can tell: which came last is anyone's guess.
     // (Only where the time is the source's, which may be coarse. Arrival times order themselves.)
     if (theirs.some(({ event }) => event.id !== deciding.event.id && fromSource(event) && fromSource(deciding.event) && saidAt(event) === saidAt(deciding.event))) {
-      throw new Error(`${called(deciding.principal)} said something else at the same moment as approving; ask them to confirm by sending just "approve ${asked.code}" again`);
+      throw new Error(`${called(deciding.principal)} said something else at the same moment as approving; ask them to confirm by replying directly to the question again`);
     }
     // Including anything of theirs that arrived after this run started and is still in the inbox.
     // And, for an approval that was typed elsewhere in the chat and brought here, anything
@@ -139,7 +147,7 @@ export function decidingReply(decision: "allow" | "deny", asked: Asked, facts: F
     const saidMore = facts.saidMore(deciding);
     // And it has to be what they still say: not a comment since edited or deleted.
     if (!facts.stillStands(deciding.event)) throw new Error("that reply has since been edited or deleted; it no longer approves anything");
-    if (lastWord.event.id !== deciding.event.id || saidMore) throw new Error(`${called(deciding.principal)} said something after approving; ask them to confirm by sending just "approve ${asked.code}" again`);
+    if (lastWord.event.id !== deciding.event.id || saidMore) throw new Error(`${called(deciding.principal)} said something after approving; ask them to confirm by replying directly to the question again`);
   }
   return deciding;
 }
@@ -149,13 +157,14 @@ export function decidingReply(decision: "allow" | "deny", asked: Asked, facts: F
  * not confirmed by the worker: anything about the question that is not an approval, anything the
  * approver said at or after approving, or an edit among them that has not arrived.
  */
-export function speaksAgainst(later: { events: InboxRow[]; unresolved: boolean }, onRecord: { code: string; ask?: string }, approver: InboxRow | undefined, decidedBy: string): boolean {
+export function speaksAgainst(later: { events: InboxRow[]; unresolved: boolean }, onRecord: { code: string; ask?: string }, approver: InboxRow | undefined, decidedBy: string, workerVeto?: (event: InboxRow) => boolean): boolean {
   return (
     later.unresolved ||
     later.events.some(
       (event) =>
         // The same test as for a fresh decision: anything about this question, by its code or
         // by being tied to it, that is not an approval.
+        workerVeto?.(event) ||
         (isAbout(event, onRecord.ask) && (isTiedTo(event, onRecord.ask) || quotes(event.text ?? "", onRecord.code)) && saysAbout(event, onRecord) !== "allow") ||
         ((JSON.parse(event.principal) as Principal).id === decidedBy && approver !== undefined && saidAt(event) >= saidAt(approver)),
     )

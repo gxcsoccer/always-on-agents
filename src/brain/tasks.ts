@@ -8,7 +8,7 @@
  * from the systems outside it, it is handed (TasksHost).
  */
 import { ciRepairRollout } from "../connectors/github-ci-config";
-import type { CiTask } from "../connectors/github-ci-approval";
+import { interpretReply, type CiTask } from "../connectors/github-ci-approval";
 import { repositoryNamed } from "../connectors/github-app";
 import { reposOf } from "../connectors/github-lend";
 import { reviewLayout, notSteered, postCheckedReview, recordReviewItem, reviewBatchKey, reviewItems, reviewRefusalKey, taskReview, type ReviewOutcome } from "./pr-review";
@@ -30,11 +30,12 @@ import type { Started, Worker } from "../workers";
 import { pinnedReview, type Actor, type Handed, type Prepared } from "../workers/types";
 import { ATTACHED_GONE, Attached, LEFT_GONE } from "./attached";
 import { History } from "./history";
-import type { Outbox } from "./outbox";
+import { noticeFor, type Outbox } from "./outbox";
 import { type WorkEnd, workIs } from "./work";
-import { decidingReply, speaksAgainst } from "./approval";
+import { decidingReply, quotes, readTiedDecision, speaksAgainst } from "./approval";
+import { placeOf } from "./reminders";
 import { forAskerAlone } from "./requests";
-import type { Revisions } from "./revisions";
+import { saidAt, type Revisions } from "./revisions";
 import { DEFAULT_LIMITS, type Limits, limitsFrom } from "../limits";
 import { type BrainStore, type InboxRow, type Row, type RunRow, TERMINAL_TASK, type Wakes } from "./store";
 
@@ -1513,22 +1514,36 @@ export class Tasks implements Wakes {
     };
   }
 
-  /**
-   * Passes a person's decision on to a waiting task.
-   *
-   * The model proposes; this code decides whether a person actually agreed. When a worker asks for
-   * approval, the Brain itself sends the question to the conversation, with a short code made for
-   * that one question (see `event`). An approval counts only if:
-   *   - it is made in the conversation the task belongs to
-   *   - the question was delivered there
-   *   - a message in this run, sent after the question, contains that question's code
-   *   - that message is from a member who explicitly addressed the agent
-   *   - outside a private conversation, that member is the one person who requested the task
-   * A refusal needs any member's message sent after the question; it does not need the code.
-   *
-   * The question being answered is recorded before the worker is called. If the call's outcome is
-   * lost and this tool call is replayed, it answers that same question again, never a newer one.
-   */
+  /** Resolve a member's own words against questions actually delivered before they spoke. */
+  #workerBinding(event: InboxRow, session: string, requester: string | null, ask: string, code: string, shown: Row) {
+    if (event.kind !== "message" || event.session_key !== session || !event.text || saidAt(event) <= shown.sent_at ||
+        quotes(event.text, code) || /^(?:approve(?: all)?|deny|批准|同意|拒绝)[ :：]+[A-Z0-9]{4}[.!。！]?$/i.test(event.text.trim()) || !this.#r.stillStands(event)) return;
+    const principal = JSON.parse(event.principal) as Principal;
+    const data = JSON.parse(event.data ?? "{}");
+    if (!this.#b.isDecider(principal, event.source) || data.card || data.github_discussion || data.replied_to_agent || data.consumed) return;
+    if (data.question !== undefined) return data.question === ask ? "direct" : undefined;
+    const place = placeOf(shown.target);
+    if (!place || placeOf(event.reply_to) !== place || data.replies_to || data.reply_only || data.about_question || data.routed_from) return;
+
+    // The requester can answer their own single open question. Another member can veto
+    // an unaddressed question only when there is just one it could refer to at that place.
+    const open = this.#s.rows<{ idem: string; target: string }>(
+      `SELECT o.idem, o.target FROM tasks t JOIN outbox o ON o.idem=json_extract(t.pending,'$.ask')
+       WHERE t.session_key=? AND t.status='needs_input' AND o.status='sent' AND o.closed IS NULL
+         AND (? IS NULL OR t.requested_by=?)`, session, principal.id === requester ? requester : null, requester)
+      .filter(row => placeOf(row.target) === place);
+    if (!open.some(row => row.idem === ask)) return;
+    if (open.length !== 1) return "multiple";
+    // Even a now-closed question may have been the later one the person saw.
+    const later = this.#s.rows<{target: string}>(
+      `SELECT o.target FROM outbox o JOIN tasks t ON o.idem LIKE 'ask:' || t.id || ':%'
+       WHERE t.session_key=? AND o.ask IS NOT NULL AND o.status='sent' AND o.idem!=?
+         AND (o.sent_at>? OR (o.sent_at=? AND o.id>?)) AND o.sent_at<=?`,
+      session, ask, shown.sent_at, shown.sent_at, shown.id, saidAt(event));
+    return later.some(row => placeOf(row.target) === place) ? "multiple" : "open";
+  }
+
+  /** Record one eligible decision before calling the worker, so a retry reconciles the same question. */
   async answer(run: RunRow, sessionKey: string, callId: string, taskId: string, decision: "allow" | "deny", reason: string): Promise<unknown> {
     let task = this.#s.rows<Row>("SELECT * FROM tasks WHERE id = ?", taskId)[0];
     if (!task) throw new Error(`no task ${taskId} in this conversation's scope`);
@@ -1632,7 +1647,7 @@ export class Tasks implements Wakes {
     // Whether the question, as it was posted somewhere it can be changed, has been edited or
     // deleted by what is known here now: looked at again after anything that took time.
     const QUESTION_CHANGED = "the question as it was posted has since been changed or removed, so nobody can be taken to have approved this action; it can only be refused";
-    const CHANGED = "something here changed while GitHub was being asked; call this tool again";
+    const CHANGED = "something here changed while the decision was being checked; call this tool again";
     const questionTouched = () => {
       const ask = task.pending ? (JSON.parse(task.pending) as { ask?: string }).ask : undefined;
       const receipt = ask ? this.#s.rows<{ receipt: string | null }>("SELECT receipt FROM outbox WHERE idem = ?", ask)[0]?.receipt : undefined;
@@ -1641,6 +1656,56 @@ export class Tasks implements Wakes {
     const unchanged = () => {
       const now = this.#s.rows<Row>("SELECT status, pending, answering FROM tasks WHERE id = ?", taskId)[0];
       return now !== undefined && now.status === task.status && now.pending === task.pending && now.answering === task.answering;
+    };
+    const pending = task.pending ? JSON.parse(task.pending) as { id: string; code: string; ask?: string; truncated?: boolean; source?: string } : undefined;
+    const asked = pending?.ask ? this.#s.rows<Row>(
+      "SELECT id, status, sent_at, receipt, target, ask, guard, closed FROM outbox WHERE idem=?", pending.ask)[0] : undefined;
+    const bindingOf = (event: InboxRow) => pending?.ask && asked
+      ? this.#workerBinding(event, sessionKey, task.requested_by, pending.ask, pending.code, asked) : undefined;
+    // Within this decision the question is fixed. Read the same words only once, including
+    // when the current reply is also inspected for a veto or the worker has to be asked again.
+    const readings = new Map<string, Awaited<ReturnType<typeof interpretReply>>>();
+    const readWords = async (event: InboxRow, bound: "open" | "direct") => {
+      const words = event.text!;
+      const known = readings.get(words);
+      if (known) return known;
+      if (asked?.guard && await this.#b.over(JSON.parse(asked.guard)).then(over => over !== undefined, () => true)) {
+        throw new Error("The approval question is no longer available to read.");
+      }
+      const stillOpen = () => {
+        requireOpenTurn();
+        if (!unchanged() || questionTouched() || bindingOf(event) !== bound || !this.#s.rows(
+          "SELECT 1 FROM outbox WHERE idem=? AND status='sent' AND closed IS NULL", pending?.ask ?? "").length) throw new Error(CHANGED);
+      };
+      stillOpen();
+      const value = await interpretReply(this.#b.env, approvalPrompt(JSON.parse(asked!.ask)), [], words, "worker").catch(() => "unreadable" as const);
+      stillOpen();
+      readings.set(words, value);
+      return value;
+    };
+    // Read unthreaded remarks against the actual action. A recognized affirmative can
+    // skip this veto check; the separate approval path still verifies the requester.
+    const readOpenReplies = async () => {
+      if (!pending || !asked?.ask || asked.closed) return;
+      const { events } = this.#r.reconcile(this.#s.rows<InboxRow>(
+        "SELECT * FROM inbox WHERE session_key=? AND kind='message' AND received_at>? ORDER BY id", sessionKey, asked.sent_at));
+      for (const event of events) {
+        if (bindingOf(event) === "open" && readTiedDecision(event.text!, pending.code) !== "allow") await readWords(event, "open");
+      }
+    };
+    let unread = false;
+    const workerVeto = (event: InboxRow) => {
+      const bound = bindingOf(event);
+      if (!pending || (bound !== "open" && bound !== "direct")) return false;
+      const literal = readTiedDecision(event.text!, pending.code);
+      if (bound === "direct") return literal === "deny";
+      if (literal === "allow") return false;
+      const reading = readings.get(event.text!);
+      if (!reading || reading === "unreadable") unread = true;
+      return reading === "veto";
+    };
+    const requireReadVetoes = () => {
+      if (unread) throw new Error("An eligible reply could not be checked against the worker question. Keep the approval pending and retry.");
     };
     // Whether an approval on record no longer holds, by what is stored now: a refusal is proposed,
     // something speaks against it, or the message it rests on is gone or no longer says so.
@@ -1652,16 +1717,24 @@ export class Tasks implements Wakes {
       const later = this.#r.reconcile(
         this.#s.rows<InboxRow>("SELECT * FROM inbox WHERE session_key = ? AND received_at > ? AND id != ?", sessionKey, task.created_at ?? 0, held.deciding_event).filter((event) => this.#b.isDecider(JSON.parse(event.principal) as Principal, event.source)),
       );
+      unread = false;
       const against =
-        speaksAgainst(later, onRecord, approver, held.decided_by) ||
+        speaksAgainst(later, onRecord, approver, held.decided_by, workerVeto) ||
         // And anything the approver has said since in the place the approval was typed, if it was moved here.
         (approver !== undefined && this.#r.saidSinceWhereTyped(approver, task.created_at ?? 0));
-      return decision === "deny" || against || !approver || !this.#r.stillStands(approver);
+      if (decision === "deny" || against || !approver || !this.#r.stillStands(approver)) return true;
+      requireReadVetoes();
+      return false;
     };
-    if (!taken && intent?.decision === "allow" && intent.pending_id === open && stale(intent)) {
-      before = { decision: intent.decision, decided_by: intent.decided_by };
-      setAside = intent.deciding_event;
-      intent = undefined;
+    if (!taken && intent?.decision === "allow" && intent.pending_id === open) {
+      await readOpenReplies();
+      requireOpenTurn();
+      if (!unchanged()) throw new Error(CHANGED);
+      if (stale(intent)) {
+        before = { decision: intent.decision, decided_by: intent.decided_by };
+        setAside = intent.deciding_event;
+        intent = undefined;
+      }
     }
     // One the work still waits on is looked at as a new one would be: whoever gave it is asked
     // about again, and who may no longer write there has not approved (that approval is void,
@@ -1694,10 +1767,8 @@ export class Tasks implements Wakes {
       }
     }
     if (!intent) {
-      if (task.status !== "needs_input" || !task.pending) throw new Error(`task ${taskId} is ${task.status}; it is not waiting for an answer`);
-      const pending = JSON.parse(task.pending) as { id: string; code: string; asked_at: number; ask?: string; truncated?: boolean };
+      if (task.status !== "needs_input" || !pending) throw new Error(`task ${taskId} is ${task.status}; it is not waiting for an answer`);
       // "Asked" means the message actually went out, not merely that it was queued.
-      const asked = pending.ask ? this.#s.rows<Row>("SELECT status, sent_at, receipt FROM outbox WHERE idem = ?", pending.ask)[0] : undefined;
       if (asked?.status !== "sent") throw new Error("the question has not been delivered to anyone in this conversation yet, so it cannot be answered");
       // A question posted where it can be edited has to be the one just confirmed unchanged.
       if (decision === "allow" && asked.receipt && pending.ask !== confirmedAsk) throw new Error("the question changed while it was being checked; call this tool again");
@@ -1705,8 +1776,36 @@ export class Tasks implements Wakes {
       // A push is approved by the person who asked for the work, and nobody else, wherever it is asked (see
       // docs/design/draft-prs.zh-CN.md; before, anyone here who may write to the repository could): the very push it
       // was put to them as (its repository, refs, and each commit before and after), held by the task until answered.
+      const entries = this.#s.rows<InboxRow>(
+        "SELECT * FROM inbox WHERE run_id=? AND kind='message' AND json_extract(data,'$.card') IS NOT 1 LIMIT 2", run.id);
+      const raw = entries.length > 1 ? undefined : entries[0] ?? this.#s.rows<InboxRow>(
+        "SELECT * FROM inbox WHERE session_key=? AND status IN ('claimed','done') AND kind='message' AND json_extract(data,'$.question')=? AND json_extract(data,'$.card') IS NOT 1 AND json_extract(principal,'$.id')=? AND received_at>? ORDER BY id DESC LIMIT 1",
+        sessionKey, pending.ask, task.requested_by, asked.sent_at)[0];
+      const binding = () => raw && !asked.closed ? bindingOf(raw) : undefined;
+      const bound = binding();
+      const requester = raw && (JSON.parse(raw.principal) as Principal).id === task.requested_by;
+      let interpreted: "allow" | "deny" | undefined;
+      if (raw && bound === "multiple" && requester) {
+        this.#b.enqueue(`worker-which:${run.session_id}:${raw.id}`, run.session_id, null, noticeFor("workerWhich", raw.text!), undefined, undefined, { target: asked.target });
+        throw new Error("Ask which approval question the requester means. The worker is still waiting.");
+      }
+      if (raw && (bound === "direct" || bound === "open") && asked.ask && (requester || decision === "deny")) {
+        const value = await readWords(raw, bound);
+        if (binding() !== bound) throw new Error(CHANGED);
+        interpreted = value === "approve" ? "allow" : value === "veto" ? "deny" :
+          value === "unreadable" && bound === "direct" ? readTiedDecision(raw.text!, pending.code) : undefined;
+        if (!requester && interpreted === "allow") interpreted = undefined;
+        if (!interpreted) {
+          const clarify = noticeFor("workerClarify", raw.text!);
+          this.#b.enqueue(`worker-clarify:${pending.ask}:${raw.id}`, run.session_id, null, clarify, undefined, undefined, { target: asked.target });
+          throw new Error("The worker is still waiting. The requester was asked to clarify by replying to the original approval question.");
+        }
+      }
+      await readOpenReplies();
+      requireOpenTurn();
+      if (!unchanged()) throw new Error(CHANGED);
       const shared = this.#s.scope().kind !== "user";
-      const checks = decision === "allow" && shared && (pending as { source?: string }).source === "proxy";
+      const checks = decision === "allow" && shared && pending.source === "proxy";
       // The judgement, from what is stored as it is asked: made now, and made again once whoever approved has been asked about.
       const judge = () => {
         // Messages from members, sent after the question was put to them.
@@ -1717,9 +1816,12 @@ export class Tasks implements Wakes {
         const replies = received.events
           .map((event) => ({ event, principal: JSON.parse(event.principal) as Principal }))
           .filter(({ event, principal }) => this.#b.isDecider(principal, event.source));
-        return decidingReply(decision, pending, {
+        unread = false;
+        const deciding = decidingReply(decision, pending, {
           replies,
           unresolved: received.unresolved,
+          workerReply: event => event.id === raw?.id && binding() === bound ? interpreted : undefined,
+          workerVeto,
           // A refusal from any member wins over an approval. That includes one that arrived after
           // this run started and is still waiting in the inbox.
           queued: () =>
@@ -1742,6 +1844,8 @@ export class Tasks implements Wakes {
             ),
           stillStands: (event) => this.#r.stillStands(event),
         });
+        if (decision === "allow") requireReadVetoes();
+        return deciding;
       };
       const deciding = judge();
       // Whoever approved is known as a person only by an account they connected themselves: asked,
@@ -2481,8 +2585,8 @@ export class ItemPaused extends Error {
 /** The text counterpart of a structured approval card, including deny-only questions. */
 export function approvalPrompt(q: ApprovalQuestion): string {
   const what = q.kind === "command" ? `run this command:\n${q.detail}` : q.detail + ".";
-  const how = q.can_approve ? `To approve, reply: approve ${q.code}` : "This is too long to show in full, so it cannot be approved.";
-  return `Task "${q.title}" is paused and needs approval to ${what}\n\n${how}\nTo refuse, reply: deny ${q.code}`;
+  const how = q.can_approve ? "Reply to this question to say whether the worker may proceed." : "This is too long to show in full, so it cannot be approved. Reply to this question to refuse.";
+  return `Task "${q.title}" is paused and needs approval to ${what}\n\n${how}`;
 }
 
 /** What a held request would do, in words. Built from the worker's structured report. */
@@ -2500,7 +2604,7 @@ function renderEnding(task: Row, kind: WorkerEventKind, body: Record<string, unk
   const head = `Task ${task.id} "${task.title}"`;
   if (kind === "needs_input") {
     const what = String(body.what ?? describeRequest(body));
-    const told = body.delivered ? `The people here have already been asked by the system, with the code ${body.code}. Do not ask again. When one of them replies, pass their decision on with answer_task.` : "The question could not be delivered to anyone here.";
+    const told = body.delivered ? `The people here have already been asked by the system about this action. Wait for their reply and use answer_task. If the answer is unclear, ask them to clarify by replying to the approval question.` : "The question could not be delivered to anyone here.";
     return `${head} is paused and needs approval to ${what} ${told}`;
   }
   if (kind === "result") return `${head} finished.${readsOf(body.github_reads)} The worker's own summary (unverified): ${clipResult(String(body.text ?? ""))}`;
