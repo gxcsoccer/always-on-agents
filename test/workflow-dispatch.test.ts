@@ -361,17 +361,24 @@ describe("opt-in workflow dispatch", () => {
         "accepted",
       );
     }));
-  it("parks sealed work at the narrowest ceiling and resumes after a quota change", () =>
+  it("parks a report that would fit the old output allowance and resumes after a quota change", () =>
     within(async (f) => {
       const { id } = await f.activate("ci-follow-up"),
         p = f.open();
-      f.worker(1);
+      const workerBudget = 4096;
+      f.worker(workerBudget);
       await p.receive(id, 1, f.event("failed", 1));
       f.due(id);
       await p.dispatch(id, 1);
       expect(f.requests).toHaveLength(0);
       f.worker(100_000);
       expect(await f.open().dispatch(id, 1)).toBe("delivered");
+      // The retried dispatch has the same input as the parked one. Only the output
+      // reservation takes this request over the original worker budget.
+      const { instructions, input: items, tools: offered } = f.requests[0];
+      const overhead = new TextEncoder().encode(JSON.stringify({ instructions, items, offered })).length + 1024;
+      expect(overhead + 1024).toBeLessThanOrEqual(workerBudget);
+      expect(overhead + 4096).toBeGreaterThan(workerBudget);
       const other = await f.activate("pr-review", { dailyTokens: 1 });
       await p.receive(other.id, 1, f.event("another"));
       f.due(other.id);

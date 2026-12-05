@@ -1,3 +1,5 @@
+import { directoryPilot, directoryPilots } from "./channel-directory-config";
+import { ChannelDirectoryIndex, type DirectoryChange } from "./channel-directory-index";
 import { WorkflowEvents, type WorkflowEffect, type WorkflowFact } from "./workflow-events";
 import type { Entry } from "./connectors/declarations";
 /**
@@ -168,6 +170,7 @@ export interface Tenant {
 const SLOT_TTL_MS = 3 * 60 * 60 * 1_000;
 
 export class Registry extends DurableObject<Env> {
+  #directory?: ChannelDirectoryIndex;
   #guidance?: GithubGuidance;
   get #setup() { return this.#guidance ??= new GithubGuidance(this.env, this.ctx.storage); }
 
@@ -490,6 +493,11 @@ export class Registry extends DurableObject<Env> {
     this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS operator_contacts (connector TEXT NOT NULL, app_id TEXT NOT NULL, open_id TEXT NOT NULL, PRIMARY KEY (connector, app_id, open_id))");
     // One card for each gap of the App and each contact: whether it went, its message, and how many chats it said waited.
     this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS setup_cards (gap TEXT NOT NULL, contact TEXT NOT NULL, state TEXT NOT NULL, message_id TEXT, shown TEXT NOT NULL DEFAULT '', started INTEGER NOT NULL DEFAULT 0, tries INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL, made INTEGER NOT NULL DEFAULT 0, dirty INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (gap, contact))");
+    if (directoryPilots(env).size) {
+      this.#directory = new ChannelDirectoryIndex(ctx.storage);
+      const next = this.#directoryNext();
+      if (next !== null) ctx.waitUntil(this.#seeTo(Math.max(next,Date.now()+1000)));
+    }
   }
 
   /** Adds a column to a table made by an earlier deploy. A no-op once it exists. Whether it was added now. */
@@ -511,6 +519,67 @@ export class Registry extends DurableObject<Env> {
     if (!tenant || !kind || name.length > 500) return;
     const now = Date.now();
     this.ctx.storage.sql.exec("INSERT INTO scopes (name, tenant, kind, first_at, noted_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET noted_at = excluded.noted_at", name, tenant, kind, now, now);
+    if (this.#directory && directoryPilot(this.env,tenant) && this.#directory.pending(tenant,1).length)
+      await this.#seeTo(now + 1_000);
+  }
+
+  async publishDirectory(owner: string, changes: DirectoryChange[], lag: number) {
+    if (!this.#directory || !directoryPilot(this.env,owner.split(":")[0])) return false;
+    this.#directory.publish(owner,changes);
+    this.#directory.sql.exec("INSERT OR REPLACE INTO directory_progress VALUES(?,?,?)",owner.split(":")[0],Date.now(),lag);
+    return true;
+  }
+
+  async directoryMembership(owner: string, realm: string, op: "joined"|"left"|"installed"|"removed", people: string[], at: number) {
+    const tenant = owner.split(":")[0];
+    if (!this.#directory || !directoryPilot(this.env,tenant)) return;
+    this.#directory.membership(owner,realm,op,people,at);
+  }
+
+  async directoryProgress(tenant: string) {
+    if (!directoryPilot(this.env,tenant) || !this.#directory) return null;
+    const row = this.#directory.sql.exec<{remaining:number;oldest:number|null}>(`SELECT count(*) AS remaining,min(first_at) AS oldest
+      FROM directory_owners WHERE tenant=? AND NOT EXISTS(SELECT 1 FROM directory_scanned WHERE owner=name)`,tenant).one();
+    const status = this.#directory.sql.exec<{last_ack_at:number;replay_lag_ms:number}>("SELECT last_ack_at,replay_lag_ms FROM directory_progress WHERE tenant=?",tenant).toArray()[0];
+    return {remaining:row.remaining, oldestUnscannedAt:row.oldest, lastAckAt:status?.last_ack_at ?? null, lastReplayLagMs:status?.replay_lag_ms ?? null};
+  }
+
+  #directoryNext() {
+    if (!this.#directory) return null;
+    let next: number|null = null;
+    for (const tenant of directoryPilots(this.env).keys()) {
+      const at = this.#directory.sql.exec<{at:number|null}>(`SELECT min(max(coalesce(b.retry,0),coalesce(d.checked+604800000,0))) AS at FROM directory_owners s
+        LEFT JOIN directory_backfill b ON b.owner=s.name LEFT JOIN directory_scanned d ON d.owner=s.name
+        WHERE s.tenant=?`,tenant).one().at;
+      if (at !== null) next = Math.min(next ?? Infinity,at);
+    }
+    return next;
+  }
+
+  async #backfillDirectory() {
+    if (!this.#directory) return null;
+    let left = 12;
+    for (const tenant of directoryPilots(this.env).keys()) {
+      for (const {name} of this.#directory.pending(tenant,left)) {
+        left--;
+        this.#directory.registerLinkedGroup(name);
+        const brain = this.env.BRAIN.getByName(name);
+        // Place a retry before the RPC. An unavailable owner cannot strand the rest of the scan.
+        this.#directory.sql.exec("INSERT OR REPLACE INTO directory_backfill VALUES(?,?)",name,Date.now()+60_000);
+        try {
+          const snapshot = await brain.directoryPrepare();
+          if (!snapshot) continue;
+          const {changes,lag} = snapshot;
+          await this.publishDirectory(name,changes,lag);
+          if (await brain.directoryAck(changes)) {
+            this.#directory.sql.exec("INSERT OR REPLACE INTO directory_scanned VALUES(?,?)",name,Date.now());
+            this.#directory.sql.exec("DELETE FROM directory_backfill WHERE owner=?",name);
+          } else this.#directory.sql.exec("UPDATE directory_backfill SET retry=? WHERE owner=?",Date.now()+1_000,name);
+        } catch { /* The recorded retry remains due. */ }
+      }
+      if (left === 0) break;
+    }
+    return this.#directoryNext();
   }
 
   // Candidate locations contain no display data. The Brain owns lifecycle and visibility.
@@ -844,7 +913,10 @@ export class Registry extends DurableObject<Env> {
     this.#requireTenant(tenant);
     const sql = this.ctx.storage.sql;
     this.ctx.storage.transactionSync(() => {
-      sql.exec("INSERT INTO github_installations (installation_id, tenant) VALUES (?, ?) ON CONFLICT(installation_id) DO UPDATE SET tenant = excluded.tenant", installationId, tenant);
+      const changed = sql.exec("INSERT INTO github_installations (installation_id, tenant) VALUES (?, ?) ON CONFLICT(installation_id) DO UPDATE SET tenant = excluded.tenant WHERE github_installations.tenant != excluded.tenant RETURNING tenant", installationId, tenant).toArray();
+      if (changed.length && this.#directory) {
+        for (const pilot of directoryPilots(this.env).keys()) this.#directory.installationChanged(pilot, installationId);
+      }
       // (GitHub says nothing of this: a watch of another tenant waiting on it ends here, in the same step.)
       this.#endWaiting("installation = ? AND tenant != ?", [installationId, tenant], "notset", { why: "gone" });
     });
@@ -1293,7 +1365,13 @@ export class Registry extends DurableObject<Env> {
     if (!/^[A-Za-z0-9_-]{1,100}$/.test(chat)) throw new Error("chat must be a chat id");
     // (Also where it was kept before: an earlier version of this code, brought back, reads that, and
     // must not find a link there that has been taken away since.)
-    if (repo === null) return void (sql.exec("DELETE FROM chat_repo_links WHERE tenant = ? AND chat = ?", tenant, chat), sql.exec("DELETE FROM chat_repos WHERE tenant = ? AND chat = ?", tenant, chat), sql.exec("DELETE FROM chat_repos_gone"));
+    if (repo === null) {
+      sql.exec("DELETE FROM chat_repo_links WHERE tenant=? AND chat=?",tenant,chat);
+      sql.exec("DELETE FROM chat_repos WHERE tenant=? AND chat=?",tenant,chat);
+      sql.exec("DELETE FROM chat_repos_gone");
+      this.#directoryLinksChanged(tenant,chat);
+      return;
+    }
     if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) throw new Error("repo must be owner/name");
     const name = repo.toLowerCase();
     const there = sql.exec<{ version: string }>("SELECT version FROM chat_repo_links WHERE tenant = ? AND chat = ? AND repo = ?", tenant, chat, name).toArray()[0];
@@ -1314,6 +1392,7 @@ export class Registry extends DurableObject<Env> {
       as.tenant_key ?? null,
       as.repo_id !== undefined ? "verified" : null,
     );
+    this.#directoryLinksChanged(tenant,chat);
     return { version, made: true };
   }
 
@@ -1343,7 +1422,14 @@ export class Registry extends DurableObject<Env> {
     // of what an earlier version does, not of this.)
     if (gone.length > 0) sql.exec("DELETE FROM chat_repos WHERE tenant = ? AND chat = ? AND repo = ?", tenant, chat, repo.toLowerCase());
     sql.exec("DELETE FROM chat_repos_gone");
+    if (gone.length) this.#directoryLinksChanged(tenant,chat);
     return gone.length > 0;
+  }
+
+  #directoryLinksChanged(tenant:string,chat:string) {
+    if (!this.#directory || !directoryPilot(this.env,tenant)) return;
+    this.#directory.registerLinkedGroup(scopeName({tenant,kind:"chat",id:chat}));
+    this.ctx.waitUntil(this.#seeTo(Date.now()+1_000).catch(()=>undefined));
   }
 
   /** The repositories a chat's tasks may be lent a credential for (lowercase owner/name), each with its link as it was made. */
@@ -1558,6 +1644,7 @@ export class Registry extends DurableObject<Env> {
     }
     const claimed = claiming && outcome === "linked";
     if (claimed) sql.exec("INSERT INTO github_installations (installation_id, tenant) VALUES (?, ?)", seen.installation, invitation.tenant);
+    if (outcome==="linked" || outcome==="unlinked") this.#directoryLinksChanged(invitation.tenant,invitation.chat);
     // (Full: nothing was done, and the invitation stays open for when there is room; only this visit is over.)
     if (outcome === "full") visit !== undefined && this.#over("visit = ?", visit, now);
     else {
@@ -1667,6 +1754,7 @@ export class Registry extends DurableObject<Env> {
     // (And the waiting watches' own times, apart: SQLite takes only so many parts in one compound SELECT.)
     const identityNext = await this.#deliverLinkNotices(now);
     const waits = [
+      this.#directory ? await this.#backfillDirectory() : null,
       identityNext,
       guidanceEnabled(this.env) ? this.#setup.next() : null,
       sql.exec<{ at: number | null }>("SELECT MIN(next_at) AS at FROM installation_checks").one().at,

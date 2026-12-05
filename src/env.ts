@@ -26,6 +26,8 @@ export interface Env {
   /** "shadow" owns passive definitions; "dispatch" also admits verified events and ticks. */
   TEAM_WORKFLOWS?: string;
   RUN_OUTCOMES?: string;
+  /** Per-agent console directory pilot configuration. Absence leaves native paths alone. */
+  CONSOLE_CHANNEL_DIRECTORY?: string;
   /** Comma-separated tenant IDs enabled for self-service web/Feishu identity linking. */
   PERSON_IDENTITY_LINKING?: string;
   BRAIN_MODEL: string;

@@ -307,7 +307,7 @@ export async function receiveFeishu(env: Env, app: FeishuApp, body: any, defer?:
   }
 
   // What happened in a chat that bears on listening there (a message taken back, people coming and going, the bot taken out).
-  const happened = await chatEvent(env, app, body);
+  const happened = await chatEvent(env, app, body, defer);
   if (happened !== undefined) return happened;
   if (env.GITHUB_CI_FOLLOWUP && body.header?.event_type === "im.message.receive_v1") {
     const msg = body.event?.message,
