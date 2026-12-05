@@ -68,7 +68,6 @@ import { Watch } from "./watch";
 import type { Dest, Mentioned, Opened, SetterEvent, Update } from "../connectors/github-watch";
 import { type Continuation, HAND_OVER, Requests } from "./requests";
 import { currentRevisionFeishu, deliveredReplyText } from "../connectors/feishu";
-import type { ConnectorViewer } from "../connector-viewer";
 import { workflowPage, stopWorkflow, type StopInput } from "./workflow-console";
 import { grantImpact, legacyWorkflowIndex, pauseGrantDependents, restoreAccountTimers } from "./workflow-grant-impact";
 import type { GrantImpact, RevokedGrant } from "../workflow-types";

@@ -1,20 +1,8 @@
 import type { Entry } from "./connectors/declarations";
 import type { ScopeKind } from "./events";
+import type { RunOutcome } from "./run-panel";
 
-// Replace this alias with the canonical RunOutcome import when the logical run owner lands.
-// Public read contract. The logical run owner may add outcomes (see the reply-run outcomes RFC).
-export type TurnOutcome =
-  | "delivered"
-  | "delivery_unconfirmed"
-  | "send_failed"
-  | "execution_error"
-  | "executing"
-  | "incomplete"
-  | "nothing_to_report"
-  | "merged"
-  | "paused"
-  | "unknown"
-  | (string & {});
+export type TurnOutcome = RunOutcome;
 export type WorkflowTurn = {
   at: number | null;
   trigger: string;
