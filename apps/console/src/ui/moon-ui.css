@@ -786,11 +786,11 @@
 .aoa-tl[data-state="now"]::before {
   background: var(--aoa-ink);
 }
-.aoa-tl[data-state="none"]::before {
+.aoa-tl[data-state="off"]::before {
   background: var(--aoa-panel);
   box-shadow: inset 0 0 0 1px var(--aoa-control);
 }
-.aoa-tl[data-state="none"] b {
+.aoa-tl[data-state="off"] b {
   font: var(--aoa-type-body);
   color: var(--aoa-secondary);
 }
@@ -987,4 +987,15 @@
   margin-block: var(--aoa-space-1);
   font: var(--aoa-type-note);
   color: var(--aoa-secondary);
+}
+
+.aoa-verdict__actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--aoa-space-2);
+  margin-top: var(--aoa-space-3);
+}
+.aoa-menu__check {
+  margin-left: auto;
 }

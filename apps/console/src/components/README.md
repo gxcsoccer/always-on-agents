@@ -4,7 +4,7 @@
 
 Run `pnpm --filter @aoa/console dev` from the repository root and open `/components.html` on the local URL printed in the terminal. Each of the fifteen [Moon UI component families](../ui/index.ts) has a light and a dark interactive sample. Wrap new UI in `Surface` and load the generated Moon tokens. The sidebar header contains search and collapse. Settings is the sole footer destination, including account management. A contextual settings link opens the same destination and offers a return to the originating record. Panels, bubbles and dialogs use the 14px panel token.
 
-Run `pnpm check:styles` to check CSS and inline styles. The declaration-specific legacy exceptions in `design/console-style-exceptions.json` expire when their declarations change.
+Run `pnpm check:styles` to check color, typography, corner radius and z-index in CSS and inline styles. Review spacing and motion in the gallery. The declaration-specific legacy exceptions in `design/console-style-exceptions.json` expire when their declarations change.
 
 The table below describes the existing workbench components, available at `/components.html?legacy`. Both galleries use local fixtures.
 

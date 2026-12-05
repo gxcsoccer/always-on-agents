@@ -2,7 +2,8 @@ import { AlertDialog as RadixDialog, DropdownMenu } from "radix-ui";
 import type { ReactElement, ReactNode } from "react";
 import { useEffect } from "react";
 import { OverlaySurface } from "./Surface";
-import { Button } from "./controls";
+import { Button, Glyph } from "./controls";
+import { IconCheck } from "@tabler/icons-react";
 
 export function Dialog({
   trigger,
@@ -47,7 +48,9 @@ export function Dialog({
 export function Menu({
   trigger,
   items,
+  selected,
 }: {
+  selected?: string;
   trigger: ReactElement;
   items: { label: string; onSelect: () => void }[];
 }) {
@@ -57,15 +60,33 @@ export function Menu({
       <DropdownMenu.Portal>
         <OverlaySurface>
           <DropdownMenu.Content align="end" sideOffset={4} className="aoa-menu">
-            {items.map((item) => (
-              <DropdownMenu.Item
-                className="aoa-menu__item"
-                key={item.label}
-                onSelect={item.onSelect}
-              >
-                {item.label}
-              </DropdownMenu.Item>
-            ))}
+            {selected !== undefined ? (
+              <DropdownMenu.RadioGroup value={selected}>
+                {items.map((item) => (
+                  <DropdownMenu.RadioItem
+                    className="aoa-menu__item"
+                    key={item.label}
+                    value={item.label}
+                    onSelect={item.onSelect}
+                  >
+                    {item.label}
+                    <DropdownMenu.ItemIndicator className="aoa-menu__check">
+                      <Glyph icon={IconCheck} inline />
+                    </DropdownMenu.ItemIndicator>
+                  </DropdownMenu.RadioItem>
+                ))}
+              </DropdownMenu.RadioGroup>
+            ) : (
+              items.map((item) => (
+                <DropdownMenu.Item
+                  className="aoa-menu__item"
+                  key={item.label}
+                  onSelect={item.onSelect}
+                >
+                  {item.label}
+                </DropdownMenu.Item>
+              ))
+            )}
           </DropdownMenu.Content>
         </OverlaySurface>
       </DropdownMenu.Portal>

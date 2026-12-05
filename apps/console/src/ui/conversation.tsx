@@ -45,7 +45,7 @@ export function Message({
             <span data-level={status.level}>{status.label}</span>
             {status.duration && <span>{status.duration}</span>}
             <button type="button" onClick={status.onDetails}>
-              查看详情 <Glyph inline icon={IconChevronRight} />
+              详情 <Glyph inline icon={IconChevronRight} />
             </button>
           </div>
         )}
@@ -56,28 +56,35 @@ export function Message({
 export type Step = {
   id: string;
   title: string;
-  time?: string;
   reason?: string;
   evidence?: { label: string; href?: string }[];
-  state?: "done" | "now" | "none";
-  level?: Attention;
-};
+} & (
+  | { state: "off"; time?: never; level?: never }
+  | { state?: "done" | "now"; time?: string; level?: Attention }
+);
 export function Steps({
   items,
   conclusion,
 }: {
   items: Step[];
-  conclusion?: { label: string; level?: Attention; reason: string; action?: ReactNode };
+  conclusion?: {
+    label: string;
+    level?: Attention;
+    outcome: string;
+    advice?: string;
+    actions?: ReactNode;
+  };
 }) {
   return (
-    <div className="aoa-steps">
+    <div>
       {conclusion && (
         <header className="aoa-verdict">
           <h3>
             <span data-level={conclusion.level}>{conclusion.label}</span>
           </h3>
-          <p>{conclusion.reason}</p>
-          {conclusion.action}
+          <p>{conclusion.outcome}</p>
+          {conclusion.advice && <p>{conclusion.advice}</p>}
+          {conclusion.actions && <div className="aoa-verdict__actions">{conclusion.actions}</div>}
         </header>
       )}
       <ol className="aoa-timeline" aria-label="执行步骤">

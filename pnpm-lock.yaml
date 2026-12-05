@@ -22,7 +22,7 @@ importers:
         specifier: ^5.20261008.1
         version: 5.20261118.1
       postcss:
-        specifier: 8.5.33
+        specifier: ^8.5.33
         version: 8.5.33
       typescript:
         specifier: ^6.0.3

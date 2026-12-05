@@ -1,6 +1,8 @@
 import { useCallback, useState, type ReactNode } from "react";
 import {
   IconBrandGithub,
+  IconChevronDown,
+  IconFileText,
   IconChecklist,
   IconDots,
   IconMessages,
@@ -15,6 +17,7 @@ import {
   Dialog,
   EmptyState,
   Filters,
+  Glyph,
   IconButton,
   Menu,
   Message,
@@ -70,10 +73,10 @@ const receiptSteps: Step[] = [
   {
     id: "receive",
     title: "收到了部署完成通知",
-    time: "09:21:00",
+    time: "09:21",
     evidence: [{ label: "发布系统" }],
   },
-  { id: "send", title: "把摘要发到预发群", time: "09:21:01" },
+  { id: "send", title: "把摘要发到预发群", time: "1 秒" },
   {
     id: "receipt",
     title: "回执超时，送达未确认",
@@ -305,17 +308,18 @@ function WorkExample({ filter = false }: { filter?: boolean }) {
           value={scope}
           onChange={setScope}
         >
-          <select
-            aria-label="来源"
-            className="aoa-select"
-            value={source}
-            onChange={(e) => setSource(e.target.value)}
-          >
-            <option value="">全部来源</option>
-            {work.map((row) => (
-              <option key={row.source}>{row.source}</option>
-            ))}
-          </select>
+          <Menu
+            trigger={
+              <Button className="aoa-select" aria-label={"来源，" + (source || "全部来源")}>
+                {source || "全部来源"} <Glyph icon={IconChevronDown} inline />
+              </Button>
+            }
+            selected={source || "全部来源"}
+            items={["", ...new Set(work.map((row) => row.source))].map((value) => ({
+              label: value || "全部来源",
+              onSelect: () => setSource(value),
+            }))}
+          />
           <SearchField label="搜索标题" value={query} onChange={setQuery} />
         </Filters>
       )}
@@ -431,6 +435,24 @@ function ToolbarExample() {
   );
 }
 function StepsExample() {
+  const [verified, setVerified] = useState(false);
+  const [subpage, setSubpage] = useState<"settings" | "evidence">();
+  if (subpage)
+    return (
+      <div className="gallery-stack">
+        <Button variant="quiet" onClick={() => setSubpage(undefined)}>
+          返回通知详情
+        </Button>
+        {subpage === "settings" ? (
+          <WebhookSettings />
+        ) : (
+          <Panel title="回执记录">
+            <PanelValue label="来源" value="发布系统" />
+            <PanelValue label="最后结果" value={verified ? "已收到回执" : "等待回执超时"} />
+          </Panel>
+        )}
+      </div>
+    );
   return (
     <Tabs
       label="执行示例"
@@ -442,11 +464,36 @@ function StepsExample() {
           content: (
             <Steps
               conclusion={{
-                label: "送达未确认",
-                level: "unsure",
-                reason: "可以核对发布系统的回执地址，确认预发群是否收到通知。",
+                label: verified ? "已送达" : "送达未确认",
+                level: verified ? undefined : "unsure",
+                outcome: verified
+                  ? "发布系统已回报预发群收到部署摘要。"
+                  : "部署摘要已发出，发布系统尚未返回回执。",
+                advice: verified ? undefined : "可重新查询这次发送的结果，或核对回执地址。",
+                actions: (
+                  <>
+                    {!verified && (
+                      <Button variant="primary" onClick={() => setVerified(true)}>
+                        查询回执
+                      </Button>
+                    )}
+                    <Button onClick={() => setSubpage("settings")}>打开渠道设置</Button>
+                    <IconButton
+                      icon={IconFileText}
+                      label="查看回执记录"
+                      onClick={() => setSubpage("evidence")}
+                    />
+                  </>
+                ),
               }}
-              items={receiptSteps}
+              items={
+                verified
+                  ? [...receiptSteps, { id: "verify", title: "查到预发群的送达回执", time: "1 秒" }]
+                  : [
+                      ...receiptSteps,
+                      { id: "unreached", title: "还没到：确认预发群收到摘要", state: "off" },
+                    ]
+              }
             />
           ),
         },
@@ -458,13 +505,15 @@ function StepsExample() {
               conclusion={{
                 label: "等你确认",
                 level: "wait",
-                reason: "请先核对回归摘要，再决定是否发给发布群。",
+                outcome: "回归摘要草稿已整理。",
+                advice: "请核对摘要，再决定是否发给发布群。",
               }}
               items={[
-                { id: "write", title: "整理了回归摘要" },
+                { id: "write", title: "整理了回归摘要", time: "09:26" },
                 {
                   id: "ask",
                   title: "等你确认摘要",
+                  time: "已 6 分",
                   level: "wait",
                   reason: "确认后发送给发布群成员。",
                 },
@@ -480,16 +529,18 @@ function StepsExample() {
               conclusion={{
                 label: "没有完成",
                 level: "fail",
-                reason: "请环境管理员补齐运行时，再重新运行测试。",
+                outcome: "沙箱缺少运行时，测试未启动。",
+                advice: "请环境管理员补齐运行时，再重新运行测试。",
               }}
               items={[
                 {
                   id: "run",
                   title: "启动测试时没有找到运行时",
+                  time: "09:18",
                   level: "fail",
                   evidence: [{ label: "退出码 127" }],
                 },
-                { id: "skip", title: "没有走到：生成用例报告", state: "none" },
+                { id: "skip", title: "没有走到：生成用例报告", state: "off" },
               ]}
             />
           ),

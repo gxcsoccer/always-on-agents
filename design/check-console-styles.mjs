@@ -4,6 +4,8 @@ import { fileURLToPath } from "node:url";
 import postcss from "postcss";
 import ts from "typescript";
 
+// Checks color, typography, corner radius and z-index in console CSS and inline literals.
+// Spacing and motion are reviewed in the gallery.
 // Each exception identifies one existing declaration, including its selector.
 // A duplicate occurrence, new selector, or obsolete exception fails the check.
 const root = fileURLToPath(new URL("../apps/console/src/", import.meta.url));
