@@ -2,6 +2,7 @@
  * Timers: a due timer becomes an event in the inbox; it never runs the agent directly. One part
  * of the Brain, on the shared store.
  */
+import { compareTrigger, tickDue } from "../connector-triggers";
 import { settled } from "../connectors";
 import type { Target } from "../events";
 import { TIMER_FROM_BEFORE, TIMER_TO_BE_SET_ANEW } from "./schema";
@@ -80,7 +81,10 @@ export class Timers implements Wakes {
         const waiting = Boolean(timer.every_s) && this.#s.rows("SELECT 1 FROM inbox WHERE source = 'timer' AND status = 'pending' AND json_extract(principal, '$.id') = ? LIMIT 1", timer.id).length > 0;
         // The last one says that it ended, and stands in place of one still waiting: one reminder, not two.
         if (last && waiting) this.#s.sql.exec("UPDATE inbox SET status = 'done' WHERE source = 'timer' AND status = 'pending' AND json_extract(principal, '$.id') = ?", timer.id);
-        if (!stale && (!waiting || last)) {
+        const fire = !stale && (!waiting || last);
+        compareTrigger("timer", fire, () => tickDue(timer.every_s ? "recurring" : "once", Boolean(stale), Boolean(waiting), last),
+          (event, fields) => this.#s.log(event, fields));
+        if (fire) {
           this.#s.insertEvent({
             source: "timer",
             source_id: `${timer.id}:${timer.due_at}`,

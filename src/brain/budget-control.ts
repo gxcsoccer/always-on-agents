@@ -1,3 +1,4 @@
+import { compareTrigger, turnBudget } from "../connector-triggers";
 import type { Env } from "../env";
 import type { Principal } from "../events";
 import { respond } from "../model/openai";
@@ -79,7 +80,10 @@ export class BudgetControl {
       const hold = bytes(JSON.stringify({ instructions, input, tools })) + outputLimit + 1024;
       const used = Number(this.store.meta(meter) ?? 0);
       if (!this.host.stands(event)) return "budget";
-      if (used + hold > limit) { save(deferred); return "budget"; }
+      const exhausted = used + hold > limit;
+      compareTrigger("budget", exhausted ? "defer" : "control", () => turnBudget(false, true, hold <= limit - used),
+        (name, fields) => this.store.log(name, fields));
+      if (exhausted) { save(deferred); return "budget"; }
       this.store.transaction(() => { this.store.setMeta(meter, String(used + hold)); save("budget"); });
       const response = await respond({ baseUrl: this.host.env.OPENAI_BASE_URL, apiKey: this.host.env.OPENAI_API_KEY, model: this.host.env.BRAIN_MODEL,
         instructions, input, tools, maxOutputTokens: outputLimit, singleAttempt: true }).catch(() => undefined);
