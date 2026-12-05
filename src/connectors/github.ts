@@ -595,7 +595,11 @@ export async function handleGithubWebhook(request: Request, env: Env): Promise<R
       if (!Number.isFinite(item.occurred)) continue;
       const { revision, ...fields } = item;
       const { digest } = await import("./declarations/content");
-      await registry(env).recordWorkflowEvent(tenant, { ...fields, key: await digest(revision), event:type,
+      // Only provider object identities can join a native receipt.
+      const providerRef = type === "issue_comment" && payload.action === "created" && Number.isSafeInteger(payload.comment?.id) ? "comment:"+payload.comment.id :
+        type === "pull_request_review" && payload.action === "submitted" && Number.isSafeInteger(payload.review?.id) ? "review:"+payload.review.id :
+        ci ? "commit:"+ci.head : undefined;
+      await registry(env).recordWorkflowEvent(tenant, { ...fields, ...(providerRef && {providerRef}), key: await digest(revision), event:type,
         repository:repoName.toLowerCase(), repositoryId:payload.repository.id, installation });
     }
   }

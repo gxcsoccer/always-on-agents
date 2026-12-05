@@ -2709,10 +2709,19 @@ export class GithubGrant extends DurableObject<Env> {
 
   async #post(call: string, recheck: Recheck): Promise<Op | "unauthorised" | "later" | "not_yet" | "held" | undefined> {
     const op = await this.op(call);
-    if (!op || op.stage === "posted" || op.stage === "failed") return op;
+    if (!op || op.stage === "failed") return op;
+    if (op.stage === "posted") return op;
     const end = async (stage: Op["stage"], more: Partial<Op> = {}) => {
       const now: Op = { ...op, ...more, stage };
       await this.ctx.storage.put(`op:${call}`, now);
+      if (this.env.TEAM_WORKFLOWS === "dispatch" && call.startsWith('["') &&
+          stage === "posted" && now.kind === "comment" && now.comment && now.brain && this.ctx.id.name) {
+        try {
+          await this.env.BRAIN.getByName(now.brain).workflowCommentPosted(call,this.ctx.id.name,now.repo_id,now.comment.id);
+        } catch {
+          console.warn("workflow_comment_receipt_unavailable");
+        }
+      }
       return now;
     };
     // One kept from before things were done at once: sent only where it was approved on a card as an account (and, below,

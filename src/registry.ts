@@ -1,4 +1,4 @@
-import { WorkflowEvents, type WorkflowFact } from "./workflow-events";
+import { WorkflowEvents, type WorkflowEffect, type WorkflowFact } from "./workflow-events";
 import type { Entry } from "./connectors/declarations";
 /**
  * The tenant registry: who the tenants are, which API key belongs to which tenant, and how external
@@ -188,6 +188,9 @@ export class Registry extends DurableObject<Env> {
 
   // An aggregate for a verified workflow preview. Include only selected watch kinds. Incomplete
   // history (for example CI signals) is reported separately by the caller.
+  recordWorkflowEffect(tenant: string, resource: number, installation: string, providerRef: string, cause: WorkflowEffect) {
+    if (this.env.TEAM_WORKFLOWS === "dispatch") new WorkflowEvents(this.ctx.storage.sql).effect(tenant,resource,installation,providerRef,cause,Date.now());
+  }
   async recordWorkflowEvent(tenant: string, fact: WorkflowFact) {
     if (this.env.TEAM_WORKFLOWS !== "dispatch") return;
     const listeners = new WorkflowEvents(this.ctx.storage.sql).record(tenant, fact, Date.now());

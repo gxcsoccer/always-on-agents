@@ -39,6 +39,10 @@ function conversation(state: DurableObjectState) {
     new WorkflowChat({ ...env, TEAM_WORKFLOWS: mode } as Env, state.storage, store, {
       verified: (e) => !absent.has(e.id),
       member: async () => !blocked,
+      readReply: async (_question, words) => {
+        if (["yes","ok","同意","就按这版"].includes(words)) return "allow";
+        if (words === "no") return "deny";
+      },
       inspect: async (_env, src, d) =>
         src.actor.entry.subject === "visitor"
           ? undefined

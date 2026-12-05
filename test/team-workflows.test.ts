@@ -30,6 +30,7 @@ function fixture(storage: DurableObjectStorage, catalog: Catalog) {
         account: "member", place: actor.place, resource: "item", basisRevision: "current" }], estimate: { turnsPerDay: null, basis: "no history" } },
     resource: (_ref, input) => (input as { item: number }).item === 7 ? "item" : undefined,
     validProbe: () => false, stands: async () => !revoked && access, canControl: async actor => actor.entry.subject === setter.entry.subject,
+    readReply: async (_ref, words) => words === "可以" ? "allow" : words === "不同意" ? "deny" : undefined,
     shown: async (ref, hash) => shown.get(JSON.stringify([ref, hash])), reply: async event => replies.get(event),
   };
   const open = (flag: string | undefined = "shadow") => teamWorkflowOwner({ TEAM_WORKFLOWS: flag }, storage, setter.tenant, host);

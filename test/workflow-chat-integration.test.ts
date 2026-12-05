@@ -64,7 +64,7 @@ describe("Feishu workflow conversations", () => {
     );
     expect(delivery.status).toBe("sent");
     expect(delivery.subject).toMatch(/^feishu:message:/);
-    model.replies([call("team_workflow", { operation: "answer" })], [say("")]);
+    model.replies([call("team_workflow", { operation: "answer" })], [say(JSON.stringify({decision:"approve"}))], [say("")]);
     await chat.saysViaFeishu("ok", delivery.subject.slice("feishu:message:".length));
     const definitions = await rowsOf(
       chat.stub,
