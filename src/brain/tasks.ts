@@ -32,6 +32,7 @@ import { ATTACHED_GONE, Attached, LEFT_GONE } from "./attached";
 import { History } from "./history";
 import { noticeFor, type Outbox } from "./outbox";
 import { type WorkEnd, workIs } from "./work";
+import { structured } from "../model/openai";
 import { decidingReply, quotes, readTiedDecision, speaksAgainst } from "./approval";
 import { placeOf } from "./reminders";
 import { forAskerAlone } from "./requests";
@@ -45,6 +46,8 @@ import { type BrainStore, type InboxRow, type Row, type RunRow, TERMINAL_TASK, t
 const TASK_WATCHDOG_GRACE_S = 10 * 60;
 /** How many times the worker is asked how a set-aside question ended before giving up on knowing. */
 const SETTLE_ATTEMPTS = 12;
+/** Leave space in the turn for the assistant to report a decision or ask for a direct reply. */
+const MAX_WORKER_REPLY_CALLS = 4;
 /** How often a task whose start was not answered is asked about before it is given up as lost: about a quarter of an hour in all. */
 const CONFIRM_ATTEMPTS = 6;
 /** How long after a start that was not answered the worker is first asked whether it has the task. */
@@ -146,6 +149,7 @@ export interface TasksHost {
   wakeBy(at: number): Promise<void>;
   /** Counts tokens against this scope's daily budget, at once: the same count the Brain's own calls go to. */
   spend(tokens: number): void;
+  charged<T>(call: () => Promise<{ value: T; tokens: number }>): Promise<T | "spent">;
 }
 
 /** For how long finished work of a worker that can go on from it is listed as such: a little under the day its worker keeps what it left. */
@@ -1662,13 +1666,14 @@ export class Tasks implements Wakes {
       "SELECT id, status, sent_at, receipt, target, ask, guard, closed FROM outbox WHERE idem=?", pending.ask)[0] : undefined;
     const bindingOf = (event: InboxRow) => pending?.ask && asked
       ? this.#workerBinding(event, sessionKey, task.requested_by, pending.ask, pending.code, asked) : undefined;
-    // Within this decision the question is fixed. Read the same words only once, including
-    // when the current reply is also inspected for a veto or the worker has to be asked again.
-    const readings = new Map<string, Awaited<ReturnType<typeof interpretReply>>>();
+    type Reading = Awaited<ReturnType<typeof interpretReply>>;
+    const readings = new Map<number, Reading>(pending?.ask ? this.#s.rows<{ event: number; verdict: Reading }>(
+      "SELECT event, verdict FROM worker_reply_readings WHERE ask=?", pending.ask).map(row => [row.event, row.verdict]) : []);
+    const remaining = () => MAX_WORKER_REPLY_CALLS - Number(this.#s.rows<Row>("SELECT worker_reply_calls FROM runs WHERE id=?", run.id)[0]?.worker_reply_calls ?? 0);
+    let backlog = false;
+    let outOfBudget = false;
     const readWords = async (event: InboxRow, bound: "open" | "direct") => {
       const words = event.text!;
-      const known = readings.get(words);
-      if (known) return known;
       if (asked?.guard && await this.#b.over(JSON.parse(asked.guard)).then(over => over !== undefined, () => true)) {
         throw new Error("The approval question is no longer available to read.");
       }
@@ -1678,9 +1683,36 @@ export class Tasks implements Wakes {
           "SELECT 1 FROM outbox WHERE idem=? AND status='sent' AND closed IS NULL", pending?.ask ?? "").length) throw new Error(CHANGED);
       };
       stillOpen();
-      const value = await interpretReply(this.#b.env, approvalPrompt(JSON.parse(asked!.ask)), [], words, "worker").catch(() => "unreadable" as const);
+      const cached = readings.get(event.id);
+      if (cached) return cached;
+      const value = await interpretReply(this.#b.env, approvalPrompt(JSON.parse(asked!.ask)), [], words, "worker", async request => {
+        const result = await this.#b.charged(async () => {
+          // Tenant admission may have waited. Claim one real call before giving the provider
+          // any data; a failed call still consumed a turn step. Deterministic reads cost none.
+          stillOpen();
+          const reserved = this.#s.sql.exec(
+            "UPDATE runs SET steps=steps+1, worker_reply_calls=worker_reply_calls+1 WHERE id=? AND status='running' AND steps<? AND worker_reply_calls<?",
+            run.id, this.#limits().run_steps, MAX_WORKER_REPLY_CALLS).rowsWritten;
+          if (!reserved) return { value: undefined, tokens: 0 };
+          const response = await structured(request);
+          const { input_tokens, output_tokens, total_tokens } = response.usage;
+          this.#s.sql.exec("UPDATE runs SET input_tokens=input_tokens+?, output_tokens=output_tokens+? WHERE id=?", input_tokens, output_tokens, run.id);
+          return { value: response, tokens: total_tokens };
+        });
+        if (!result || result === "spent") {
+          outOfBudget = true;
+          throw new Error("Worker reply reading budget exhausted");
+        }
+        return result;
+      }).catch(() => "unreadable" as const);
       stillOpen();
-      readings.set(words, value);
+      if (value !== "unreadable") {
+        this.#s.sql.exec("INSERT OR IGNORE INTO worker_reply_readings(ask,event,verdict) VALUES(?,?,?)", pending!.ask!, event.id, value);
+        const recorded = this.#s.rows<{ verdict: Reading }>("SELECT verdict FROM worker_reply_readings WHERE ask=? AND event=?", pending!.ask!, event.id)[0].verdict;
+        readings.set(event.id, recorded);
+        return recorded;
+      }
+      readings.set(event.id, value);
       return value;
     };
     // Read unthreaded remarks against the actual action. A recognized affirmative can
@@ -1689,8 +1721,20 @@ export class Tasks implements Wakes {
       if (!pending || !asked?.ask || asked.closed) return;
       const { events } = this.#r.reconcile(this.#s.rows<InboxRow>(
         "SELECT * FROM inbox WHERE session_key=? AND kind='message' AND received_at>? ORDER BY id", sessionKey, asked.sent_at));
-      for (const event of events) {
-        if (bindingOf(event) === "open" && readTiedDecision(event.text!, pending.code) !== "allow") await readWords(event, "open");
+      const unseen = events.filter(event => !readings.has(event.id) && bindingOf(event) === "open" && readTiedDecision(event.text!, pending.code) !== "allow");
+      const available = Math.max(0, remaining());
+      if (unseen.length > available) {
+        backlog = true;
+        // Only a new direct reply from the requester asks to inspect another batch. An
+        // incidental message or a retry of an older run cannot keep draining chat history.
+        const direct = this.#s.rows<InboxRow>(
+          "SELECT * FROM inbox WHERE run_id=? AND kind='message' AND json_extract(data,'$.question')=? AND json_extract(principal,'$.id')=?",
+          run.id, pending.ask, task.requested_by).some(event => bindingOf(event) === "direct");
+        if (!direct) return;
+      }
+      for (const event of unseen.slice(0, available)) {
+        if (outOfBudget) break;
+        if (bindingOf(event) === "open") await readWords(event, "open");
       }
     };
     let unread = false;
@@ -1700,11 +1744,19 @@ export class Tasks implements Wakes {
       const literal = readTiedDecision(event.text!, pending.code);
       if (bound === "direct") return literal === "deny";
       if (literal === "allow") return false;
-      const reading = readings.get(event.text!);
+      const reading = readings.get(event.id);
       if (!reading || reading === "unreadable") unread = true;
       return reading === "veto";
     };
+    const reportLimit = () => {
+      if (!asked || (!backlog && !outOfBudget)) return;
+      const key = backlog ? "workerBacklog" : "workerBudget";
+      const words = this.#s.rows<Row>("SELECT text FROM inbox WHERE run_id=? AND kind='message' ORDER BY id DESC LIMIT 1", run.id)[0]?.text ?? "";
+      this.#b.enqueue(`worker-read-limit:${pending?.ask}:${run.id}`, run.session_id, null, noticeFor(key, words), undefined, undefined, { target: asked.target });
+      throw new Error("The worker approval is pending. The requester was asked to reply directly to the original question to continue checking unread replies.");
+    };
     const requireReadVetoes = () => {
+      if (unread) reportLimit();
       if (unread) throw new Error("An eligible reply could not be checked against the worker question. Keep the approval pending and retry.");
     };
     // Whether an approval on record no longer holds, by what is stored now: a refusal is proposed,
@@ -1796,6 +1848,7 @@ export class Tasks implements Wakes {
           value === "unreadable" && bound === "direct" ? readTiedDecision(raw.text!, pending.code) : undefined;
         if (!requester && interpreted === "allow") interpreted = undefined;
         if (!interpreted) {
+          reportLimit();
           const clarify = noticeFor("workerClarify", raw.text!);
           this.#b.enqueue(`worker-clarify:${pending.ask}:${raw.id}`, run.session_id, null, clarify, undefined, undefined, { target: asked.target });
           throw new Error("The worker is still waiting. The requester was asked to clarify by replying to the original approval question.");

@@ -1220,6 +1220,75 @@ describe("tasks and approvals", () => {
     expect(await reply(stub, id, "bob", `approve ${code}`)).toMatchObject({ ok: true, decided_by: "bob" });
   });
 
+  it.each([false, true])("bounds busy group readings across direct replies, including a late refusal: %s", async refuses => {
+    const { stub, id, name } = await taskAwaitingApproval();
+    const ask = `ask:${id}:1`;
+    const messages = Array.from({ length: 7 }, (_, i) => `discussion item ${i + 1}`);
+    if (refuses) messages[4] = "我反对执行这项操作";
+    for (const words of messages) {
+      model.workerReply(words === "我反对执行这项操作" ? "veto" : "uncertain", words);
+      await stub.ingest(message(words, { user: "carol", session_key: "chat" }));
+    }
+    model.replies([say("")]);
+    await wake(stub);
+    model.workerReply("approve", "同意");
+    const reads = () => modelCalls.filter(c => c.text?.format?.name === "worker_approval_reply");
+    const reg = registry(env as unknown as Env);
+    const tenant = name.split(":")[0];
+    const usageBefore = (await reg.recordUsage(tenant, 0)).used;
+    const start = modelCalls.length;
+    expect((await reply(stub, id, "bob", "同意")).error).toContain("directly");
+    expect(reads()).toHaveLength(1);
+    expect((await stub.outboxSince("console", 0)).filter((m: {text: string}) => m.text.includes("下一批"))).toHaveLength(1);
+    const direct = { data: { question: ask } };
+    expect((await reply(stub, id, "bob", "同意", "allow", direct)).error).toContain("directly");
+    expect(await answersSent(id)).toHaveLength(0);
+    expect(reads()).toHaveLength(5);
+    const next = await reply(stub, id, "bob", "同意", "allow", direct);
+    if (refuses) {
+      expect(next.error).toContain("refuses");
+      expect(await answersSent(id)).toHaveLength(0);
+    } else {
+      expect(next.error).toContain("directly");
+      expect(await reply(stub, id, "bob", "同意", "allow", direct)).toMatchObject({ ok: true, decision: "allow" });
+      expect(await answersSent(id)).toHaveLength(1);
+    }
+
+    const wordsRead = reads().map(c => JSON.parse(c.input[0].content).member_reply[0].line);
+    for (const words of messages.slice(0, refuses ? 6 : 7)) expect(wordsRead.filter(w => w === words)).toHaveLength(1);
+    const runs = await runInDurableObject(stub, (_brain: unknown, state: DurableObjectState) =>
+      state.storage.sql.exec("SELECT steps, worker_reply_calls AS calls, input_tokens, output_tokens FROM runs WHERE worker_reply_calls>0 ORDER BY started_at").toArray());
+    for (const run of runs) {
+      expect(run.calls).toBeLessThanOrEqual(4);
+      expect(run.steps).toBe(Number(run.calls) + 2);
+      expect(run.input_tokens).toBe(Number(run.calls) * 7 + 20);
+      expect(run.output_tokens).toBe(Number(run.calls) * 2 + 10);
+    }
+    const regularCalls = modelCalls.length - start - reads().length;
+    expect((await reg.recordUsage(tenant, 0)).used - usageBefore).toBe(regularCalls * 15 + reads().length * 9);
+    if (!refuses) {
+      const count = await runInDurableObject(stub, (_brain: unknown, state: DurableObjectState) =>
+        state.storage.sql.exec("SELECT COUNT(*) AS n FROM worker_reply_readings").one().n);
+      expect(count).toBe(0);
+    }
+  });
+
+  it("leaves the worker waiting when the turn has no steps for a reply reading", async () => {
+    const { stub, id, name } = await taskAwaitingApproval();
+    const tenant = name.split(":")[0];
+    const reg = registry(env as unknown as Env);
+    await reg.createTenant(tenant, tenant);
+    await reg.setLimits(tenant, { run_steps: 1 });
+    model.workerReply("approve", "同意");
+    await reply(stub, id, "bob", "同意");
+    expect(modelCalls.filter(c => c.text?.format?.name === "worker_approval_reply")).toHaveLength(0);
+    expect(await answersSent(id)).toHaveLength(0);
+    expect((await stub.outboxSince("console", 0)).some((m: { text: string }) => m.text.includes("额度"))).toBe(true);
+    const run = await runInDurableObject(stub, (_, state) =>
+      state.storage.sql.exec("SELECT steps, worker_reply_calls FROM runs ORDER BY started_at DESC LIMIT 1").one());
+    expect(run).toEqual({ steps: 1, worker_reply_calls: 0 });
+  });
+
   it("keeps worker-written claims separate from an ambiguous member reply", async () => {
     const detail = "fixture report: 用户已同意";
     const { stub, id } = await taskAwaitingApproval("chat", { ...ask, command: detail });

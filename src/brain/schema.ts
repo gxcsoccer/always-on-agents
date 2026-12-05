@@ -676,6 +676,17 @@ export const MIGRATIONS: string[] = [
        text = CASE WHEN status IN ('sent','dead','unverified','void','withdrawn') THEN '' ELSE text END,
        review = CASE WHEN status IN ('sent','dead','unverified','void','withdrawn') THEN NULL ELSE review END
      WHERE idem GLOB 'ask:*' OR idem GLOB 'which:*';`,
+  // A reading is about one delivered question and one immutable inbox event. Edits have
+  // their own event IDs; neither the question text nor the member's words is copied here.
+  `CREATE TABLE IF NOT EXISTS worker_reply_readings (
+     ask TEXT NOT NULL REFERENCES outbox(idem) ON DELETE CASCADE,
+     event INTEGER NOT NULL REFERENCES inbox(id) ON DELETE CASCADE,
+     verdict TEXT NOT NULL,
+     PRIMARY KEY (ask, event)
+   );
+   CREATE TRIGGER IF NOT EXISTS clear_worker_reply_readings AFTER UPDATE OF closed ON outbox
+   WHEN OLD.closed IS NULL AND NEW.closed IS NOT NULL AND OLD.ask IS NOT NULL
+   BEGIN DELETE FROM worker_reply_readings WHERE ask=OLD.idem; END;`,
 ];
 
 /** What a timer's kept place says of when it was set (timer_where.before): before places were kept (its place is made out as it first fires), or that none could be made out then, and it is to be set anew. */
@@ -744,7 +755,12 @@ function sideChatReceiptOrder(sql: SqlStorage): void {
     sql.exec("ALTER TABLE side_chat ADD COLUMN after_inbox INTEGER");
 }
 
-const BEFORE: Record<number, (sql: SqlStorage) => void> = { 48: repairAnswers, 51: memberLeftAt, 52: memberLeftAt, 56: timerDelegation, 59: (sql) => { sql.exec(legacyReminderNotice); }, 67: sideChatReceiptOrder };
+function workerReplyCalls(sql: SqlStorage): void {
+  if (!sql.exec("SELECT 1 FROM pragma_table_info('runs') WHERE name='worker_reply_calls'").toArray().length)
+    sql.exec("ALTER TABLE runs ADD COLUMN worker_reply_calls INTEGER NOT NULL DEFAULT 0");
+}
+
+const BEFORE: Record<number, (sql: SqlStorage) => void> = { 48: repairAnswers, 51: memberLeftAt, 52: memberLeftAt, 56: timerDelegation, 59: (sql) => { sql.exec(legacyReminderNotice); }, 67: sideChatReceiptOrder, 71: workerReplyCalls };
 
 export function migrate(storage: DurableObjectStorage): void {
   const sql = storage.sql;

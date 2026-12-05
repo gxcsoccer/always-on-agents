@@ -58,7 +58,7 @@ export function installFakeModel() {
       const parts = JSON.parse(body.input[0].content).member_reply as { line: string }[];
       const result = workerReadings.get(parts.map(part => part.line).join("\n")) ?? workerDecision;
       if (result === "unavailable") return new Response("unavailable", { status: 400 });
-      return Response.json({ status: "completed", output: [say(JSON.stringify({ decision: result ?? "uncertain" }))] });
+      return Response.json({ status: "completed", output: [say(JSON.stringify({ decision: result ?? "uncertain" }))], usage: { input_tokens: 7, output_tokens: 2, total_tokens: 9 } });
     }
     const next = script.shift();
     if (!next) throw new Error("the fake model was called more often than the test scripted");

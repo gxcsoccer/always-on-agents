@@ -211,6 +211,7 @@ export class BrainAgent extends DurableObject<Env> {
       wakeBy: (at) => this.#wakeBy(at),
       // The same count the run loop adds its own calls to, written at once.
       spend: (tokens) => this.#runner.spend(tokens),
+      charged: call => this.#runner.charged(call),
     });
     this.#workflows = new WorkflowChat(this.env, ctx.storage, this.#store, {
       verified: e => this.#isDecider(JSON.parse(e.principal), e.source) && this.#revisions.stillStands(e),

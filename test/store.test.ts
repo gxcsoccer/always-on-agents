@@ -33,7 +33,7 @@ describe("the steps a Brain's database is brought up to date by", () => {
         }
       }
       store.sql.exec("INSERT INTO outbox(idem,target,text,status,started,uncertain,error,next_at,created_at) VALUES ('ask:stopped:1','{}','private example','unverified',1,1,'turn_stopped_after_claim',0,0)");
-      store.setMeta("schema_version", String(MIGRATIONS.length - 1));
+      store.setMeta("schema_version", String(MIGRATIONS.indexOf(migration)));
       migrate(state.storage);
       store.sql.exec(migration); // Explicit replay, including rows already scrubbed.
       expect(store.rows("SELECT private,text,error FROM outbox WHERE idem='ask:stopped:1'")).toEqual([
@@ -162,7 +162,8 @@ describe("the steps a Brain's database is brought up to date by", () => {
     // Where each of the latest sits, by number: a step put in before one that databases already ran is never run for them.
     const at = (table: string) => MIGRATIONS.findIndex((step) => step.includes(`CREATE TABLE IF NOT EXISTS ${table} `));
     expect([at("task_lends"), at("latest_states"), at("approvals_void")]).toEqual([41, 42, 43]);
-    expect(MIGRATIONS).toHaveLength(71);
+    expect(MIGRATIONS).toHaveLength(72);
+    expect(at("worker_reply_readings")).toBe(71);
     expect([at("timer_probes"), at("budget_controls")]).toEqual([69, 69]);
     expect(at("setup_disclosures")).toBe(68);
     expect(MIGRATIONS[67]).toContain("CREATE INDEX IF NOT EXISTS side_chat_by_written");

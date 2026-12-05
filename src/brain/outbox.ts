@@ -37,6 +37,8 @@ const HELD_LONG_MS = 60_000;
  */
 export type NoticeKey = keyof typeof NOTICES;
 const NOTICES = {
+  workerBacklog: { en: "Some chat messages still need checking before this can be approved. Please reply directly to the original approval question to check the next batch. The worker is waiting.", zh: "还有几条群消息需要核对，工作仍在等待审批。请直接回复原审批消息，我会继续核对下一批。" },
+  workerBudget: { en: "The approval is waiting for model budget. Please reply directly to the original question when the budget is available.", zh: "当前模型额度已用完，审批仍在等待。额度恢复后请直接回复原审批消息。" },
   workerWhich: { en: "Which approval do you mean? Please reply to that question.", zh: "你指的是哪一项审批？请回复对应的审批消息。" },
   workerClarify: { en: "Please reply directly to the original approval question. Should the worker proceed?", zh: "请直接回复原来的审批消息。是否同意让 worker 继续执行？" },
   withheld: { en: "I stopped before finishing: the authorisation for what I was reading has ended. Please ask again.", zh: "我在完成之前停下了：读取所依据的授权已经结束。请再问一次。" },

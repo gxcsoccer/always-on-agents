@@ -32,6 +32,8 @@ In Feishu the question is a card with buttons. Pressing a button is the same as 
 | If the action is too long to show in full, it can be refused but not approved. | `Tasks.event`, `Tasks.answer` |
 | One message approves one question. A question gets one decision; a retry re-sends that decision and cannot make a new one. | `Tasks.answer` |
 
+A turn can spend at most four model calls reading worker approvals, within its normal step and token budgets. In a busy conversation, the assistant asks the requester to reply directly to the original question. Each direct reply can check another batch. Previously checked messages keep their readings while the question is open. The worker waits until all eligible remarks have been checked, and a confirmed refusal takes precedence.
+
 ### Refusing
 
 | Rule | Enforced in |

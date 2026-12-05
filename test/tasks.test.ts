@@ -149,6 +149,7 @@ function bench(state: DurableObjectState, record?: "record") {
     waitUntil: (promise) => void background.push(promise),
     wakeBy: async (at) => void woken.push(at),
     spend: (tokens) => void spent.push(tokens),
+    charged: async call => (await call()).value,
   };
   const revisions = new Revisions(store, { isDecider, canRevisit: mayRevisit, standingOf });
   const tasks = new Tasks(store, revisions, host);
