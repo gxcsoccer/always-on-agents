@@ -68,7 +68,8 @@ export interface Env {
    * nor does its own upkeep. Unset: every connector is on. What was already under way is left to end as it ends.
    */
   CONNECTORS_OFF?: string;
-  /** Opt in to GitHub read dispatch or its pre-cutover comparison. */
+  /** Comma-separated GitHub dispatch modes, e.g. github-read,github-write. Each surface accepts one mode,
+   * optionally suffixed with -shadow. An unset binding serves native handlers. Invalid lists are rejected. */
   CONNECTOR_DECLARATIONS?: string;
   /** A single deployment-wide token, used only when no App is configured. For local development. */
   GITHUB_TOKEN?: string;

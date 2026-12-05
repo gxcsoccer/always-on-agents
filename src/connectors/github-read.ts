@@ -870,7 +870,7 @@ export const githubApi: ConnectorTool = {
       context.outcome?.("error" in result ? "error" : isWaitingFor(result) ? "waiting: authorisation" : "waiting: operation approval");
       return result;
     }
-    const result = await writeThrough(routed.kind, context, routed.args);
+    const result = await writeThrough(routed.kind, context, routed.args, { method, repo: args.repo ?? null, path: args.path ?? null, body: body ?? null });
     // Waiting for the person to authorise: carried on, once they have, as this very call (the same call, so the same
     // record of the executor), with what it was asked as: the method, the path and the body, never a read in its place.
     if (isWaitingFor(result)) (result as { waiting: { request?: unknown } }).waiting.request = { method, repo: args.repo ?? null, path: args.path ?? null, body: body ?? null };

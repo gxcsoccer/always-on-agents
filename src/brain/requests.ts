@@ -1,3 +1,4 @@
+import { queueLowQuestion, sameLowScope } from "./github-low-approvals";
 /**
  * Requests that wait and are carried on, and what a run read under (guards). One part of the Brain, in a file of its own: it works on the same database, in the
  * same transactions, through the shared store and what else the Brain hands it (RequestsHost). Nothing here is reachable
@@ -303,7 +304,7 @@ export class Requests implements Wakes {
       ? undefined
       : this.#s
           .rows<Continuation>("SELECT * FROM continuations WHERE status = 'waiting' AND session_id = ? AND person = ? AND connector = ? AND tool = ? AND interaction = ? AND args = ?", run.session_id, acting.person, acting.connector, tool, waiting.interaction, JSON.stringify(waiting.request))
-          .find((each) => JSON.stringify([...(JSON.parse(each.events) as { said: number[] }).said].sort()) === JSON.stringify([...acting.events.said].sort()));
+          .find((each) => sameLowScope(this.#s, waiting.condition, each.condition) && JSON.stringify([...(JSON.parse(each.events) as { said: number[] }).said].sort()) === JSON.stringify([...acting.events.said].sort()));
     if (twice && !replacing) {
       // Which request this call was answered with, kept: made again after an interruption it has
       // the same answer, whatever has become of that request since (see RunTools.connectorTool).
@@ -335,7 +336,7 @@ export class Requests implements Wakes {
         // (And where they are reached directly, kept only for a way in shown where they asked: this one may be shown
         // otherwise than the one before it was.)
         const { directly: _before, here: _was, ...kept } = JSON.parse(existing.events) as Record<string, unknown>;
-        const events = JSON.stringify({ ...kept, ...(here && directly ? { directly } : {}), ...(here ? { here: JSON.stringify(here) } : {}), on: waiting.on });
+        const events = JSON.stringify({ ...kept, ...(waiting.githubLowApproval ? { githubLowApproval: true } : {}), ...(here && directly ? { directly } : {}), ...(here ? { here: JSON.stringify(here) } : {}), on: waiting.on });
         this.#s.sql.exec("UPDATE continuations SET status = 'waiting', subject = ?, condition = ?, generation = ?, interaction = ?, until = ?, direct = ?, claimed_at = NULL, check_at = NULL, events = ? WHERE id = ?", waiting.subject, waiting.condition, waiting.generation, waiting.interaction, waiting.until, where, events, id);
       } else {
         const basis = made ?? this.basis(run.id);
@@ -349,7 +350,7 @@ export class Requests implements Wakes {
           acting.person,
           id,
           run.session_id,
-          JSON.stringify({ ...acting.events, ...(waiting.githubOperation ? { githubOperation: waiting.githubOperation } : {}), ...(here && directly ? { directly } : {}), ...(here ? { here: JSON.stringify(here) } : {}), on: waiting.on }),
+          JSON.stringify({ ...acting.events, ...(waiting.githubLowApproval ? { githubLowApproval: true } : {}), ...(waiting.githubOperation ? { githubOperation: waiting.githubOperation } : {}), ...(here && directly ? { directly } : {}), ...(here ? { here: JSON.stringify(here) } : {}), on: waiting.on }),
           acting.connector,
           tool,
           // What to call again, as the tool itself put it: never what the model wrote.
@@ -364,6 +365,7 @@ export class Requests implements Wakes {
         );
         this.#s.audit("(system)", "request.waiting", { request: id, on: waiting.on });
       }
+      if (from) queueLowQuestion(this.#s, waiting.condition, from);
       // What a tool that hands work to a worker keeps waiting is a piece of work, under the request's own id.
       // Handed over where the tool says so, and wherever nothing is put before the person: what is waited for is then the worker's.
       this.#work(id, "open", waiting.handed === true || !shows);

@@ -237,6 +237,7 @@ export interface Waiting {
     handed?: true;
     /** Connector-owned evidence, kept out of the model's tool arguments. */
     githubOperation?: OperationAuth;
+    githubLowApproval?: true;
     request: Record<string, unknown>;
     /**
      * The way in is for the person alone. The tool only says so; where it goes is the Brain's, the
@@ -496,6 +497,10 @@ export interface ToolContext {
    * moved past that generation, or the time is up, the tool must do nothing and say so. It must
    * not start the request over under a newer generation.
    */
+  /** Host-owned continuation and approval port for a compiled once-policy low write. */
+  lowApproval?: string;
+  githubLowPolicy?(scope: import("../brain/once-approvals").ApprovalScope, tool: import("./github-write-dispatch").LowDeclaration,
+    repo: string, request: Record<string, unknown>): Promise<import("../brain/github-low-approvals").LowPolicyAnswer>;
   resuming?: { generation: number; notAfter: number; githubOperation?: OperationAuth };
   /**
    * Set when the call is made after a piece of work the person's request handed over has ended

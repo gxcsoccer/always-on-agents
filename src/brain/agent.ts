@@ -1,3 +1,5 @@
+import { lowReply, lowHolds } from "./github-low-approvals";
+import { githubWriteMode } from "../connectors/github-dispatch";
 import { shadow } from "../connector-shadow";
 import { observeDisclosure } from "../connectors/github-disclosure-shadow";
 import { reviewSourcesVisible } from "../connectors/github-personal-review";
@@ -527,7 +529,16 @@ export class BrainAgent extends DurableObject<Env> {
     return shown;
   }
 
+  githubLowHolds(condition: string) { return lowHolds(this.#store, this.env, condition); }
+
   async githubChatInput(input: VerifiedChatInput): Promise<string> {
+    if (githubWriteMode(this.env) === "github-write") {
+      const id = lowReply(this.#store, input);
+      if (id) {
+        await this.#requests.conditionReported("feishu", id, input.event);
+        return "filed";
+      }
+    }
     const result = await this.#operationChat.input(input);
     if (result !== "unrelated") await this.#wakeBy(Date.now());
     return result;
@@ -947,6 +958,7 @@ export class BrainAgent extends DurableObject<Env> {
     this.#store.setMeta("housekeeping_at", String(now + 86_400_000));
     const old = now - RETAIN_RECORDS_MS;
     this.#store.transaction(() => {
+      this.#store.sql.exec("DELETE FROM github_low_questions WHERE expires<?",old);
       this.#store.sql.exec("DELETE FROM github_operation_origins WHERE expires<?",old);
       this.#store.sql.exec("DELETE FROM github_operation_locks WHERE expires<=?",now);
       this.#store.sql.exec("DELETE FROM github_operation_jobs WHERE id IN (SELECT id FROM github_operations WHERE expires<?)",old);

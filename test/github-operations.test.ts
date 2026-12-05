@@ -2,6 +2,7 @@ import { assertConnectorParity } from "./assert-connector-parity";
 import { env } from "cloudflare:workers";
 import { runInDurableObject } from "cloudflare:test";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { readOperation } from "../src/connectors/github-high-dispatch";
 import { OperationRunner } from "../src/brain/github-operation-runner";
 import { operationReadback, type WriteTicket } from "../src/connectors/github-approved-write";
 import * as places from "../src/connectors/github-propose-operation";
@@ -600,52 +601,65 @@ describe("the shared durable operation owner", () => {
   );
 
   it.each(["done", "reached", "unknown"] as const)("reopens the claimed job after losing the send response: %s", async outcome => {
-    const r = await fixture();
-    let writes = 0, reads = 0, notifications = 0;
-    const grant = {
-      sees: async () => ({ ...r.personal, push: true }),
-      operationStands: async () => true,
-      sendClaimedOperation: async () => { writes++; throw Error("lost response"); },
-      readOperationResult: async (_request: unknown, ticket: WriteTicket) => {
-        reads++;
-        return operationReadback(async path => {
-          if (path === "/repos/" + r.repo) return { status: 200, body: { id: r.repoId, full_name: r.repo } };
-          if (path.includes("/timeline?")) return { status: 200, body: [{ event: "closed",
-            actor: { id: outcome === "done" ? ticket.account : ticket.account + 1 },
-            created_at: new Date(ticket.started).toISOString() }] };
-          return { status: 200, body: { id: r.op.id, number: r.number, state: outcome === "unknown" ? "open" : "closed" } };
-        }, r, ticket);
-      },
-    };
-    const e = { ...env, BRAIN: { getByName: () => ({ githubBasisStands: async () => true, githubOperationOutcome: async () => { notifications++; } }) },
-      GITHUB_GRANTS: { getByName: () => grant } } as any;
-    const stands = vi.spyOn(places, "operationPlaceStands").mockResolvedValue(true);
-    try {
-      await runInDurableObject(env.BRAIN.getByName("op:repo:" + repo), async (_, state) => {
-        const reopen = () => {
-          const db = new BrainStore(state), ops = new GitHubOperations(db, e);
-          return { db, ops, runner: new OperationRunner(db, e, ops) };
-        };
-        const first = reopen();
-        expect(await first.ops.open(r)).toBe(true);
-        first.runner.track(r);
-        expect(await first.ops.chat({ ...actor, id: r.id, event: "approval", button: "approve" })).toBe("approved");
-        await first.runner.settle(Date.now());
-        expect(writes).toBe(1);
-        expect(first.ops.row(r.id).phase).toBe("claimed");
-        const job = first.db.rows<{ticket:string;result:string|null}>("SELECT ticket,result FROM github_operation_jobs WHERE id=?",r.id)[0];
-        expect(job.result).toBeNull();
-        const now = vi.spyOn(Date,"now").mockReturnValue(JSON.parse(job.ticket).until + 1);
-        try {
-          const next = reopen();
-          await next.runner.settle(Date.now());
-          await next.runner.settle(Date.now());
-          expect(next.db.rows<{result:string;delivered:number}>("SELECT result,delivered FROM github_operation_jobs WHERE id=?",r.id)
-            .map(row => [JSON.parse(row.result).state, row.delivered])).toEqual([[outcome, 1]]);
-          expect([writes, reads, notifications]).toEqual([1, 1, 1]);
-        } finally { now.mockRestore(); }
+    async function run(mode: string) {
+      const r = await fixture();
+      let writes = 0, reads = 0, notifications = 0;
+      const grant = {
+        sees: async () => ({ ...r.personal, push: true }),
+        operationStands: async () => true,
+        sendClaimedOperation: async () => { writes++; throw Error("lost response"); },
+        readOperationResult: async (_request: unknown, ticket: WriteTicket) => {
+          reads++;
+          return readOperation(e, async path => {
+            if (path === "/repos/" + r.repo) return { status: 200, body: { id: r.repoId, full_name: r.repo } };
+            if (path.includes("/timeline?")) return { status: 200, body: [{ event: "closed",
+              actor: { id: outcome === "done" ? ticket.account : ticket.account + 1 },
+              created_at: new Date(ticket.started).toISOString() }] };
+            return { status: 200, body: { id: r.op.id, number: r.number, state: outcome === "unknown" ? "open" : "closed" } };
+          }, r, ticket);
+        },
+      };
+      const e = { ...env, CONNECTOR_DECLARATIONS: mode, BRAIN: { getByName: () => ({ githubBasisStands: async () => true, githubOperationOutcome: async () => { notifications++; } }) },
+        GITHUB_GRANTS: { getByName: () => grant } } as any;
+      const prompt = await runInDurableObject(env.BRAIN.getByName(r.origin.brain), async (_, state) => {
+        const db = new BrainStore(state);
+        expect(new OperationChat(db, e).register(r, Date.now() + 60000)).toBe(true);
+        const [visible] = db.rows<{ text: string; target: string }>("SELECT text,target FROM outbox WHERE idem=?", r.id);
+        return { text: visible.text.replace(r.id, "<proposal>"), target: visible.target };
       });
-    } finally { stands.mockRestore(); }
+      const stands = vi.spyOn(places, "operationPlaceStands").mockResolvedValue(true);
+      try {
+        return await runInDurableObject(env.BRAIN.getByName("op:repo:" + repo), async (_, state) => {
+          const reopen = () => {
+            const db = new BrainStore(state), ops = new GitHubOperations(db, e);
+            return { db, ops, runner: new OperationRunner(db, e, ops) };
+          };
+          const first = reopen();
+          expect(await first.ops.open(r)).toBe(true);
+          first.runner.track(r);
+          expect(await first.ops.chat({ ...actor, id: r.id, event: "approval", button: "approve" })).toBe("approved");
+          await first.runner.settle(Date.now());
+          expect(writes).toBe(1);
+          expect(first.ops.row(r.id).phase).toBe("claimed");
+          const job = first.db.rows<{ticket:string;result:string|null}>("SELECT ticket,result FROM github_operation_jobs WHERE id=?",r.id)[0];
+          expect(job.result).toBeNull();
+          const now = vi.spyOn(Date,"now").mockReturnValue(JSON.parse(job.ticket).until + 1);
+          try {
+            const next = reopen();
+            await next.runner.settle(Date.now());
+            await next.runner.settle(Date.now());
+            expect(next.db.rows<{result:string;delivered:number}>("SELECT result,delivered FROM github_operation_jobs WHERE id=?",r.id)
+              .map(row => [JSON.parse(row.result).state, row.delivered])).toEqual([[outcome, 1]]);
+            expect([writes, reads, notifications]).toEqual([1, 1, 1]);
+            const [result] = next.db.rows<{ result: string }>("SELECT result FROM github_operation_jobs WHERE id=?", r.id);
+            return { prompt, writes, reads, notifications, result: JSON.parse(result.result), phase: first.ops.row(r.id).phase };
+          } finally { now.mockRestore(); first.db.sql.exec("DELETE FROM github_operation_locks WHERE request=?", r.id); }
+        });
+      } finally { stands.mockRestore(); }
+    }
+    const native = await run("");
+    expect(await run("github-write-shadow")).toEqual(native);
+    expect(await run("github-write")).toEqual(native);
   });
 });
 

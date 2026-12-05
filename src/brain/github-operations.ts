@@ -1,5 +1,7 @@
+import { highPolicy, callerVerifier, repositoryVerifier } from "../connectors/github-high-dispatch";
+import { githubWriteMode } from "../connectors/github-dispatch";
 import { shadow } from "../connector-shadow";
-import { comparePersonalStanding, observeOperation } from "../connectors/github-authority-shadow";
+import { comparePersonalStanding, observeOperation, operationContext, operationKey } from "../connectors/github-authority-shadow";
 import type { Env } from "../env";
 import { parseScope } from "../events";
 import { githubTokenFor } from "../connectors/github-app";
@@ -11,7 +13,7 @@ import {
   pullComments,
   type CiComment,
 } from "../connectors/github-ci-approval";
-import { active, DurableOperations, type Checked } from "./durable-operations";
+import { active, DurableOperations, bindOperationPorts, type Checked, type OperationProofs, type TargetLease } from "./durable-operations";
 import { githubOperationJournal, type StoredOperation } from "./github-operation-journal";
 import {
   DAY,
@@ -44,6 +46,10 @@ export class GitHubOperations {
     readonly store: BrainStore,
     readonly env: Env,
   ) { this.lifecycle = new DurableOperations(githubOperationJournal(store)); }
+  ports(proof: Partial<OperationProofs<StoredOperation>>) {
+    return bindOperationPorts(this.lifecycle, { offer: async () => null, decide: async () => null,
+      verify: async () => ({ not: "unverified operation" }), receipt: () => null, ...proof });
+  }
   row(id: string) {
     return this.lifecycle.journal.row(id)!;
   }
@@ -77,12 +83,23 @@ export class GitHubOperations {
     if (operationQuestion(request, "feishu").length > 12000) return false;
     const frozen = JSON.stringify(request);
     const now = Date.now();
-    const accepted = this.lifecycle.offer(request.id, frozen, () => {
+    if (await highPolicy(this.env, request) !== "wait") return false;
+    const insert = () => {
       this.store.sql.exec(
         "INSERT OR IGNORE INTO github_operations(id,repo_id,number,proposal,phase,created,expires) VALUES (?,?,?,?,'pending',?,?)",
         request.id, request.repoId, request.number, frozen, now, now + DAY,
       );
-    });
+    };
+    let accepted: boolean;
+    if (githubWriteMode(this.env) === "github-write") {
+      const ports = this.ports({ offer: async () => ({ id: request.id, frozen, insert }) });
+      try { accepted = await ports.offer(operationContext(request), operationKey(request.op), {}) === request.id; }
+      catch (error) {
+        if (!(error instanceof Error) || error.message !== "ineligible or closed offer") throw error;
+        accepted = false;
+      }
+    } else accepted = this.lifecycle.offer(request.id, frozen, insert);
+
     if (accepted) void shadow(() => {
       if (this.row(request.id).phase === "pending") observeOperation(request, undefined, "wait");
     });
@@ -136,11 +153,23 @@ export class GitHubOperations {
     decision: "approve" | "veto" | "uncertain",
     winner?: OperationDecision,
   ) {
-    return this.lifecycle.decide(id, decision, winner && JSON.stringify(winner), result => {
+    const encoded = winner && JSON.stringify(winner);
+    const record = (result: string) => {
       this.store.sql.exec("UPDATE github_operation_inputs SET state=? WHERE request=? AND event=?", decision, id, event);
       if (event.startsWith("feishu:"))
         this.store.sql.exec("UPDATE github_operation_word_work SET result=? WHERE request=? AND event=?", result, id, event);
-    });
+    };
+    if (decision !== "approve" || !winner || githubWriteMode(this.env) !== "github-write")
+      return this.lifecycle.decide(id, decision, encoded, record);
+    const request = JSON.parse(this.row(id).proposal) as OperationRequest;
+    const via = winner.via === "github" ? "providerReply" : winner.event.startsWith("card:") ? "callerCard" : "callerReply";
+    const ports = this.ports({ decide: async () => {
+      if (await highPolicy(this.env, request, winner) !== "allow") return null;
+      return { verdict: decision, winner: encoded, record, current: () => this.store.rows(
+        "SELECT 1 FROM github_operation_inputs WHERE request=? AND event=? AND state IN ('checking','received')", id, event,
+      ).length === 1 };
+    } });
+    return ports.decide(operationContext(request), id, via, event);
   }
   private eligible(r: OperationRequest, input: OperationAnswer) {
     const o = r.origin;
@@ -253,6 +282,13 @@ export class GitHubOperations {
   }
 
   async chat(input: OperationAnswer) {
+    if (githubWriteMode(this.env) === "off") return this.verifyChat(input);
+    const row = this.row(input.id);
+    if (!active(row)) return row?.phase === "claimed" ? "late" : "closed";
+    const verify = await callerVerifier(this.env, JSON.parse(row.proposal), !!input.button);
+    return verify ? verify(this, input) : "ineligible";
+  }
+  async verifyChat(input: OperationAnswer) {
     const row = this.row(input.id);
     if (!active(row)) return row?.phase === "claimed" ? "late" : "closed";
     const r = JSON.parse(row.proposal) as OperationRequest;
@@ -391,7 +427,7 @@ export class GitHubOperations {
             event,
           ).length
         )
-          this.#record(
+          await this.#record(
             r.id,
             event,
             accepted ? "approve" : "uncertain",
@@ -401,6 +437,10 @@ export class GitHubOperations {
     }
   }
   async discussion(r: OperationRequest, q: CiComment) {
+    const verify = await repositoryVerifier(this.env, r);
+    return verify ? verify(this, r, q) : { state: "invalid" } as const;
+  }
+  async verifyDiscussion(r: OperationRequest, q: CiComment) {
     const token = await githubTokenFor(
       this.env,
       this.store.scope().tenant,
@@ -424,32 +464,54 @@ export class GitHubOperations {
     fresh: (r: OperationRequest, decision: OperationDecision) => Promise<Checked<T>>,
     book?: (ticket:T) => boolean,
   ): Promise<Checked<T>> {
-    return this.lifecycle.claim(id, async (row, encodedWinner) => {
-      const r = JSON.parse(row.proposal) as OperationRequest;
-      const winner = JSON.parse(encodedWinner) as OperationDecision;
-      if (r.origin.run && await this.env.BRAIN.getByName(r.origin.brain).githubWordsPending(id)) return {not:"a received decision is still being checked"};
-      if (!(await this.env.BRAIN.getByName(r.origin.brain).githubBasisStands(r, winner)))
-        return { not: "request or reply changed" };
-      if (r.installation && (row.question_started!==2 || winner.via==="github")) {
-        if (!row.github_question) return { not: "question unverified" };
-        const current = await this.discussion(r, JSON.parse(row.github_question));
-        if (current.state === "veto" || current.state === "invalid")
-          this.#record(id, "sync", "veto");
-        if(current.state==="unknown")return {not:"GitHub discussion temporarily unavailable"};
-        if (
-          current.state !== "clear" ||
-          (winner.via === "github" &&
-            !current.approvals.some(
-              (c) => c.id === winner.reply.id && c.account === winner.account,
-            ))
-        )
-          return { not: "discussion changed" };
-      }
-      if (winner.via === "feishu" && !(await this.personalStands(r)))
-        return { not: "personal grant changed" };
-      const result = await fresh(r, winner);
-      void shadow(() => observeOperation(r, winner, "not" in result ? "refuse" : "allow", "not" in result));
-      return result;
-    }, book);
+    return this.lifecycle.claim(id, (row, winner) => this.verifyClaim(id, row, winner, fresh), book);
+  }
+  private async verifyClaim<T>(id: string, row: StoredOperation, encodedWinner: string,
+    fresh: (r: OperationRequest, decision: OperationDecision) => Promise<Checked<T>>): Promise<Checked<T>> {
+    const r = JSON.parse(row.proposal) as OperationRequest;
+    const winner = JSON.parse(encodedWinner) as OperationDecision;
+    if (r.origin.run && await this.env.BRAIN.getByName(r.origin.brain).githubWordsPending(id)) return {not:"a received decision is still being checked"};
+    if (!(await this.env.BRAIN.getByName(r.origin.brain).githubBasisStands(r, winner)))
+      return { not: "request or reply changed" };
+    if (r.installation && (row.question_started!==2 || winner.via==="github")) {
+      if (!row.github_question) return { not: "question unverified" };
+      const current = await this.discussion(r, JSON.parse(row.github_question));
+      if (current.state === "veto" || current.state === "invalid")
+        await this.#record(id, "sync", "veto");
+      if(current.state==="unknown")return {not:"GitHub discussion temporarily unavailable"};
+      if (
+        current.state !== "clear" ||
+        (winner.via === "github" &&
+          !current.approvals.some(
+            (c) => c.id === winner.reply.id && c.account === winner.account,
+          ))
+      )
+        return { not: "discussion changed" };
+    }
+    if (winner.via === "feishu" && !(await this.personalStands(r)))
+      return { not: "personal grant changed" };
+    if (await highPolicy(this.env, r, winner) !== "allow") return { not: "approval no longer covers this operation" };
+    const result = await fresh(r, winner);
+    void shadow(() => observeOperation(r, winner, "not" in result ? "refuse" : "allow", "not" in result));
+    return result;
+  }
+
+  async claimForSend<T>(r: OperationRequest, fresh: (r: OperationRequest, winner: OperationDecision) => Promise<Checked<T>>,
+    lease: (ticket: T) => TargetLease): Promise<Checked<{ ticket: T; nonce: string }>> {
+    if (githubWriteMode(this.env) !== "github-write") {
+      const nonce = crypto.randomUUID();
+      const result = await this.claim(r.id, fresh, ticket => this.lifecycle.journal.book(r.id, nonce, lease(ticket)));
+      return "ok" in result ? { ok: { ticket: result.ok, nonce } } : result;
+    }
+    let verified: { ticket: T } | undefined;
+    let reason = "decision changed or already claimed";
+    const ports = this.ports({ verify: async (_ctx, id, row, winner) => {
+      const result = await this.verifyClaim(id, row, winner, fresh);
+      if ("not" in result) { reason = result.not; return result; }
+      verified = { ticket: result.ok };
+      return { ok: lease(result.ok) };
+    } });
+    const claimed = await ports.claim(operationContext(r), r.id);
+    return claimed && verified ? { ok: { ticket: verified.ticket, nonce: claimed.ticket } } : { not: reason };
   }
 }

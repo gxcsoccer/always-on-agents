@@ -58,7 +58,7 @@ export async function comparePersonalStanding(
     console.warn(JSON.stringify({ connector_authority: "shadow", port: "stands", live, shadow: stands }));
 }
 
-function operationKey({ op }: OperationRequest) {
+export function operationKey(op: OperationRequest["op"] | import("./github-approved-write").RequestedWrite) {
   switch (op.kind) {
     case "close":
       return "issue.state";
@@ -78,10 +78,17 @@ export function observeOperation(
   live: Decision,
   denied = false,
 ) {
-  const tool = githubTool(operationKey(r));
+  const tool = githubTool(operationKey(r.op));
   if (tool?.tier !== "proposeHighWrite") return;
+  const shadow = operationPolicy(tool, r, winner, denied);
+  comparePolicy(tool.tier, live, shadow);
+}
+
+type High = Extract<ReturnType<import("./github-dispatch").GithubCatalogue["write"]>, { tier: "proposeHighWrite" }>;
+
+export function operationPolicy(tool: High, r: OperationRequest, winner: OperationDecision | undefined, denied = false) {
   const routes = tool.routes.filter((route) =>
-    route.as === "personalOAuth" ? !!r.personal : !!r.installation,
+    tool.identities.some(identity => identity === route.as) && (route.as === "personalOAuth" ? !!r.personal : route.as === "installation" && !!r.installation),
   );
   let receipt: Route | undefined;
   if (
@@ -99,17 +106,16 @@ export function observeOperation(
   ) {
     receipt = { via: "providerReply", as: "installation" };
   }
-  const shadow = evaluatePolicy({
+  return evaluatePolicy({
     call: r.id,
     tier: tool.tier,
     routes,
-    rules: { tool: { ...tool.approval, revision: String(tool.revision) } },
+    rules: { tool: { mode: tool.approval.mode, via: [...tool.approval.via], revision: String(tool.revision) } },
     owner: denied ? "refused" : "eligible",
     originalCaller: !!r.origin.person,
     steering: "unknown",
     receipt: receipt && { call: r.id, ...receipt },
   });
-  comparePolicy(tool.tier, live, shadow);
 }
 
 /** Compare only the observed gate. The caller retains its original return value and dispatch. */

@@ -1,8 +1,10 @@
+import { freezeOperation, recheckOperation, readOperation } from "./github-high-dispatch";
+import { runLowWrite, type LowKey } from "./github-write-dispatch";
 import { permitsGithubRead, type ReadEntry } from "./github-dispatch";
 import { shadow } from "../connector-shadow";
 import { signedPayload } from "./github-signed-commit";
 import { observeOrdinary } from "./github-authority-shadow";
-import { freezeWrite, operationReadback, sendApprovedWrite, targetStands, type OperationReceipt, type RequestedWrite, type WriteTicket } from "./github-approved-write";
+import { sendApprovedWrite, type OperationReceipt, type RequestedWrite, type WriteTicket } from "./github-approved-write";
 import type { OperationRequest, PersonalRoute } from "./github-operation";
 import { recheckAndClaim } from "./github-prewrite";
 /**
@@ -2320,21 +2322,21 @@ export class GithubGrant extends DurableObject<Env> {
     if(route.grant!==this.ctx.id.name)return {not:"personal binding mismatch"} as const;
     const held=await this.#acting(route);
     if(typeof held!=="object")return {not:"personal authorization changed"} as const;
-    return freezeWrite(getWith(held.token),repo,repoId,number,asked,route.account);
+    return freezeOperation(this.env, getWith(held.token),repo,repoId,number,asked,route.account);
   }
 
   async operationStands(r:OperationRequest):Promise<boolean>{
     if(!r.personal || r.personal.grant!==this.ctx.id.name)return false;
     const held=await this.#acting(r.personal);
     return typeof held==="object" && await this.#writable(held,r.repo,r.repoId)==="yes" &&
-      await targetStands(getWith(held.token),r,await signedPayload(this.env,r)) && this.#same(await this.#load(),r.personal);
+      await recheckOperation(this.env, getWith(held.token),r,await signedPayload(this.env,r)) && this.#same(await this.#load(),r.personal);
   }
 
   async readOperationResult(r:OperationRequest,ticket:WriteTicket):Promise<OperationReceipt>{
     const unknown:OperationReceipt={state:"unknown",why:"the sending identity can no longer verify the operation"};
     if(!r.personal || r.personal.grant!==this.ctx.id.name || ticket.credential!=="personal" || ticket.account!==r.personal.account)return unknown;
     const held=await this.#acting(r.personal);
-    return typeof held==="object"?operationReadback(getWith(held.token),r,ticket):unknown;
+    return typeof held==="object"?readOperation(this.env, getWith(held.token),r,ticket):unknown;
   }
 
   /** Redeem only the repository Brain's live single-use ticket; the OAuth token stays in this object. */
@@ -2347,7 +2349,7 @@ export class GithubGrant extends DurableObject<Env> {
        scopeName({tenant:parseScope(r.origin.brain).tenant,kind:"repo",id:r.repo})!==repoBrain || Date.now()>=ticket.until)return denied;
     const held=await this.#acting(r.personal);
     const input=await signedPayload(this.env,r);
-    if(typeof held!=="object" || await this.#writable(held,r.repo,r.repoId)!=="yes" || !await targetStands(getWith(held.token),r,input))return denied;
+    if(typeof held!=="object" || await this.#writable(held,r.repo,r.repoId)!=="yes" || !await recheckOperation(this.env, getWith(held.token),r,input))return denied;
     const credential = r.personal;
     const consumed=await this.ctx.storage.transaction(async tx=>{
       const uses=await tx.get<Record<string,number>>("operation_sends") ?? {};
@@ -3403,7 +3405,7 @@ export const githubCreateIssue: ConnectorTool = {
   follows: true,
   conditions: { if_none_found: "only if the work, having searched the repository's issues, found none: where the person asked for one to be opened only if there is none already. It is then opened only where every search the work made was answered whole and read to its last page" },
   parameters: { repo: { type: "string" }, title: { type: "string" }, body: { type: "string" } },
-  run: (context, args) => act("issue", context, args),
+  run: (context, args) => runLowWrite("github_create_issue", context, args),
 };
 
 export const githubComment: ConnectorTool = {
@@ -3416,7 +3418,7 @@ export const githubComment: ConnectorTool = {
   shared: true,
   follows: true,
   parameters: { repo: { type: "string" }, number: { type: "integer" }, body: { type: "string" } },
-  run: (context, args) => act("comment", context, args),
+  run: (context, args) => runLowWrite("github_comment", context, args),
 };
 
 /**
@@ -3812,8 +3814,11 @@ function editOf(kind: "labels" | "assignees", args: Record<string, unknown>): Ed
  * A low-impact write made through the one executor (RFC #257 §5) by github_api: a comment, an issue, or a change of
  * labels or assignees, each by the same path as its own tool (once for a call, as the person, its receipt and undo).
  */
-export function writeThrough(kind: Kind, context: ToolContext, args: Record<string, unknown>): Promise<unknown> {
-  return act(kind, context, args);
+export function writeThrough(kind: Kind, context: ToolContext, args: Record<string, unknown>, publicRequest: Record<string, unknown>): Promise<unknown> {
+  const key = kind === "issue" ? "github_create_issue" : kind === "comment" ? "github_comment"
+    : kind === "labels" ? (args.verb === "add" ? "labels.add" : "labels.remove")
+    : args.verb === "add" ? "assignees.add" : "assignees.remove";
+  return runLowWrite(key, context, args, publicRequest);
 }
 
 export const githubUndo: ConnectorTool = {
@@ -3825,7 +3830,7 @@ export const githubUndo: ConnectorTool = {
   optional: true,
   shared: true,
   parameters: { url: { type: "string" } },
-  run: identityFirst(undoAct, "nothing was taken back"),
+  run: (context, args) => runLowWrite("github_undo", context, args),
 };
 
 /**
@@ -3845,7 +3850,7 @@ export const githubRequestReviewers: ConnectorTool = {
   follows: false,
   writes: "request_reviewers",
   parameters: { repo: { type: ["string", "null"] }, number: { type: ["integer", "null"] }, reviewers: { type: ["array", "null"], items: { type: "string" } }, team_reviewers: { type: ["array", "null"], items: { type: "string" } }, condition: { type: ["string", "null"], enum: ["none", "no_reviewer", null] }, propose: { type: ["boolean", "null"], description: "true to only propose it (nothing is asked): for when you are not sure enough to act, so that they can accept or narrow your list. Then send the proposal with send_message (proposal)." }, from_proposal: { type: ["string", "null"], description: "Where they replied to your proposal to accept it: its id, with `item` for each item they kept, every other field null (who, where and under what condition are taken from the proposal as they saw it). Never with propose." }, item: { type: ["integer", "null"], description: "With from_proposal: the item's number in the proposal's list as it was shown." } },
-  run: reviewersAct,
+  run: (context, args) => runLowWrite("github_request_reviewers", context, args),
 };
 
 const NOTHING_ASKED = "nobody was asked to review";
@@ -4055,7 +4060,7 @@ const NOT_RECALLED = "What GitHub already sent about it (notifications, emails, 
  * organisation; where several people talk, only in a chat of the organisation's own with them still in it, asked now.
  * An error (with what was not done) otherwise.
  */
-async function personHere(context: ToolContext, nothing: string): Promise<{ who: Who } | { error: string }> {
+export async function personHere(context: ToolContext, nothing: string): Promise<{ who: Who } | { error: string }> {
   const { env, origin, scope } = context;
   if (scope.kind !== "user" && scope.kind !== "chat") return { error: "this can only be done for one person, where they talk to the agent" };
   if (!setUp(env)) return { error: "acting on GitHub as a person is not set up on this deployment" };
@@ -4178,7 +4183,7 @@ export const githubReadyPr: ConnectorTool = {
   optional: true,
   shared: true,
   parameters: { url: { type: "string" } },
-  run: identityFirst(readyAct, "it was not marked ready"),
+  run: (context, args) => runLowWrite("github_ready_pr", context, args),
 };
 
 /**
@@ -4226,6 +4231,20 @@ function identityFirst(run: (context: ToolContext, args: Record<string, unknown>
     return run(context, args);
   };
 }
+
+// Native entry points take the already classified arguments. The public API facade
+// remains responsible for its own outcome and for storing its original wire request.
+export const nativeLowWrites: Record<LowKey, ConnectorTool["run"]> = {
+  github_create_issue: (c, a) => act("issue", c, a),
+  github_comment: (c, a) => act("comment", c, a),
+  github_ready_pr: identityFirst(readyAct, "it was not marked ready"),
+  github_undo: identityFirst(undoAct, "nothing was taken back"),
+  github_request_reviewers: reviewersAct,
+  "labels.add": (c, a) => act("labels", c, a),
+  "labels.remove": (c, a) => act("labels", c, a),
+  "assignees.add": (c, a) => act("assignees", c, a),
+  "assignees.remove": (c, a) => act("assignees", c, a),
+};
 
 /**
  * Every tool that writes on GitHub with a person's own credential (RFC #257 §4.2, §4.3, §24.4). Each checks the identity

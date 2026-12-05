@@ -1,3 +1,4 @@
+import { githubDispatchModes } from "./github-dispatch-modes";
 import { bindAuthority } from "../connector-authority";
 import { shadow } from "../connector-shadow";
 import type { Env } from "../env";
@@ -33,28 +34,45 @@ async function compileGithub() {
       throw new Error("missing GitHub read declaration");
     return tool;
   }
-  return { digest: entry.digest, channel, connection, read, pins, binding };
+  function write(key: string) {
+    const tool = declarations.find(d => d.kind === "tool" && d.key === key);
+    if (tool?.kind !== "tool" || tool.tier === "read" || tool.connection !== connectionKey)
+      throw new Error("missing GitHub write declaration");
+    return tool;
+  }
+  return { digest: entry.digest, channel, connection, read, write, pins, binding };
 }
-type Catalogue = Awaited<ReturnType<typeof compileGithub>>;
-let compiled: Catalogue | undefined;
+export type GithubCatalogue = Awaited<ReturnType<typeof compileGithub>>;
+let compiled: GithubCatalogue | undefined;
 // Cache only completed immutable definitions. In-flight work belongs to its Worker request.
 async function catalogue() { return compiled ?? (compiled = await compileGithub()); }
 
 export function githubDispatchMode(env: Env) {
-  const flag = env?.CONNECTOR_DECLARATIONS;
-  return flag === "github-read" || flag === "github-read-shadow" ? flag : "off";
+  return githubDispatchModes(env?.CONNECTOR_DECLARATIONS).read;
 }
 
 /** Both dispatchers plan against the same verified observation. Only the returned
  * executor runs. A comparison never repeats a network call, invitation or outbox claim. */
-export async function githubDispatch<T>(
-  env: Env, surface: string, native: () => T | Promise<T>, declared: (c: Catalogue) => T | Promise<T>,
+export function githubDispatch<T>(
+  env: Env, surface: string, native: () => T | Promise<T>, declared: (c: GithubCatalogue) => T | Promise<T>,
   equal: (a: T, b: T) => boolean = Object.is,
 ): Promise<T> {
-  const mode = githubDispatchMode(env);
+  return dispatch(githubDispatchMode(env), surface, native, declared, equal);
+}
+
+export function githubWriteMode(env: Env) {
+  return githubDispatchModes(env?.CONNECTOR_DECLARATIONS).write;
+}
+export function githubWriteDispatch<T>(env: Env, surface: string, native: () => T | Promise<T>,
+  declared: (c: GithubCatalogue) => T | Promise<T>, equal: (a: T, b: T) => boolean = Object.is) {
+  return dispatch(githubWriteMode(env), surface, native, declared, equal);
+}
+
+async function dispatch<T>(mode: ReturnType<typeof githubDispatchMode | typeof githubWriteMode>, surface: string,
+  native: () => T | Promise<T>, declared: (c: GithubCatalogue) => T | Promise<T>, equal: (a: T, b: T) => boolean): Promise<T> {
   if (mode === "off") return native();
   const fromBundle = async () => declared(await catalogue());
-  const [serve, compare] = mode === "github-read" ? [fromBundle, native] : [native, fromBundle];
+  const [serve, compare] = (mode === "github-read" || mode === "github-write") ? [fromBundle, native] : [native, fromBundle];
   let result: T;
   try {
     result = await serve();

@@ -1,3 +1,4 @@
+import { checkLowApproval } from "./github-low-approvals";
 import { shadow } from "../connector-shadow";
 /**
  * What a run's tools do: the Brain's own (memory, timers, messages, reviews) and the way into a
@@ -1086,8 +1087,10 @@ export class RunTools {
           const writes = this.#s.meta(`writes:${run.id}`);
           return { said, recent, anchors, bound: [...[...named].map((index) => said[index]).filter((each) => each !== undefined), ...recent, ...anchors.map((each) => each.ref)], ...(writes !== undefined ? { writes: JSON.parse(writes) as unknown } : {}) };
         };
-        const githubOperation = carried?.tool === "github_api" && carried.events ? (JSON.parse(carried.events) as { githubOperation?: Waiting["waiting"]["githubOperation"] }).githubOperation : undefined;
-        const notAfter = Math.min((carried?.claimed_at ?? 0) + HANDLING_LIMIT_MS, githubOperation && carried ? carried.until : Infinity);
+        const carriedEvents = carried?.events ? JSON.parse(carried.events) as Pick<Waiting["waiting"], "githubOperation" | "githubLowApproval"> : undefined;
+        const githubOperation = carried?.tool === "github_api" ? carriedEvents?.githubOperation : undefined;
+        const lowApproval = carried && (carriedEvents?.githubLowApproval || carried.condition?.startsWith("github|once|")) ? carried.condition : undefined;
+        const notAfter = Math.min((carried?.claimed_at ?? 0) + HANDLING_LIMIT_MS, carried && (githubOperation || lowApproval) ? carried.until : Infinity);
         if (carried && Date.now() > notAfter) {
           this.#b.requests.endRequest(carried.id, "void", "it was not finished in time");
           throw new Error("this request was not finished in time; nothing was read. The person can ask again");
@@ -1134,6 +1137,9 @@ export class RunTools {
           let result: unknown;
           try {
             result = await found.run({
+              lowApproval,
+              githubLowPolicy: (scope, tool, repo, args) => checkLowApproval(this.#s, this.#b.env,
+                carried?.target ?? this.#b.outbox.whereTo(run.session_id, { run: run.id }).target, scope, tool, repo, args),
               ...(name === "github_watch_repo" && !acting.delegated ? { setterWatches: {
                 set: (spec) => {
                   const basis = resolveBasis(this.#s, key);
