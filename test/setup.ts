@@ -29,3 +29,33 @@ function checkOutbound() {
 }
 afterEach(checkOutbound);
 afterAll(checkOutbound);
+
+declare const __TEST_GITHUB_DISPATCH__: string;
+if (__TEST_GITHUB_DISPATCH__ === "github-read" || __TEST_GITHUB_DISPATCH__ === "github-read-shadow") {
+  // shadow() contains observer exceptions. Fail after the scenario, outside the observed action.
+  const differences = new Set<string>();
+  for (const level of ["warn", "log"] as const) {
+    const write = console[level].bind(console);
+    console[level] = (...args) => {
+      const [line] = args;
+      if (typeof line === "string" && /"connector_(?:authority|policy)"|"trigger_shadow_mismatch"/.test(line)) {
+        let record;
+        try { record = JSON.parse(line); } catch { /* Plain console output. */ }
+        if (record?.event === "trigger_shadow_mismatch") differences.add("trigger: " + record.site);
+        if ((record?.connector_authority === "shadow" || record?.connector_policy === "shadow") &&
+            (record.mismatch === true || ("live" in record && "shadow" in record))) {
+          differences.add(record.port ?? record.tier ?? "connector");
+        }
+      }
+      write(...args);
+    };
+  }
+  const checkParity = () => {
+    if (!differences.size) return;
+    const seen = [...differences].join(", ");
+    differences.clear();
+    throw new Error("Unexpected connector shadow mismatch: " + seen);
+  };
+  afterEach(checkParity);
+  afterAll(checkParity);
+}

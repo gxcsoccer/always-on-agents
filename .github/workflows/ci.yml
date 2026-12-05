@@ -70,3 +70,25 @@ jobs:
         with:
           path: node_modules/.vite/task-cache
           key: ${{ steps.restore.outputs.cache-primary-key }}
+
+  connector-declarations:
+    name: check (${{ matrix.declarations }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        declarations: [github-read, github-read-shadow]
+    env:
+      CONNECTOR_DECLARATIONS: ${{ matrix.declarations }}
+    steps:
+      - name: Record the local reproduction command
+        run: echo "Re-run with \`CONNECTOR_DECLARATIONS=$CONNECTOR_DECLARATIONS pnpm check\`." >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm check

@@ -19,6 +19,8 @@ With Node 22 (22.18+), 24 (24.11+), or 26 and newer, `pnpm tasks ci-test` runs t
 
 GitHub Actions records the predicted cache status in the check job summary and executes the full suite each time. Failed cases include a local reproduction command. The restore and save steps show the cost of transporting the cache.
 
+The `check (github-read)` and `check (github-read-shadow)` jobs also run the full suite. Reproduce either with `CONNECTOR_DECLARATIONS=github-read pnpm check` or `CONNECTOR_DECLARATIONS=github-read-shadow pnpm check`. Both jobs fail if a connector shadow comparison reports a mismatch.
+
 ### Rehearsing an upgrade and rollback
 
 From a checkout with the locked dependencies installed, fetch both revisions and run:
