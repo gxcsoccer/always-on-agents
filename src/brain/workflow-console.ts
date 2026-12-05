@@ -1,7 +1,7 @@
 import { linkIsCurrent, liveViewerAdmin, viewerChatEntry, type ConnectorViewer } from "../connector-viewer";
 import { actingFor, ownedBy, type ViewerAttribution } from "../person-identity";
 import { grantName, repositoryOf } from "../connectors/github-grant";
-import type { WorkflowDetail, WorkflowItem, WorkflowTrigger } from "../workflow-types";
+import type { OperationalWorkflowDetail, WorkflowDetail, WorkflowItem, WorkflowTrigger } from "../workflow-types";
 import type { Entry } from "../connectors/declarations";
 import { digest, snapshot } from "../connectors/declarations/content";
 import { standsInChat } from "../connectors/feishu-docs";
@@ -12,7 +12,7 @@ import { teamWorkflowsEnabled, type Env } from "../env";
 import { registry } from "../registry";
 import type { BrainStore } from "./store";
 import { BindingControls } from "./synthetic-work";
-import { activity } from "./workflow-activity";
+import { activity, parkedWorkflow } from "./workflow-activity";
 import { definitions, has, workflowName, type Confirmed } from "./workflow-records";
 import { bindingAuthority, sameValue } from "./workflow-definition";
 
@@ -87,7 +87,17 @@ export async function workflowPage(
   const authority = await viewerAuthority(env, viewer);
   const { who, admin, chat } = authority;
   // The web session has no consent to open chat DMs in stage A.
-  if (!await workflowPlaceVisible(env, scope, viewer, who, admin)) return [];
+  if (!await workflowPlaceVisible(env, scope, viewer, who, admin)) {
+    if (!id || !admin || scope.kind !== "user") return [];
+    // A known definition can be stopped without disclosing its place or admitting a run listing.
+    const def = JSON.parse(rows[0].value) as Confirmed;
+    const { state, generation } = def.active;
+    const parked = state === "active" && has(s, "workflow_batches") && parkedWorkflow(s, id, generation);
+    return [{
+      view: "operational", id, status: parked ? "paused" : state, generation,
+      etag: await version(s, id, def), can: { stop: state !== "stopped" },
+    } satisfies OperationalWorkflowDetail];
+  }
   const repos = new Map<string, { fullName: string } | undefined>();
   const items: (WorkflowItem & Partial<Pick<WorkflowDetail, "etag" | "recentTurns">>)[] = [];
   let standing: boolean | undefined = viewer.linked && !admin ? true : undefined;
@@ -253,7 +263,8 @@ export async function stopWorkflow(
   const db = registry(env);
   const role = await viewerAuthority(env, viewer);
   const scope = s.scope();
-  if (!await workflowPlaceVisible(env, scope, viewer, role.who, role.admin)) return "missing";
+  const sourceMember = await workflowPlaceVisible(env, scope, viewer, role.who, role.admin);
+  if (!sourceMember && !(role.admin && scope.kind === "user")) return "missing";
   const actor = JSON.stringify(snapshot(viewer.entry));
   const receiptKey = JSON.stringify([actor, key]);
   const receipt = () =>
@@ -282,7 +293,7 @@ export async function stopWorkflow(
   if (etag !== expected || def.active.state === "stopped") return "changed";
   if ((await db.workflowStopKey(viewer.tenant, actor, key, target)) !== target) return "conflict";
   const setter = def.active.spec.setter.entry;
-  const asOwner = !!role.who && ownedBy(viewer,setter);
+  const asOwner = sourceMember && !!role.who && ownedBy(viewer,setter);
   const attribution = asOwner ? actingFor(viewer,setter) : {actor:viewer.entry};
   const authorized = asOwner ? (!attribution.on_behalf_of || await linkIsCurrent(env,viewer)) : await liveViewerAdmin(env,viewer);
   if (!authorized) {

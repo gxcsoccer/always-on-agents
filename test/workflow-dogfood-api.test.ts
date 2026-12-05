@@ -1,5 +1,5 @@
 import type { OperationRequest } from "../src/connectors/github-operation";
-import type { WorkflowDetail, WorkflowItem } from "../src/workflow-types";
+import type { OperationalWorkflowDetail, WorkflowDetail, WorkflowItem } from "../src/workflow-types";
 import { env, exports } from "cloudflare:workers";
 import { runInDurableObject } from "cloudflare:test";
 import { BrainStore } from "../src/brain/store";
@@ -1161,6 +1161,7 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
     function connect() {
       generation++;
       connected = true;
+      return { entry: chat, generation };
     }
     function unlink() {
       generation++;
@@ -1200,7 +1201,10 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
       });
     expect((await browser(path)).status).toBe(404);
     connect();
-    expect((await browser("connectors/github/readiness?repository=" + encodeURIComponent(PRIVATE))).status).toBe(404);
+    expect(
+      (await browser("connectors/github/readiness?repository=" + encodeURIComponent(PRIVATE)))
+        .status,
+    ).toBe(404);
     expect(
       (await (await browser(root)).json<{ authorizations: Row[] }>()).authorizations.map(
         (r) => r.id,
@@ -1272,26 +1276,66 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
   it("keeps other people's private places and runs out of native and inherited admin lists", async () => {
     const fixture = await authorizeMember();
     await activate(fixture, PRIVATE, false, "");
-    const sourceRows = await listWorkflows(path => agentRequest(fixture.key, fixture.member, path));
-    const dm = sourceRows.find(flow => flow.scope.kind === "user" && flow.scope.id === fixture.member.openId)!;
+    const sourceRows = await listWorkflows((path) =>
+      agentRequest(fixture.key, fixture.member, path),
+    );
+    const dm = sourceRows.find(
+      (flow) => flow.scope.kind === "user" && flow.scope.id === fixture.member.openId,
+    )!;
     expect(dm.id).toBeTruthy();
-    const {web,browser,connect,unlink} = await linkedBrowser(fixture.other);
+    const { web, browser, connect, unlink } = await linkedBrowser(fixture.other);
     const db = registry(env as unknown as Env);
+    const resource = "workflows/" + dm.id;
+    const direct = await agentRequest(fixture.key, fixture.member, resource);
+    const ownerETag = direct.headers.get("etag")!;
+    const expected: OperationalWorkflowDetail = {
+      view: "operational",
+      id: dm.id,
+      status: "active",
+      generation: dm.generation,
+      can: { stop: true },
+      etag: JSON.parse(ownerETag),
+    };
+    connect();
+    expect((await browser(resource)).status).toBe(404);
     for (const native of [false, true]) {
       if (native) unlink();
       else connect();
       await db.setConnectorAdmins(TENANT, [native ? web : entry(fixture.other)]);
-      const list = await listWorkflows(path => browser(path));
-      expect(list.some(flow => flow.scope.kind === "user")).toBe(false);
-      expect((await browser("workflows/" + dm.id)).status).toBe(404);
+      const list = await listWorkflows((path) => browser(path));
+      expect(list.some((flow) => flow.scope.kind === "user")).toBe(false);
+      const detail = await browser(resource);
+      expect(detail.status).toBe(200);
+      expect(detail.headers.get("etag")).toBe(ownerETag);
+      expect(await detail.json()).toEqual(expected);
       const preview = await browser("connectors/github/authorizations/" + fixture.row.id);
       expect(preview.status).toBe(200);
-      const {affects} = await preview.json<{affects:{workflows:{id:string}[]}}>();
-      expect(affects.workflows.some(flow => flow.id === dm.id)).toBe(false);
+      const { affects } = await preview.json<{ affects: { workflows: { id: string }[] } }>();
+      expect(affects.workflows.some((flow) => flow.id === dm.id)).toBe(false);
       expect((await browser("places")).status).toBe(404);
-      expect((await browser("runs?scope="+encodeURIComponent(TENANT+":user:"+fixture.member.openId))).status).toBe(404);
+      expect(
+        (
+          await browser(
+            "runs?scope=" + encodeURIComponent(TENANT + ":user:" + fixture.member.openId),
+          )
+        ).status,
+      ).toBe(404);
     }
-  },15_000);
+    const stop = () =>
+      browser(resource + "/stop", "POST", {
+        "If-Match": ownerETag,
+        "Idempotency-Key": "private-admin",
+      });
+    await db.setConnectorAdmins(TENANT, [entry(fixture.other)]);
+    expect((await stop()).status).toBe(404);
+    connect();
+    expect((await stop()).status).toBe(200);
+    expect(await (await browser(resource)).json()).toMatchObject({
+      view: "operational",
+      status: "stopped",
+      can: { stop: false },
+    });
+  }, 15_000);
 
   it("stops a linked setter's group workflow, rechecking membership and generation before the click", async () => {
     const fixture = await authorizeMember();
@@ -1400,9 +1444,20 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
       unlink();
       expect((await browser(uri(own), "GET", cached)).status).toBe(404);
       expect((await stop(own)).status).toBe(404);
-      connect();
+      const admitted = connect();
       lookup.mockResolvedValueOnce({ entry: entry(member), generation: 1 });
       expect((await stop(own)).status).toBe(404);
+      lookup
+        .mockResolvedValueOnce(admitted)
+        .mockRejectedValueOnce(new Error("fixture registry unavailable"));
+      expect((await stop(own)).status).toBe(500);
+      expect((await (await browser(uri(own))).json<RunPanel>()).revision).toBe(1);
+      expect(
+        await rowsOf(
+          env.BRAIN.getByName(scope),
+          "SELECT detail FROM audit WHERE action='turn.stopped'",
+        ),
+      ).toHaveLength(0);
       expect((await stop(own)).status).toBe(200);
       const [audit] = await rowsOf(
         env.BRAIN.getByName(scope),
@@ -1444,7 +1499,7 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
       await db.setConnectorAdmins(TENANT, []);
       expect((await browser(uri(privateOther, otherDM))).status).toBe(404);
       expect((await dmStop(privateOther, otherDM)).status).toBe(404);
-      expect(await (await browser(uri(another))).json()).toMatchObject({can:{stop:false}});
+      expect(await (await browser(uri(another))).json()).toMatchObject({ can: { stop: false } });
       await db.setConnectorAdmins(TENANT, [entry(member)]);
       expect((await dmStop(privateOther, otherDM)).status).toBe(200);
     },
