@@ -1,7 +1,7 @@
 import type { Binding, Json } from "./declarations";
 import type { Registration } from "./declarations/compile";
-import { GitHubOperations } from "../brain/github-operations";
-import { redeemGithubSend } from "../brain/github-operation-runner";
+import type { GitHubOperations } from "../brain/github-operations";
+import { redeemGithubSend } from "./github-claimed-send";
 import { githubConnector, normalize, verifySignature, commentStanding, deliverGithub } from "./github";
 import { appSetup, installationState, installationAllows, covers, installAddress } from "./github-app";
 import { freezeWrite, operationReadback, targetStands } from "./github-approved-write";
@@ -120,8 +120,8 @@ export const githubPins = {
   "assignees.remove": pin("assignees.remove", "lowWrite.execute", () => editMembers("assignees", "remove")),
   freezeOperation: pin("freezeOperation", "freeze", () => freezeWrite),
   freezeCommit: pin("freezeCommit", "freeze", () => freezeSigned),
-  callerDecision: pin("callerDecision", "route.verify", () => GitHubOperations.prototype.chat),
-  repositoryDecision: pin("repositoryDecision", "route.verify", () => GitHubOperations.prototype.discussion),
+  callerDecision: pin("callerDecision", "route.verify", () => (owner: GitHubOperations, ...args: Parameters<GitHubOperations["chat"]>) => owner.chat(...args)),
+  repositoryDecision: pin("repositoryDecision", "route.verify", () => (owner: GitHubOperations, ...args: Parameters<GitHubOperations["discussion"]>) => owner.discussion(...args)),
   operationStands: pin("operationStands", "recheck", () => targetStands),
   operationReceipt: pin("operationReceipt", "readback", () => operationReadback),
   verifiedWebhook: pin("verifiedWebhook", "channel.verify", () => verifySignature),

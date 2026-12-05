@@ -745,11 +745,11 @@ const ticks = (events: string[]) => [...new Set(events)].map((each) => TICKS[eac
  * missing otherwise, where nothing does or could.
  */
 /** Where GitHub's events of a repository arrive through its own webhook: by what its last ping said (never pinged is not a no). */
-async function hookFor(env: Env, tenant: string, name: string): Promise<{ linked: boolean; ping: { events: string[]; active: boolean; at: number } | null }> {
+export async function hookFor(env: Env, tenant: string, name: string): Promise<{ linked: boolean; ping: { events: string[]; active: boolean; at: number } | null }> {
   const linked = (await registry(env).githubRepo(name))?.tenant === tenant;
   return { linked, ping: linked ? await registry(env).repoPing(name) : null };
 }
-const hookTakes = (hook: { linked: boolean; ping: { events: string[]; active: boolean } | null }, kind: WatchKind) =>
+export const hookTakes = (hook: { linked: boolean; ping: { events: string[]; active: boolean } | null }, kind: WatchKind) =>
   hook.linked && (!hook.ping || (hook.ping.active && (hook.ping.events.includes(EVENT[kind].event) || hook.ping.events.includes("*"))));
 const grants = (permissions: Record<string, string>, kind: WatchKind) => ["read", "write"].includes(permissions[EVENT[kind].permission] ?? "");
 

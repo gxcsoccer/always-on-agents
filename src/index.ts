@@ -4,6 +4,8 @@
  * so it can answer webhooks quickly.
  */
 import { connector, connectors, isOn } from "./connectors";
+import { apiError, apiJson, connectorViewer, invisible, isViewerEntry } from "./connector-viewer";
+import { githubReadiness } from "./connectors/github-readiness";
 import type { Env } from "./env";
 import { registry } from "./registry";
 import { DEFAULT_LIMITS, LEAST, MODEL_CALL_RESERVE, MOST } from "./limits";
@@ -30,6 +32,17 @@ export default {
         // Awaited here, so that something going wrong in it is answered as that below, not left to the platform.
         return await admin(request, env, path.slice(2), url);
       }
+      if (path[1] === "agents" && path[3] === "connectors") {
+        if (path.length !== 6 || path[4] !== "github" || path[5] !== "readiness" || !isOn(env, "github")) return invisible();
+        if (request.method !== "GET") return apiError(405, "method_not_allowed", "Use GET.");
+        try {
+          const operator = /^Bearer /i.test(request.headers.get("authorization") ?? "") && !!env.ADMIN_KEY && await sameSecret(bearer(request), env.ADMIN_KEY);
+          const viewer = await connectorViewer(request, env, path[2], operator);
+          return viewer instanceof Response ? viewer : await githubReadiness(url, viewer, env);
+        } catch {
+          return apiError(503, "temporarily_unavailable", "Connector information is temporarily unavailable.");
+        }
+      }
       // Everything else under /v1/<name>/ belongs to the connector of that name.
       const owner = connector(path[1] ?? "");
       if (owner?.http && isOn(env, owner.name)) return await owner.http(request, env, path.slice(2), { defer: (work) => ctx.waitUntil(work) });
@@ -51,6 +64,14 @@ async function admin(request: Request, env: Env, path: string[], url: URL): Prom
   const method = request.method;
   const body = async () => ((await request.json().catch(() => ({}))) ?? {}) as Record<string, any>;
 
+  if (path.length === 3 && path[0] === "tenants" && path[2] === "connector-admins" && method === "PUT") {
+    if (!await registry(env).hasConnectorAgent(path[1])) return invisible();
+    const payload = await body();
+    if (Object.keys(payload).length !== 1 || !Array.isArray(payload.entries) || payload.entries.length > 100 || !payload.entries.every(isViewerEntry))
+      return apiError(400, "invalid_entries", "Supply at most 100 verified entries.");
+    await registry(env).setConnectorAdmins(path[1], payload.entries);
+    return apiJson({ updated: true });
+  }
   if (path[0] === "tenants" && path.length === 1 && method === "POST") {
     const { id, name } = await body();
     return json(await registry(env).createTenant(String(id ?? ""), String(name ?? id ?? "")), 201);

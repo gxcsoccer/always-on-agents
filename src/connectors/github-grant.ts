@@ -3208,18 +3208,23 @@ export const setUp = (env: Env) => Boolean(redirectUri(env) && grantsKey(env) &&
  * the tenant by the operator. Asked with the tenant's own credential for it, never the person's:
  * that the person can reach a repository does not make it this tenant's.
  */
-export async function repositoryOf(env: Env, tenant: string, repo: string, to: "write" | "read" | "cover" = "write"): Promise<{ id: number; private: boolean; name: string; installation?: string } | "not_connected" | "unknown"> {
+export async function repositoryOf(env: Env, tenant: string, repo: string, to: "write" | "read" | "cover" | "viewer" = "write"): Promise<{ id: number; private: boolean; name: string; installation?: string } | "not_connected" | "unknown"> {
   const linked = await registry(env).githubRepo(repo);
   if (linked && linked.tenant !== tenant) return "not_connected";
   const app = Boolean(env.GITHUB_APP_ID || env.GITHUB_APP_PRIVATE_KEY);
   if (!app && !linked) return "not_connected";
   try {
-    const credential = await githubTokenFor(env, tenant, repo, to);
+    const credential = await githubTokenFor(env, tenant, repo, to === "viewer" ? "cover" : to);
     if (!credential) return "not_connected";
     const seen = await github(credential.token, `/repos/${repo}`);
     if (seen.status === 404 || (seen.status >= 300 && seen.status < 400)) return "not_connected";
-    const found = seen.ok ? ((await seen.json().catch(() => null)) as { id?: unknown; private?: unknown; full_name?: unknown } | null) : null;
-    return found && typeof found.id === "number" && typeof found.private === "boolean" && typeof found.full_name === "string" && found.full_name.toLowerCase() === repo.toLowerCase() ? { id: found.id, private: found.private, name: found.full_name, ...(credential.installation ? { installation: credential.installation } : {}) } : "unknown";
+    const found = seen.ok ? ((await seen.json().catch(() => null)) as { id?: unknown; private?: unknown; full_name?: unknown; visibility?: unknown } | null) : null;
+    if (!found || typeof found.id !== "number" || !Number.isSafeInteger(found.id) || found.id <= 0 ||
+      typeof found.private !== "boolean" || typeof found.full_name !== "string" || found.full_name.toLowerCase() !== repo.toLowerCase()) return "unknown";
+    // An installation credential can read internal repositories. A viewer gets
+    // the public shortcut only when GitHub explicitly identifies this repo as public.
+    const restricted = to === "viewer" ? found.visibility !== "public" || publicRepoId(found, repo) !== found.id : found.private;
+    return { id: found.id, private: restricted, name: found.full_name, ...(credential.installation ? { installation: credential.installation } : {}) };
   } catch {
     return "unknown";
   }
