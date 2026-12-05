@@ -69,6 +69,38 @@ hosted-agents 的 D33 定的方向（按 OpenTelemetry 记录）不变。这份�
 5. **回执的四种结果**与连接器声明里写操作的结果是同一套：完成、已到达、被拒绝、未知。回读可以把“未知”变成“已到达”。
 6. 没有入站消息的一轮（定时触发、在 GitHub 上回复批准后恢复）用“触发”和“恢复”类型的入站，link 到原来的 trace。
 
+### 5.1 枚举和对照表
+
+站和状态各有一个稳定的枚举值，界面上的中文是它的显示词，可以按渠道写得更具体（例如 `receipt · confirmed` 在飞书显示“确认创建回复”，在网页显示“客户端已收到”）。
+
+| 站 | 枚举 | 状态枚举 |
+|---|---|---|
+| 入站 | `inbound` | `received` |
+| 助手 | `assistant` | `answered`、`handed_over`、`stopped_by_rule`、`waiting_input`、`failed` |
+| 执行器 | `executor` | `not_dispatched`、`running`、`completed`、`failed`、`waiting_input` |
+| 回执 | `receipt` | `confirmed`、`reached`、`refused`、`unknown` |
+
+任何一站没有证据时是 `no_record`。
+
+每一步对应的 span、所在的 trace 和第一版的数据来源：
+
+| 步骤 | 站 | span | trace | 第一版取自 |
+|---|---|---|---|---|
+| 接收消息 | 入站 | `receive {channel}`（CONSUMER） | A | 收件箱的收到时间 |
+| 规则校验 | 助手 | `aoa.access_check`（INTERNAL） | A | 没有记录，并入入站 |
+| 模型决定、生成回答 | 助手 | `invoke_agent {agent}` 下的 `chat {model}`（CLIENT） | A | 运行的起止和 token 数 |
+| 派发工作 | 助手 | `execute_tool hand_over`（交接属性：做完交回）下的 `send work` | A | 工作事件（创建） |
+| 执行器运行 | 执行器 | `process work` 下的 `invoke_agent {worker}` | B，link 到 A | 工作事件的首尾 |
+| 接收执行回报 | 助手 | `process report` 下的 `invoke_agent {agent}` | C，link 到 B 和 A | 工作事件和运行 |
+| 发送回复 | 回执 | `send {channel}`（PRODUCER） | 直接回答在 A，有工作在 C | 发件箱的创建和发送时间 |
+| 渠道回执（同步返回） | 回执 | `send` 的返回值，平台消息 ID 记为属性 | 同上 | 缺：发件箱要加平台消息 ID |
+| 渠道回执（晚到或客户端） | 回执 | `receive {channel}.ack` | D，link 到 `send` | 缺：见 §8 |
+| 回执没有来 | 回执 | 没有 span，状态 `unknown` | | 发件箱状态加超时 |
+
+约定里没有的步骤（例如规则校验）用 `aoa.` 前缀命名。
+
+设计稿画布上有一张「协议对照」画板，把这张表标在界面的每一站和每一步上；每个链路面板右上角的「协议标注」也可以打开同样的标注。两处不一致时以本节为准，并改画布。
+
 连接器在渠道声明里（和“归一化”“投递”并列）写明：它的入站产生哪些事实（已验证的投递、去重键、事件类型、资源引用和版本），它的回执产生哪些事实（对方平台返回的 ID 或状态）。
 
 ## 6. 记录协议
@@ -210,4 +242,4 @@ span 表（由 `web_spans` 扩成不分渠道的表）：
 
 ## 12. 设计稿
 
-一份可点击的画布，含五种状态：未关联的对话、飞书私聊、原文过期、群聊排查回执不确定、关联后。长回复、没有回复的一轮、气泡与按钮分开这三处还没有画。
+一份可点击的画布，含五种状态（未关联的对话、飞书私聊、原文过期、群聊排查回执不确定、关联后）和一张协议对照画板（§5.1）。长回复、没有回复的一轮、气泡与按钮分开这三处还没有画。
