@@ -1,10 +1,11 @@
 import type { Entry } from "./connectors/declarations";
 import type { Env } from "./env";
 import { registry } from "./registry";
+import { resolveViewerEntries, type LookupViewerLink, type ViewerIdentity } from "./person-identity";
 import { isOn } from "./connectors/off";
 import { SESSION_COOKIE, validWebMutation, webCookie, webOriginConfigured } from "./web/session";
 
-export type ConnectorViewer = { tenant: string; entry: Entry | null; role: "member" | "agentAdmin" | "operator" };
+export type ConnectorViewer = ViewerIdentity & { tenant: string; role: "member" | "agentAdmin" | "operator" };
 export const viewerHeader = "X-Aoa-Viewer";
 
 export function apiJson(data: unknown, status = 200): Response {
@@ -20,24 +21,18 @@ export function isViewerEntry(x: unknown): x is Entry {
     typeof x[k] === "string" && x[k].trim() === x[k] && x[k].length > 0 && x[k].length <= 256 && !/[\u0000-\u001f\u007f]/.test(x[k]));
 }
 
-// Web turns belong to this verified account's opaque person id. Cross-entry ownership
-// requires a proven link; email, directory role and browser headers establish none.
-function resolveViewerEntries(tenant: string, member: { person: string }): [Entry, ...Entry[]] {
-  return [{ issuer: "web", realm: tenant, subject: member.person }];
-}
-
-async function webSessionViewer(db: ReturnType<typeof registry>, agent: string, session?: string): Promise<ConnectorViewer | Response> {
+async function webSessionViewer(db: ReturnType<typeof registry>, agent: string, session: string | undefined, lookupViewerLink?: LookupViewerLink): Promise<ConnectorViewer | Response> {
   const member = session && await db.webViewer(session);
   if (!member) return apiError(401, "unauthenticated", "Sign in to the workbench.");
   if (!member.agents.some(a => a.id === agent)) return invisible();
-  const [entry] = resolveViewerEntries(agent, member);
-  const role = await db.isConnectorAdmin(agent, entry) ? "agentAdmin" : "member";
-  return { tenant: agent, entry, role };
+  const [entry, linked] = await resolveViewerEntries(agent, { issuer: "web", realm: agent, subject: member.person }, lookupViewerLink);
+  const isAdmin = await db.isConnectorAdmin(agent, entry) || (linked && await db.isConnectorAdmin(agent, linked.entry));
+  return { tenant: agent, entry, ...(linked && { linked }), role: isAdmin ? "agentAdmin" : "member" };
 }
 
 /** Tenant keys belong to a trusted backend. It attests the signed-in entry. An
  * admin assertion only selects privileges recorded for that exact entry by the operator. */
-export async function connectorViewer(request: Request, env: Env, agent: string, isOperator: boolean): Promise<ConnectorViewer | Response> {
+export async function connectorViewer(request: Request, env: Env, agent: string, isOperator: boolean, lookupViewerLink?: LookupViewerLink): Promise<ConnectorViewer | Response> {
   const db = registry(env);
   const session = webCookie(request, SESSION_COOKIE);
   const webRoute = new URL(request.url).pathname.split("/").filter(Boolean)[1] === "web";
@@ -46,7 +41,7 @@ export async function connectorViewer(request: Request, env: Env, agent: string,
     if (!webOriginConfigured(request, env)) return apiError(503, "web_unavailable", "Web sign-in is not configured for this origin.");
     if (!["GET", "HEAD"].includes(request.method) && !validWebMutation(request))
       return apiError(403, "forbidden", "Submit this request from the workbench.");
-    return webSessionViewer(db, agent, session);
+    return webSessionViewer(db, agent, session, lookupViewerLink);
   }
   if (isOperator) {
     if (!await db.hasConnectorAgent(agent)) return invisible();
