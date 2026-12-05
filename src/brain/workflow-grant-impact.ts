@@ -75,6 +75,10 @@ export function grantImpact(
     if (rows.length < 100) break;
     after = rows[rows.length - 1].id;
   }
+  const generation: number = JSON.parse(grant.generation)[0];
+  const accountKey = JSON.stringify([grant.name, grant.account]);
+  if (revoked && Number(s.meta("timer-grant-restored:" + accountKey) ?? -1) > generation)
+    return affects;
   for (const { id, note } of s.rows<{ id: string; note: string }>(
     "SELECT id,note FROM timers WHERE status='active' AND delegation IS NOT NULL AND created_at<=? ORDER BY id",
     revoked?.at ?? Number.MAX_SAFE_INTEGER,
@@ -87,7 +91,6 @@ export function grantImpact(
       JSON.stringify([d.origin.app_id, d.origin.tenant_key]) !== grant.entry.realm
     )
       continue;
-    const generation: number = JSON.parse(grant.generation)[0];
     const bound = (basis: { account: number; generation: number }) =>
       String(basis.account) === grant.account && basis.generation <= generation;
     const reads =
@@ -178,6 +181,16 @@ export function pauseGrantDependents(
     }
     for (const { id } of affected.timers) {
       s.sql.exec(
+        "CREATE TABLE IF NOT EXISTS timer_grant_pauses(timer TEXT PRIMARY KEY,owner TEXT,account TEXT,generation INTEGER)",
+      );
+      s.sql.exec(
+        "INSERT OR REPLACE INTO timer_grant_pauses VALUES(?,?,?,?)",
+        id,
+        grant.name,
+        grant.account,
+        JSON.parse(grant.generation)[0],
+      );
+      s.sql.exec(
         "UPDATE timers SET status='paused',data=json_set(coalesce(data,'{}'),'$.pauseReason',json(?)) WHERE id=? AND status='active'",
         JSON.stringify(pauseReason),
         id,
@@ -186,5 +199,39 @@ export function pauseGrantDependents(
     if (affected.timers.length || affected.workflows.length)
       s.setMeta(key, JSON.stringify(affected));
     return affected;
+  });
+}
+
+// A later giving of the same account restores only reminders paused on this grant.
+// An old pause RPC arriving after the restore sees the generation fence above.
+export function restoreAccountTimers(
+  s: BrainStore,
+  tenant: string,
+  owner: string,
+  account: string,
+  generation: number,
+) {
+  if (tenant !== s.scope().tenant) return;
+  s.transaction(() => {
+    const key = "timer-grant-restored:" + JSON.stringify([owner, account]);
+    if (Number(s.meta(key) ?? -1) >= generation) return;
+    s.setMeta(key, String(generation));
+    if (
+      !s.rows("SELECT 1 FROM sqlite_master WHERE type='table' AND name='timer_grant_pauses'").length
+    )
+      return;
+    s.sql.exec(
+      `UPDATE timers SET status='active',data=json_remove(data,'$.pauseReason') WHERE status='paused'
+      AND id IN (SELECT timer FROM timer_grant_pauses WHERE owner=? AND account=? AND generation<?)`,
+      owner,
+      account,
+      generation,
+    );
+    s.sql.exec(
+      "DELETE FROM timer_grant_pauses WHERE owner=? AND account=? AND generation<?",
+      owner,
+      account,
+      generation,
+    );
   });
 }

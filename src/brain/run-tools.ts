@@ -850,7 +850,7 @@ export class RunTools {
         return { ok: false, set: false, unconfirmed: settled.unconfirmed, note: acting && !acting.delegated ? `Nothing was set: ${settled.unconfirmed.join(", ")} cannot be read here the way a reminder set here would read it (not a repository anyone may read, nor one this chat is set up for, nor one their own GitHub authorisation can read here). Check with them which repository they mean, as owner/name, then set it again; or set it with reads [] if it is not to read one.` : "Nothing was set: this run acts for nobody, so a reminder set here reads no repository in anyone's name. Set it with reads []." };
       }
       if (fresh) {
-        if (this.#s.rows<{ n: number }>("SELECT COUNT(*) AS n FROM timers WHERE status = 'active'")[0].n >= MAX_ACTIVE_TIMERS) throw new Error("too many active timers; cancel one first");
+        if (this.#s.rows<{ n: number }>("SELECT COUNT(*) AS n FROM timers WHERE status IN ('active','paused')")[0].n >= MAX_ACTIVE_TIMERS) throw new Error("too many active timers; cancel one first");
         // What it is given to do in the name of the one person this run acts for, by their own words (not a timer's own
         // run: what such a run sets acts for nobody): see delegation.ts. Only what it was set to read.
         const writes = settled.writes ?? [];
@@ -1549,10 +1549,11 @@ export class RunTools {
       },
       listTimers: () => ({
         // The agent's own timers: not a task's watchdog, which is the system's and is told by the task it names.
-        timers: this.#s.rows<Row>("SELECT id, due_at, every_s, note, (SELECT before FROM timer_where WHERE timer_id = timers.id) AS before FROM timers WHERE status = 'active' AND (data IS NULL OR json_extract(data, '$.task_id') IS NULL) ORDER BY due_at").map((t) => ({
+        timers: this.#s.rows<Row>("SELECT id, due_at, every_s, note, status, (SELECT before FROM timer_where WHERE timer_id = timers.id) AS before FROM timers WHERE status IN ('active','paused') AND (data IS NULL OR json_extract(data, '$.task_id') IS NULL) ORDER BY due_at").map((t) => ({
           id: t.id,
           fires_at: new Date(t.due_at).toISOString(),
           repeat_every_seconds: t.every_s,
+          ...(t.status === "paused" ? { status:"paused", reason:"grant_revoked" } : {}),
           note: t.note,
           // (One set before it was kept where timers are set, of which that could not be made out since: it fires, and has nowhere to say anything.)
           ...(t.before === TIMER_TO_BE_SET_ANEW ? { has_nowhere_to_speak: "it was set before the place a timer speaks at was kept, and that place could not be made out: cancel it and set it again where it should speak" } : {}),

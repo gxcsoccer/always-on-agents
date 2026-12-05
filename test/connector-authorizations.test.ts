@@ -1,3 +1,6 @@
+import { teamWorkflowsEnabled } from "../src/env";
+import { BrainStore } from "../src/brain/store";
+import { Timers } from "../src/brain/timers";
 import { WorkflowQueue } from "../src/brain/workflow-queue";
 import { snapshot } from "../src/connectors/declarations/content";
 import { runInDurableObject } from "cloudflare:test";
@@ -291,7 +294,7 @@ async function confirmed(person: Person, scope: string, name: string, count = 1,
       const author = entry(person), setter = {tenant,place,entry:author};
       const revision = {pin:{id,revision:1,digest:id},scope:{kind:"group",ref:place},author,playbook:"prReview",limits:{dailyTokens:500,hops:3,windowMs:1000}};
       const grants = [{kind,connector:"github",entry:author,account:String(person.account),resource:String(repository ? world.repos.get(repository)!.id : 1),place,grant,generation:JSON.stringify([1,mark]),basisRevision:JSON.stringify(repository ? [repository,null] : [])}];
-      const spec = {revision,grants,setter,bindings:[{source:"event",event:"pull_request.opened"}]};
+      const spec = {revision,grants,setter,bindings:[{source:"event",event:"pull_request",definition:{key:"watch.pr"}}]};
       sql.exec("INSERT INTO team_workflows VALUES(?,?,?,?)",tenant,"definition",id,JSON.stringify({scope:revision.scope,active:{state:"active",generation:1,confirmation:id,spec}}));
       sql.exec("INSERT INTO workflow_chat_names VALUES(?,?,?)",id,place,name);
       sql.exec("INSERT INTO synthetic_work VALUES(?,?)",JSON.stringify([JSON.stringify(["team-workflow",tenant,id]),"live"]),
@@ -316,7 +319,7 @@ describe("workflow console", () => {
     const groupIds = await confirmed(owner,tenant + ":chat:" + group,"Team reviews",21);
     const [privateId] = await confirmed(owner,tenant + ":user:" + owner.openId,"Personal reviews");
     const first = await (await flows(member)).json<any>();
-    expect(first.items[0]).toMatchObject({trigger:{kind:"event",events:["pull_request.opened"],repositoryHidden:true},runsAs:{kind:"personal"},can:{stop:false}});
+    expect(first.items[0]).toMatchObject({trigger:{kind:"event",events:["watch.pr"],repositoryHidden:true},runsAs:{kind:"personal"},can:{stop:false}});
     expect(first.items[0].createdBy).not.toHaveProperty("name");
     expect(first.items[0].runsAs).not.toHaveProperty("memberId");
     expect(first.items.map((r:any) => r.id)).toEqual(groupIds.slice(0,20));
@@ -343,6 +346,8 @@ describe("workflow console", () => {
     expect(detail).toMatchObject({id,name:"Reviews",generation:1,status:"active",recentTurns:[],usageToday:{tokens:0,turns:0}});
     const path = "/" + id + "/stop";
     const stop = {stop:true,key:"stop-me",version:detail.etag};
+    expect((await flows(peer,path,{...stop,admin:true})).status).toBe(403);
+    expect(await (await flows(owner,"/"+id)).json()).toMatchObject({status:"active",generation:1});
     expect((await flows(peer,path,stop)).status).toBe(403);
     expect((await flows(owner,path,{stop:true})).status).toBe(428);
     expect((await flows(owner,path,{...stop,version:"0".repeat(64)})).status).toBe(412);
@@ -361,7 +366,59 @@ describe("workflow console", () => {
     expect(JSON.parse(live.value)).toMatchObject({generation:2,state:"stopped"});
   });
 
-  it("reports matching live personal dependencies and returns the original impact on replay", async () => {
+  it.skipIf(teamWorkflowsEnabled(deployment))("revokes with the feature off without reading or writing the workflow directory",async () => {
+    const owner = newPerson(), grant = await seed(owner);
+    const scope = tenant + ":user:" + owner.openId;
+    await confirmed(owner,scope,"Dormant");
+    const headers = backend(entry(owner));
+    const [mine] = (await list(headers)).authorizations;
+    expect((await db().unindexedWorkflowPlaces(tenant)).map(r=>r.name)).toContain(scope);
+    expect(await (await get(headers,"/"+mine.id)).json()).toMatchObject({affects:{timers:[],workflows:[]}});
+    expect(await (await revoke(headers,mine.id,mine.authorization.version!)).json()).toEqual({id:mine.id,state:"revoked",affects:{timers:[],workflows:[]}});
+    expect((await db().unindexedWorkflowPlaces(tenant)).map(r=>r.name)).toContain(scope);
+    expect(await db().workflowPlaces(tenant,{})).toEqual([]);
+    await runInDurableObject(grant,async (instance,state) => {
+      expect((await state.storage.list({prefix:"console-pause:"})).size).toBe(0);
+      await instance.alarm();
+      expect((await state.storage.list({prefix:"console-impact:"})).size).toBe(0);
+    });
+  });
+
+  it.runIf(teamWorkflowsEnabled(deployment))("resumes a paused reminder only on same-account authorization and fires the preserved schedule",async () => {
+    await setupGithubWorld();
+    tenant=TENANT;
+    bearer=(await db().createTenant(tenant,"Fixture tenant")).api_key;
+    const person = someone();
+    await authorised(person);
+    const scope = tenant+":user:"+person.openId;
+    await db().noteScope(scope);
+    const brain = deployment.BRAIN.getByName(scope);
+    const grant = await person.grant();
+    const timer=crypto.randomUUID(), now=Date.now(), due=now+3600000;
+    const authority=await grant.sees(PUBLIC,world.repos.get(PUBLIC)!.id);
+    await runInDurableObject(brain,(_,s) => {
+      const d = {connector:"feishu",person:person.openId,origin:{app_id:person.who.chat_app_id,tenant_key:person.who.tenant_key},
+        made_from:[],created_at:now,tools:["github_read"],place:null,repos:[PUBLIC],
+        grants:[{repo:PUBLIC,setter:person.openId,basis:{kind:"personal",account:authority.account,generation:authority.generation,mark:authority.mark}}]};
+      s.storage.sql.exec("INSERT INTO timers(id,due_at,session_key,note,delegation,created_at) VALUES(?,?,?,?,?,?)",timer,due,"session","Reminder",JSON.stringify(d),now);
+    });
+    await db().indexWorkflowPlace(scope,[],[await grantName(person.who)]);
+    const headers=backend(entry(person)), [mine]=(await list(headers)).authorizations;
+    expect(await (await revoke(headers,mine.id,mine.authorization.version!)).json()).toMatchObject({affects:{timers:[{id:timer,name:"Reminder"}]}});
+    const status=()=>runInDurableObject(brain,(_,s)=>s.storage.sql.exec<{status:string}>("SELECT status FROM timers WHERE id=?",timer).one().status);
+    await brain.resumeAuthorizationTimers(tenant,await grantName(person.who),String(person.account+1),authority.generation+1);
+    expect(await status()).toBe("paused");
+    await authorised(person);
+    await runInDurableObject(grant,(instance:any)=>instance.alarm());
+    expect(await status()).toBe("active");
+    await runInDurableObject(brain,(_,s)=>{
+      const timers = new Timers(new BrainStore(s));
+      timers.fire(due);
+      expect(s.storage.sql.exec("SELECT id FROM inbox WHERE source='timer' AND json_extract(principal,'$.id')=?",timer).toArray()).toHaveLength(1);
+    });
+  });
+
+  it.runIf(teamWorkflowsEnabled(deployment))("reports matching live personal dependencies and returns the original impact on replay", async () => {
     const owner = newPerson();
     await seed(owner);
     const scope = tenant + ":user:" + owner.openId;
@@ -429,10 +486,11 @@ describe("workflow console", () => {
     expect(detail.recentTurns[1]).toMatchObject({tokens:null,workId:null,outcome:"unknown"});
   });
 
-  it("retries a failed pause after committing the revoke, without a trigger or duplicate generation advance", async () => {
+  it.runIf(teamWorkflowsEnabled(deployment))("retries a failed pause after committing the revoke, without a trigger or duplicate generation advance", async () => {
     const owner = newPerson();
     const grant = await seed(owner);
     const scope = tenant + ":user:" + owner.openId;
+    const [firstId] = await confirmed(owner,tenant+":chat:"+crypto.randomUUID(),"First acknowledgement");
     const [id] = await confirmed(owner,scope,"Retry me");
     const brain = deployment.BRAIN.getByName(scope);
     const lost = await runInDurableObject(brain,(_,s) => {
@@ -443,7 +501,9 @@ describe("workflow console", () => {
     const headers = backend(entry(owner));
     const [mine] = (await list(headers)).authorizations;
     const send = () => revoke(headers,mine.id,mine.authorization.version!);
-    expect((await send()).status).toBe(503);
+    const interrupted = await send();
+    expect(interrupted.status).toBe(200);
+    expect(await interrupted.json()).toEqual({id:mine.id,state:"revoked",pending:true,affects:{timers:[],workflows:[{id:firstId,name:"First acknowledgement"}]}});
     expect((await grant.standing()).authorised).toBe(false);
     expect((await list(headers)).authorizations).toEqual([]);
     await runInDurableObject(brain,(_,s) => {s.storage.sql.exec("INSERT INTO synthetic_work VALUES(?,?)",lost.key,lost.value);});
@@ -451,7 +511,7 @@ describe("workflow console", () => {
     expect(await (await flows(owner,"/"+id)).json()).toMatchObject({generation:2,status:"paused"});
     const response = await send();
     expect(response.status).toBe(200);
-    expect(await response.json()).toMatchObject({affects:{workflows:[{id,name:"Retry me"}],timers:[]}});
+    expect(await response.json()).toMatchObject({affects:{workflows:[{id:firstId,name:"First acknowledgement"},{id,name:"Retry me"}],timers:[]}});
     expect(await (await flows(owner,"/"+id)).json()).toMatchObject({generation:2});
   });
 
@@ -469,9 +529,9 @@ describe("workflow trigger repository", () => {
     const scope = tenant + ":chat:" + crypto.randomUUID();
     const [id] = await confirmed(setter,scope,"Group checks",1,"stamp","installation",PRIVATE);
     const read = async (admin=false) => (await flows(member,"/"+id,{admin})).json<any>();
-    expect((await read()).trigger).toEqual({kind:"event",events:["pull_request.opened"],repositoryHidden:true});
+    expect((await read()).trigger).toEqual({kind:"event",events:["watch.pr"],repositoryHidden:true});
     await db().setConnectorAdmins(tenant,[entry(member)]);
-    expect((await read(true)).trigger).toEqual({kind:"event",events:["pull_request.opened"],repository:{fullName:PRIVATE}});
+    expect((await read(true)).trigger).toEqual({kind:"event",events:["watch.pr"],repository:{fullName:PRIVATE}});
     world.repos.get(PUBLIC)!.visibility = "public";
     const [open] = await confirmed(setter,scope,"Open checks",1,"stamp","anonymous",PUBLIC);
     await db().indexWorkflowPlace(scope,[open],[]);

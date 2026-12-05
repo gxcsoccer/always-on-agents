@@ -70,7 +70,7 @@ import { type Continuation, HAND_OVER, Requests } from "./requests";
 import { currentRevisionFeishu, deliveredReplyText } from "../connectors/feishu";
 import type { ConnectorViewer } from "../connector-viewer";
 import { workflowPage, stopWorkflow, type StopInput } from "./workflow-console";
-import { grantImpact, legacyWorkflowIndex, pauseGrantDependents } from "./workflow-grant-impact";
+import { grantImpact, legacyWorkflowIndex, pauseGrantDependents, restoreAccountTimers } from "./workflow-grant-impact";
 import type { GrantImpact, RevokedGrant } from "../workflow-types";
 import { WorkflowChat } from "./workflow-chat";
 import { BudgetControl } from "./budget-control";
@@ -924,6 +924,11 @@ export class BrainAgent extends DurableObject<Env> {
   }
   async consoleStop(viewer: ConnectorViewer, input: StopInput) {
     return stopWorkflow(this.env,this.#store,this.ctx.storage,viewer,input,id => this.#workflows.runtime.remove(id));
+  }
+  async resumeAuthorizationTimers(tenant:string, owner:string, account:string, generation:number) {
+    restoreAccountTimers(this.#store,tenant,owner,account,generation);
+    const at = this.#timers.nextWakeAt(Date.now());
+    if (at !== null) await this.#wakeBy(at);
   }
   async pauseRevokedGrant(tenant: string, grant: GrantImpact, revoked: RevokedGrant) {
     return pauseGrantDependents(this.#store,this.ctx.storage,tenant,grant,revoked,id => this.#workflows.runtime.remove(id));
@@ -1796,7 +1801,7 @@ export class BrainAgent extends DurableObject<Env> {
             which.up_to,
             JSON.stringify(sessions),
           ).length;
-      const cancelled = this.#store.rows<{ id: string }>("UPDATE timers SET status = 'cancelled' WHERE status = 'active' AND id IN (SELECT value FROM json_each(?)) AND (data IS NULL OR json_extract(data, '$.task_id') IS NULL) RETURNING id", JSON.stringify(timers)).map((each) => each.id);
+      const cancelled = this.#store.rows<{ id: string }>("UPDATE timers SET status = 'cancelled' WHERE status IN ('active','paused') AND id IN (SELECT value FROM json_each(?)) AND (data IS NULL OR json_extract(data, '$.task_id') IS NULL) RETURNING id", JSON.stringify(timers)).map((each) => each.id);
       // What any of them has put in line, whether it still runs or has ended since (its last round, or its only one, is put in line as it ends).
       // (Not a task's own watch, whose word is of another kind and is the task's.)
       const fired = this.#store.rows("UPDATE inbox SET status = 'dropped' WHERE status = 'pending' AND source = 'timer' AND kind = 'timer' AND json_extract(principal, '$.id') IN (SELECT value FROM json_each(?)) RETURNING id", JSON.stringify(timers)).length;

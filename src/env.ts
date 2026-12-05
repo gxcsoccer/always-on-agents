@@ -79,3 +79,5 @@ export interface Env {
   /** A single deployment-wide token, used only when no App is configured. For local development. */
   GITHUB_TOKEN?: string;
 }
+
+export const teamWorkflowsEnabled = (env: Pick<Env,"TEAM_WORKFLOWS">) => env.TEAM_WORKFLOWS === "shadow" || env.TEAM_WORKFLOWS === "dispatch";

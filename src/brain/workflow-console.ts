@@ -139,13 +139,22 @@ export async function workflowPage(
           : parked && status === "paused"
             ? "budget"
             : undefined;
+      const pauseCode =
+        reason === "manual" ||
+        reason === "grant_revoked" ||
+        reason === "hop_limit" ||
+        reason === "budget"
+          ? reason
+          : "unknown";
       const record = def.pauseAuthorization;
       const authorization =
         reason === "grant_revoked" && record && (admin || sameValue(record.entry, viewer.entry))
           ? { id: record.id, member: record.entry.subject }
           : undefined;
       const bindings = spec.bindings ?? [];
-      const events = [...new Set(bindings.flatMap((t) => (t.source === "event" ? [t.event] : [])))];
+      const events = [
+        ...new Set(bindings.flatMap((t) => (t.source === "event" ? [t.definition.key] : []))),
+      ];
       const timed = bindings.some((t) => t.source === "schedule");
       const trigger: WorkflowTrigger = {
         kind: timed ? (events.length ? "mixed" : "schedule") : events.length ? "event" : "unknown",
@@ -189,7 +198,7 @@ export async function workflowPage(
         can: { stop: def.active.state !== "stopped" && canControl(authority, spec.setter.entry) },
         ...(reason
           ? {
-              pauseReason: { code: reason, ...(authorization ? { authorization } : {}) },
+              pauseReason: { code: pauseCode, ...(authorization ? { authorization } : {}) },
               pausedAt:
                 def.active.state === "paused" ? (def.pausedAt ?? null) : (parked?.at ?? null),
             }

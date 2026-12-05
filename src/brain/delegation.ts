@@ -63,12 +63,12 @@ export function delegationOf(store: BrainStore, timer: string): Delegation | und
  * timer was not called off (one that ended by itself is not called off), and nothing it was made from was taken back or
  * changed. A repeated or older word of a message is not a change (see Revisions).
  */
-export function delegationStands(store: BrainStore, timer: string, made?: number): "live" | "none" | "cancelled" | "withdrawn" {
+export function delegationStands(store: BrainStore, timer: string, made?: number): "live" | "none" | "paused" | "cancelled" | "withdrawn" {
   const d = delegationOf(store, timer);
   if (!d || (made !== undefined && d.created_at !== made)) return "none";
   const status = store.rows<{ status: string }>("SELECT status FROM timers WHERE id = ?", timer)[0]?.status;
   if (status === undefined) return "none";
-  if (status === "cancelled" || status === "paused") return "cancelled";
+  if (status === "cancelled" || status === "paused") return status;
   if (d.made_from.some((mark) => standingOfMark(store, mark) !== "stands")) return "withdrawn";
   return "live";
 }
@@ -80,12 +80,12 @@ export function readsGiven(d: Delegation): boolean {
 }
 
 /** Whether the timer itself stands, apart from what it reads or writes (RFC #243): it is the one set then, and not called off. */
-export function firingStands(store: BrainStore, timer: string, made?: number): "live" | "none" | "cancelled" {
+export function firingStands(store: BrainStore, timer: string, made?: number): "live" | "none" | "paused" | "cancelled" {
   const d = delegationOf(store, timer);
   if (!d || (made !== undefined && d.created_at !== made)) return "none";
   const status = store.rows<{ status: string }>("SELECT status FROM timers WHERE id = ?", timer)[0]?.status;
   if (status === undefined) return "none";
-  return status === "cancelled" || status === "paused" ? "cancelled" : "live";
+  return status === "cancelled" || status === "paused" ? status : "live";
 }
 
 /** The writes a timer still stands to make (RFC #243): the timer itself standing, and each one's own messages standing. */

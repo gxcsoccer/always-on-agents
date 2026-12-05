@@ -4,7 +4,7 @@ import { digest } from "../connectors/declarations/content";
 import { feishuWorkflowChannel, workflowDelivery, workflowStanding } from "../connectors/feishu-workflow-channel";
 import { DeliveryVoid, isOn } from "../connectors";
 import type { Ctx } from "../connectors/declarations";
-import type { Env } from "../env";
+import { teamWorkflowsEnabled, type Env } from "../env";
 import { registry } from "../registry";
 import { scopeName } from "../events";
 import { placeOf } from "./reminders";
@@ -25,8 +25,7 @@ import {
 import { MAX_MESSAGE_TEXT } from "./tools";
 import type { StopTarget } from "./budget-control";
 
-export const workflowsInChat = (env: Pick<Env, "TEAM_WORKFLOWS">) =>
-  env.TEAM_WORKFLOWS === "shadow" || env.TEAM_WORKFLOWS === "dispatch";
+export const workflowsInChat = teamWorkflowsEnabled;
 let compiled: Catalog | undefined;
 async function catalog() {
   return (compiled ??= await compileCatalog([...declarationBundles, feishuWorkflowChannel]));

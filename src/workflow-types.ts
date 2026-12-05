@@ -1,6 +1,7 @@
 import type { Entry } from "./connectors/declarations";
 import type { ScopeKind } from "./events";
 
+// Replace this alias with the canonical RunOutcome import when the logical run owner lands.
 // Public read contract. The logical run owner may add outcomes (see the reply-run outcomes RFC).
 export type TurnOutcome =
   | "delivered"
@@ -27,13 +28,14 @@ export type WorkflowTrigger = {
   repository?: { fullName: string };
   repositoryHidden?: true;
 };
+export type WorkflowPauseCode = "grant_revoked" | "budget" | "manual" | "hop_limit" | "unknown";
 export type WorkflowItem = {
   id: string;
   name: string;
   playbook: string;
   status: "active" | "paused" | "stopped";
   generation: number;
-  pauseReason?: { code: string; authorization?: { id: string; member: string } };
+  pauseReason?: { code: WorkflowPauseCode; authorization?: { id: string; member: string } };
   pausedAt?: number | null;
   scope: { kind: ScopeKind; id: string; name: string };
   createdBy: { memberId: string; name?: string };
