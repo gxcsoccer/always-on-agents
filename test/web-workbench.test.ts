@@ -5,27 +5,11 @@ import { expect, it, vi } from "vitest";
 import type { Env } from "../src/env";
 import type { ChatMessage } from "../src/web/history";
 import worker from "../src/index";
-import { registry } from "../src/registry";
+import { origin, reg, request, member, invite } from "./web-session";
 import { TurnRuns } from "../src/brain/turn-runs";
 import { call, installFakeModel, model, modelCalls, say, wake } from "./helpers";
 
-const origin = "https://agent.test";
 const audience = "workbench-test.apps.googleusercontent.com";
-const reg = () => registry(env as unknown as Env);
-const request = (path: string, body?: object, cookie = "", extra: Record<string, string> = {}) =>
-  (exports as any).default.fetch(
-    new Request(origin + "/v1/" + path, {
-      method: body ? "POST" : "GET",
-      headers: {
-        Origin: origin,
-        "Content-Type": "application/json",
-        "X-AOA-Web": "1",
-        Cookie: cookie,
-        ...extra,
-      },
-      body: body && JSON.stringify(body),
-    }),
-  ) as Promise<Response>;
 const key = generateKeyPair("RS256", { extractable: true });
 async function google() {
   const pair = await key;
@@ -59,27 +43,6 @@ async function challenge() {
     cookie: getCookie(r, "__Host-aoa-login"),
   };
 }
-async function member(sub: string, email: string) {
-  const token = await reg().openWebSession({
-    sub,
-    email,
-    nonce: crypto.randomUUID(),
-    expires: Date.now() + 60000,
-  });
-  if (!token || !("token" in token)) throw new Error("expected an invited test identity");
-  return "__Host-aoa-session=" + token.token;
-}
-async function invite(tenant: string, email: string) {
-  await reg().createTenant(tenant, tenant);
-  const r = await request(`admin/tenants/${tenant}/web-owner-invitation`, { email }, "", {
-    Authorization: "Bearer test-admin",
-  });
-  expect(r.status).toBe(201);
-  return new URLSearchParams(
-    new URL(((await r.json()) as { invitation: string }).invitation).hash.slice(1),
-  ).get("invite")!;
-}
-
 it("verifies Google signature, audience and browser nonce before issuing a non-replayable session", async () => {
   await invite("google-pilot", "trial@gmail.com");
   const sign = await google();
@@ -908,128 +871,3 @@ it.runIf(env.RUN_OUTCOMES === "record")("keeps original queued turn references u
 
   expect(modelCalls).toHaveLength(1);
 });
-
-async function webStopSession() {
-  const tenant = "web-stop-" + crypto.randomUUID().slice(0, 8);
-  const sub = crypto.randomUUID();
-  const email = sub + "@gmail.com";
-  const invitation = await invite(tenant, email);
-  const owner = await member(sub, email);
-  expect((await request("web/invitations/accept", { invite: invitation }, owner)).status).toBe(200);
-  const account = await reg().webViewer(owner.split("=")[1]);
-  if (!account) throw new Error("expected an admitted web member");
-  const scope = tenant + ":user:" + account.person;
-  const brain = (env as unknown as Env).BRAIN.getByName(scope);
-  const root = "web/agents/" + tenant;
-  const messageId = crypto.randomUUID();
-  const post = await request(root + "/messages", { id: messageId, text: "Please check the receipt." }, owner);
-  expect(post.status).toBe(202);
-  const accepted = await post.json() as { accepted: boolean; run?: { turn_id: string; scope: string } };
-  expect(accepted.accepted).toBe(true);
-  const history = async () => {
-    const response = await request(root + "/messages", undefined, owner);
-    expect(response.status).toBe(200);
-    return ((await response.json()) as { messages: ChatMessage[] }).messages;
-  };
-  return { tenant, owner, root, brain, scope, accepted, history, messageId };
-}
-
-// Model HTTP is held at its real request boundary. Always release it, even on an assertion failure.
-async function holdWebModel(fixture: Awaited<ReturnType<typeof webStopSession>>, run: () => Promise<void>) {
-  installFakeModel();
-  model.replies([call("send_message", { text: "This late answer must not be delivered." })], [say("")]);
-  let entered!: () => void;
-  let release!: () => void;
-  const waiting = new Promise<void>(resolve => { entered = resolve; });
-  const released = new Promise<void>(resolve => { release = resolve; });
-  const fake = globalThis.fetch;
-  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
-    entered();
-    await released;
-    return fake(input, init);
-  });
-  const alarm = wake(fixture.brain);
-  try {
-    await Promise.race([waiting, alarm.then(() => { throw new Error("turn ended before the model request"); })]);
-    await run();
-  } finally {
-    release();
-    await alarm;
-    vi.unstubAllGlobals();
-  }
-}
-
-it.runIf(env.RUN_OUTCOMES === "record")("exposes the admitted run id and scope in both the post receipt and reloaded workbench history while the model is open", async () => {
-  const fixture = await webStopSession();
-  await holdWebModel(fixture, async () => {
-    const rows = await fixture.history();
-    expect(rows).toContainEqual(expect.objectContaining({ id: "p:" + fixture.messageId }));
-    const ref = rows.find(row => row.run)?.run;
-    expect({ acceptedRun: fixture.accepted.run, historyRun: ref }).toMatchObject({
-      acceptedRun: { turn_id: expect.any(String), scope: fixture.scope },
-      historyRun: { turn_id: expect.any(String), scope: fixture.scope, outcome: "deciding" },
-    });
-    expect(ref?.turn_id).toBe(fixture.accepted.run?.turn_id);
-  });
-});
-
-it.runIf(env.RUN_OUTCOMES === "record").each(["originator", "agent admin"] as const)(
-  "stops a live web turn as its %s and discards the late model output",
-  async role => {
-    const fixture = await webStopSession();
-    const { tenant, owner, root, brain, scope } = fixture;
-    const otherSub = crypto.randomUUID();
-    const otherEmail = otherSub + "@gmail.com";
-    expect((await request(root + "/members", { action: "invite", email: otherEmail, role: "member" }, owner)).status).toBe(200);
-    const other = await member(otherSub, otherEmail);
-    const query = "?" + new URLSearchParams({ scope });
-    await holdWebModel(fixture, async () => {
-      const id = fixture.accepted.run!.turn_id;
-      const path = root + "/runs/" + id;
-      const get = (cookie: string) => request(path + query, undefined, cookie);
-      const stop = (cookie: string, revision: number) => request(path + "/stop" + query, { expected_revision: revision }, cookie);
-      const open = await get(owner);
-      expect(open.status).toBe(200);
-      const panel = await open.json() as { revision: number };
-      expect(panel).toMatchObject({ turn_id: id, outcome: "deciding", can: { stop: true } });
-      expect((await get(other)).status).toBe(404);
-      expect((await stop(other, panel.revision)).status).toBe(404);
-      let actor = owner;
-      if (role === "agent admin") {
-        const guest = await reg().webViewer(other.split("=")[1]);
-        if (!guest) throw new Error("expected the second web member");
-        await reg().setConnectorAdmins(tenant, [{ issuer: "web", realm: tenant, subject: guest.person }]);
-        actor = other;
-        const accessible = await get(actor);
-        expect(accessible.status).toBe(200);
-        expect(await accessible.json()).toMatchObject({ outcome: "deciding", can: { stop: true } });
-      }
-      expect(panel.revision).toBeGreaterThan(1);
-      const stale = await stop(actor, panel.revision - 1);
-      expect(stale.status).toBe(409);
-      expect(await stale.json()).toMatchObject({ outcome: "deciding", revision: panel.revision });
-      const first = await stop(actor, panel.revision);
-      expect(first.status).toBe(200);
-      const terminal = await first.json() as { revision: number; stopped_at: number };
-      expect(terminal).toMatchObject({
-        turn_id: id, outcome: "stopped", stopped_by: { ref: "self" }, stopped_at: expect.any(Number), can: { stop: false },
-      });
-      expect(terminal.revision).toBeGreaterThan(panel.revision);
-      for (const result of [await get(actor), await stop(actor, panel.revision)]) {
-        expect(result.status).toBe(200);
-        expect(await result.json()).toMatchObject({
-          turn_id: id, outcome: "stopped", revision: terminal.revision, stopped_at: terminal.stopped_at, stopped_by: { ref: "self" },
-        });
-      }
-    });
-    await wake(brain);
-    expect(modelCalls).toHaveLength(1);
-    expect(await fixture.history()).toMatchObject([{ author: "person", run: { ...fixture.accepted.run, outcome: "stopped" } }]);
-    expect((await reg().recordUsage(tenant, 0)).used).toBe(15);
-    const rows = await runInDurableObject(brain, (_, state) => ({
-      stops: state.storage.sql.exec("SELECT turn FROM turn_stops").toArray().length,
-      sends: state.storage.sql.exec("SELECT id FROM outbox").toArray().length,
-    }));
-    expect(rows).toEqual({ stops: 1, sends: 0 });
-  },
-);
