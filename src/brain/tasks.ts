@@ -1665,7 +1665,7 @@ export class Tasks implements Wakes {
     // Within this decision the question is fixed. Read the same words only once, including
     // when the current reply is also inspected for a veto or the worker has to be asked again.
     const readings = new Map<string, Awaited<ReturnType<typeof interpretReply>>>();
-    const readWords = async (event: InboxRow) => {
+    const readWords = async (event: InboxRow, bound: "open" | "direct") => {
       const words = event.text!;
       const known = readings.get(words);
       if (known) return known;
@@ -1674,7 +1674,7 @@ export class Tasks implements Wakes {
       }
       const stillOpen = () => {
         requireOpenTurn();
-        if (!unchanged() || questionTouched() || !this.#s.rows(
+        if (!unchanged() || questionTouched() || bindingOf(event) !== bound || !this.#s.rows(
           "SELECT 1 FROM outbox WHERE idem=? AND status='sent' AND closed IS NULL", pending?.ask ?? "").length) throw new Error(CHANGED);
       };
       stillOpen();
@@ -1690,7 +1690,7 @@ export class Tasks implements Wakes {
       const { events } = this.#r.reconcile(this.#s.rows<InboxRow>(
         "SELECT * FROM inbox WHERE session_key=? AND kind='message' AND received_at>? ORDER BY id", sessionKey, asked.sent_at));
       for (const event of events) {
-        if (bindingOf(event) === "open" && readTiedDecision(event.text!, pending.code) !== "allow") await readWords(event);
+        if (bindingOf(event) === "open" && readTiedDecision(event.text!, pending.code) !== "allow") await readWords(event, "open");
       }
     };
     let unread = false;
@@ -1790,7 +1790,7 @@ export class Tasks implements Wakes {
         throw new Error("Ask which approval question the requester means. The worker is still waiting.");
       }
       if (raw && (bound === "direct" || bound === "open") && asked.ask && (requester || decision === "deny")) {
-        const value = await readWords(raw);
+        const value = await readWords(raw, bound);
         if (binding() !== bound) throw new Error(CHANGED);
         interpreted = value === "approve" ? "allow" : value === "veto" ? "deny" :
           value === "unreadable" && bound === "direct" ? readTiedDecision(raw.text!, pending.code) : undefined;
