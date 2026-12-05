@@ -281,6 +281,18 @@ export class GitHubOperations {
     }
   }
 
+  async withdrawIfTaskStopped(id: string) {
+    const row = this.row(id);
+    if (!active(row)) return row?.phase === "withdrawn";
+    const {origin} = JSON.parse(row.proposal) as OperationRequest;
+    // Only the originating Brain knows whether this worker was stopped. Let an RPC
+    // failure abort this decision before writing anything; the caller can retry it.
+    if (!origin.task || !await this.env.BRAIN.getByName(origin.brain).taskTurnStopped(origin.task)) return false;
+    const current = this.row(id);
+    if (!active(current)) return current?.phase === "withdrawn";
+    this.lifecycle.journal.withdraw(id,true);
+    return true;
+  }
   async chat(input: OperationAnswer) {
     if (githubWriteMode(this.env) === "off") return this.verifyChat(input);
     const row = this.row(input.id);
@@ -377,6 +389,7 @@ export class GitHubOperations {
     for (const row of rows) {
       const r = JSON.parse(row.proposal) as OperationRequest;
       if (!r.installation || r.installation !== installation || !row.github_question) continue;
+      if (r.origin.task && await this.withdrawIfTaskStopped(r.id)) continue;
       const q = JSON.parse(row.github_question) as CiComment;
       if (q.id === c.id && action !== "created") {
         this.lifecycle.journal.withdraw(r.id, true);

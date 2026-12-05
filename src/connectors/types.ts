@@ -889,7 +889,7 @@ export interface Receipt {
 /** How an approval question ended. */
 export type Outcome =
   | { state: "approved" | "refused"; by?: string; standing?: boolean }
-  | { state: "withdrawn" }
+  | { state: "withdrawn"; reason?: "turn_stopped" }
   /** An answer was sent and it can no longer be found out whether it took effect. */
   | { state: "unknown" };
 
