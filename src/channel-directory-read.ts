@@ -1,0 +1,355 @@
+import { liveViewerAdmin, viewerChatEntry, webEntryViewer, type ConnectorViewer } from "./connector-viewer";
+import { githubEntry, type PlaceVisibility } from "./connectors/github-viewer";
+import { chatFactsFor } from "./connectors/feishu-api";
+import { chatIs, standsInChat } from "./connectors/feishu-docs";
+import { isOn } from "./connectors/off";
+import { parseScope } from "./events";
+import type { Env } from "./env";
+import { ownedBy } from "./person-identity";
+import { lookupRecord } from "./person-links/lookup-record";
+import { linkingEnabled } from "./person-links/types";
+import { liveChatName } from "./person-links/directory";
+import { entryKey, type ChannelDirectoryIndex } from "./channel-directory-index";
+import {
+  DirectoryPages,
+  type Audience,
+  type DirectoryQuery,
+  type DirectorySnapshot,
+  type Position,
+} from "./channel-directory-pages";
+import { DirectoryQuota, PageCallBudget } from "./channel-directory-budget";
+import type { Place, BindingSummary, Page, PlacesPage } from "./channel-directory-types";
+import type { OwnerSummary } from "./brain/directory-bindings";
+import type { DirectoryPilot } from "./channel-directory-config";
+import { registry } from "./registry";
+
+type PageReply =
+  | { status: 200; body: Page<Place | BindingSummary> | PlacesPage }
+  | { status: 404 | 429 | 503; body: { error: string } };
+const miss = (): PageReply => ({ status: 404, body: { error: "unavailable" } });
+const limited = (): PageReply => ({ status: 429, body: { error: "temporarily_unavailable" } });
+const unavailable = (): PageReply => ({ status: 503, body: { error: "temporarily_unavailable" } });
+type Candidate = { key: string; source?: { version: string; repo: string }; binding?: OwnerSummary };
+type Segment = { a: Audience; candidates: Candidate[]; more: boolean };
+type Proof = { visibility: PlaceVisibility; name: string; exclude?: "large" | "absent" };
+const ok = (
+  items: (Place | BindingSummary)[],
+  nextCursor: string | null,
+  incomplete: boolean,
+  route: DirectoryQuery["route"],
+): PageReply => ({
+  status: 200,
+  body: {
+    items,
+    ...(nextCursor && { nextCursor }),
+    ...(incomplete && { incomplete: true }),
+    ...(route === "places" && { notices: ["large_groups_omitted"] as ["large_groups_omitted"] }),
+  },
+});
+
+export class DirectoryReads {
+  private pages: DirectoryPages;
+  private quota: DirectoryQuota;
+  private running = new Map<string, Promise<PageReply>>();
+
+  constructor(
+    private env: Env,
+    private index: ChannelDirectoryIndex,
+  ) {
+    this.pages = new DirectoryPages(index.sql);
+    this.quota = new DirectoryQuota(index.sql);
+  }
+
+  async read(
+    primary: ConnectorViewer,
+    web: boolean,
+    q: DirectoryQuery,
+    pilot: DirectoryPilot,
+  ): Promise<PageReply> {
+    if (!primary.entry || pilot.mode !== "read") return miss();
+    const tenant = primary.tenant,
+      person = entryKey(primary.entry);
+    // A stored counterpart can nominate a pilot seat. It acquires no read privileges until the provider confirms it.
+    const stored = () =>
+      web && linkingEnabled(this.env, tenant) ? lookupRecord(this.index.sql, tenant, primary.entry!) : null;
+    const before = stored(),
+      tentative = { entry: primary.entry, linked: before?.counterpart };
+    const seat = pilot.viewers.find((v) => ownedBy(tentative, v));
+    if (!seat) return miss();
+    const key = JSON.stringify([
+      tenant,
+      person,
+      web,
+      primary.role,
+      before?.counterpart.generation ?? null,
+      q,
+    ]);
+    const inflight = this.running.get(key);
+    if (inflight) return inflight;
+    // Routing two enrolled entry forms to one rate bucket grants no counterpart access to Bearer.
+    const recorded =
+      before ??
+      (linkingEnabled(this.env, tenant) ? lookupRecord(this.index.sql, tenant, primary.entry) : null);
+    const sharedSeat =
+      pilot.viewers.find((v) => ownedBy({ entry: primary.entry, linked: recorded?.counterpart }, v)) ?? seat;
+    const seatId = entryKey(sharedSeat);
+    if (!this.quota.start(tenant, seatId)) return limited();
+    const budget = new PageCallBudget(this.quota, tenant, seatId, pilot);
+    const work = (async () => {
+      try {
+        const viewer = web
+          ? await webEntryViewer(registry(this.env), tenant, primary.entry!, async () => {
+              if (!before || !(await liveChatName(this.env, before.chat, budget.group()))) return null;
+              const current = stored();
+              return current?.counterpart.generation === before.counterpart.generation
+                ? current.counterpart
+                : null;
+            })
+          : primary;
+        if (!ownedBy(viewer, seat)) return miss();
+        const currentLink = () =>
+          !viewer.linked || stored()?.counterpart.generation === viewer.linked.generation;
+        const admin = await liveViewerAdmin(this.env, viewer, async () => currentLink());
+        if (viewer.role === "agentAdmin" && !admin) return miss();
+        const gen = JSON.stringify([person, viewer.linked?.generation ?? null, admin]);
+        const snapshot = this.pages.after(tenant, person, gen, q);
+        if (!snapshot) return miss();
+        const handle = q.place === null ? undefined : this.pages.resolve(tenant, person, gen, q.place);
+        if (q.place !== null && !handle) return miss();
+        const answer = await this.collect(
+          viewer,
+          admin,
+          q,
+          snapshot,
+          handle,
+          budget,
+          async () => {
+            if (web && !(await registry(this.env).hasWebMember(tenant, primary.entry!.subject))) return false;
+            return (
+              (!admin || (await liveViewerAdmin(this.env, viewer, async () => currentLink()))) &&
+              currentLink() &&
+              before?.counterpart.generation === stored()?.counterpart.generation
+            );
+          },
+          person,
+          gen,
+        );
+        return budget.exhausted ? limited() : answer;
+      } catch {
+        return budget.exhausted ? limited() : unavailable();
+      }
+    })();
+    this.running.set(key, work);
+    try {
+      return await work;
+    } finally {
+      this.running.delete(key);
+    }
+  }
+
+  private async proof(
+    a: Audience,
+    viewer: ConnectorViewer,
+    admin: boolean,
+    budget: PageCallBudget,
+  ): Promise<Proof> {
+    if (a.channel !== "feishu_group") {
+      const actual = viewer.entry!,
+        channel = actual.issuer === "web" ? "web" : actual.issuer === "feishu" ? "feishu_dm" : "";
+      const visible =
+        channel === a.channel &&
+        a.origin === JSON.stringify([channel, entryKey(actual)]) &&
+        (channel === "web" ? actual.realm === viewer.tenant : this.currentApp(viewer.tenant, a.realm));
+      return { visibility: visible, name: channel === "web" ? "我的网页会话" : "我的飞书私聊" };
+    }
+    const { id } = parseScope(a.owner),
+      [app, org] = JSON.parse(a.realm) as [string, string];
+    if (!this.currentApp(viewer.tenant, a.realm)) return { visibility: false, name: "" };
+    const named: { name?: string } = {},
+      calls = budget.group();
+    if (admin) {
+      const facts = await chatFactsFor(this.env, app, id, named, calls).catch(() => null);
+      const state = facts && chatIs(facts, org);
+      const absent =
+        facts?.member.status === 200 && facts.member.code === 0 && facts.member.is_in_chat === false;
+      return {
+        visibility: state !== "external" && !absent,
+        ...(absent && { exclude: "absent" as const }),
+        name: state === "internal" ? named.name || "飞书群" : "飞书群",
+      };
+    }
+    const chat = viewerChatEntry(viewer),
+      who = githubEntry(viewer.tenant, chat);
+    if (!who || chat?.realm !== a.realm) return { visibility: false, name: "" };
+    const result = await standsInChat(this.env, app, id, who.open_id, org, named, calls);
+    return {
+      visibility: calls.cutoff || calls.absent ? false : result === "unknown" ? "unknown" : result === "yes",
+      ...(calls.cutoff ? { exclude: "large" as const } : calls.absent ? { exclude: "absent" as const } : {}),
+      name: named.name || "飞书群",
+    };
+  }
+
+  private currentApp(tenant: string, realm: string) {
+    const [app] = JSON.parse(realm) as [string, string];
+    return (
+      isOn(this.env, "feishu") &&
+      !!this.index.sql.exec("SELECT 1 FROM feishu_apps WHERE tenant=? AND app_id=?", tenant, app).toArray()
+        .length
+    );
+  }
+
+  private async collect(
+    viewer: ConnectorViewer,
+    admin: boolean,
+    q: DirectoryQuery,
+    snapshot: DirectorySnapshot,
+    handle: { parent: string; child: string; rev: number } | undefined,
+    budget: PageCallBudget,
+    stillCurrent: () => Promise<boolean>,
+    person: string,
+    gen: string,
+  ): Promise<PageReply> {
+    const { tenant } = viewer,
+      p = snapshot.position;
+    const brains = q.route === "bindings" ? 6 : 4,
+      keyLimit = q.route === "bindings" ? 48 : 32;
+    const eligible = (after: string, limit: number, only?: string) =>
+      this.index.audiences(
+        tenant,
+        viewer.entry!,
+        viewer.linked?.entry ?? null,
+        admin,
+        after,
+        limit,
+        only,
+        snapshot.places,
+      );
+    const current = handle?.parent || (p.inside ? p.parent : null);
+    const window = current ? eligible("", 1, current) : [];
+    if (current && !window.length) return miss();
+    if (!handle) window.push(...eligible(p.parent, brains + 1 - window.length));
+    const groupsAllowed = viewer.linked ? 1 : 2;
+    let groups = 0,
+      used = window.length,
+      moreWindow = false;
+    const segments: Segment[] = [];
+    for (const a of window) {
+      if (
+        segments.length === brains ||
+        (a.channel === "feishu_group" && groups === groupsAllowed) ||
+        used >= keyLimit - 1
+      ) {
+        moreWindow = true;
+        break;
+      }
+      if (a.channel === "feishu_group") groups++;
+      const after = p.inside && a.place === p.parent ? p.key : null;
+      const sources = () =>
+        a.channel === "feishu_group"
+          ? this.index.sources(tenant, parseScope(a.owner).id, a.realm, snapshot.at)
+          : [];
+      if (
+        handle &&
+        (a.revision !== handle.rev || (handle.child && !sources().some((s) => s.version === handle.child)))
+      )
+        return miss();
+      const n = Math.min(q.limit + 1, keyLimit - used);
+      if (q.route === "places") {
+        const choices: Candidate[] = [
+          { key: "0" },
+          ...sources().map((source) => ({ key: "1" + source.version, source })),
+        ].filter((x) => after === null || x.key > after);
+        const candidates = choices.slice(0, n);
+        segments.push({ a, candidates, more: choices.length > n });
+        used += candidates.length;
+      } else {
+        const keys = handle?.child ? [] : this.pages.bindings(a, q.kind, after ?? "", snapshot.bindings, n);
+        const pageKeys = keys.length === n ? keys.slice(0, -1) : keys;
+        const rows = pageKeys.length
+          ? await this.env.BRAIN.getByName(a.owner).directoryBindings(
+              viewer,
+              a.origin,
+              pageKeys.map(({ kind, id }) => ({ kind, id })),
+            )
+          : [];
+        const candidates = pageKeys.map(({ key, kind, id }) => ({
+          key,
+          binding: rows.find((v) => v.kind === kind && v.id === id),
+        }));
+        segments.push({ a, candidates, more: keys.length === n });
+        used += keys.length;
+      }
+    }
+    // All Brain projections are collected before the last live group checks. Only one verdict is used per audience.
+    const proofs: Proof[] = [];
+    for (const { a } of segments) proofs.push(await this.proof(a, viewer, admin, budget));
+    if (budget.exhausted) return limited();
+    if (!(await stillCurrent())) return miss();
+    const output: (Place | BindingSummary)[] = [];
+    let incomplete = false,
+      next: Position | null = null;
+    for (const [i, { a, candidates, more }] of segments.entries()) {
+      const proof = proofs[i];
+      const live = this.index.sql
+        .exec<{
+          revision: number;
+        }>("SELECT revision FROM directory_places WHERE place=? AND active=1", a.place)
+        .toArray()[0];
+      if (live?.revision === a.revision && proof.exclude)
+        this.index.sql.exec(
+          "INSERT OR REPLACE INTO directory_excluded VALUES(?,?,?,?)",
+          a.place,
+          a.revision,
+          proof.exclude,
+          Date.now() + 600_000,
+        );
+      const allowed = live?.revision === a.revision && proof.visibility === true;
+      if (live?.revision !== a.revision || proof.visibility === false)
+        this.pages.revoke(tenant, person, a.place);
+      if (!allowed && handle) return miss();
+      if (
+        live?.revision === a.revision &&
+        q.place === null &&
+        q.kind === null &&
+        proof.visibility === "unknown"
+      )
+        incomplete = true;
+      if (allowed) {
+        snapshot.guards[a.place] = a.revision;
+        const sources =
+          a.channel === "feishu_group"
+            ? this.index.sources(tenant, parseScope(a.owner).id, a.realm, snapshot.at)
+            : [];
+        if (handle?.child && !sources.some((s) => s.version === handle.child)) return miss();
+        for (const c of candidates) {
+          if (q.route === "bindings" && !c.binding) continue;
+          if (c.source && !sources.some((s) => s.version === c.source!.version)) continue;
+          if (output.length === q.limit) break;
+          const place: Place = {
+            id: this.pages.issue(tenant, person, gen, a, c.source?.version),
+            channel: c.source ? "github" : (a.channel as Place["channel"]),
+            name: c.source?.repo ?? proof.name,
+          };
+          output.push(c.binding ? { ...c.binding, place } : place);
+          next = { parent: a.place, key: c.key, inside: true };
+        }
+        if (output.length === q.limit && (more || candidates.at(-1)?.key !== next?.key)) break;
+      }
+      if (allowed && more) {
+        next = { parent: a.place, key: candidates.at(-1)?.key ?? null, inside: true };
+        break;
+      }
+      next = { parent: a.place, key: null, inside: false };
+      if (output.length === q.limit && i < segments.length - 1) break;
+      if (i === segments.length - 1 && !moreWindow) next = null;
+    }
+    if (!segments.length || (!output.length && !moreWindow && !segments.some((s) => s.more))) next = null;
+    if (Object.keys(snapshot.guards).length > 4096) return miss();
+    if (q.place === null && q.cursor === null) {
+      this.pages.refresh(tenant, person, gen, q, output.length ? null : next);
+      if (!output.length) next = null;
+    }
+    const cursor = next ? this.pages.save(tenant, person, gen, q, { ...snapshot, position: next }) : null;
+    return ok(output, cursor, incomplete, q.route);
+  }
+}

@@ -19,11 +19,11 @@ export async function linkIsCurrent(env: Env, viewer: ConnectorViewer): Promise<
     await liveLinkGeneration(env, viewer.tenant, viewer.entry) === viewer.linked.generation;
 }
 
-export async function liveViewerAdmin(env: Env, viewer: ConnectorViewer): Promise<boolean> {
+export async function liveViewerAdmin(env: Env, viewer: ConnectorViewer, current = linkIsCurrent): Promise<boolean> {
   if (viewer.role !== "agentAdmin" || !viewer.entry) return false;
   const admin = viewer.adminViaLink ? viewer.linked?.entry : viewer.entry;
   return !!admin && await registry(env).isConnectorAdmin(viewer.tenant, admin) &&
-    (!viewer.adminViaLink || await linkIsCurrent(env, viewer));
+    (!viewer.adminViaLink || await current(env, viewer));
 }
 
 export function adminAttribution(viewer: ConnectorViewer, actor: Entry) {
@@ -56,7 +56,11 @@ async function webSessionViewer(db: ReturnType<typeof registry>, agent: string, 
   const member = session && await db.webViewer(session);
   if (!member) return apiError(401, "unauthenticated", "Sign in to the workbench.");
   if (!member.agents.some(a => a.id === agent)) return invisible();
-  const [entry, linked] = await resolveViewerEntries(agent, { issuer: "web", realm: agent, subject: member.person }, lookupViewerLink);
+  return webEntryViewer(db,agent,{ issuer: "web", realm: agent, subject: member.person },lookupViewerLink);
+}
+
+export async function webEntryViewer(db: Pick<ReturnType<typeof registry>,"isConnectorAdmin">, agent: string, primary: Entry, lookupViewerLink?: LookupViewerLink): Promise<ConnectorViewer> {
+  const [entry, linked] = await resolveViewerEntries(agent, primary, lookupViewerLink);
   const nativeAdmin = await db.isConnectorAdmin(agent, entry);
   const inherited = !nativeAdmin && linked && await db.isConnectorAdmin(agent, linked.entry);
   return { tenant: agent, entry, ...(linked && {linked}), ...(inherited && {adminViaLink:true}),

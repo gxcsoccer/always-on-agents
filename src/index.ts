@@ -7,6 +7,8 @@ import { connector, connectors, isOn } from "./connectors";
 import { apiError, apiJson, connectorViewer, invisible, isViewerEntry } from "./connector-viewer";
 import { githubAuthorizations } from "./connectors/github-authorizations";
 import { runPanelRoute } from "./run-panel-route";
+import { directoryPilot } from "./channel-directory-config";
+import { directoryRoute } from "./channel-directory-route";
 import { workflowsApi } from "./workflow-api";
 import { githubReadiness } from "./connectors/github-readiness";
 import type { Env } from "./env";
@@ -41,6 +43,13 @@ export default {
       }
       if (path[0] !== "v1") return json({ error: "not found" }, 404);
 
+      const directoryBase = path[1] === "web" && path[2] === "agents" ? 3 : path[1] === "agents" ? 2 : -1;
+      const collection = path[directoryBase + 1];
+      if (directoryBase > 0 && path.length === directoryBase + 2 && (collection === "places" || collection === "bindings") &&
+          directoryPilot(env,path[directoryBase])?.mode === "read") {
+        try { return await directoryRoute(request,env,path[directoryBase],collection); }
+        catch { return apiJson({error:"temporarily_unavailable"},503); }
+      }
       // Both URL forms use the same handlers. Keep the original request for authentication.
       if (path[1] === "web" && path[2] === "agents" && ["connectors", "workflows", "runs"].includes(path[4]))
         path.splice(1, 1);
