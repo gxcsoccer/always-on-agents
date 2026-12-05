@@ -13,10 +13,10 @@ The table below describes the existing workbench components, available at `/comp
 | WorkspaceSidebar | Signed-in workspace | The Web channel opens the viewer’s conversation. All work lists recent shortcuts. Settings in the footer contains account actions and, for managers, membership controls. |
 | WorkspaceToolbar | All signed-in pages | Use one page title, with optional work status and page action. In the chat show workspace context when the sidebar is hidden. |
 | SidebarToggle | Desktop toolbar and component gallery | A single Tabler split-pane glyph uses a circular keyboard outline. Its tooltip names the current action and shows ⇧⌘S on Mac or Ctrl+Shift+S on other desktop platforms. |
-| SectionTabs | Members, work detail and evidence | Place inside Radix Tabs.Root. Match values to panels. Supply an unavailable reason to disable an evidence tab and skip it during arrow-key navigation. |
+| TabList / SectionTabs | Members, work detail and evidence | Members and work detail use the shared Moon tab list. Evidence retains SectionTabs. Both expose unavailable reasons and support arrow-key navigation. |
 | WorkbenchIcon | Navigation, actions, status, timeline and trace | Choose a semantic name from the gallery. All interface glyphs come from Tabler Outline. For Moon UI use 16px for navigation and buttons, 14px inline, and a fixed 1.3px stroke. Icons inherit text color. Their button or adjacent text provides the accessible name. |
 | IconButton | Settings, sidebar, steps, pagination and quote dismissal | Supply a label for its accessible name and tooltip. The default button type is button. Icon controls have a 44px touch target. |
-| WorkStatus / WorkStatusIcon | Sidebar, work list and detail | Pass the work state and needsMe. Use inline in lists. Detail headers show badges for active or exceptional states and a plain metadata caption for completion. Icon-only rows supply the work name and status. |
+| WorkRows / WorkStatus | Work list and detail | Work rows are native links. Pending decisions, uncertain outcomes and failures use the three attention levels. Routine states use neutral text. |
 | OverflowTitle | Sidebar work rows | Place within a width-constrained button or link. The parent supplies one tooltip with the state followed by the full title. Truncated text pans once on hover or keyboard focus and stays still with reduced motion. |
 | Composer | Chat and work notes | Return the write promise from send. Retries retain the message ID. IME composition is respected and Shift+Enter inserts a newline. |
 | EmptyState | New members’ work lists and empty traces | Supply a heading and explanation. Add an action when the user has a next step. |
@@ -40,5 +40,5 @@ Export plain SVG paths with `fill="none"` and `stroke="currentColor"` on the roo
 - At 320px the detail title has up to two lines and the status sits beside the tabs. After closing the drawer, Tab continues from the navigation button.
 - Select the current workspace with a pointer, then press Shift or a letter. Tab away and Shift+Tab back to reveal a rounded outline around the row. Check the system highlight in forced colors.
 - Inspect the gallery at actual size. The work folder and receipt use Tabler Folder and Check. A question, failure and disconnected work each have a distinct shape in monochrome.
-- Open the workspace or account menu with ArrowDown. Arrow keys move the outline, pointer hover uses a fill, and Escape returns focus to the trigger. The desktop toggle uses the same outline with a circular shape.
+- Open the workspace menu with ArrowDown. Arrow keys move the outline, pointer hover uses a fill, and Escape returns focus to the trigger. The desktop toggle uses the same outline with a circular shape.
 - Open a completed work. The timeline excerpts its delivered final reply, falling back to the worker report. Open the full result to read the original evidence, including in the workbench tab at narrow widths.

@@ -1,3 +1,4 @@
+import { webRooms } from "../workspace";
 import { MoonGallery } from "./MoonGallery";
 import { useState } from "react";
 import { createRoot } from "react-dom/client";
@@ -30,35 +31,10 @@ const demoViewer: Viewer = {
   ],
 };
 
-const sampleUpdatedAt = Date.now();
-const sidebarWorks = [
-  {
-    id: "review",
-    title: "确认发布范围",
-    state: "待确认",
-    needsMe: true,
-    updatedAt: sampleUpdatedAt,
-  },
-  {
-    id: "test",
-    title: "运行回归测试",
-    state: "进行中",
-    needsMe: false,
-    updatedAt: sampleUpdatedAt,
-  },
-  {
-    id: "report",
-    title: longWorkTitle,
-    state: "已完成",
-    needsMe: false,
-    updatedAt: sampleUpdatedAt,
-  },
-];
-
 function ShellExample() {
   const [path, navigate] = useState("/a/acme");
   const [compact, collapse] = useState(false);
-  const [, , id, section, workId] = path.split("/");
+  const [, , id, section] = path.split("/");
   const agent = demoViewer.agents.find((a) => a.id === id);
   const area = !agent
     ? "account"
@@ -67,19 +43,18 @@ function ShellExample() {
       : section === "works"
         ? "works"
         : "chat";
-  const title =
-    sidebarWorks.find((work) => work.id === workId)?.title ??
-    { chat: "对话", settings: "设置", works: "全部工作", account: "我的 agent" }[area];
+  const title = { chat: "对话", settings: "设置", works: "全部工作", account: "我的 agent" }[area];
   return (
     <div className={"preview-shell" + (compact ? " collapsed" : "")}>
       <aside className="aoa" id="preview-sidebar" data-compact={compact} aria-label="示例导航">
         <WorkspaceSidebar
           viewer={demoViewer}
+          rooms={webRooms(agent)}
+          path={path}
           agent={agent}
           area={area}
           compact={compact}
-          works={id === "acme" ? sidebarWorks : []}
-          workId={workId}
+          waitingCount={id === "acme" ? 1 : 0}
           navigate={navigate}
         />
       </aside>
@@ -211,4 +186,10 @@ function Examples() {
     </main>
   );
 }
-createRoot(document.getElementById("root")!).render(new URLSearchParams(location.search).has("legacy") || location.hash === "#trace-example" ? <Examples /> : <MoonGallery />);
+createRoot(document.getElementById("root")!).render(
+  new URLSearchParams(location.search).has("legacy") || location.hash === "#trace-example" ? (
+    <Examples />
+  ) : (
+    <MoonGallery />
+  ),
+);

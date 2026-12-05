@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { WorkbenchIcon } from "./components/WorkbenchIcon";
 import { Prose } from "./Prose";
-import { EmptyState } from "./components/EmptyState";
+import { Button, EmptyState, TabList, WorkRows } from "./ui";
 import { WorkStatus } from "./components/WorkStatus";
 import { IconButton } from "./components/IconButton";
 import { SectionTabs } from "./components/SectionTabs";
@@ -9,6 +9,7 @@ import { TraceView } from "./components/TraceView";
 import { WorkTimeline } from "./WorkTimeline";
 import { Slider, Tabs } from "radix-ui";
 import {
+  attentionFor,
   updatedLabel,
   timeOf,
   WORK_PAGE_SIZE,
@@ -237,11 +238,11 @@ function Decision({
           </button>
         ))}
       </div>
-      <footer>
+      <footer className="aoa">
         <small>按字母选中，Enter 确认</small>
-        <button className="primary" disabled={!choice || sending} onClick={() => void confirm()}>
+        <Button variant="primary" disabled={!choice || sending} onClick={() => void confirm()}>
           {sending ? "提交中…" : "确认"}
-        </button>
+        </Button>
       </footer>
       {error && <p role="alert">{error}</p>}
     </section>
@@ -299,9 +300,9 @@ export function WorkPage({
   }
   return (
     <Tabs.Root className="work-page" value={view} onValueChange={selectPane}>
-      <header className="work-head">
+      <header className="aoa work-head">
         <div className="meta-row">
-          <SectionTabs
+          <TabList
             label="工作详情"
             items={(compact ? ["过程", "工作台", "链路"] : ["过程", "链路"]).map((value) => ({
               value,
@@ -394,68 +395,32 @@ export function WorkList({
   const current = Math.min(page, Math.max(0, pages - 1));
   const start = current * WORK_PAGE_SIZE;
   return (
-    <section className="work-list" aria-labelledby="workspace-title">
+    <section className="aoa work-list" aria-labelledby="workspace-title">
       <p className="list-scope">
         与我有关 <span>{rows.length}</span>
       </p>
-      {rows.length ? (
-        <div className="table-wrap">
-          <table aria-label="与我有关的工作">
-            <thead>
-              <tr>
-                {["工作", "状态", "发起人", "来源", "最近更新"].map((h) => (
-                  <th key={h} scope="col">
-                    {h}
-                  </th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {rows.slice(start, start + WORK_PAGE_SIZE).map((w) => (
-                <tr key={w.id}>
-                  <td className="work-name">
-                    <a
-                      href={location.pathname.replace(/\/$/, "") + "/" + w.id}
-                      onClick={(e) => {
-                        if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
-                        e.preventDefault();
-                        open(w.id);
-                      }}
-                    >
-                      {w.title}
-                    </a>
-                    <small className="work-worker">{w.worker}</small>
-                  </td>
-                  <td className="work-status">
-                    <WorkStatus work={w} />
-                  </td>
-                  <td className="work-author">{w.author}</td>
-                  <td className="work-place">{w.place}</td>
-                  <td className="work-updated">
-                    <time
-                      dateTime={new Date(w.updatedAt).toISOString()}
-                      title={new Date(w.updatedAt).toLocaleString("zh-CN")}
-                    >
-                      {updatedLabel(w.updatedAt)}
-                    </time>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      ) : (
-        <EmptyState
-          icon={<WorkbenchIcon name="works" size={24} />}
-          title="还没有工作"
-          description="在对话里，把第一件事交给它。"
-          action={
-            <button className="secondary" onClick={chat}>
-              去对话
-            </button>
-          }
-        />
-      )}
+      <WorkRows
+        rows={rows.slice(start, start + WORK_PAGE_SIZE).map((w) => ({
+          id: w.id,
+          title: w.title,
+          note: [w.worker, w.author].filter(Boolean).join(" · "),
+          source: w.place,
+          result: w.state,
+          level: attentionFor(w),
+          time: updatedLabel(w.updatedAt),
+          dateTime: new Date(w.updatedAt).toISOString(),
+          fullTime: new Date(w.updatedAt).toLocaleString("zh-CN"),
+          href: location.pathname.replace(/\/$/, "") + "/" + encodeURIComponent(w.id),
+        }))}
+        onOpen={(row) => open(row.id)}
+        empty={
+          <EmptyState
+            title="还没有工作"
+            reason="在对话里，把第一件事交给它。"
+            action={<Button onClick={chat}>去对话</Button>}
+          />
+        }
+      />
       {pages > 1 && (
         <nav className="list-pager" aria-label="工作分页">
           <IconButton disabled={!current} onClick={() => changePage(current - 1)} label="上一页">

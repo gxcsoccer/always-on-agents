@@ -184,6 +184,8 @@
 }
 .aoa .aoa-nav[aria-current] {
   background: var(--aoa-selected);
+  color: var(--aoa-ink);
+  transition: none;
   font: var(--aoa-type-body-strong);
 }
 .aoa .aoa-nav[aria-current] .aoa-badge:not(.aoa-badge--needs) {
@@ -479,7 +481,7 @@
 }
 .aoa .aoa-seg button[aria-checked="true"],
 .aoa .aoa-seg button[aria-selected="true"] {
-  background: var(--aoa-panel);
+  background: var(--aoa-selected);
   color: var(--aoa-ink);
   font: var(--aoa-type-body-strong);
 }
@@ -669,6 +671,14 @@
 }
 .aoa-menu__item[data-highlighted] {
   background: var(--aoa-hover);
+}
+.aoa-menu__item[aria-checked="true"] {
+  background: var(--aoa-selected);
+  color: var(--aoa-ink);
+}
+.aoa-menu__item[data-highlighted]:focus-visible {
+  outline: var(--aoa-focus-ring) solid var(--aoa-focus);
+  outline-offset: calc(-1 * var(--aoa-focus-ring));
 }
 .aoa-empty {
   display: flex;

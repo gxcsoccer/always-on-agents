@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { Button, PageHeader } from "./ui";
 import { api } from "./api";
 import mark from "../../../brand/logo/aoa-mark-mono.svg";
 
@@ -81,20 +82,17 @@ export function Login({ signedIn }: { signedIn: () => Promise<void> }) {
     };
   }, [attempt, signedIn]);
   return (
-    <main className="signin">
+    <main className="aoa signin">
       <div className="horizon" aria-hidden="true" />
       <section>
         <img className="brand-mark" src={mark} alt="aoa" />
-        <h1>登录 aoa</h1>
-        <p>使用受邀的 Google 账号进入工作台。</p>
+        <PageHeader title="登录 aoa" description="使用受邀的 Google 账号进入工作台。" />
         <div className="google-button" ref={host} hidden={!!error || busy} />
         {busy && <p role="status">正在登录…</p>}
         {error && (
           <div role="alert">
             <p>{error}</p>
-            <button className="secondary" onClick={() => retry((i) => i + 1)}>
-              重试登录
-            </button>
+            <Button onClick={() => retry((i) => i + 1)}>重试登录</Button>
           </div>
         )}
       </section>

@@ -6,6 +6,7 @@ import { Glyph, IconButton } from "./controls";
 export function SidebarRow({
   label,
   description,
+  hint,
   icon,
   compact,
   sub,
@@ -16,6 +17,7 @@ export function SidebarRow({
 }: {
   label: string;
   description?: string;
+  hint?: string;
   icon?: TablerIcon;
   compact?: boolean;
   sub?: boolean;
@@ -32,7 +34,8 @@ export function SidebarRow({
       aria-current={current ? "page" : undefined}
       aria-expanded={expanded}
       aria-label={description ?? label}
-      title={description ?? label}
+      aria-description={hint}
+      title={hint ? label + "，" + hint : description ?? label}
       onClick={onClick}
     >
       {icon && <Glyph icon={icon} />}

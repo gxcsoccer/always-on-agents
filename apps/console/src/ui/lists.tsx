@@ -7,6 +7,9 @@ export type WorkRow = {
   id: string;
   title: string;
   note?: string;
+  href?: string;
+  dateTime?: string;
+  fullTime?: string;
   time: string;
   source: string;
   result: string;
@@ -30,21 +33,43 @@ export function WorkRows({
         <span>来源</span>
         <span>结果</span>
       </div>
-      {rows.map((row) => (
-        <button type="button" key={row.id} className="aoa-row" onClick={() => onOpen(row)}>
-          <span className="aoa-row__time">{row.time}</span>
-          <span className="aoa-row__main">
-            <span className="aoa-row__title" title={row.title}>
-              {row.title}
+      {rows.map((row) => {
+        const content = (
+          <>
+            <time className="aoa-row__time" dateTime={row.dateTime} title={row.fullTime}>
+              {row.time}
+            </time>
+            <span className="aoa-row__main">
+              <span className="aoa-row__title" title={row.title}>
+                {row.title}
+              </span>
+              {row.note && <span className="aoa-row__note">{row.note}</span>}
             </span>
-            {row.note && <span className="aoa-row__note">{row.note}</span>}
-          </span>
-          <span className="aoa-row__where">{row.source}</span>
-          <span className="aoa-row__result" data-level={row.level}>
-            {row.result}
-          </span>
-        </button>
-      ))}
+            <span className="aoa-row__where">{row.source}</span>
+            <span className="aoa-row__result" data-level={row.level}>
+              {row.result}
+            </span>
+          </>
+        );
+        return row.href ? (
+          <a
+            className="aoa-row"
+            key={row.id}
+            href={row.href}
+            onClick={(e) => {
+              if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+              e.preventDefault();
+              onOpen(row);
+            }}
+          >
+            {content}
+          </a>
+        ) : (
+          <button type="button" key={row.id} className="aoa-row" onClick={() => onOpen(row)}>
+            {content}
+          </button>
+        );
+      })}
     </div>
   );
 }
@@ -102,6 +127,32 @@ export function SearchField({
     </label>
   );
 }
+export function TabList({
+  label,
+  items,
+  disabled,
+}: {
+  label: string;
+  items: { value: string; label?: string; unavailable?: string }[];
+  disabled?: boolean;
+}) {
+  return (
+    <RadixTabs.List className="aoa-tabs" aria-label={label}>
+      {items.map((item) => (
+        <RadixTabs.Trigger
+          key={item.value}
+          value={item.value}
+          disabled={disabled || !!item.unavailable}
+          title={item.unavailable}
+          aria-description={item.unavailable}
+        >
+          {item.label ?? item.value}
+        </RadixTabs.Trigger>
+      ))}
+    </RadixTabs.List>
+  );
+}
+
 export function Tabs({
   label,
   items,
@@ -113,13 +164,7 @@ export function Tabs({
 }) {
   return (
     <RadixTabs.Root defaultValue={defaultValue}>
-      <RadixTabs.List aria-label={label} className="aoa-tabs">
-        {items.map((item) => (
-          <RadixTabs.Trigger key={item.value} value={item.value}>
-            {item.label}
-          </RadixTabs.Trigger>
-        ))}
-      </RadixTabs.List>
+      <TabList label={label} items={items} />
       {items.map((item) => (
         <RadixTabs.Content className="aoa-tabbody" key={item.value} value={item.value}>
           {item.content}
