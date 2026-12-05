@@ -4,12 +4,16 @@ import { appendFileSync, writeSync } from "node:fs";
 const quote = (value) => "'" + value.replaceAll("'", "'\\''") + "'";
 const firstLine = (value) => String(value ?? "").split(/\r?\n/, 1)[0].slice(0, 400);
 
+const mode = process.env.CONNECTOR_DECLARATIONS;
+const prefix = mode === "github-read" || mode === "github-read-shadow" ? "CONNECTOR_DECLARATIONS=" + mode + " " : "";
+const reproduceFile = file => prefix + "pnpm exec vitest run " + quote(file.relativeModuleId);
+
 export default class TestSummary {
   // An alarm RPC has wedged workerd together with its test timeout. Keep this clock in Node.
   onTestModuleStart(file) {
     if (file.relativeModuleId !== "test/github-frozen-review.test.ts") return;
     this.reviewDeadline = setTimeout(() => {
-      writeSync(2, `Workers did not finish ${file.relativeModuleId} within 90s. Re-run: pnpm exec vitest run ${quote(file.relativeModuleId)}\n`);
+      writeSync(2, `Workers did not finish ${file.relativeModuleId} within 90s. Re-run: ${reproduceFile(file)}\n`);
       process.exit(1);
     }, 90_000).unref();
   }
@@ -30,7 +34,7 @@ export default class TestSummary {
     };
 
     for (const file of modules) {
-      const command = "pnpm exec vitest run " + quote(file.relativeModuleId);
+      const command = reproduceFile(file);
       for (const test of file.children.allTests("failed")) {
         const pattern = test.fullName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
         add(test.fullName, test.result().errors?.[0], command + " -t " + quote("^" + pattern + "$"));
@@ -39,7 +43,7 @@ export default class TestSummary {
         for (const error of suite.errors()) add(suite.fullName || file.relativeModuleId, error, command);
       }
     }
-    for (const error of unhandledErrors) add("Unhandled error", error, "pnpm test");
+    for (const error of unhandledErrors) add("Unhandled error", error, prefix + "pnpm test");
 
     if (!failures) return;
     const blocks = entries.map((entry) => entry.split("\n").map((line) => "    " + line).join("\n"));
