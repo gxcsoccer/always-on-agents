@@ -610,8 +610,9 @@ export class GithubGrant extends DurableObject<Env> {
     if (!before || !first?.held) return undefined;
     const name = await grantName(before.who);
     const account = String(first.held.account);
-    const recover = teamWorkflowsEnabled(this.env) && (await this.ctx.storage.get("workflow-grant-revoked") ||
-      (await this.ctx.storage.list({prefix:"console-revoke:",limit:1})).size > 0);
+    const recover = teamWorkflowsEnabled(this.env) && ((await this.ctx.storage.get("workflow-grant-revoked")) !== undefined ||
+      (!await this.ctx.storage.get("workflow-legacy-recovery-scanned") &&
+        (await this.ctx.storage.list({prefix:"console-revoke:",limit:1})).size > 0));
     const claimed = await registry(this.env).claimGithubPerson(before.who.tenant, account, name, random(16), before.generation);
     if (!claimed) return "another";
     const now = Date.now();
@@ -744,7 +745,7 @@ export class GithubGrant extends DurableObject<Env> {
         const revoked = request ? {id:request.id,version:request.version,at:Date.now()} :
           {version:await consoleVersion("provider",stored),at:Date.now(),workflowsOnly:true as const};
         await queueRevocation(tx,stored.who.tenant,await this.#impactBasis(stored,String(stored.bound)),revoked,stored.generation,stored.binding);
-        await tx.put("workflow-grant-revoked",true);
+        await tx.put("workflow-grant-revoked",stored.generation);
       }
       await tx.setAlarm(Date.now());
       return { state: "revoked" as const, former };

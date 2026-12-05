@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import type { WorkflowItem } from "../src/workflow-types";
-import { state, trigger, usage, why } from "../apps/console/src/workflow-display";
+import { pauseNotice, state, trigger, usage, why } from "../apps/console/src/workflow-display";
 
 const workflow: WorkflowItem = {
   id: "0".repeat(64),
@@ -26,6 +26,9 @@ it("keeps workflow configuration independent of its latest recorded run", () => 
   expect(state(workflow)).toBe("已启用");
   expect(state(item)).toBe("已暂停");
   expect(why(item)).toBe("所用授权已撤销");
+  expect(pauseNotice({...item, pauseReason:{code:"grant_revoked",notice:"original_place_unavailable"}}))
+    .toBe("原会话不可用，暂停通知未送达");
+  expect(pauseNotice(item)).toBeUndefined();
   expect(why({ ...item, status: "stopped" })).toBeUndefined();
 });
 it("names the event and its visible source without exposing an opaque trigger key", () => {

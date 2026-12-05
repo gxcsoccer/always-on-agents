@@ -115,7 +115,13 @@ type GrantResume = {
   generation: number;
   mark?: string;
   after: string;
+  pending?: boolean;
 };
+type GrantHead = { generation: number; bound?: number; grant?: { mark?: string } };
+function matchesGrant(live: GrantHead | undefined, job: GrantResume) {
+  return !!live?.grant && live.generation === job.generation && String(live.bound) === job.account &&
+    (!job.mark || job.mark === live.grant.mark);
+}
 const resumePrefix = "console-resume:";
 
 export function queueGrantResume(
@@ -141,18 +147,8 @@ export async function resumeGrantDependents(env: Env, storage: DurableObjectStor
   for (const [key, job] of jobs) {
     try {
       // An unchanged old job cannot act on a grant since replaced or revoked.
-      const live = await storage.get<{
-        generation: number;
-        bound?: number;
-        grant?: { mark?: string };
-      }>("grant");
-      if (
-        !live ||
-        live.generation !== job.generation ||
-        String(live.bound) !== job.account ||
-        !live.grant ||
-        (job.mark && job.mark !== live.grant.mark)
-      ) {
+      const live = await storage.get<GrantHead>("grant");
+      if (!matchesGrant(live, job)) {
         await storage.delete(key);
         continue;
       }
@@ -164,19 +160,27 @@ export async function resumeGrantDependents(env: Env, storage: DurableObjectStor
           after: job.after,
         });
         for (const { scope } of rows) {
-          await env.BRAIN.getByName(scope).resumeAuthorizationDependents(
+          const pending = await env.BRAIN.getByName(scope).resumeAuthorizationDependents(
             job.tenant,
             job.name,
             job.account,
             job.generation,
-            job.mark ?? live.grant.mark,
+            job.mark ?? live?.grant?.mark,
           );
+          job.pending ||= pending;
           job.after = scope;
           await storage.put(key, job);
         }
         if (rows.length < 64) break;
       }
-      await storage.delete(key);
+      await storage.transaction(async tx => {
+        if (matchesGrant(await tx.get<GrantHead>("grant"), job)) {
+          await tx.put("workflow-legacy-recovery-scanned", true);
+          if (job.pending) await tx.put("workflow-grant-revoked", true);
+          else await tx.delete("workflow-grant-revoked");
+        }
+        await tx.delete(key);
+      });
     } catch {
       retry = true;
     }

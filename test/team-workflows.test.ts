@@ -3,7 +3,7 @@ import { env } from "cloudflare:workers";
 import { describe, expect, it, vi } from "vitest";
 import { compileCatalog, type Catalog } from "../src/connectors/declarations/compile";
 import { digest } from "../src/connectors/declarations/content";
-import { teamWorkflowOwner } from "../src/brain/team-workflows";
+import { restoreWorkflowBinding, teamWorkflowOwner, type WorkflowDefinition } from "../src/brain/team-workflows";
 import { defaultLimits, type PlaybookClass, type WorkPlan, type WorkflowActor, type WorkflowHost, type WorkScope } from "../src/brain/workflow-definition";
 import { bundle, files, bindings } from "./fixtures/connector-adapters/sample/adapter";
 
@@ -128,6 +128,28 @@ describe("workflow definitions", () => {
     f.deny();
     expect(await owner.preview(setter, pin, null, f.plan)).toBeUndefined();
   }));
+  it("rechecks grant standing after preparing a resume", () => within(async f => {
+    const owner = f.open(), pin = (await owner.fork(setter, await f.publish(), group))!;
+    const preview = (await owner.preview(setter, pin, null, f.plan))!;
+    await owner.confirm(preview.ref, preview.digest, f.deliver(preview));
+    expect(await owner.control(setter,pin.id,1,"pause")).toEqual({generation:2,state:"paused"});
+    const db = f.storage.sql;
+    db.exec(`UPDATE team_workflows SET value=json_set(value,'$.pauseReason','grant_revoked',
+      '$.pauseAuthorization',json(?)) WHERE tenant=? AND id=? AND kind='definition'`,
+      JSON.stringify({entry:setter.entry}),setter.tenant,pin.id);
+    const read = () => JSON.parse(db.exec<{value:string}>(
+      "SELECT value FROM team_workflows WHERE tenant=? AND id=? AND kind='definition'",setter.tenant,pin.id,
+    ).one().value) as WorkflowDefinition;
+    const previous = read().active!;
+    const committed = vi.fn();
+    f.host.beforeConfirm = async () => f.revoke();
+    const ok = await restoreWorkflowBinding(f.storage,setter.tenant,f.host,previous,
+      {...previous.spec,expectedGeneration:previous.generation},() => true,committed);
+    expect(ok).toBe(false);
+    expect(committed).not.toHaveBeenCalled();
+    expect(read().active).toMatchObject({state:"paused",generation:2});
+  }));
+
   it("keeps a refused preview closed and resolves a competing edit while grant verification is in flight", () => within(async f => {
     const owner = f.open(), pin = (await owner.fork(setter, await f.publish(), group))!;
     const rejected = (await owner.preview(setter, pin, null, f.plan))!;

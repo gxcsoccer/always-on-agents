@@ -33,6 +33,10 @@ export const state = (item: WorkflowItem) =>
   item.status === "stopped" ? "已停止" : item.status === "paused" ? "已暂停" : "已启用";
 export const why = (item: WorkflowItem) =>
   item.status === "paused" ? pauseReasons[item.pauseReason?.code ?? "unknown"] : undefined;
+export const pauseNotice = (item: WorkflowItem) =>
+  item.status === "paused" && item.pauseReason?.notice === "original_place_unavailable"
+    ? "原会话不可用，暂停通知未送达"
+    : undefined;
 export function trigger(item: WorkflowItem, includeKind = false) {
   const detail = [...new Set(item.trigger.events.flatMap((e) => (events[e] ? [events[e]] : [])))];
   const kind = triggers[item.trigger.kind];

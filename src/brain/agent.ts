@@ -967,8 +967,10 @@ export class BrainAgent extends DurableObject<Env> {
   async resumeAuthorizationDependents(tenant:string, owner:string, account:string, generation:number, mark?:string) {
     if (!teamWorkflowsEnabled(this.env) || tenant !== this.#store.scope().tenant) return;
     await this.resumeAuthorizationTimers(tenant,owner,account,generation);
-    await this.#workflows.recovery.installed(tenant,{owner,account,generation,mark});
+    const pending = await this.#workflows.recovery.installed(tenant,{owner,account,generation,mark});
     await this.#wakeBy(Date.now());
+    return !!pending || (this.#store.rows("SELECT 1 FROM sqlite_master WHERE type='table' AND name='timer_grant_pauses'").length > 0 &&
+      this.#store.rows("SELECT 1 FROM timer_grant_pauses WHERE owner=? LIMIT 1",owner).length > 0);
   }
   async pauseRevokedGrant(tenant: string, grant: GrantImpact, revoked: RevokedGrant) {
     if (!teamWorkflowsEnabled(this.env)) return {timers:[],workflows:[]};
