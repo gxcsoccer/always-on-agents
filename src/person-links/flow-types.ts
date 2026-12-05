@@ -51,8 +51,18 @@ export function normalizeCode(code: string): string | null {
 
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 const codeToken = /(?<![a-z0-9_-])[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}(?![a-z0-9_-])/gi;
+export const MAX_CODE_CANDIDATES = 5;
+/** Bound both parsing and signing work for a message containing several grouped tokens. */
 export function linkCodes(text: string): string[] {
-  return [...new Set(Array.from(text.matchAll(codeToken), (m) => m[0].toUpperCase().replaceAll("-", "")))];
+  const found = new Set<string>();
+  for (const match of text.matchAll(codeToken)) {
+    found.add(match[0].toUpperCase().replaceAll("-", ""));
+    if (found.size === MAX_CODE_CANDIDATES) break;
+  }
+  return [...found];
+}
+export function compactLinkCode(text: string): string | null {
+  return /^[A-HJ-NP-Z2-9]{12}$/i.test(text) ? text.toUpperCase() : null;
 }
 export function plainLinkReply(text: string) {
   const m = /^(确认|拒绝|confirm|refuse)(关联)?[。.!！]?$/i.exec(text.trim());

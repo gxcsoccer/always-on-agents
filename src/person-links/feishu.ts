@@ -1,6 +1,6 @@
 import type { Env } from "../env";
 import { registry, type FeishuApp } from "../registry";
-import { linkCodes, parseLinkCommand, plainLinkReply } from "./flow-types";
+import { compactLinkCode, linkCodes, parseLinkCommand, plainLinkReply } from "./flow-types";
 
 /** Consumed before ingestion. Only original signed private text can prove consent. */
 export async function receiveIdentityCommand(
@@ -30,6 +30,10 @@ export async function receiveIdentityCommand(
     !message.parent_id &&
     !message.root_id &&
     !message.thread_id;
+  // A compact token is never a claim. Probe a whole DM only, so a real leaked code can be spent
+  // while ordinary words and commit identifiers follow normal message ingestion.
+  const compact = direct && compactLinkCode(text.trim());
+  if (compact) codes.push(compact);
   const plain = direct && plainLinkReply(text);
   if (!command && !codes.length && !plain) return false;
   const subject = sender?.sender_id?.open_id,

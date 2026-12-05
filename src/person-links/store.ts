@@ -5,6 +5,7 @@ import { encodeChat, decodeChat, chatEntry, type ChatPerson } from "./types";
 import {
   LINK_LIFETIME,
   LIMIT_WINDOW,
+  MAX_CODE_CANDIDATES,
   newCode,
   normalizeCode,
   problem,
@@ -103,16 +104,22 @@ export class PersonLinks {
     );
     return row && (id === undefined || row.id === id) ? row : undefined;
   }
+  private codeKey?: Promise<CryptoKey>;
+  private signingKey() {
+    if (!this.codeKey) {
+      this.sql.exec("INSERT OR IGNORE INTO person_link_key VALUES(1,hex(randomblob(32)))");
+      const secret = this.first<{ key: string }>("SELECT key FROM person_link_key WHERE id=1")!.key;
+      this.codeKey = crypto.subtle
+        .importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"])
+        .catch((failure) => {
+          this.codeKey = undefined;
+          throw failure;
+        });
+    }
+    return this.codeKey;
+  }
   private async digestCode(tenant: string, code: string) {
-    this.sql.exec("INSERT OR IGNORE INTO person_link_key VALUES(1,hex(randomblob(32)))");
-    const secret = this.first<{ key: string }>("SELECT key FROM person_link_key WHERE id=1")!.key;
-    const key = await crypto.subtle.importKey(
-      "raw",
-      new TextEncoder().encode(secret),
-      { name: "HMAC", hash: "SHA-256" },
-      false,
-      ["sign"],
-    );
+    const key = await this.signingKey();
     const bytes = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(JSON.stringify([tenant, code])));
     return Array.from(new Uint8Array(bytes), (b) => b.toString(16).padStart(2, "0")).join("");
   }
@@ -471,7 +478,7 @@ export class PersonLinks {
       const ref = await digest(JSON.stringify([tenant, message.app, message.org, message.id]));
       if (this.first("SELECT 1 FROM person_link_events WHERE message_ref=? AND pass=0", ref)) return true;
     }
-    for (const code of codes) {
+    for (const code of codes.slice(0, MAX_CODE_CANDIDATES)) {
       const hash = await this.digestCode(tenant, code);
       if (
         this.first(
@@ -521,7 +528,9 @@ export class PersonLinks {
     const hash = code ? await this.digestCode(tenant, code) : null;
     const exposed =
       command.kind === "exposed"
-        ? await Promise.all(command.codes.map((code) => this.digestCode(tenant, code)))
+        ? await Promise.all(
+            command.codes.slice(0, MAX_CODE_CANDIDATES).map((code) => this.digestCode(tenant, code)),
+          )
         : [];
     const actor = await digest(target);
     const ref = await digest(JSON.stringify([tenant, who.app, who.org, event]));
@@ -576,7 +585,7 @@ export class PersonLinks {
           ref,
         );
       if (command.kind === "exposed") {
-        say("关联口令只能在和我的一对一聊天里发送。请回网页重新申请。");
+        say("这段口令已作废。请回网页重新申请，把带连字符的完整口令单独发到和我的一对一聊天里。");
         return;
       }
       if (command.kind === "clarify") {

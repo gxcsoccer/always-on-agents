@@ -4,6 +4,7 @@ import { expect, it, vi } from "vitest";
 import type { Env } from "../src/env";
 import { viewerLinkLookup, liveLinkGeneration } from "../src/person-links/lookup";
 import { privateSessionKey } from "../src/events";
+import { linkCodes } from "../src/person-links/flow-types";
 import { liveChatName } from "../src/person-links/directory";
 import { chatEntry } from "../src/person-links/types";
 import { reg, member, request } from "./web-session";
@@ -393,7 +394,7 @@ it("keeps words, SHAs, compact strings and unknown product keys in conversation 
     "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
     "Send the package to headquarters.",
     "Our part number is WXYZ-QRST-2345 today.",
-    a.code.replaceAll("-", ""),
+    "WXXXYYYZZZ23",
   ];
   for (const text of messages) await dm(text);
   const brain = bindings.BRAIN.getByName(tenant + ":user:" + who.subject);
@@ -408,6 +409,27 @@ it("keeps words, SHAs, compact strings and unknown product keys in conversation 
     await dbRows("SELECT count FROM person_link_rates WHERE bucket LIKE ?", "%" + tenant + "%guesses%"),
   ).toEqual([]);
   expect(await dbRows("SELECT id FROM person_link_notices WHERE tenant=?", tenant)).toEqual([]);
+  expect(
+    linkCodes(
+      [
+        "ABCD-EFGH-2345",
+        "WXYZ-QRST-2345",
+        "JJKL-MNPQ-3456",
+        "BCDE-FGHJ-4567",
+        "CDEF-GHJK-5678",
+        "DEFG-HJKL-6789",
+      ].join(" "),
+    ),
+  ).toHaveLength(5);
+  await dm(a.code.replaceAll("-", ""));
+  expect(
+    await runInDurableObject(brain, (_brain, state) =>
+      state.storage.sql.exec("SELECT text FROM inbox ORDER BY id").toArray(),
+    ),
+  ).toEqual(stored);
+  expect(await dbRows("SELECT state FROM person_link_attempts WHERE tenant=?", tenant)).toEqual([
+    { state: "cancelled" },
+  ]);
   expect(sends).toEqual([]);
 });
 
