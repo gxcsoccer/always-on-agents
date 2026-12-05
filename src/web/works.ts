@@ -196,7 +196,7 @@ export function workDetail(s: BrainStore, row: WorkRow, readOutput: boolean) {
         label: "确认回执",
         actor: "工作台",
         at: c.at,
-        text: label[fate.state] ?? "确认已结束。",
+        text: fate.reason === "turn_stopped" ? "这轮工作已停止，审批已关闭。" : (label[fate.state] ?? "确认已结束。"),
       });
     }
   }
