@@ -1,6 +1,7 @@
 import { env, exports } from "cloudflare:workers";
 import { runInDurableObject } from "cloudflare:test";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
+import { call, message } from "./helpers";
 import { BrainStore } from "../src/brain/store";
 import { mayStopTurn } from "../src/brain/turn-stops";
 import { registry } from "../src/registry";
@@ -53,6 +54,31 @@ it("atomically fences only this turn and resumes outstanding cancellations acros
     await restored.stops.settle(async ()=>{throw Error("already settled");});
     expect(cancelled).toEqual(["worker"]);
     expect(restored.stops.nextWakeAt()).toBeNull();
+  });
+});
+
+it.runIf(env.RUN_OUTCOMES === "record")("discards a model result arriving after the stop without claiming its send", async () => {
+  const tenant = "race-" + crypto.randomUUID().slice(0,8);
+  const db = registry(env as unknown as Env);
+  await db.createTenant(tenant,"Fixture");
+  await db.setConnectorAdmins(tenant,[other]);
+  const stub = env.BRAIN.getByName(tenant+":user:asker");
+  await stub.ingest(message("Please reply"));
+  await runInDurableObject(stub,async (brain,state) => {
+    const id = state.storage.sql.exec<{id:string}>("SELECT id FROM turn_runs").one().id;
+    let calls = 0;
+    vi.stubGlobal("fetch",async () => {
+      calls++;
+      const viewer = {tenant,entry:other,role:"agentAdmin" as const};
+      const current = await brain.readTurnPanel(id,viewer);
+      expect(current?.outcome).toBe("deciding");
+      expect((await brain.stopTurn(id,viewer,current!.revision))?.panel.outcome).toBe("stopped");
+      return Response.json({status:"completed",output:[call("send_message",{text:"late send"})],usage:{total_tokens:1}});
+    });
+    try { await brain.alarm(); } finally { vi.unstubAllGlobals(); }
+    expect(calls).toBe(1);
+    expect(state.storage.sql.exec("SELECT idem FROM outbox").toArray()).toEqual([]);
+    expect(state.storage.sql.exec("SELECT outcome FROM turn_runs WHERE id=?",id).one().outcome).toBe("stopped");
   });
 });
 
