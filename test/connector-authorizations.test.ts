@@ -482,7 +482,10 @@ describe("workflow console", () => {
     expect(detail.usageToday).toEqual({tokens:31,turns:22});
     expect(detail.recentTurns).toHaveLength(20);
     expect(detail.lastTurn).toEqual({at:midnight+22,outcome:"delivered",workId:work});
-    expect(detail.recentTurns[0]).toEqual({...detail.lastTurn,trigger:"event",tokens:31});
+    // These historical batches predate the run recorder.
+    expect(detail.recentTurns[0]).toEqual({
+      ...detail.lastTurn, trigger:"event", tokens:31, ...(env.RUN_OUTCOMES === "record" ? {run:null} : {}),
+    });
     expect(detail.recentTurns[1]).toMatchObject({tokens:null,workId:null,outcome:"unknown"});
   });
 
