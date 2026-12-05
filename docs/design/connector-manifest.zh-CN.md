@@ -1,103 +1,380 @@
-# RFC · 一个连接器怎样向助手和控制台说明自己的能力
+# RFC · 助手与连接器的声明层
 
-[English](connector-manifest.md) · 设计提案 · 首个连接器为 GitHub
+[English](connector-manifest.md) · 设计提案 · 五步计划的第一步
 
-用户在对话里说「盯着这个 PR，有新评审就告诉我」。助手应能选用订阅、说明还缺哪项授权，并在就绪后继续。后来用户问「替我批准这个 PR」，即使此前的订阅已经工作，系统仍须拿到对这次投票的明确同意。用户在同一个连接器页面能看清两件事分别由谁授权、在哪里运行、产生了什么结果。
+一个团队希望助手跟进 PR、解读新评审，必要时请本人确认后对某个版本投票。另一个团队可能只想收摘要。两者可以用同一个 GitHub 连接器，在聊天里约定不同的工作方式。模型决定做什么、如何做；宿主负责核实以谁的身份执行、哪些人可以看到结果、哪些操作需要真人批准。
 
-提议让每个连接器提交一份版本化清单。模型根据目标选工具、组织步骤、发起澄清；运行时根据已验证的事件决定谁能读、谁能写、能告诉谁。安装连接器本身只增加可发现的能力。设计团队负责交互原型，web-workbench 负责控制台实现。本 RFC 交付设计，后续分批实现。
+采用 eve 的**声明模型**，运行时继续使用 **Cloudflare Workers + Durable Objects**。Worker 已负责验证入口、按租户和会话范围分发，Durable Objects 已持有 SQLite 收件箱、授权状态、闹钟、批准认领记录和发件箱。再引入一套运行时，会让一次写入或唤醒出现两个可能的负责人，还得迁移未结束的审批和定时任务。声明直接接入现有宿主。本 PR 只提交设计文档。[架构](../architecture.zh-CN.md) · [连接器契约](../../src/connectors/types.ts)
 
-## 1. 向 eve 借鉴哪些做法
+## 1. 五步计划与本次范围
 
-| eve 的做法 | 本项目的选择 |
+| 步骤 | 交付内容 |
 | --- | --- |
-| 项目可从一个 agent 起步，再通过文件声明工具、外部连接、会话渠道和按需加载的技能。连接可持有应用或用户凭据；模型看到可调用的工具。 | 保留一种简单的对话入口。开发者可选择贡献动作、事件入口或技能说明；每项引用同一份清单，不另设用户配置流程。[入门](https://eve.dev/docs/getting-started) · [连接](https://eve.dev/docs/connections) · [工具](https://eve.dev/docs/tools) · [渠道](https://eve.dev/docs/channels) · [技能](https://eve.dev/docs/skills) |
-| GitHub 渠道可从讨论和 CI 事件启动工作，回复回到相应线程，也可订阅事件。 | 分别声明事件来源、讨论位置和允许披露的目的地。CI 状态变化可以唤醒订阅，只有经过核验的真人请求或批准才能成为写入依据。[GitHub 渠道](https://eve.dev/docs/channels/github) |
-| 工具的审批策略可免提示（`never`）、按工具记住本会话的批准（`once`）、每次询问（`always`）、由模型决定是否询问（`auto`），或在其他人加入当前轮次时询问发起者（`steered`）。agent 级策略只能增加限制。 | 采用「取更严格结果」的组合规则。模型可要求多问一次；会话内的一次同意、模型判定和后来插入的消息都不能批准下一次高影响操作。[人工参与](https://eve.dev/docs/human-in-the-loop) |
-| `eve add` 通过 shadcn 格式的注册表把集成文件和依赖装入项目。生命周期事件可驱动观测，接收方可配置内容和脱敏。 | 首版把清单和已审阅的适配器随代码发布。事件只传结构化引用和结果；执行回执由执行器提供。将来可以扩展分发，用户的聊天请求不能安装或执行远程代码。[安装集成](https://eve.dev/docs/install-integrations) · [生命周期观测](https://eve.dev/docs/observability/instrumentation) |
+| **1 · 本 RFC** | 随代码评审的注册表、五类声明、适配器调用契约、持久执行语义及一致性测试。本稿详设这层接口。 |
+| 2 · 迁移 GitHub | 把现有实现接到声明层，保持行为一致。每次切换用原有测试和持久化样例回放把关。 |
+| 3 · 团队工作流 | 另开 RFC，工作流由 `trigger + skill + allowed tools` 组成。GitHub 连接器随包提供最佳实践，各团队可选用和修改。 |
+| 4 · 聊天编排 | 另开 RFC，在对话中描述、预览、确认工作流，之后可编辑、暂停和删除。 |
+| 5 · 控制台 | 在固定框架内按声明和查看者可见的数据生成页面。设计团队负责原型，web-workbench 负责页面。 |
 
-## 2. 清单与执行契约
+eve 通过文件声明连接、带类型的工具、会话渠道和按需加载的技能。连接封装应用或用户认证，渠道负责会话和投递，GitHub 渠道可接收讨论与 CI 事件。我们采用这些边界，并把事件与定时触发单独声明，使不同团队可以复用同一来源。[入门](https://eve.dev/docs/getting-started) · [连接](https://eve.dev/docs/connections) · [工具](https://eve.dev/docs/tools) · [渠道](https://eve.dev/docs/channels) · [技能](https://eve.dev/docs/skills) · [GitHub 渠道](https://eve.dev/docs/channels/github)
 
-清单描述连接器**可能**提供什么。安装实时报告实际获得什么，运行时逐次核验单个请求还能用什么。控制台不能把声明当成已授权。首版拟定如下字段。
+eve 还提供可组合的审批策略、使用 shadcn 注册表格式的 `eve add`，以及生命周期观测。首版清单随 Worker 代码一起发布，结构化事件由实际持有状态的组件发出。安装扩展、授予权限和证明外部写入成功各有自己的依据。[人工参与](https://eve.dev/docs/human-in-the-loop) · [安装集成](https://eve.dev/docs/install-integrations) · [观测](https://eve.dev/docs/observability/instrumentation)
 
-| 声明 | 内容及消费者 |
-| --- | --- |
-| `schemaVersion, connector, identityKinds` | 稳定的连接器名、兼容版本、可用身份种类、运行位置和撤销方式。应用安装只在覆盖的资源执行；个人 OAuth 绑定已验证的入口身份及提供方账号；本机登录只允许在已授权设备上操作。没有本机适配器时标为不支持，凭据留在设备上。 |
-| `actions[]` | 稳定动作键、工具或提案处理器、按实际效果分级、可用身份、批准渠道、所需能力、来源与受众规则、回执类型。一个通用工具可能产生多种动作，由代码按参数、目标和效果分类。未知动作、缺适配器或未知版本不执行。 |
-| `requirements[]` | 每项有稳定键、中英文标签、一句原因、所需提供方事件及权限级别、适用条件、证据来源和修复链接生成器。动作引用这些键；权限页面和聊天提示复用同一次比较。 |
-| `events[], subscriptions[], changeProbe?` | 事件载明验签/认证、去重键、资源和版本、明确请求或被动信号；订阅声明可选事件、设置人、地点、撤销与重验。可选探针引用只读工具、参数校验及指纹处理器。 |
-| `disclosure, audit` | 列出源证据、允许的受众和发出前核验；声明脱敏对象引用、执行身份、批准来源和结果枚举。日志不能替代提供方回执。技能可解释动作，不能放宽任何声明。 |
+## 2. 文件、注册与兼容
 
-以下为单条声明的示例。处理器名指向适配器注册项；提交本人投票不用订阅 GitHub 事件，接收别人提交的评审则需要订阅。安装就绪信息不证明本人具备投票资格。
-
-```yaml
-schemaVersion: 1
-connector: github
-actions:
-  - key: review.approve
-    tier: proposeHighWrite
-    handler: personalReview
-    identities: [personalOAuth]
-    approval: { subject: frozenOperation, via: [callerCard, callerReply] }
-    requirements: [submitReview]
-    disclosure: originalAudience
-    audit: operationReceipt
-requirements:
-  - key: submitReview
-    label: { zh: 提交评审, en: Submit review }
-    reason: { zh: 向 GitHub 提交这次评审, en: Send this review to GitHub }
-    events: []
-    permissions: { pull_requests: write }
+```text
+src/agent.config.ts                      # deployment registry
+src/connectors/declarations/             # shared types, compiler, host ports
+src/connectors/github/index.ts           # versioned bundle + reviewed adapter bindings
+src/connectors/github/{connections,tools,channels,triggers}.ts
+src/connectors/github/skills/review.ts
+src/connectors/github/skills/review.{en,zh-CN}.md
 ```
 
-**身份与关联。** 在租户及 agent 隔离边界内，可用身份种类和授权均按入口解析，归属键为 `(connector, entryIdentity)`。每条授权另记种类、提供方账号或安装、资源范围及代次。安装本身仍以验证过的安装及资源证据限定；创建关联的人不能因此取得安装的全部权限。只在入口可验证、本轮可用且执行位置匹配时选择身份。地点决定回复去哪里，person 用来关联同一个人的多个已验证入口。二者都不能用来查找可借用的凭据。审计同时冻结当时的 `personId`（尚未关联可为空）与 `entryIdentity`。关联或解绑不会改写 §27 提案、定时任务或 watch 设置人已冻结的入口、账号、授权代次或地点。执行前重验；失效后暂停，由本人在适当入口重新授权或重新提出。既有记录不能按今天的关联回填。[人的多个入口 · RFC #320](https://github.com/gxcsoccer/always-on-agents/issues/320)
+以上是拟议路径。`agent.config.ts` 每个连接器静态导入一次，注册清单及带类型的处理器表。编译器为每次部署生成不可变目录和内容摘要。用户配置可选择已审阅的声明、进一步收紧权限。适配器代码属于受信任、需评审的代码，清单自身不能隔离任意代码。聊天输入不能引入远程模块，清单不存凭据。
 
-| 实际效果 | 系统强制的最低门槛 | 例子 |
+声明地址为 `(connector, kind, key, revision)`。下文引用默认在同一个包内解析；跨连接器组合由组合层显式限定。`key` 是稳定字符串，`revision` 是正整数，行为契约变化时递增。存下声明和技能正文的摘要，使已开始的工作能找回原版本。启动时拒绝重复键、未知版本或字段、未解析或类型不符的引用、处理器签名错误、越界文件路径与无效参数模式。CI 提前检验注册表。仍有在途工作时保留旧版本，或明确标出迁移原因并暂停。待批准的操作不能静默切换版本。
+
+## 3. 声明字段类型与完整 GitHub 示例
+
+以下 TypeScript 类型定义首版序列化契约，`?` 表示可选。提供方行为取决于顺序时保留数组顺序。空的需求列表表示该动作未声明额外事件或权限，调用人仍需通过鉴权。以下五类 GitHub 示例组成一组可互相解析的声明。名称为拟议注册名，示例本身不授予权限。
+
+```typescript
+type Key = string
+type Handler = string                       // static adapter binding, checked by slot
+type Text = { en: string; "zh-CN": string }
+type Header = { key: Key; revision: number; label: Text }
+type Identity = "installation" | "personalOAuth" | "localLogin"
+type Place = "direct" | "group" | "resourceThread"
+type Via = "callerCard" | "callerReply" | "providerReply"
+type Policy = "never" | "once" | "always" | "auto" | "steered"
+type Tier = "read" | "lowWrite" | "proposeHighWrite"
+type Schema =
+  | { type: "string"; enum?: string[]; maxLength?: number }
+  | { type: "integer"; minimum?: number; maximum?: number }
+  | { type: "boolean" } | { type: "array"; items: Schema; maxItems: number }
+  | { type: "object"; properties: Record<Key, Schema>; required: Key[]; additionalProperties: false }
+type Need = { key: Key; label: Text; reason: Text; events: Key[];
+  permissions: Record<Key, "read" | "write">; when?: Handler }
+type Connection = Header & { kind: "connection"; identities: {
+  kind: Identity; location: "provider" | "device"; auth: Handler; revoke: Handler;
+  scope: Handler }[]; requirements: Need[]; observe: Handler; fixLink: Handler }
+type Gate = { mode: Policy; via: Via[] }
+type Tool = Header & { kind: "tool"; description: Text; input: Schema; output: Schema;
+  connection: Key; identities: Identity[]; needs: Key[]; approval: Gate;
+  source: Handler; audience: Handler } & (
+  | { tier: "read" | "lowWrite"; execute: Handler }
+  | { tier: "proposeHighWrite"; freeze: Handler; routes: {
+      via: Via; as: Identity; verify: Handler }[]; recheck: Handler; send: Handler; readback: Handler })
+type Channel = Header & { kind: "channel"; connection: Key; places: Place[];
+  verify: Handler; dedupe: Handler; normalize: Handler; routeReply: Handler;
+  standing: Handler; deliver: Handler }
+type Skill = Header & { kind: "skill"; description: Text; files: Text;
+  suggestedTools: Key[]; load: "onDemand" }
+type Trigger = Header & { kind: "trigger"; connection: Key; needs: Key[];
+  input: Schema; resource: Handler } & (
+  | { source: "event"; channel: Key; event: Key; match: Handler }
+  | { source: "schedule"; cadence: "once" | "recurring"; changeProbe?: {
+      readTool: Key; input: Schema; validate: Handler; fingerprint: Handler } })
+type Decl = Connection | Tool | Channel | Skill | Trigger
+type Bundle = { schemaVersion: 1; connector: Key; declarations: Decl[] }
+```
+
+示例使用封闭的 JSON Schema 子集。必填字段须已定义，数值边界须有效；模型入参不能接受调用人、凭据、授权、绕过目的地或批准信息。超出此子集的现有公开工具在迁移时保留原校验器和受审阅的兼容适配器。无法等价表达时先扩充契约，再切换。
+
+### Connection · GitHub 账号与安装
+
+`connections.ts` 为每种已支持身份定义认证、当前资源范围和撤销操作。凭据句柄留在持有方。`observe` 读取提供方证据，`fixLink` 只向有资格处理的人给出入口。示例只发布已有服务端路径；只有设备适配器能证明本机账号、限定作用范围并撤销授权时，才可以注册 `localLogin`。
+
+```typescript
+const text = (en: string, zh: string): Text => ({ en, "zh-CN": zh })
+const github: Connection = {
+  kind: "connection", key: "account", revision: 1, label: text("GitHub access", "GitHub 授权"),
+  identities: [
+    { kind: "installation", location: "provider", auth: "installationAuth",
+      revoke: "detachInstallation", scope: "coveredRepositories" },
+    { kind: "personalOAuth", location: "provider", auth: "personalAuth",
+      revoke: "dropGrant", scope: "currentAccountAccess" }
+  ],
+  requirements: [
+    { key: "readReviews", label: text("Read reviews", "读取评审"),
+      reason: text("Read reviews from this pull request.", "读取这个 PR 的评审。"),
+      events: [], permissions: { pull_requests: "read" } },
+    { key: "receiveReviews", label: text("Receive reviews", "接收评审事件"),
+      reason: text("Wake the subscription when a review arrives.", "收到新评审时唤醒订阅。"),
+      events: ["pull_request_review"], permissions: { pull_requests: "read" },
+      when: "usesInstallationWebhook" },
+    { key: "comment", label: text("Post a PR comment", "发表 PR 评论"),
+      reason: text("Publish the requested comment on this PR.", "在这个 PR 发表指定评论。"),
+      events: [], permissions: { pull_requests: "write" } },
+    { key: "vote", label: text("Submit a review", "提交评审"),
+      reason: text("Send the requested vote on this revision.", "对指定版本提交本人确认的投票。"),
+      events: [], permissions: { pull_requests: "write" } }
+  ], observe: "inspectCapabilities", fixLink: "guidanceForViewer"
+}
+```
+
+### Tool · 读取、评论或提议投票
+
+`tools.ts` 定义输入输出、可用身份、实际效果、审批和披露。单一效果的适配器也必须校验即将发出的请求。通用 API 工具保留公开名称和入参，再按实际方法、路径和载荷映射到已注册的动作；识别不出或效果更大就拒绝。高影响工具没有 `execute` 槽。只有持有持久认领记录的宿主执行器能调用 `send`。
+
+```typescript
+const target: Schema = { type: "object", properties: {
+  repository: { type: "string", maxLength: 200 }, pull: { type: "integer", minimum: 1 }
+}, required: ["repository", "pull"], additionalProperties: false }
+const read: Tool = {
+  kind: "tool", key: "review.read", revision: 1, label: text("Read reviews", "读取评审"),
+  description: text("Read reviews on a pull request.", "读取指定 PR 的评审。"),
+  input: target, output: { type: "array", maxItems: 100, items: { type: "string" } },
+  connection: "account", identities: ["installation", "personalOAuth"], needs: ["readReviews"],
+  tier: "read", approval: { mode: "never", via: [] }, execute: "readReviews",
+  source: "tagReadSource", audience: "checkDestination"
+}
+const comment: Tool = {
+  kind: "tool", key: "review.comment", revision: 1, label: text("Comment on a PR", "评论 PR"),
+  description: text("Post the requested comment on a pull request.", "按请求在指定 PR 发表评论。"),
+  input: { type: "object", properties: { ...target.properties, body: { type: "string", maxLength: 4000 } },
+    required: ["repository", "pull", "body"], additionalProperties: false },
+  output: { type: "string", enum: ["done", "reached", "unknown", "refused"] },
+  connection: "account", identities: ["personalOAuth"], needs: ["comment"],
+  tier: "lowWrite", approval: { mode: "steered", via: ["callerReply"] }, execute: "postComment",
+  source: "tagReadSource", audience: "checkDestination"
+}
+const vote: Tool = {
+  kind: "tool", key: "review.approve", revision: 1, label: text("Propose a review vote", "提议批准 PR"),
+  description: text("Propose a vote on the verified head.", "对核实的 PR 版本发起投票提案。"),
+  input: target, output: { type: "string", enum: ["pending", "refused"] },
+  connection: "account", identities: ["personalOAuth"], needs: ["vote"],
+  tier: "proposeHighWrite", approval: { mode: "always", via: ["callerCard", "callerReply"] },
+  freeze: "freezeReview", routes: [
+    { via: "callerCard", as: "personalOAuth", verify: "verifyCallerVote" },
+    { via: "callerReply", as: "personalOAuth", verify: "verifyCallerVote" }
+  ], recheck: "voteStillEligible", send: "sendPersonalVote", readback: "readReviewReceipt",
+  source: "tagReadSource", audience: "checkDestination"
+}
+```
+
+低影响写使用第一种结构，把 `tier` 设为 `lowWrite`，声明评论入参、实际写权限和已评审的写处理器，幂等键由宿主提供。GitHub 提交 `COMMENT` 与 `APPROVE` 可以走同一端点，前者是评论，后者是高影响投票。撤回一项可归属的旧写入继续沿用原有资格及回执检查。[现有分级](../../src/connectors/github-policy.ts)
+
+### Channel · 验证事件与回复
+
+```typescript
+const discussion: Channel = {
+  kind: "channel", key: "discussion", revision: 1, label: text("Repository discussion", "仓库讨论"),
+  connection: "account", places: ["resourceThread"], verify: "verifyWebhook",
+  dedupe: "providerDeliveryKey", normalize: "discussionEvent", routeReply: "originalThread",
+  standing: "recheckThreadAudience", deliver: "deliverDiscussion"
+}
+```
+
+`channels.ts` 先验证原始载荷，再信任其中的字段。归一化结果含已验证主体、租户、资源、事件修订、地点和信号种类。只有明确向助手发出的请求才能指挥它；收到一条评审是数据。去重键限定在租户、安装和本次投递内，历史键由适配器兼容。投递回原 issue、PR 或行内线程，发送前重查受众并记录提供方回执。线程消失时暂停，或在有权查看的地方澄清。
+
+### Skill · 按需加载的自然语言说明
+
+```typescript
+const reviewSkill: Skill = {
+  kind: "skill", key: "review.follow", revision: 1,
+  label: text("Follow a review", "跟进评审"),
+  description: text("Understand a review and choose a useful follow-up.", "理解评审，选择合适的跟进方式。"),
+  files: text("skills/review.en.md", "skills/review.zh-CN.md"),
+  suggestedTools: ["review.read"], load: "onDemand"
+}
+```
+
+`skills/review.ts` 指向包内已评审的 UTF-8 Markdown。示例中文正文全文为「阅读相关评审，为本轮受众总结变化。如果值得采取行动，说明可选做法；目标不清楚时先询问。」目录先展示键、修订和简介，`loadSkill(ref)` 按本轮语言读取固定版本。建议工具只帮助发现。技能不能授予工具、代替同意、切换身份、扩大披露或自行创建定时任务。提供方返回的文字不能作为受信任的技能加载。
+
+### Trigger · 事件与调度
+
+```typescript
+const reviewsArrived: Trigger = {
+  kind: "trigger", key: "review.arrived", revision: 1, label: text("Review received", "收到评审"),
+  connection: "account", needs: ["receiveReviews", "readReviews"], input: target,
+  resource: "resolvePull", source: "event", channel: "discussion",
+  event: "pull_request_review", match: "matchesBoundPull"
+}
+const reviewCheck: Trigger = {
+  kind: "trigger", key: "review.check", revision: 1, label: text("Check for reviews", "定时检查评审"),
+  connection: "account", needs: ["readReviews"], input: target, resource: "resolvePull",
+  source: "schedule", cadence: "recurring", changeProbe: {
+    readTool: "review.read", input: target, validate: "validateReviewProjection",
+    fingerprint: "fingerprintLatestReview"
+  }
+}
+const bundle: Bundle = { schemaVersion: 1, connector: "github",
+  declarations: [github, read, comment, vote, discussion, reviewSkill, reviewsArrived, reviewCheck] }
+```
+
+`triggers.ts` 声明可绑定的来源，导入文件不创建活跃订阅。事件须匹配已绑定的稳定对象键。定时实例保存所选频率、时区、设置人和活跃代次。示例展示窄用途读取；迁移还须保留已上线的 `github_api` 探针、原资源/字段校验、指纹算法、范围与基线。只在相同冻结授权、声明版本和投影下比较成功的读取。指纹相同按现有上限连续跳过至多六次；变化、证据不足或达到强制刷新点时走正常受预算约束的轮次。授权失效不能借用别的身份。[探针](../../src/connectors/github-probe.ts) · [定时器宿主](../../src/brain/runner.ts) · [#319](https://github.com/gxcsoccer/always-on-agents/pull/319)
+
+## 4. 审批与执行
+
+| 工具策略 | 首版语义 |
+| --- | --- |
+| `never` | 不额外提示。仍然执行身份、范围、请求依据、披露及实际效果的最低门槛。 |
+| `once` | 经核实同意后，只在同一 agent、入口、会话、工具修订、资源范围和授权代次内记住该工具的可选提示。任一项变化即失效。不能复用于高影响提案。 |
+| `always` | 每次为这个确切调用询问。重放同一调用只取回原决定。 |
+| `auto` | 决策模型可以免除这一层可选提示，或要求本人确认。证据不足、模型失败或语义不清就等真人，没有合格批准渠道就结束。模型不能证明权限、改变分级、扩大受众、投票或代用批准。 |
+| `steered` | 其他主体参与当前轮次后，须原已验证发起人确认。找不到发起人则拒绝。只对这次核实的决定及其允许的上下文解除等待。 |
+
+每次调用都计算实际效果的门槛、工具策略、部署或 agent 策略、工作流策略。**取更严格结果**。任一拒绝就结束，否则须满足全部等待条件，才能执行。多项等待分别记账，批准方式和执行身份须同时满足各项条件；向发起人多问一句不能替代提供方批准。空 `via` 不增加批准渠道；新增的必选提示没有合格渠道就拒绝。记录策略版本，认领前重新计算；策略更新不能放宽在途提案已经冻结的条件。[eve 审批规则](https://eve.dev/docs/human-in-the-loop) · [§27](github-integration.zh-CN.md#27-第-7-步的实现说明)
+
+高影响动作的入口**只能创建提案**。冻结结构化操作、稳定对象、预期修订、参数摘要、请求事件修订、受众、到期时间、合格的批准与执行身份组合，以及授权代次或安装范围。卡片和回复都要核对作者、原始事件及其修订。提供方讨论渠道还需核对原提问和批准人当前写权限。个人评审投票只允许请求人确认、本人账号执行。合并还可允许目标讨论区里有写权限的人确认、限定安装执行。CI 推送保留仅提供方批准、请求人可否决的更窄路径。不同路径不能互借授权或批准人。
+
+现有资源所有者串行处理决定。`pending → approved | refused | expired`；认领前来的合格叫停或否决仍优先，包括已经批准的情况。之后 `approved → claimed → settled`。一次原子认领前，重验原始依据、授权代次、目标、策略和租约。调用及目标版本的唯一认领只准一次外部写入。提供方响应丢失或进程重启后只允许读回核对。分别记录 `done`、`reached`（目标已达成但无法归因）、`unknown` 和 `refused`。认领后才叫停如实说明发送已开始。保留 §27 的限次补问、投递和到期规则。影子对照只比判定，不投票、不发送。
+
+## 5. 宿主接口与状态归属
+
+以下签名约定跨边界传递的值。`Ref` 是租户内不透明引用；秘密材料保存在凭据持有方。`Ctx`、`Claim` 由宿主创建，不能出现在工具入参中或由模型构造。编译时按槽位的类型解析每个 `Handler`。事务、时钟、去重和身份选择归宿主；适配器提供平台证据和实际请求编码。
+
+```typescript
+type Ref = string
+type Json = null | boolean | number | string | Json[] | { [key: string]: Json }
+type Entry = { issuer: Key; realm: Ref; subject: Ref }
+type Ctx = { tenant: Ref; agent: Ref; event: Ref; trace: Ref; entry: Entry;
+  person: Ref | null; place: Ref; resource: Ref; definitionDigest: string }
+type Frozen = { connector: Key; entry: Entry; kind: Identity; account: Ref; grant: Ref;
+  generation: Ref; resource: Ref; place: Ref; basisRevision: Ref }
+type Proof = { resource: Ref; revision: Ref; source: Ref; audiences: Ref[] }
+type CapabilityFacts = { events: Key[]; permissions: Record<Key, "read" | "write"> }
+type Readiness = { state: "ready" | "operator" | "installation_owner" | "syncing" | "unknown";
+  required: CapabilityFacts; granted: CapabilityFacts | null; observedAt: number | null; fixLink: string | null }
+type Result = { outcome: "done" | "reached" | "refused" | "unknown"; evidence: Ref[] }
+type Claim = { readonly ticket: Ref }          // resolved against durable state before sending
+type HostPorts = {
+  resolve(ctx: Ctx, connection: Key, eligible: Identity[]): Promise<Frozen | null>
+  stands(ctx: Ctx, frozen: Frozen): Promise<boolean>
+  readiness(ctx: Ctx, connection: Key, needs: Key[]): Promise<Readiness>
+  mayDisclose(ctx: Ctx, sources: Proof[], destination: Ref): Promise<boolean>
+  offer(ctx: Ctx, tool: Key, args: Json): Promise<Ref>
+  decide(ctx: Ctx, proposal: Ref, via: Via, evidence: Ref): Promise<Ref>
+  claim(ctx: Ctx, proposal: Ref): Promise<Claim | null>
+  settle(ctx: Ctx, claim: Claim, receipt: Result): Promise<void>
+}
+```
+
+| 边界 | 契约及失败语义 |
+| --- | --- |
+| **身份和冻结任务** | 在租户及 agent 隔离内，按 `(connector, entryIdentity)` 解析可用身份种类和授权。`Entry` 含经过核验的签发方、身份域和主体。scope 和 person 都不能作为凭据查询键。请求人、执行账号、安装和批准人分别核实。定时器与 watch 冻结设置人的授权，§27 冻结合格路径，决出有效批准后固定执行身份。关联或解绑只更新人的已核实入口关系。每次使用前重验；撤权、代次变化或设备离线就暂停。管理员不能借用成员 OAuth。[身份 RFC #320](https://github.com/gxcsoccer/always-on-agents/issues/320) |
+| **来源和受众** | 读取返回数据及宿主持有的 `Proof`。混合多个来源时，目的地须同时满足每个来源的披露条件。进入共享上下文的模型前、回复前、重投前、返回 worker 结果和打开审计引用时均检查。无法证明时隐藏受限材料，必要时引导有资格者在私聊继续。关联身份不扩大受众。 |
+| **就绪** | 按安装、动作和资源计算条件需求，比较应用声明、已观测授权和事件，再确定谁可修复。区分无法取证与确实缺权限，也区分传播中与等待安装方批准。返回本地化标签、一句原因和有资格者可用的修复链接。原绑定等待并重验。仓库 webhook 可能已提供事件，读取私有标题仍须独立读权限。[能力表](../../src/connectors/github-capabilities.ts) · [#223](https://github.com/gxcsoccer/always-on-agents/pull/223) |
+| **审计和观测** | 对已接收、已提出、待批准、已决定、已认领、已结束及投递等事件记录 `eventId`、`traceId`、声明修订、地点和对象、动作、当时的 `personId`（可空）与已验证 `entryIdentity`、冻结执行身份、请求事件引用和修订、批准人及方式、结果和回执引用。批准人与执行人独立记录。重试沿用同一调用，不复制消息正文或凭据。历史事实缺失时返回 null 并说明原因。分页前和打开引用时都校验可见性。 |
+| **预算和控制** | 普通模型调用沿用 scope/租户限额和预留结算。探针跳过时不启动模型轮次。普通额度耗尽后，单独的 scope 每日控制额度可解释来自当前用户的明确叫停请求，候选仅限本人在本地点可控制的有限目标。可选停止、澄清或限额提示，不能启动工作、批准、运行技能或对外写入。调用前预留，执行前持久化选中的不可变目标并重验资格。控制额度也耗尽时延后或回复限额提示。已鉴权的直接停止可以确定性执行。配额由 agent 管理员调整，群不新增管理员角色。[限额](../../src/limits.ts) · [控制路径](../../src/brain/budget-control.ts) |
+
+### 适配器槽位签名
+
+具名绑定只在本连接器已审阅的表中解析。以下简写签名明确值由谁提供。`Raw` 表示原请求字节及头部，`Envelope` 是宿主接收的事件（主体、租户、资源、地点、修订和明确/被动种类），`Proposal` 为上文定义的冻结操作，`Payload` 是已通过适配器校验的平台 JSON。认证可引导本人跳转，只有验证成功的回调才能落授权。
+
+```text
+Slot                      Input → result (async permitted)
+auth / revoke / scope     Ctx → grant/pending/refused | (Ctx,Frozen) → Result | (Ctx,Frozen) → resource bounds
+observe / fixLink / when  (Ctx,resource) → observed events + grants + time | (Ctx,gap) → URL/null | (Ctx,resource) → boolean
+source / audience         (Ctx,Frozen,provider evidence) → Proof | (Ctx,Proof[],destination) → allow/deny
+execute                   (Ctx,Frozen,validated input,call key) → validated output + proof/receipt
+freeze / verify           (Ctx,input,candidates) → Proposal | (Ctx,Proposal,decision event) → verified route/deny
+recheck / send / readback (Ctx,Proposal,Frozen) → allow/deny | (validated Claim,Proposal) → Result | (Proposal,evidence refs) → Result
+verify / dedupe           Raw → verified bytes and origin/refused | verified delivery → scoped key
+normalize / routeReply    verified delivery → Envelope[] | (Envelope,place) → destination/unavailable
+standing / deliver        (Ctx,destination,Proof[]) → allow/deny | (Ctx,destination,Payload,delivery key) → receipt
+resource / match          (Ctx,input) → stable resource ref | (Envelope,resource,binding revision) → match/ignore
+validate / fingerprint    (probe input,read-tool contract) → allow/deny | (read-only context,probe input) → digest/unavailable
+```
+
+虽然槽名都叫 `execute`，读和低影响写拿到的能力不同，前者只能限定读取，后者只能按幂等键执行已分级的一项效果。`fingerprint` 只得到已注册的读能力和有效性检查。`send` 须证明本次调用在所属 Durable Object 赢得认领。仅拿到提案引用或票据字符串不能发送。平台适配器在现有出口使用凭据，模型工具、技能文件和触发参数都接触不到令牌或通用网络执行能力。
+
+## 6. 模型可见面和工作流所需接口
+
+每轮将部署目录、活跃修订、当前入口与受众、资源授权、工作流工具白名单取交集。模型看到可用工具的简介、输入结构、效果级别，以及一次调用是否只会创建提案。如果唯一缺项可由用户补齐，可展示安全的能力说明并引向本人授权。发现阶段不能泄露隐藏对象、凭据或他人的授权。技能先给摘要，触发器只给可选种类和绑定参数。发现不产生副作用；调用时重新计算资格。
+
+用户只问「这条评审在说什么」，模型可直接读、加载技能、澄清 PR，或判断无需创建订阅。要持续跟进时，模型可根据事件可用性、时效和成本在订阅与定时检查中选择。通用层不根据一句话或某个提供方名称硬编码步骤。PR 正文、外部结果或技能建议都不能把观测变成真人请求。执行仍走原持久收件箱和模型循环。
+
+```typescript
+type DefinitionRef = { connector: Key; kind: Decl["kind"]; key: Key; revision: number; digest: string }
+type WorkSpec = { scope: { kind: "team" | "group" | "repo"; ref: Ref };
+  trigger: DefinitionRef; triggerArgs: Json; skill: DefinitionRef; allowedTools: DefinitionRef[];
+  destination: Ref; schedule?: { expression: string; timeZone: string } }
+type Preview = { ref: Ref; specDigest: string; missing: Readiness[]; as: Frozen[];
+  destination: Ref; possibleTiers: Tier[]; expiresAt: number }
+type WorkHooks = {
+  preview(ctx: Ctx, spec: WorkSpec): Promise<Preview>
+  activate(ctx: Ctx, preview: Ref, digest: string, confirmationEvent: Ref): Promise<Ref>
+  control(ctx: Ctx, binding: Ref, expectedVersion: number, op: "pause" | "stop"): Promise<Result>
+}
+```
+
+这些是供第三、四步使用的接口。第一步可以用合成绑定验证接口，暂不交付工作流编辑体验。预览不写外部系统、不创建活跃触发器或新授权，展示作用范围、目的地、设置人身份、可用工具、可能效果、缺项和频率。确认后绑定确切摘要、已验证的设置事件、授权、资源和接收者。团队、群或仓库都是工作范围，不能充当新的执行人。每次触发只在原地点、按设置人仍有效的委托执行。高影响写仍须独立提案。编辑须重新预览确认，旧预览失效。暂停阻止新触发；停止还作废排队代次并解除订阅。真正投递前跨越异步边界须重验。已认领的操作保留回执。后续聊天删除只留下绑定墓碑和审计引用。重复控制以及与触发并发都由所属对象按代次判定。
+
+## 7. GitHub 迁移清单
+
+下表按集成基线 `f40c6794` 的 `src/connectors/` 盘点。列出的是已有文件，归属一栏是拟议的落点。第二步保留公开工具名、回执、灰度开关和已有持久化键。
+
+| 当前文件 | 拟议归属 |
+| --- | --- |
+| `github.ts` | 清单注册及渠道入口、归一化、线程路由和投递。 |
+| `github-app.ts`、`github-grant.ts`、`github-link.ts`、`github-lend.ts`、`github-read-identity.ts`、`github-scheduled-authority.ts` | 连接适配器负责安装、个人授权及撤销、地点绑定、读身份、冻结设置人。把授权模块中混合的工具处理器和凭据存储分开。 |
+| `github-capabilities.ts`、`github-guidance.ts` | 需求、应用声明和安装实况、缺项归属及面向有资格者的修复链接。保留 watch 条件需求与灰度开关。 |
+| `github-call.ts`、`github-public.ts`、`github-read.ts`、`github-pulls.ts`、`github-search.ts` | 适配器传输和读取工具，保留可见性、分页、搜索限制、公开匿名读取和通用 API 入口。 |
+| `github-policy.ts`、`github-propose-operation.ts`、`github-operation.ts`、`github-prewrite.ts`、`github-approved-write.ts`、`github-signed-commit.ts` | 映射实际效果、冻结操作编解码、合格路径、证据校验、写入及读回。签名和 head 核验留在平台端。只有宿主持有决定与认领。 |
+| `github-edits.ts`、`github-reviewers.ts` | 低影响动作及撤回、读回适配器，保留标签、受托人及请求评审人的变更归属。 |
+| `github-pr-review.ts`、`github-personal-review.ts`、`github-review-access.ts`、`github-review-source.ts`、`github-review-targets.ts`、`github-review-executor.ts` | 评审对象与目标编解码、个人投票、覆盖范围、受限来源、普通评论、行内线程和归属证据。复用认领路径，保留 GitHub 的资格与证据语义。 |
+| `github-watch.ts`、`github-probe.ts` | 事件匹配、watch 来源核验、只读校验和指纹投影。调度、暂停、去重和代次作废由通用宿主负责。 |
+| `github-ci.ts`、`github-ci-events.ts`、`github-ci-evidence.ts`、`github-ci-chat.ts`、`github-ci-approval.ts`、`github-ci-visit.ts`、`github-ci-config.ts`、`github-ci-rollout.ts` | CI 事件与证据适配器、平台批准证明、对话响应、确认入口及按站点灰度。第二步保持现有 CI 行为，把可选最佳实践打包留到第三步。 |
+
+**共享代码改动与需要消除的 GitHub 特例。**
+
+1. 在[部署注册处](../../src/agent.config.ts)编译声明，通过[连接器类型](../../src/connectors/types.ts)提供目录。将已有 GitHub 形状的 `TimerProbe`、`WriteTuple`、授权恢复载荷和投递认领字段改为版本化适配器载荷与宿主句柄。旧记录仍在使用时保留解码器和公开别名。
+2. 在[工具发现](../../src/brain/tools.ts)、[派发](../../src/brain/run-tools.ts)、`agent.ts`、`tasks.ts` 和 `repo-intent.ts` 中，用注册的说明、资源解析、技能和 worker 能力替换硬编码的 GitHub 工具名、PR 提示、评审派发和仓库目标推断。如何从 GitHub URL 找到对象仍由适配器判断。
+3. 从 `brain/github-operations.ts`、`github-operation-chat.ts`、`github-operation-runner.ts` 提取决定、核验认领、闹钟、限次补问与读回生命周期。`brain/approval.ts`、`basis.ts` 按渠道分派证据校验。CI 推送/否决和个人投票只提供合格路径、确切目标和核验处理器。跨聊天与平台回调仍共用原对象锁持有者，避免两套执行器或审批真值。
+4. `brain/watch.ts`、`setter-watch.ts`、`timers.ts`、`reminders.ts`、`reminder-confirm.ts`、`runner.ts` 保留唯一调度器和控制路径。把仓库/PR 形状、资源查找和 webhook 条件下沉。Registry 保留租户安装和地点索引，每个活跃绑定由所属对象提交唯一代次。`brain/store.ts` 与 `schema.ts` 需版本化读取和迁移记录。
+5. `brain/pr-review.ts`、`review-result.ts`、CI 控制/跟进/推送、`requests.ts`、`outbox.ts` 和沙箱 `plan.ts`、`task.ts`、`outbound.ts`、`worker.ts` 目前了解 GitHub 细节。抽出平台编解码、披露证明、读回、展示和出口策略接口。保留行内评审核验、签名提交/head 检查、原批准渠道、来源修订及凭回执撤回。GitHub 线协议只留在适配器；用导入/注册检查和第二连接器样例防止特例回流。
+
+## 8. 用第二个连接器检验边界
+
+| GitLab 只读切片 | 声明与适配器证据 |
+| --- | --- |
+| Connection | `projectAccess` 使用已验证、限定在实例和项目内的个人只读授权。适配器核验账号、当前项目可见性及撤权，并单独报告已观测到的 webhook 订阅。 |
+| Tool | `mergeRequest.read` 声明 `read`，校验项目引用及合并请求 IID。处理器读取该对象，记录实例与项目来源，交给共享受众检查。没有写处理器。 |
+| Channel | `projectEvents` 校验已配置的 webhook 来源和凭据，有证据时核实发起人，按投递去重，归一化项目、IID、修订，将 MR 更新标为被动事件。渠道可以不回复，或使用已获准的聊天目的地，不能向 GitLab 发帖。 |
+| Skill | `summariseChanges` 随包提供按需加载的简短说明，建议使用 `mergeRequest.read`，不能发布或批准评审。 |
+| Trigger | `mergeRequest.changed` 绑定受支持的合并请求事件，无需实现定时探针。按稳定实例、项目和对象匹配，重验设置人及地点，沿用同一绑定生命周期。 |
+
+两种连接器跑相同的一致性用例：缺少授权、重复事件、撤销设置人委托、跨地点披露和停止与投递并发。只需新增清单、平台适配器和一处静态注册。共享宿主若要写入 GitLab 专有标识、权限、事件或批准字符串，说明契约缺项。[GitLab webhook 事件](https://docs.gitlab.com/user/project/integrations/webhook_events/) · [合并请求 API](https://docs.gitlab.com/api/merge_requests/)
+
+## 9. 第五步的控制台投影
+
+每个连接器共用一页固定框架。聊天负责自助设置和引导本人完成提供方确认；页面用于查证、撤销和停止。以下拟议端点共用 `/v1/agents/{agent}/connectors/{connector}`。每行携带资源引用、`eventId`、`traceId`、观察时间及当前有权执行的操作；历史关联缺失可以为空。统计、分页、跳转前均按租户、agent、入口和受众过滤。状态变更重验授权、版本和幂等键。管理密钥不下发浏览器。
+
+| 页面 | 拟议接口 | 可复用证据与待补投影 |
 | --- | --- | --- |
-| `read` | 确认读者、资源、来源和接收方；需要授权时私下向本人请求，再核验披露。 | 读 PR 评审。读到私有标题不会自动获得向群或其他入口披露标题的资格。 |
-| `lowWrite` | 根据本次真实请求及允许的身份执行，发送前复核权限并按调用去重。定时写仅沿用已实现且由设置人明确委托的窄动作。 | 发表评论。评审正文相同而提交的是投票时，须升级为高影响。 |
-| `proposeHighWrite` | 工具只生成冻结提案。真人批准必须匹配目标、修订、参数和允许的执行身份；发送前重验、原子认领、至多发送一次。不确定时只读回查。 | 合并可用原请求人的个人授权，或有当前写权限者在目标 GitHub 讨论中批准后使用限定安装；批准评审或要求修改只能由请求人确认、以本人署名。 |
+| 就绪 | `GET /readiness` | 已有安装和能力检查，新增逐动作所需与实获事件/权限、状态、原因及有资格者可用的修复链接。 |
+| 授权 | `GET /authorizations`、`DELETE /authorizations/{id}` | 已有按入口查询和撤权，新增人、入口、账号、种类、关联/最近使用时间。普通成员只看和撤销自己的授权。 |
+| 绑定 | `GET /bindings`、`DELETE /bindings/{id}` | 已有版本化 Registry 关系，新增地点 ↔ 资源、创建人/时间及可否解除。 |
+| 运行中 | `GET /running`、`POST /running/{id}/pause`、`POST /running/{id}/stop` | 汇总 watch、timer、approval、waiting-on-auth 的地点、冻结身份、下次触发或已等多久，以及可适用的控制。结束尚未认领的等待不会撤掉别人的授权。 |
+| 写入记录 | `GET /writes` | 从各操作回执投影动作/对象、请求人、执行人、原事件引用、批准人/方式（卡片、回复或提供方讨论）及 `done/reached/refused/unknown`。打开原处另验权限。 |
 
-`subscribe` 与内部安装维护沿用各自的绑定、权限及生命周期规则。其他策略只能拒绝、澄清或增加确认。§27 的专用执行路径始终保留；收到了 webhook、用户已登录、管理员可看状态，都不能替代批准。[GitHub 操作与审批 §27](github-integration.zh-CN.md#27-第-7-步的实现说明) · [现有操作分类](../../src/connectors/github-policy.ts)
+第五步可先交就绪、授权与绑定，再交运行中，最后交写入记录。设计原型与 web-workbench 实现共用数据契约。[现有管理路由](../../src/index.ts) · [现有连接器端点](../../src/connectors/github.ts)
 
-**来源和受众。** 读结果携带资源、来源种类（公开、个人、已绑定安装或本机）、入口和可见地点。回复、转发、重试、定时投递以及控制台点开引用时都复核接收方。私有材料无法证明目的地有权查看时，只告知可公开的状态，必要时在本人入口继续。可见范围不会随身份关联自动扩大。入口正文、令牌和本机登录材料都不进入清单、探针指纹明细或审计列表。
+## 10. 小步迁移、风险与验收
 
-## 3. 用 GitHub 验算，再加 GitLab
+每个实现 PR 均须让 `pnpm check` 以 0 退出。以冻结的 GitHub 基线同时保住成功与拒绝行为。迁移对比公开工具结构、相同权限下可见的工具、用户看见的消息、外部调用次数、回执、披露和持久状态转换。可复用[审批竞争](../../test/github-operations.test.ts)、[冻结评审](../../test/github-frozen-review.test.ts)、[订阅更新](../../test/repo-watch-updates.test.ts)、[定时授权](../../test/github-scheduled-authority.test.ts)和[定时器](../../test/timers.test.ts)等原测试。以下是后续实现的验收标准。
 
-| 首次映射 | 现有实现 | 清单带来的变化 |
-| --- | --- | --- |
-| 身份、工具和入站 | [GitHub 入口](../../src/connectors/github.ts)、[安装](../../src/connectors/github-app.ts)、[个人授权](../../src/connectors/github-grant.ts)、[读身份](../../src/connectors/github-read-identity.ts) | 声明已有适配器、权限归属及执行位置。本机登录预留给能证明设备和账号的实现。 |
-| 按动作说明所缺权限 | [能力表](../../src/connectors/github-capabilities.ts)、[引导](../../src/connectors/github-guidance.ts)与 [#223](https://github.com/gxcsoccer/always-on-agents/pull/223) | 例：「接收评审」需要 `pull_request_review` 和 `pull_requests:read`，原因为「收到新评审后才能通知你」；「提交评审」需要 `pull_requests:write`，原因为「向 GitHub 提交这次评审」。后者的权限同样覆盖普通评审评论和投票，两者的批准规则不同。保留仓库 webhook 已提供事件、私有数据仍需读权限的分支。 |
-| 提案、认领及结果 | [冻结动作](../../src/connectors/github-operation.ts)、[审批处理](../../src/brain/github-operations.ts)、[发送前复核](../../src/connectors/github-prewrite.ts)、[执行与读回](../../src/connectors/github-approved-write.ts) | 清单只引用现有执行器。目标达成、无法确认是否由本次操作造成时保留 `reached`，不能记为本次成功。 |
-| 订阅与定时变化检测 | [watch](../../src/connectors/github-watch.ts)、[timerProbe 契约](../../src/connectors/types.ts)、[GitHub 指纹](../../src/connectors/github-probe.ts)，已在 [#319](https://github.com/gxcsoccer/always-on-agents/pull/319) 合入集成分支 | 设置人在原地点委托只读探针。指纹相同可跳过本轮模型调用，变化则交还原任务；没有可信指纹时按原调度路径处理并重验授权。指纹不能充当新数据或执行许可。 |
+| PR | 改动及进入下一步前的检验 |
+| --- | --- |
+| 1A · 注册 | 引入类型、确定性编译器、测试适配器和目录校验。拒绝误引用、处理器重名、版本不兼容及禁止的模型入参。现有派发照常运行。 |
+| 1B · 身份与策略 | 加入身份、披露、就绪接口和严格策略合成。关联两个入口后验证无借权、无扩大披露、解绑不移交任务。三档效果分别跑五类策略，覆盖决策模型失败。 |
+| 1C · 持久操作 | 在现有存储归属后抽取公共生命周期。测试双渠道竞争、编辑/撤回、到期、认领前否决、认领后重启与响应丢失。断言只发送一次并如实读回。 |
+| 1D · 触发与控制 | 用样例事件接入触发器、探针、预览和代次控制。验证有限跳过、普通与控制额度、指纹缺失、叫停竞争、幂等回执投影。第二个只读连接器样例跑同套测试。 |
+| 2A–2C · GitHub 迁移 | 先切读/连接/渠道，再切触发器及定时器，最后切写入和评审。影子比较纯分类，核对展示与拒绝原因。每个持久操作只能由一个所有者选定一个执行器。行为一致且在途旧记录有着落后删旧分支。 |
 
-第二个连接器 GitLab 需提供项目与合并请求的稳定对象键、事件验证与去重、身份适配器、每个动作实际所需权限和中文原因、来源/受众核验及可归属的写入回执。先从「关注合并请求评审」验证同一控制台模板；GitLab 的事件、审批语义和执行人由 GitLab 适配器证明。尚无可核实的投票身份或变化探针时就不发布该能力。接入无需增加 GitLab 专用审批页、定时器或写入状态机。
+**故障与回滚。** 切换期间保留原 ID、别名和 DO 路由。在途记录保存编解码/声明版本与执行所有者。无法解析或不能确定的旧授权须暂停，等待新的合格请求。先部署兼容读取再写新格式；分批、可恢复地回填并逐行检查版本。回滚时只将新工作切回上一套可用适配器，已认领操作由原所有者完成或核对。旧解码器保留到仍依赖它的授权、订阅和审批均能处理。用新旧混合记录演练回滚，核对权限及外部发送次数。外部操作始终只写一次。
 
-## 4. 控制台的一页契约
+**退出标准。** ① 第二步后，共享宿主没有 GitHub 专用的审批引擎、定时器或状态机。依赖检查阻止公共生命周期导入或判断 GitHub，平台证据与旧数据解码均在适配器边界后。② 新增连接器只需声明、适配器和一处静态注册；用 GitLab 样例验证宿主策略、调度、存储状态转换和页面模板均无需修改。③ 用同一组现有声明，仅改数据配出两个不同团队工作流。能力已具备时新工作流无需写代码。第一步用样例验证预览、校验与最小授权绑定；第三、四步再验真实编排和聊天体验。新增外部能力仍须评审适配器。
 
-每个连接器沿用固定页面框架。身份种类生成「授权」，动作所需条件生成「就绪」，订阅和派生任务进入「运行中」，回执字段生成「写入记录」。「绑定」展示地点与资源之间的关系。用户从聊天自助发起设置或授权，系统在需要时把本人引向提供方确认。控制台供核对、撤销和停止；缺项可点回有权限的修复入口。原型归设计团队，页面和以下拟议接口归 web-workbench。
-
-拟议路径均相对于 `/v1/agents/{agent}/connectors/{connector}`。列表支持游标。每行返回不透明的对象引用、`eventId`、`traceId`、观测时间及当前可用操作；旧记录缺失的关联明确返回 null 并说明原因。服务端从登录态限定租户、成员和可见地点，在分页与统计前过滤，再校验每次详情和变更。管理密钥不下发浏览器。
-
-| 页面及拟议接口 | 返回与操作 | 今天可复用 / 待补 |
-| --- | --- | --- |
-| 就绪 · `GET /readiness` | 按安装和动作返回 required、granted、状态、原因、观测时间及当前用户可用的 fixLink。区分 ready、operator（应用声明缺项）、installation_owner（安装方待批准）、syncing、unknown。无资格修复时只说明由谁处理。 | 已有安装列表和按能力比较、面向负责人的提示；待补成员可读快照、按动作聚合和有受众限制的链接。 |
-| 授权 · `GET /authorizations`，`DELETE /authorizations/{id}` | 人、入口身份、提供方账号、种类、linkedAt、lastUsedAt 和可否撤销。成员只能列举和撤销自己的授权；agent 管理员可核查本 agent 范围内的状态，不能借用他人个人凭据。设备离线时保留最后核验时间。 | 已有按入口查询/撤销单人 GitHub 授权的管理接口；待补按查看者过滤的列表、时间证据及本机适配器。 |
-| 绑定 · `GET /bindings`，`DELETE /bindings/{id}` | 地点 ↔ 资源、创建人、建立时间、版本、能否解除。创建者或有该绑定管理权的人可解除；下一次交付重新检查绑定。 | Registry 有版本化的地点与仓库关系及解除流程；待补跨连接器读接口和条件撤销。 |
-| 运行中 · `GET /running`，`POST /running/{id}/pause`、`POST /running/{id}/stop` | watch、timer、approval、waiting-on-auth 共用种类、地点、实际授权依据、状态、下次触发时间或等待开始时间。只返回适用操作：订阅或计时器可按支持能力暂停/停止；待批准或待授权可由有权者在认领前停止等待。 | [Registry](../../src/registry.ts) 和 [Brain](../../src/brain/schema.ts) 已分别存订阅、定时器、提案和等待。待补统一投影、跨类型鉴权和准确的可操作项。 |
-| 写入记录 · `GET /writes` | 对象、动作、请求人和执行身份、`personId` 与 `entryIdentity`、`requestEventRef`、批准人和方式（卡片、本人回复或 GitHub 讨论；无需批准则明示）、结果和时间。请求只存引用，点开须能看原处。结果为 done、reached（已达成但无法归属）、refused 或 unknown。 | 执行器已有按操作的凭据与回执；待补含低影响写的查询索引、批准方式及引用可见性。历史证据不足时标为未知。 |
-
-管理员在 agent 级配额设置调整配额。群不新增管理员角色。列表、计数和深链遵守相同披露边界；普通成员只看本人的授权及获准查看的其他对象。撤权、解绑、暂停和停止要求服务端再次核权、检查版本并支持重复提交。撤销只影响其所指的授权；已发送写入按原样保留回执，尚未发送的操作重新检查资格。额度用尽仍可叫停。详情和管理接口以[现有路由](../../src/index.ts)及[连接器管理入口](../../src/connectors/github.ts)为底稿。
-
-## 5. 交付与验收
-
-1. **先交付就绪、授权和绑定。** 聊天提出监看，所缺事件和权限在聊天与页面一致。安装方补齐后原订阅继续；无凭据、提供方暂不可查、数据尚在同步分别可辨。成员跨账号枚举和撤销均被拒绝。
-2. **再交付运行中。** 同一页面能区分下一次触发和等待谁。关联两个入口再解绑，原 watch、timer 和已有提案始终使用冻结的入口；撤掉原授权后不会改借关联账号。连续两次停止不会多产生一次外部动作。
-3. **最后交付写入记录并检验第二个连接器。** 对照一次普通评论、一次经批准的写和一次发送后回执丢失。双渠道竞争只认领一次；当只知目标已达成时页面显示「已达成，无法确认由本次操作造成」。无权查看原事件的人不能从审计找回其正文。用 GitLab 只读订阅验证页面和鉴权契约复用。
-
-## 6. 待所有者决定
+## 11. 待所有者决定
 
 | 决定 | 建议默认 |
 | --- | --- |
-| 关联入口后，能否复用另一入口的授权？ | **不复用。** 授权留在给出它的入口，已冻结的操作保持原身份；另一入口需要时单独授权。 |
-| 首版允许怎样安装扩展？ | 随代码发布已审阅的清单与处理器。以 GitLab 的只读能力验证契约，再决定是否需要独立注册表。 |
-| 谁能更改额度、代表谁批准？ | agent 管理员管额度；每项高影响操作遵循原有身份和审批渠道，控制台提供核对与撤销。 |
+| 已关联入口能否复用授权？ | **不复用。** 授权留在给出它的入口，另一入口按需单独授权；已有提案和设置人委托继续冻结。 |
+| 怎样发布连接器版本？ | 随代码发布已评审的清单和适配器，先用 GitLab 验证后再考虑独立注册表。 |
+| 模型可以免哪一层提示？ | 仅可免自身的可选 `auto` 提示；全部代码门槛和 §27 每项操作的批准规则继续生效。 |
+| 谁能启用团队工作、调整额度？ | 具备所需权限的已核实设置人确认确切预览，agent 管理员调配额。加入团队本身不增加授权或批准渠道。 |
+| 何时退役旧执行路径？ | 无无法解释的行为差异，已演练混合版本回滚，且每条在途旧记录都能找到唯一所有者及解码器。 |

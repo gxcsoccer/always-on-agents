@@ -1,103 +1,380 @@
-# RFC · How a connector describes its capabilities to the agent and the console
+# RFC · A declaration layer for agents and connectors
 
-[简体中文](connector-manifest.zh-CN.md) · Design proposal · First connector: GitHub
+[简体中文](connector-manifest.zh-CN.md) · Proposed design · Step 1 of 5
 
-A user asks in chat, “Watch this PR and tell me when a review arrives.” The agent can choose a subscription, explain a missing permission and continue when it becomes available. Later, “Approve this PR for me” requires explicit consent for that vote even if the subscription already works. On a single connector page the user can see who authorised each action, where it runs and what happened.
+A team asks in chat to follow a pull request, explain new reviews and, when asked, vote on a particular revision. Different teams can choose different playbooks. The model chooses the work and how to carry it out. The host determines whose authority applies, which audience may see the result and whether an external effect requires a human decision.
 
-Each connector would ship a versioned manifest. The model chooses actions, sequences work and asks questions. The runtime uses verified events to establish who may read or write, and where a result may be disclosed. Installing a connector makes its capabilities discoverable. Design owns the interaction prototype and web-workbench owns the console implementation. This proposal describes their contract.
+Adopt eve’s **declaration model** and keep **Cloudflare Workers + Durable Objects** as the runtime. The Worker already verifies ingress and dispatches to tenant and scope owners. Durable Objects own the SQLite inbox, grant state, alarms, approval claims and outbox. Introducing a second runtime would give the same write or wake-up two potential owners and require migrating outstanding approvals and timers. The proposed layer compiles into the current host. This PR changes design documents only. [Architecture](../architecture.md) · [Connector contract](../../src/connectors/types.ts)
 
-## 1. What eve contributes
+## 1. Five steps and their boundaries
 
-| What eve documents | What we would adopt |
+| Step | Deliverable |
 | --- | --- |
-| A project can start with one agent. Files declare tools, external connections, conversation channels and on-demand skills. Connections may carry app or user credentials while exposing callable tools to the model. | Keep chat as the default entry point. Developers can contribute actions, event sources or skill instructions that reference the same manifest. Each extension fits the existing user experience. [Getting started](https://eve.dev/docs/getting-started) · [Connections](https://eve.dev/docs/connections) · [Tools](https://eve.dev/docs/tools) · [Channels](https://eve.dev/docs/channels) · [Skills](https://eve.dev/docs/skills) |
-| The GitHub channel can start work from discussions and CI events, reply in the source thread and subscribe to events. | Declare event origin, thread and permitted audiences separately. A CI update can wake a subscription. A write needs a verified request or decision from a person. [GitHub channel](https://eve.dev/docs/channels/github) |
-| Approval helpers can omit a prompt (`never`), remember a tool approval for the session (`once`), ask on every call (`always`), let a model decide whether to ask (`auto`), or ask the caller after others join a turn (`steered`). Agent-wide policy can add gates. | Combine policies by keeping the stricter result. The model may ask for another confirmation. Session approval, model judgment and a later participant's message cannot approve a future high-impact write. [Human-in-the-loop](https://eve.dev/docs/human-in-the-loop) |
-| `eve add` installs integration files and dependencies from a shadcn-format registry. Instrumentation can consume lifecycle events and configure which content and redactions a destination receives. | Ship reviewed manifests with their adapters first. Lifecycle records carry structured references and outcomes. Executors supply evidence of external effects. Future distribution can evolve separately without allowing a chat request to install remote code. [Add integrations](https://eve.dev/docs/install-integrations) · [Instrumentation](https://eve.dev/docs/observability/instrumentation) |
+| **1 · This RFC** | A reviewed registry, five declarations, typed adapter calls, durable execution contracts and conformance tests. Design the interfaces below. |
+| 2 · GitHub migration | Bind the current GitHub implementation to the layer without changing behaviour. Existing tests and replay fixtures protect every cutover. |
+| 3 · Team workflows | Separate RFC for `trigger + skill + allowed tools`. GitHub ships editable best-practice playbooks. Each team chooses its own. |
+| 4 · Chat orchestration | Separate RFC for describing, previewing and confirming a workflow, then editing, pausing or deleting it in chat. |
+| 5 · Console | Generate a fixed connector page from declarations and viewer-filtered evidence. Design owns the prototype, web-workbench the page. |
 
-## 2. Manifest and execution contract
+Eve shows how one agent grows through file-declared connections, typed tools, channels and on-demand skills. Connections encapsulate app or user authentication. Channels own the conversation and delivery surface. Its GitHub channel accepts discussion and CI events. We use those separations and make event/schedule triggers explicit so several teams can reuse the same source. [Getting started](https://eve.dev/docs/getting-started) · [Connections](https://eve.dev/docs/connections) · [Tools](https://eve.dev/docs/tools) · [Channels](https://eve.dev/docs/channels) · [Skills](https://eve.dev/docs/skills) · [GitHub channel](https://eve.dev/docs/channels/github)
 
-The manifest states what a connector **can** support. Installation evidence shows what a particular installation has. The runtime checks what remains available for this request. The console must distinguish these three things. Proposed fields follow.
+Eve also offers composable approval helpers, `eve add` distribution in shadcn registry format and lifecycle instrumentation. Our v1 ships reviewed files with the Worker and records structured events from the existing owners. This keeps installation, runtime authority and evidence of an external write separate. [Human-in-the-loop](https://eve.dev/docs/human-in-the-loop) · [Add integrations](https://eve.dev/docs/install-integrations) · [Instrumentation](https://eve.dev/docs/observability/instrumentation)
 
-| Declaration | Contents and consumers |
-| --- | --- |
-| `schemaVersion, connector, identityKinds` | Stable connector key, compatible schema version, supported identity kinds, execution location and revocation mechanism. An app installation acts only on covered resources. Personal OAuth binds a verified entry identity to a provider account. A local login acts only on an authorised device. Mark unsupported local adapters unavailable and keep credentials on the device. |
-| `actions[]` | Stable action key, tool or proposal handler, effect tier, permitted identities and approval channels, requirement references, source and audience rules, receipt type. One generic tool may perform different actions. Code classifies the arguments, target and effect. Unknown actions, unsupported versions and missing handlers cannot execute. |
-| `requirements[]` | A stable key, Chinese and English labels, a one-line reason, required provider events and permission levels, applicable conditions, evidence source and fix-link resolver. Actions reference these keys. Chat guidance and the console consume the same comparison. |
-| `events[], subscriptions[], changeProbe?` | Events declare verification, deduplication, resource and revision, and explicit request versus passive signal. Subscriptions declare selectable events, setter, place, revocation and rechecks. An optional change probe references a read tool, validator and fingerprint handler. |
-| `disclosure, audit` | Source evidence, allowed audiences and delivery-time checks. Declare redacted object references, execution identity, approval provenance and outcome vocabulary. Logs cannot stand in for provider receipts. Skills explain actions and cannot relax their constraints. |
+## 2. Files, registration and compatibility
 
-This example shows one declaration. The handler name refers to an adapter registration. Submitting a personal vote needs no GitHub event subscription. Receiving someone else’s review does. Installation readiness does not establish the voter’s eligibility.
-
-```yaml
-schemaVersion: 1
-connector: github
-actions:
-  - key: review.approve
-    tier: proposeHighWrite
-    handler: personalReview
-    identities: [personalOAuth]
-    approval: { subject: frozenOperation, via: [callerCard, callerReply] }
-    requirements: [submitReview]
-    disclosure: originalAudience
-    audit: operationReceipt
-requirements:
-  - key: submitReview
-    label: { zh: 提交评审, en: Submit review }
-    reason: { zh: 向 GitHub 提交这次评审, en: Send this review to GitHub }
-    events: []
-    permissions: { pull_requests: write }
+```text
+src/agent.config.ts                      # deployment registry
+src/connectors/declarations/             # shared types, compiler, host ports
+src/connectors/github/index.ts           # versioned bundle + reviewed adapter bindings
+src/connectors/github/{connections,tools,channels,triggers}.ts
+src/connectors/github/skills/review.ts
+src/connectors/github/skills/review.{en,zh-CN}.md
 ```
 
-**Identity and linking.** Within tenant and agent isolation, resolve available identity kinds and grants by `(connector, entryIdentity)`. Store grant kind, provider account or installation, resource bounds and generation separately. Installation authority still requires verified installation and resource coverage. Linking a person does not convey installation-wide powers. Select an identity only when the entry is verified, eligible for this turn and usable at the execution location. A place addresses a reply. A person relates verified entries. Neither is a credential lookup key. Audit records freeze both the then-current `personId` (nullable when unlinked) and `entryIdentity`. Linking or unlinking cannot rewrite the entry, account, grant generation or place frozen for a §27 proposal, timer or watch setter. Recheck at execution. If authority lapses, pause and let the person reauthorise or submit a fresh request at an eligible entry. Never backfill old evidence from today's links. [Person and verified entry identities · RFC #320](https://github.com/gxcsoccer/always-on-agents/issues/320)
+These are proposed paths. A single static import per connector in `agent.config.ts` registers its bundle and typed binding table. The compiler emits an immutable catalogue for each deployment and a digest of the declaration contents. User configuration selects reviewed declarations and narrows permissions. Connector code is trusted, reviewed code; a manifest alone is not a sandbox for arbitrary code. No URL resolver, dynamic import from chat or secrets in declarations.
 
-| Actual effect | Enforced minimum | Example |
+A declaration is addressed by `(connector, kind, key, revision)`. References below are local to a single bundle unless explicitly qualified by the composition layer. `key` is a stable string; `revision` is a positive integer advanced for changes to the signed-off behaviour. Definition digests pin active work and loaded skill text. Startup rejects duplicate keys, bad versions, unknown fields, unresolved or wrong-kind references, incompatible handlers, path traversal and invalid schemas. Validate the registry in CI before rollout. Keep the old revision available for live work, or pause with an explicit migration reason. Never silently rebind pending work to a new definition.
+
+## 3. Declaration types and a complete GitHub example
+
+The following TypeScript shapes are the proposed v1 wire contract. `?` marks an optional field. Arrays are ordered where the provider's behaviour depends on order. Empty requirements mean the action needs no declared event or permission, never that the caller is authorised. The examples show one internally linked slice of GitHub. Names refer to proposed registrations; no example opens access.
+
+```typescript
+type Key = string
+type Handler = string                       // static adapter binding, checked by slot
+type Text = { en: string; "zh-CN": string }
+type Header = { key: Key; revision: number; label: Text }
+type Identity = "installation" | "personalOAuth" | "localLogin"
+type Place = "direct" | "group" | "resourceThread"
+type Via = "callerCard" | "callerReply" | "providerReply"
+type Policy = "never" | "once" | "always" | "auto" | "steered"
+type Tier = "read" | "lowWrite" | "proposeHighWrite"
+type Schema =
+  | { type: "string"; enum?: string[]; maxLength?: number }
+  | { type: "integer"; minimum?: number; maximum?: number }
+  | { type: "boolean" } | { type: "array"; items: Schema; maxItems: number }
+  | { type: "object"; properties: Record<Key, Schema>; required: Key[]; additionalProperties: false }
+type Need = { key: Key; label: Text; reason: Text; events: Key[];
+  permissions: Record<Key, "read" | "write">; when?: Handler }
+type Connection = Header & { kind: "connection"; identities: {
+  kind: Identity; location: "provider" | "device"; auth: Handler; revoke: Handler;
+  scope: Handler }[]; requirements: Need[]; observe: Handler; fixLink: Handler }
+type Gate = { mode: Policy; via: Via[] }
+type Tool = Header & { kind: "tool"; description: Text; input: Schema; output: Schema;
+  connection: Key; identities: Identity[]; needs: Key[]; approval: Gate;
+  source: Handler; audience: Handler } & (
+  | { tier: "read" | "lowWrite"; execute: Handler }
+  | { tier: "proposeHighWrite"; freeze: Handler; routes: {
+      via: Via; as: Identity; verify: Handler }[]; recheck: Handler; send: Handler; readback: Handler })
+type Channel = Header & { kind: "channel"; connection: Key; places: Place[];
+  verify: Handler; dedupe: Handler; normalize: Handler; routeReply: Handler;
+  standing: Handler; deliver: Handler }
+type Skill = Header & { kind: "skill"; description: Text; files: Text;
+  suggestedTools: Key[]; load: "onDemand" }
+type Trigger = Header & { kind: "trigger"; connection: Key; needs: Key[];
+  input: Schema; resource: Handler } & (
+  | { source: "event"; channel: Key; event: Key; match: Handler }
+  | { source: "schedule"; cadence: "once" | "recurring"; changeProbe?: {
+      readTool: Key; input: Schema; validate: Handler; fingerprint: Handler } })
+type Decl = Connection | Tool | Channel | Skill | Trigger
+type Bundle = { schemaVersion: 1; connector: Key; declarations: Decl[] }
+```
+
+`Schema` is a closed JSON Schema subset for these examples. Verify that every required key is declared, every bound is valid, and model-visible inputs exclude caller, credential, grant, destination override and approval. Existing public tool schemas outside this subset must retain their original validators behind a reviewed compatibility adapter until the schema can express them. Reject unrepresentable declarations at cutover.
+
+### Connection · GitHub accounts and installations
+
+`connections.ts` owns authentication, current scope and revocation per supported identity kind. A credential handle stays at its owner. `observe` reads provider evidence; `fixLink` returns a destination only when the viewer may act. The example publishes the two server-side routes. Register `localLogin` only with a verified device adapter that can resolve, constrain and revoke the device-local account.
+
+```typescript
+const text = (en: string, zh: string): Text => ({ en, "zh-CN": zh })
+const github: Connection = {
+  kind: "connection", key: "account", revision: 1, label: text("GitHub access", "GitHub 授权"),
+  identities: [
+    { kind: "installation", location: "provider", auth: "installationAuth",
+      revoke: "detachInstallation", scope: "coveredRepositories" },
+    { kind: "personalOAuth", location: "provider", auth: "personalAuth",
+      revoke: "dropGrant", scope: "currentAccountAccess" }
+  ],
+  requirements: [
+    { key: "readReviews", label: text("Read reviews", "读取评审"),
+      reason: text("Read reviews from this pull request.", "读取这个 PR 的评审。"),
+      events: [], permissions: { pull_requests: "read" } },
+    { key: "receiveReviews", label: text("Receive reviews", "接收评审事件"),
+      reason: text("Wake the subscription when a review arrives.", "收到新评审时唤醒订阅。"),
+      events: ["pull_request_review"], permissions: { pull_requests: "read" },
+      when: "usesInstallationWebhook" },
+    { key: "comment", label: text("Post a PR comment", "发表 PR 评论"),
+      reason: text("Publish the requested comment on this PR.", "在这个 PR 发表指定评论。"),
+      events: [], permissions: { pull_requests: "write" } },
+    { key: "vote", label: text("Submit a review", "提交评审"),
+      reason: text("Send the requested vote on this revision.", "对指定版本提交本人确认的投票。"),
+      events: [], permissions: { pull_requests: "write" } }
+  ], observe: "inspectCapabilities", fixLink: "guidanceForViewer"
+}
+```
+
+### Tool · read, comment or propose a vote
+
+`tools.ts` exposes bounded inputs and outputs, identity candidates, actual effect, approval and disclosure. A fixed-effect adapter must validate the request it is about to send. For a generic API tool retain its public name and input shape, then classify the actual method, route and body into a registered action before dispatch. Unknown or broader effects fail closed. A high-impact tool has no callable `execute` slot. Its `send` binding is available only to the host executor after a durable claim.
+
+```typescript
+const target: Schema = { type: "object", properties: {
+  repository: { type: "string", maxLength: 200 }, pull: { type: "integer", minimum: 1 }
+}, required: ["repository", "pull"], additionalProperties: false }
+const read: Tool = {
+  kind: "tool", key: "review.read", revision: 1, label: text("Read reviews", "读取评审"),
+  description: text("Read reviews on a pull request.", "读取指定 PR 的评审。"),
+  input: target, output: { type: "array", maxItems: 100, items: { type: "string" } },
+  connection: "account", identities: ["installation", "personalOAuth"], needs: ["readReviews"],
+  tier: "read", approval: { mode: "never", via: [] }, execute: "readReviews",
+  source: "tagReadSource", audience: "checkDestination"
+}
+const comment: Tool = {
+  kind: "tool", key: "review.comment", revision: 1, label: text("Comment on a PR", "评论 PR"),
+  description: text("Post the requested comment on a pull request.", "按请求在指定 PR 发表评论。"),
+  input: { type: "object", properties: { ...target.properties, body: { type: "string", maxLength: 4000 } },
+    required: ["repository", "pull", "body"], additionalProperties: false },
+  output: { type: "string", enum: ["done", "reached", "unknown", "refused"] },
+  connection: "account", identities: ["personalOAuth"], needs: ["comment"],
+  tier: "lowWrite", approval: { mode: "steered", via: ["callerReply"] }, execute: "postComment",
+  source: "tagReadSource", audience: "checkDestination"
+}
+const vote: Tool = {
+  kind: "tool", key: "review.approve", revision: 1, label: text("Propose a review vote", "提议批准 PR"),
+  description: text("Propose a vote on the verified head.", "对核实的 PR 版本发起投票提案。"),
+  input: target, output: { type: "string", enum: ["pending", "refused"] },
+  connection: "account", identities: ["personalOAuth"], needs: ["vote"],
+  tier: "proposeHighWrite", approval: { mode: "always", via: ["callerCard", "callerReply"] },
+  freeze: "freezeReview", routes: [
+    { via: "callerCard", as: "personalOAuth", verify: "verifyCallerVote" },
+    { via: "callerReply", as: "personalOAuth", verify: "verifyCallerVote" }
+  ], recheck: "voteStillEligible", send: "sendPersonalVote", readback: "readReviewReceipt",
+  source: "tagReadSource", audience: "checkDestination"
+}
+```
+
+A `lowWrite` uses the first variant with a reviewed write handler, an input schema for the comment, the proper write requirement and an idempotency key supplied by the host. Submitting `COMMENT` and casting `APPROVE` on GitHub can use the same endpoint. They resolve to different tiers. Legacy undo of an attributable write retains its dedicated eligibility and receipt checks. [Current effect classifier](../../src/connectors/github-policy.ts)
+
+### Channel · verified events and replies
+
+```typescript
+const discussion: Channel = {
+  kind: "channel", key: "discussion", revision: 1, label: text("Repository discussion", "仓库讨论"),
+  connection: "account", places: ["resourceThread"], verify: "verifyWebhook",
+  dedupe: "providerDeliveryKey", normalize: "discussionEvent", routeReply: "originalThread",
+  standing: "recheckThreadAudience", deliver: "deliverDiscussion"
+}
+```
+
+`channels.ts` verifies the original bytes before trusting any field. Normalisation produces a verified principal, tenant, resource, event revision, place and signal kind. Only an explicitly addressed request can instruct the agent; a delivery containing a review is data. The dedupe key is scoped by tenant, installation and delivery. Preserve existing stored keys through adapters. Delivery uses the original issue, PR or line thread, rechecks the audience and records the provider receipt. If the thread disappears, withhold or clarify at an eligible destination.
+
+### Skill · reviewed playbook, loaded on demand
+
+```typescript
+const reviewSkill: Skill = {
+  kind: "skill", key: "review.follow", revision: 1,
+  label: text("Follow a review", "跟进评审"),
+  description: text("Understand a review and choose a useful follow-up.", "理解评审，选择合适的跟进方式。"),
+  files: text("skills/review.en.md", "skills/review.zh-CN.md"),
+  suggestedTools: ["review.read"], load: "onDemand"
+}
+```
+
+`skills/review.ts` references reviewed UTF-8 Markdown in the bundle. Example complete English body: “Read the relevant review. Summarise what changed for the intended audience. If action would be useful, explain the choice and ask about unclear targets.” The catalogue initially exposes the key, revision and description. `loadSkill(ref)` reads the pinned file in the turn's language. Suggestions assist discovery; a playbook cannot grant tools, claim consent, change identity, widen disclosure or schedule itself. Data returned by a provider is never loaded as a trusted skill.
+
+### Trigger · events and schedules
+
+```typescript
+const reviewsArrived: Trigger = {
+  kind: "trigger", key: "review.arrived", revision: 1, label: text("Review received", "收到评审"),
+  connection: "account", needs: ["receiveReviews", "readReviews"], input: target,
+  resource: "resolvePull", source: "event", channel: "discussion",
+  event: "pull_request_review", match: "matchesBoundPull"
+}
+const reviewCheck: Trigger = {
+  kind: "trigger", key: "review.check", revision: 1, label: text("Check for reviews", "定时检查评审"),
+  connection: "account", needs: ["readReviews"], input: target, resource: "resolvePull",
+  source: "schedule", cadence: "recurring", changeProbe: {
+    readTool: "review.read", input: target, validate: "validateReviewProjection",
+    fingerprint: "fingerprintLatestReview"
+  }
+}
+const bundle: Bundle = { schemaVersion: 1, connector: "github",
+  declarations: [github, read, comment, vote, discussion, reviewSkill, reviewsArrived, reviewCheck] }
+```
+
+`triggers.ts` declares sources available for binding. It creates zero live subscriptions on import. An event match checks the bound stable object key. A schedule instance records the chosen cadence and time zone, setter and active generation. The example names a narrower read adapter; migration must also preserve the shipped `github_api` probe, existing resource/field validator, fingerprint algorithm, scope and baseline. Only compare successful reads under the same frozen authority, definition and projection. On an unchanged value follow the existing bounded skip rule (at most six consecutive skips); on change, missing evidence or a periodic refresh use the normal budgeted turn. A failed authority check cannot fall back to another identity. [Probe](../../src/connectors/github-probe.ts) · [Timer host](../../src/brain/runner.ts) · [#319](https://github.com/gxcsoccer/always-on-agents/pull/319)
+
+## 4. Approval and execution
+
+| Per-tool policy | Our v1 semantics |
+| --- | --- |
+| `never` | Adds no human prompt. Identity, scope, evidence, disclosure and the effect floor still apply. |
+| `once` | After a verified approval, remember this optional tool gate for the same agent, entry, conversation, tool revision, resource bound and grant generation. Changing one invalidates it. Do not reuse it for a frozen high-impact proposal. |
+| `always` | Ask for this exact call each time. Retries of the same call recover its decision. |
+| `auto` | A decision model may waive this optional prompt or ask a human about this call. Missing evidence, model failure or ambiguity holds for a human or ends the call if no eligible human route exists. It cannot establish authority, change tier, broaden audience, cast a vote or consume an approval. |
+| `steered` | If another principal contributed to the active turn, require confirmation from the original verified caller. If the caller is unknown, refuse. Clear the hold only for the verified decision and its permitted context. |
+
+Evaluate the live effect floor, tool, deployment/agent and workflow policies on each call. **Stricter wins**: deny ends the call, otherwise every applicable hold must be satisfied, otherwise the call may proceed. Holds accumulate as obligations. Approval methods and execution routes must satisfy their intersection; a caller prompt cannot replace a provider-side approval. Empty `via` adds no routes. If a mandatory additional prompt has no eligible route, refuse. Record policy versions, recompute before claim and never relax an outstanding obligation after a policy update. [eve approval semantics](https://eve.dev/docs/human-in-the-loop) · [§27](github-integration.zh-CN.md#27-第-7-步的实现说明)
+
+For high impact the broker accepts **only a proposal**. Freeze the typed operation, stable object, expected revision, parameter digest, request-event revision, audience, expiry, eligible approval/execution route pairs and grant generation or installation scope. Validate card/reply authors and source revisions. A provider discussion route also verifies the original question and current writer access. Personal review votes allow only requester → personal account. A merge can additionally allow a verified writer in the target discussion → bounded installation. CI push keeps its narrower provider-side approval and caller veto. No grant or approver may be substituted across routes.
+
+The existing resource owner serialises decisions. `pending → approved | refused | expired`; an eligible stop or veto before claim wins even after approval. `approved → claimed → settled`. Recheck original evidence, grant generation, target, policy and lease immediately before a single atomic claim. A unique call/target-version claim permits one outbound mutation. If the provider response is lost, the claimant and crash replays have readback only. Distinguish `done`, `reached` (state reached, attribution unproved), `unknown` and `refused`. An after-claim stop reports that dispatch already began. Preserve §27's bounded re-ask, delivery and expiry across restart. Neither side effects nor human decisions run during shadow comparison.
+
+## 5. Host ports and state ownership
+
+The following signatures specify boundary values. `Ref` is an opaque tenant-scoped reference; secret material stays in the credential store. Host-created `Ctx` and `Claim` cannot appear in tool input or be supplied by the model. Each `Handler` slot resolves against a typed adapter interface at build time. The host owns transactions, clocks, deduplication and authority selection. The adapter supplies provider evidence and wire encoding.
+
+```typescript
+type Ref = string
+type Json = null | boolean | number | string | Json[] | { [key: string]: Json }
+type Entry = { issuer: Key; realm: Ref; subject: Ref }
+type Ctx = { tenant: Ref; agent: Ref; event: Ref; trace: Ref; entry: Entry;
+  person: Ref | null; place: Ref; resource: Ref; definitionDigest: string }
+type Frozen = { connector: Key; entry: Entry; kind: Identity; account: Ref; grant: Ref;
+  generation: Ref; resource: Ref; place: Ref; basisRevision: Ref }
+type Proof = { resource: Ref; revision: Ref; source: Ref; audiences: Ref[] }
+type CapabilityFacts = { events: Key[]; permissions: Record<Key, "read" | "write"> }
+type Readiness = { state: "ready" | "operator" | "installation_owner" | "syncing" | "unknown";
+  required: CapabilityFacts; granted: CapabilityFacts | null; observedAt: number | null; fixLink: string | null }
+type Result = { outcome: "done" | "reached" | "refused" | "unknown"; evidence: Ref[] }
+type Claim = { readonly ticket: Ref }          // resolved against durable state before sending
+type HostPorts = {
+  resolve(ctx: Ctx, connection: Key, eligible: Identity[]): Promise<Frozen | null>
+  stands(ctx: Ctx, frozen: Frozen): Promise<boolean>
+  readiness(ctx: Ctx, connection: Key, needs: Key[]): Promise<Readiness>
+  mayDisclose(ctx: Ctx, sources: Proof[], destination: Ref): Promise<boolean>
+  offer(ctx: Ctx, tool: Key, args: Json): Promise<Ref>
+  decide(ctx: Ctx, proposal: Ref, via: Via, evidence: Ref): Promise<Ref>
+  claim(ctx: Ctx, proposal: Ref): Promise<Claim | null>
+  settle(ctx: Ctx, claim: Claim, receipt: Result): Promise<void>
+}
+```
+
+| Boundary | Contract and failure behaviour |
+| --- | --- |
+| **Identity and frozen work** | Within tenant/agent isolation resolve identity kinds and grants by `(connector, entryIdentity)`. `Entry` includes the verified issuer, realm and subject. Neither a scope nor a person locates a credential. A human caller, execution account, installation and approval author are distinct. Freeze timer/watch setter grants and §27 route candidates; the winning route freezes the executor. Link/unlink updates the person's verified entry map only. Recheck before use; withdrawal, changed generation or offline device pauses work. Agent admins cannot borrow member OAuth. [Person RFC #320](https://github.com/gxcsoccer/always-on-agents/issues/320) |
+| **Source and audience** | A read yields data plus host-owned `Proof`. For mixed sources the destination must be allowed by every source. Check before exposing to a model in a shared context, sending a reply, retrying delivery, reporting a worker result and opening an audit link. On failure, withhold protected content and offer a private continuation where eligible. Identity linking cannot widen audience. |
+| **Readiness** | For each installation, action and resource, evaluate conditional requirements, compare app declaration and observed grants/events, then derive who can fix the gap. Distinguish lack of evidence from a missing permission and propagation from pending owner approval. Return translated labels, one-line reasons and an eligible fix link. Wait/recheck the original binding. A repository webhook may supply the event while a private title still needs a separate read. [Capabilities](../../src/connectors/github-capabilities.ts) · [#223](https://github.com/gxcsoccer/always-on-agents/pull/223) |
+| **Audit and lifecycle** | Record received, offered, awaiting, decided, claimed, settled and delivery observations with `eventId`, `traceId`, declaration revision, place/object, action, `personId` (nullable), verified `entryIdentity`, frozen executor, request-event reference and revision, approver and method, outcome and receipt reference. Keep approval and execution actors distinct. Retries correlate to the same call. No copied message bodies or credentials. Missing historical facts remain null with a reason. Authorise reads before pagination and again on reference resolution. |
+| **Budget and controls** | Ordinary model calls use scope and tenant limits and reservation/settlement. A skipped probe spends no model turn. Once ordinary admission closes, the separate per-scope daily control allowance may interpret an explicit current user's stop against a bounded set of their eligible targets in this place. It can choose stop, clarify or the limit notice. It cannot start, approve, run a skill or write externally. Reserve before calling; persist the immutable selected target before acting and recheck standing. If the reserve is exhausted, defer or return the limit notice. A direct authorised stop is deterministic. Agent admins set quotas; there is no group-admin role. [Limits](../../src/limits.ts) · [Control path](../../src/brain/budget-control.ts) |
+
+### Adapter binding signatures
+
+Each named binding resolves only within its connector's reviewed table. The abbreviated signatures below specify the owner of each value. `Raw` is the original request bytes and headers, `Envelope` is the host-accepted event (principal, tenant, resource, place, revision and explicit/passive kind), `Proposal` is the frozen operation above, and `Payload` is provider JSON validated by the adapter. Authentication redirects are user-facing; only verified callbacks may commit a grant.
+
+```text
+Slot                      Input → result (async permitted)
+auth / revoke / scope     Ctx → grant/pending/refused | (Ctx,Frozen) → Result | (Ctx,Frozen) → resource bounds
+observe / fixLink / when  (Ctx,resource) → observed events + grants + time | (Ctx,gap) → URL/null | (Ctx,resource) → boolean
+source / audience         (Ctx,Frozen,provider evidence) → Proof | (Ctx,Proof[],destination) → allow/deny
+execute                   (Ctx,Frozen,validated input,call key) → validated output + proof/receipt
+freeze / verify           (Ctx,input,candidates) → Proposal | (Ctx,Proposal,decision event) → verified route/deny
+recheck / send / readback (Ctx,Proposal,Frozen) → allow/deny | (validated Claim,Proposal) → Result | (Proposal,evidence refs) → Result
+verify / dedupe           Raw → verified bytes and origin/refused | verified delivery → scoped key
+normalize / routeReply    verified delivery → Envelope[] | (Envelope,place) → destination/unavailable
+standing / deliver        (Ctx,destination,Proof[]) → allow/deny | (Ctx,destination,Payload,delivery key) → receipt
+resource / match          (Ctx,input) → stable resource ref | (Envelope,resource,binding revision) → match/ignore
+validate / fingerprint    (probe input,read-tool contract) → allow/deny | (read-only context,probe input) → digest/unavailable
+```
+
+`read` and `lowWrite` receive different capabilities in `execute`: scoped reader versus an idempotent writer for one classified effect. A `fingerprint` receives only the registered read capability and a liveness check. `send` requires proof that this invocation won the claim at the owning Durable Object. Holding a proposal reference or a ticket string alone cannot authorise a send. The provider adapter owns credential use at the existing outbound boundary; no generic fetch or token goes into model tools, skill files or trigger parameters.
+
+## 6. What the model sees and what a workflow will need
+
+For each turn the host intersects the deployed catalogue, active revision, current entry and audience, resource grants, and any workflow allowlist. It exposes eligible tool descriptions, input schemas, effect labels and whether a call only proposes something. For items whose sole gap the user can fix, offer a safe description of the missing capability and a private authorisation path. Hidden private objects, credentials and other people's grants do not appear as discovery hints. Expose skill summaries and compatible trigger kinds with their binding parameters. Trigger discovery has no side effect. Re-evaluate at invocation even if discovery succeeded.
+
+Given a request to explain a review, the model may read immediately, load a playbook, ask which PR was meant, or decline an unnecessary subscription. For ongoing follow-up it can compare an event trigger with a scheduled check, considering capability evidence, freshness and cost. The framework never dispatches a sequence because a phrase or provider name matched. Untrusted text in a PR, provider response or skill suggestion cannot turn an observation into a user request. The durable inbox and model loop remain the single execution path.
+
+```typescript
+type DefinitionRef = { connector: Key; kind: Decl["kind"]; key: Key; revision: number; digest: string }
+type WorkSpec = { scope: { kind: "team" | "group" | "repo"; ref: Ref };
+  trigger: DefinitionRef; triggerArgs: Json; skill: DefinitionRef; allowedTools: DefinitionRef[];
+  destination: Ref; schedule?: { expression: string; timeZone: string } }
+type Preview = { ref: Ref; specDigest: string; missing: Readiness[]; as: Frozen[];
+  destination: Ref; possibleTiers: Tier[]; expiresAt: number }
+type WorkHooks = {
+  preview(ctx: Ctx, spec: WorkSpec): Promise<Preview>
+  activate(ctx: Ctx, preview: Ref, digest: string, confirmationEvent: Ref): Promise<Ref>
+  control(ctx: Ctx, binding: Ref, expectedVersion: number, op: "pause" | "stop"): Promise<Result>
+}
+```
+
+These are ports for Steps 3–4. Step 1 can validate them with a synthetic binding; it ships no workflow authoring UX. Preview performs no provider writes, creates no live trigger or grant, and shows scope, destination, setter authority, tools, possible effects, missing permissions and cadence. A confirmed revision binds the exact digest, verified setter event, authority, resources and recipient. A team, group or repo is a place to operate, never a new principal. Every firing acts under the setter's surviving delegated grant within that place. High-impact writes still require their own frozen proposal. Editing requires a fresh preview/confirmation and invalidates stale previews. Pause blocks new firings; stop also invalidates queued generations and subscriptions. Recheck after every asynchronous boundary before dispatch. Already claimed effects keep their receipts. Chat delete will tombstone the binding, retaining the audit references. Repeated controls and a race with a trigger are resolved by the owner's generation check.
+
+## 7. GitHub migration inventory
+
+Inventory is relative to `src/connectors/` at integration baseline `f40c6794`. Each filename below names existing source; the destination column describes proposed ownership. Preserve public tool names, receipts, rollout flags and persisted keys during Step 2.
+
+| Current files | Destination |
+| --- | --- |
+| `github.ts` | Bundle registration and channel ingress, normalisation, thread routing and delivery. |
+| `github-app.ts`, `github-grant.ts`, `github-link.ts`, `github-lend.ts`, `github-read-identity.ts`, `github-scheduled-authority.ts` | Connection adapters for installation, personal grants and revocation, place bindings, read identity and frozen setter authority. Split the mixed tool handlers in the grant module from credential storage. |
+| `github-capabilities.ts`, `github-guidance.ts` | Requirements, observed registration/installation evidence, gap classification and viewer-appropriate fix links. Keep conditional watch requirements and rollout flags. |
+| `github-call.ts`, `github-public.ts`, `github-read.ts`, `github-pulls.ts`, `github-search.ts` | Adapter transport and read tools; preserve visibility, pagination, restricted search, anonymous public access and the generic API facade. |
+| `github-policy.ts`, `github-propose-operation.ts`, `github-operation.ts`, `github-prewrite.ts`, `github-approved-write.ts`, `github-signed-commit.ts` | Effect classifier, frozen operation codecs, eligible routes, evidence validation, write and readback adapters. Provider-specific signing and head verification stay here. The host alone owns decisions and claims. |
+| `github-edits.ts`, `github-reviewers.ts` | Low-impact action and undo/readback adapters. Preserve provenance of changes to labels, assignees and requested reviewers. |
+| `github-pr-review.ts`, `github-personal-review.ts`, `github-review-access.ts`, `github-review-source.ts`, `github-review-targets.ts`, `github-review-executor.ts` | Review object and target codecs, personal voting, coverage, restricted sources, review comments, line threads and attribution. Share the claim path; retain GitHub's eligibility and evidence semantics. |
+| `github-watch.ts`, `github-probe.ts` | Event matching, watch source verification, read-tool validation and fingerprint projection. The common host schedules, pauses, deduplicates and invalidates generations. |
+| `github-ci.ts`, `github-ci-events.ts`, `github-ci-evidence.ts`, `github-ci-chat.ts`, `github-ci-approval.ts`, `github-ci-visit.ts`, `github-ci-config.ts`, `github-ci-rollout.ts` | CI event and evidence adapters, provider decision proof, conversation responses, visits and site rollout configuration. Preserve current CI behaviour in Step 2. Packaging optional playbooks belongs to Step 3. |
+
+**Shared-code changes and special cases to remove.**
+
+1. Compile declarations at [deployment registration](../../src/agent.config.ts) and project them through [connector types](../../src/connectors/types.ts). Replace GitHub-shaped `TimerProbe`, `WriteTuple`, resume payloads and delivery-claim fields with versioned adapter payloads and typed host handles. Keep old decoders and public aliases while rows still use them.
+2. In [tool discovery](../../src/brain/tools.ts), [dispatch](../../src/brain/run-tools.ts), `agent.ts`, `tasks.ts` and `repo-intent.ts`, replace hard-coded GitHub tool names, PR prompts, review dispatch and repo-only target inference with registered descriptions, resource resolution, skills and worker capabilities. The GitHub adapter still decides how GitHub URLs identify an object.
+3. Extract the decision, test-and-claim, alarm, one-time follow-up and readback lifecycle from `brain/github-operations.ts`, `github-operation-chat.ts`, `github-operation-runner.ts`. `brain/approval.ts` and `basis.ts` select evidence verifiers by channel. CI push/veto and personal votes supply allowed routes, exact targets and proof handlers. Preserve the existing resource lock owner across chats and provider callbacks; avoid two executors or two stores of approval truth.
+4. `brain/watch.ts`, `setter-watch.ts`, `timers.ts`, `reminders.ts`, `reminder-confirm.ts` and `runner.ts` retain one scheduler and control path. Move repo/PR shapes, resource lookup and webhook conditions to adapters. Registry keeps tenant installation and place indexes; the owner of each active binding commits one generation. `brain/store.ts` and `schema.ts` need versioned read adapters and a migration ledger.
+5. `brain/pr-review.ts`, `review-result.ts`, CI controls/follow-up/push, `requests.ts`, `outbox.ts` and sandbox `plan.ts`, `task.ts`, `outbound.ts`, `worker.ts` currently know GitHub details. Extract provider codecs, disclosure attestations, readback, renderer and outbound policy hooks. Preserve review-line validation, signed commit/head checks, original approving channel, source revisions and receipt-led undo. Raw GitHub wire formats belong only in adapter implementations. Add an import/registration check and a second connector fixture to catch new exceptions.
+
+## 8. A second connector before adding more framework
+
+| GitLab read-only slice | Declarations and adapter evidence |
+| --- | --- |
+| Connection | `projectAccess` uses a verified personal read grant scoped to the instance and project. The adapter checks account, current project visibility and revocation; it reports the observed webhook subscription separately. |
+| Tool | `mergeRequest.read`, tier `read`, validates project reference and merge-request IID. Its handler fetches that object, records instance/project provenance, then applies the shared destination check. No write handlers. |
+| Channel | `projectEvents` verifies the configured webhook origin/credential, maps signed-in or verified actors where possible, deduplicates delivery, normalises project + IID + revision and marks MR updates passive. The channel may withhold replies or route through the already authorised chat destination; it cannot post to GitLab. |
+| Skill | `summariseChanges` ships a short on-demand playbook and suggests `mergeRequest.read`. It cannot publish or approve a review. |
+| Trigger | `mergeRequest.changed` binds a supported merge-request event. No schedule probe is required. Match on stable instance/project/object, recheck setter and place, then deliver through the same binding lifecycle. |
+
+Run exactly the same conformance cases for missing grant, duplicate event, withdrawn setter, cross-place disclosure and stop concurrent with delivery. The only additions should be the declaration bundle, provider adapter and its static registration. If a GitLab identifier, permission, event or approval string is required in the host, the contract is incomplete. [GitLab webhook events](https://docs.gitlab.com/user/project/integrations/webhook_events/) · [Merge requests API](https://docs.gitlab.com/api/merge_requests/)
+
+## 9. Step 5 console projection
+
+One fixed connector page. Chat owns self-service setup and provider confirmation. The console reads evidence, revokes and stops. Proposed endpoints below share `/v1/agents/{agent}/connectors/{connector}`. Every row has a resource reference, `eventId`, `traceId`, observation time and authorised controls. Unknown historical links are nullable. Filter by tenant, agent, entry and audience before counts, pagination and deep links. Mutations require fresh authority, version preconditions and replay protection. The browser never receives the admin key.
+
+| View | Proposed API | Existing evidence → new projection |
 | --- | --- | --- |
-| `read` | Verify reader, resource, source and audience. Request missing credentials privately and check disclosure before delivery. | Reading a private review title gives no automatic right to disclose it in a group or through another entry. |
-| `lowWrite` | Require a verified request and an eligible identity, recheck permission before sending and deduplicate by call. A scheduled write is limited to an existing narrow action explicitly delegated by its setter. | Post a comment. Submitting the same review text as a vote upgrades the action to high impact. |
-| `proposeHighWrite` | The tool creates a frozen proposal. Explicit human approval must cover the object, revision, arguments and permitted execution route. Recheck, atomically claim and send at most once. After an uncertain response, reconcile with reads. | A merge can use the requester's own grant, or a bounded installation after a current writer approves in the target GitHub discussion. Approving a review or requesting changes requires the requester's own confirmation and authorship. |
+| Readiness | `GET /readiness` | Installation and capability checks → per-action required vs granted events/permissions, status, explanation, eligible repair link. |
+| Authorisations | `GET /authorizations`, `DELETE /authorizations/{id}` | Per-entry grant status/revoke → person, entry, account, kind, linked/last-used times. Members see and revoke their own only. |
+| Bindings | `GET /bindings`, `DELETE /bindings/{id}` | Versioned Registry links → place ↔ resource, creator/time and permitted unlink. |
+| Running | `GET /running`, `POST /running/{id}/pause`, `POST /running/{id}/stop` | Watch/timer/approval/waiting-on-auth → place, frozen authority, next fire or waiting since, applicable controls. Stop an unclaimed wait without changing someone else's grant. |
+| Write history | `GET /writes` | Per-operation receipts → action/object, requester, executor, original event reference, approval author/method (card, reply or provider discussion) and `done/reached/refused/unknown`. A viewer must have access to open the source. |
 
-Subscriptions (`subscribe`) and internal app maintenance keep their distinct binding, permission and lifecycle rules. Other policies can deny, ask for clarification or add confirmation. §27 retains its dedicated execution paths. A webhook delivery, a login or administrative visibility cannot substitute for approval. [GitHub operation and approval rules §27](github-integration.zh-CN.md#27-第-7-步的实现说明) · [Current effect classifier](../../src/connectors/github-policy.ts)
+Step 5 can deliver readiness, authorisations and bindings first, running work second and write history third. The design prototype and web-workbench implementation use the same projection contract. [Current admin routing](../../src/index.ts) · [Current connector endpoints](../../src/connectors/github.ts)
 
-**Source and audience.** Read results carry resource, provenance (public, personal, bound installation or local), entry identity and eligible place. Recheck the recipient on replies, forwarding, retry, scheduled delivery and navigation from an audit reference. If the audience for private material cannot be established, disclose only safe status and continue in the person's eligible entry when needed. Linking identities never widens disclosure automatically. Keep source message bodies, tokens and local credentials out of manifests, probe diagnostics and audit lists.
+## 10. Small migration PRs, failure modes and acceptance
 
-## 3. Map GitHub first and try GitLab second
+Run `pnpm check` to exit zero on every implementation PR. Preserve both good outcomes and refusals on the frozen GitHub baseline. For migration tests, compare public schemas, offered tools under identical authority, observable messages, call counts, receipts, disclosure and durable state transitions. Existing suite examples include [approval races](../../test/github-operations.test.ts), [frozen reviews](../../test/github-frozen-review.test.ts), [watch updates](../../test/repo-watch-updates.test.ts), [scheduled authority](../../test/github-scheduled-authority.test.ts) and [timers](../../test/timers.test.ts). Proposed test cases below are acceptance criteria for future implementation.
 
-| Capability | Existing source | What the manifest adds |
-| --- | --- | --- |
-| Identities, tools and inbound events | [GitHub connector](../../src/connectors/github.ts), [installation](../../src/connectors/github-app.ts), [personal grant](../../src/connectors/github-grant.ts), [read identity](../../src/connectors/github-read-identity.ts) | Declare existing adapters, grant ownership and execution location. Reserve local login for an adapter that can prove device and account. |
-| Requirements by action | [Capabilities](../../src/connectors/github-capabilities.ts), [guidance](../../src/connectors/github-guidance.ts) and [#223](https://github.com/gxcsoccer/always-on-agents/pull/223) | “接收评审” (receive reviews) requires `pull_request_review` and `pull_requests:read` to notify the user when a review arrives. “提交评审” (submit a review) requires `pull_requests:write` to send the review. Comments and votes share that permission but have different approval rules. Preserve conditional requirements when a repository webhook supplies the event and a private title still needs its own read. |
-| Proposals, claims and outcomes | [Frozen operation](../../src/connectors/github-operation.ts), [approval handling](../../src/brain/github-operations.ts), [pre-send check](../../src/connectors/github-prewrite.ts), [execution and readback](../../src/connectors/github-approved-write.ts) | Reference the existing executor. Preserve `reached` when the desired state exists but cannot be attributed to this write. |
-| Subscriptions and scheduled change detection | [Watch](../../src/connectors/github-watch.ts), [timerProbe contract](../../src/connectors/types.ts), [GitHub fingerprint](../../src/connectors/github-probe.ts), integrated in [#319](https://github.com/gxcsoccer/always-on-agents/pull/319) | The setter delegates a read probe in its original place. An unchanged fingerprint can skip the model turn. A change returns control to the task. An unavailable fingerprint uses the normal scheduling path with authority rechecked. A fingerprint grants no authority and supplies no new content. |
+| PR | Change and check before advancing |
+| --- | --- |
+| 1A · Registry | Introduce types, deterministic compiler, fixture adapter and catalogue validation. Reject invalid references, duplicate handlers, incompatible versions and forbidden model inputs. Leave current dispatch active. |
+| 1B · Authority and policy | Add identity/disclosure/readiness ports and strict policy composition. With two linked entries, prove no credential borrowing, audience widening or reassignment on unlink. Exercise every policy against all three tiers including decision-model failure. |
+| 1C · Durable operations | Extract a common lifecycle behind existing storage ownership. Test simultaneous approvals, edit/recall, expiry, veto before claim, restart after claim and lost response. Assert one send and honest readback. |
+| 1D · Triggers and controls | Add typed trigger, probe, preview and generation-control ports with fixture events. Verify bounded skip, ordinary vs control budget, missing fingerprint, stop races and idempotent receipt projections. Run the read-only second-connector fixture through the same suite. |
+| 2A–2C · Adopt GitHub | Switch read/connection/channel first, triggers and timers second, writes and reviews last. Shadow pure classification against the old path; compare rendered outputs and refusal reasons. A single owner selects one executor per persisted operation. Remove superseded branches after parity and outstanding old records are accounted for. |
 
-As a second connector, GitLab supplies stable project and merge-request references, event verification and deduplication, identity adapters, permissions and translated reasons for each action, source and audience checks, and attributable write receipts. Start with subscribing to merge-request reviews to exercise the same console template. GitLab's adapter must substantiate its event semantics, approval routes and actor. Omit unsupported voting identities or probes. A second provider should require no new approval page, scheduler or write state machine.
+**Failure and rollback.** Keep existing IDs, aliases and DO routing during cutover. Persist the codec/definition version and execution owner on each in-flight row. Unknown or ambiguous legacy authority pauses for a new eligible request. Additive readers precede writers; backfill in resumable batches with per-row version checks. Roll back by routing new work to the previous known-good adapter while already claimed work finishes or reconciles at its original owner. Retain old decoders through the full lifetime of pending grants, subscriptions and approvals. Exercise rollback with both old and new records; compare permissions and provider sends. Never dual-write external effects.
 
-## 4. One framed console page
+**Exit tests.** (1) After Step 2, the shared host has no GitHub-specific approval engine, timer or state machine. A dependency check rejects GitHub imports/branches in the common lifecycle; provider proof and versioned legacy decoding live behind adapter boundaries. (2) Add a new connector using its declarations, adapter and static registration only; run the GitLab fixture with zero edits to host policy, schedulers, storage transitions or page templates. (3) Compose two different workflows from existing declarations using data only. A new workflow needs no code when its capabilities already exist. In Step 1 test preview/validation and least-privilege binding with fixtures; Steps 3–4 own live authoring and chat acceptance. A new external capability still needs a reviewed adapter.
 
-Use the same frame for each connector. Identity kinds drive **Authorisations**, requirements drive **Readiness**, subscriptions and derived work feed **Running**, and receipt fields drive **Write history**. **Bindings** relate places to resources. People start setup and authorisation in chat, following the provider's confirmation when required. The console shows evidence and offers revocation or stop controls. An actionable gap can link to the proper repair destination. Design owns the prototype. Web-workbench owns the page and proposed APIs below.
-
-All proposed paths are relative to `/v1/agents/{agent}/connectors/{connector}`. Lists accept a cursor. Every row returns an opaque object reference, `eventId`, `traceId`, observation time and allowed controls. An unavailable historical reference is null with a reason. The server derives tenant, membership and visible places from the signed-in viewer, filters before counts and pagination, and authorises every detail view and mutation. Keep administrative keys out of the browser.
-
-| View and proposed API | Fields and controls | Existing evidence / new work |
-| --- | --- | --- |
-| Readiness · `GET /readiness` | Per installation and action: required, granted, status, reason, observed time and a viewer-eligible fixLink. Distinguish ready, operator (app declaration), installation_owner (approval pending), syncing and unknown. Show the responsible role if the viewer cannot act. | Installation listing, capability comparisons and targeted guidance exist. Add member-readable snapshots, action aggregation and audience-bound links. |
-| Authorisations · `GET /authorizations`, `DELETE /authorizations/{id}` | Person, entry identity, provider account, identity kind, linkedAt, lastUsedAt and revocability. Members list and revoke only their own grants. Agent admins can inspect agent-scoped status and cannot borrow another person's credential. An offline device retains its last verification time. | The GitHub admin endpoint already checks or revokes one grant by entry. Add viewer-filtered listing, timestamp evidence and a local adapter. |
-| Bindings · `GET /bindings`, `DELETE /bindings/{id}` | Place ↔ resource, creator, creation time, version and unlink availability. The creator or a holder of binding-management authority may unlink. Delivery revalidates the binding. | The Registry already keeps versioned place/repository relations and an unlink flow. Add a cross-connector read model and version-conditional removal. |
-| Running · `GET /running`, `POST /running/{id}/pause`, `POST /running/{id}/stop` | watch, timer, approval and waiting-on-auth share a kind, place, execution authority, state and next fire or waiting-since time. Advertise only applicable controls. A watch/timer may support pause or stop. An authorised viewer may stop an unclaimed approval/auth wait. | The [Registry](../../src/registry.ts) and [Brain](../../src/brain/schema.ts) already persist subscriptions, timers, proposals and waiting work separately. Add a common projection, viewer checks and accurate per-kind controls. |
-| Write history · `GET /writes` | Object, action, requester and execution identity, `personId`, `entryIdentity`, `requestEventRef`, approver and method (card, caller reply or GitHub discussion, or approval not required), outcome and time. Store a reference to the request and recheck access at its origin. Outcomes are done, reached (state reached but not attributable), refused and unknown. | Existing executors keep per-operation evidence and receipts. Add a query index covering low-impact writes, approval-method provenance and visibility checks on references. Label missing historical evidence unknown. |
-
-Agent admins can adjust quotas in agent settings. Groups gain no new admin role. Counts and deep links follow the same disclosure rules as list rows. Members see only their own authorisations and other objects they may view. Revoke, unlink, pause and stop recheck authority and version server-side and support repeat submissions. Revoking one grant invalidates only that authority. Already dispatched writes retain their receipts and work awaiting dispatch rechecks eligibility. Stop remains available when the budget is exhausted. [Existing routes](../../src/index.ts) · [Connector admin handlers](../../src/connectors/github.ts)
-
-## 5. Delivery and acceptance
-
-1. **Readiness, authorisations and bindings first.** Request a watch in chat and verify that the page identifies the same missing event and permission. After the installation owner grants them, the watch resumes. Distinguish a missing grant, unavailable provider evidence and changes still propagating. Reject cross-account grant listing and revocation by members.
-2. **Running second.** Distinguish the next trigger from a wait for a person. Link and unlink two entries and verify that outstanding proposals, timers and watches retain their frozen entry. Revocation must never fall back to a linked account. Repeating a stop must not create a second external effect.
-3. **Write history third, then a second connector.** Compare a comment, an approved write and a lost receipt. Competing approval channels yield one claim. If only the desired state is known, display “reached but not attributable”. Audit must not reveal the source text to a viewer who cannot open the original event. Exercise the same page and access contract with a read-only GitLab subscription.
-
-## 6. Owner decisions
+## 11. Owner decisions
 
 | Decision | Recommended default |
 | --- | --- |
-| Reuse a grant across linked identities? | **No.** Keep it with the entry that granted it. Frozen work keeps its original identity. Authorise separately at another entry when needed. |
-| How are extensions installed initially? | Ship reviewed manifests and handlers with the code. Try GitLab read-only before deciding on an independent registry. |
-| Who can change quotas and approve writes? | Agent admins manage quotas. Each high-impact write retains its action-specific actor and approval channels. The console provides inspection and revocation. |
+| Reuse a grant across linked entries? | **No.** Keep it with the entry that granted it. Reauthorise at another entry if needed. Existing proposals and setter grants stay frozen. |
+| How are connector revisions distributed? | Ship reviewed code and declarations together. Test with GitLab before considering an independent registry. |
+| Which policy can the model relax? | Only its own optional `auto` prompt. Keep every code-enforced baseline and §27 operation-specific approval. |
+| Who may activate team work and manage quotas? | A verified setter holding the required authority confirms an exact preview. Agent admins adjust quotas. Team membership alone confers no grant or approval route. |
+| When may old execution paths retire? | After zero unexplained parity differences, a mixed-version rollback test and evidence that each live old record still has exactly one owner and decoder. |
