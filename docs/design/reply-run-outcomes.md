@@ -90,7 +90,7 @@ export type RunPanel = {
   turn_id: string; outcome: RunOutcome; reason_code: ReasonCode; subject: ReasonSubject | null;
   title: string | null; origin: {kind:TurnAuthority["kind"]; label:string|null; ref?:string};
   requested_by: DisplayRef | null; repository: string | null; ended_at: number | null;
-  wait: {deadline_at:number; on:DisplayRef|null} | null;
+  wait: {deadline_at:number|null; on:DisplayRef|null} | null;
   stopped_by: DisplayRef|null; stopped_at:number|null; merged_into:string|null;
   decided_at: number; started_at: number; revision: number; root_trace_id: string | null;
   not_reached: Stage[]; can: { stop: boolean };
