@@ -60,6 +60,8 @@ import type { CiSignal } from "../connectors/github-ci-events";
 import { Watch } from "./watch";
 import type { Dest, Mentioned, Opened, SetterEvent, Update } from "../connectors/github-watch";
 import { type Continuation, HAND_OVER, Requests } from "./requests";
+import { currentRevisionFeishu, deliveredReplyText } from "../connectors/feishu";
+import { WorkflowChat } from "./workflow-chat";
 import { BudgetControl } from "./budget-control";
 import { RunTools, unheard } from "./run-tools";
 import { type PlatformStanding, basisHolds, basisHoldsNow, basisOf, collectBases, missingBaseline, pinsOf, resolveBasis } from "./basis";
@@ -109,6 +111,7 @@ export class BrainAgent extends DurableObject<Env> {
   readonly #side: SideChat;
   /** Repositories this chat watches: what was opened there, said here (RFC #201). */
   readonly #watch: Watch;
+  readonly #workflows: WorkflowChat;
   readonly #ci: CiFollowup;
   readonly #ciPush: CiPush;
   readonly #operations: GitHubOperations;
@@ -190,9 +193,28 @@ export class BrainAgent extends DurableObject<Env> {
       // The same count the run loop adds its own calls to, written at once.
       spend: (tokens) => this.#runner.spend(tokens),
     });
+    this.#workflows = new WorkflowChat(this.env, ctx.storage, this.#store, {
+      verified: e => this.#isDecider(JSON.parse(e.principal), e.source) && this.#revisions.stillStands(e),
+      enqueue: (key,source,text) => {
+        const session = this.#store.rows<{id:string}>("SELECT id FROM sessions WHERE session_key=? ORDER BY rowid DESC LIMIT 1",source.session)[0];
+        if (!session) throw Error("Missing workflow session");
+        this.#outbox.enqueue(key,session.id,null,text,undefined,undefined,{target:source.target,authored:true});
+      },
+      stillShown: async (event, subject, text) => await deliveredReplyText(this.env,this.#store.scope(),{data:JSON.parse(event.data ?? "{}")},subject,text) === text,
+      revisit: async e => {
+        const data = JSON.parse(e.data ?? "{}");
+        const revision = await currentRevisionFeishu(this.env, this.#store.scope(), { data }, "feishu:message:" + data.message_id);
+        return typeof revision === "object" && !revision.edited && this.#revisions.stillStands(e);
+      },
+      send: (idem, e, text) => {
+        const session = this.#store.rows<{id:string; run_id:string | null}>("SELECT s.id,i.run_id FROM sessions s JOIN inbox i ON i.session_key=s.session_key WHERE i.id=?", e.id)[0];
+        if (!session || !e.reply_to) throw Error("Missing workflow conversation");
+        this.#outbox.enqueue(idem, session.id, session.run_id, text, undefined, undefined, { target: e.reply_to });
+      },
+    });
     this.#runner = new Runner(this.#store, {
       control: new BudgetControl(this.#store, {
-        env: this.env, stands: e => this.#revisions.stillStands(e), watches: e => this.#watch.controls(e),
+        env: this.env, stands: e => this.#revisions.stillStands(e), watches: async e => [...await this.#watch.controls(e), ...await this.#workflows.stopTargets(e)],
         cancelTask: (s, id) => this.#tasks.cancel(s, id),
       }),
       budgetWait: limits => registry(this.env).budgetWait(this.#store.scope().tenant, scopeName(this.#store.scope()), limits),
@@ -232,6 +254,7 @@ export class BrainAgent extends DurableObject<Env> {
       },
     });
     this.#tools = new RunTools(this.#store, {
+      workflow: (event, call, words) => this.#workflows.use(event, call, words),
       // Read each time: not the value at construction.
       get env() {
         return brain.env;
@@ -275,15 +298,25 @@ export class BrainAgent extends DurableObject<Env> {
       },
     });
     this.#outbox = new Outbox(this.#store, {
-      deliver: (target, message) => deliver(this.env, this.#store.scope(), target, message),
+      deliver: (target, message) => {
+        const send = () => deliver(this.env, this.#store.scope(), target, message);
+        return /^workflow-(preview|guidance):/.test(message.idem)
+          ? this.#workflows.deliver(message.idem, JSON.stringify(target), message.text, send) : send();
+      },
       sawOutside: (runId) => this.#runner.sawOutside(runId),
       questionsEnded: () => this.#tasks.questionsEnded(),
       actedFor: (runId) => this.#runner.actingFor(runId)?.person,
       showClosed: (ask) => this.#tasks.showClosed(ask),
-      watchGate: (row, window) => this.#watch.gate(row, window),
+      watchGate: async (row, window) => {
+        if (row.idem.startsWith("workflow:")) return await this.#workflows.runtime.outputStands(row.idem,row.target) && (!row.uncertain || (window && Date.now()-row.created_at<window)) ? "send" : "void";
+        if (!/^workflow-(preview|guidance):/.test(row.idem)) return this.#watch.gate(row, window);
+        if (row.uncertain && (!window || Date.now() - row.created_at >= window)) return "void";
+        const gate = await this.#workflows.gate(row);
+        return typeof gate === "object" ? gate : gate ? "send" : "void";
+      },
       githubOperationVisible: (id) => this.#operationVisible(id),
       watchSent: (row, receipt) => this.#watch.sent(row, receipt),
-      noticeSent: (idem, subject, at) => confirmDelivered(this.#store, idem, subject, at),
+      noticeSent: (idem, subject, at) => idem.startsWith("workflow:") ? this.#workflows.runtime.delivered(idem) : confirmDelivered(this.#store, idem, subject, at),
       confirmGate: (idem) => this.#confirmGate(idem),
       reviewReceipt: (key) => key.startsWith("pr_review_batch:")
         ? import("./review-result").then(({ reviewResult }) => reviewResult(this.env, this.#store, key.slice("pr_review_batch:".length), {
@@ -331,7 +364,7 @@ export class BrainAgent extends DurableObject<Env> {
         return prepared.kind === "waiting" ? { waits: (prepared.waiting as { subject: string }).subject } : { goes: true };
       },
     });
-    this.#parts = [this.#timers, this.#requests, this.#outbox, this.#tasks, this.#marks, this.#side, this.#watch, this.#ci, this.#operationChat, this.#operations, this.#operationRunner];
+    this.#parts = [this.#workflows.runtime, this.#timers, this.#requests, this.#outbox, this.#tasks, this.#marks, this.#side, this.#watch, this.#ci, this.#operationChat, this.#operations, this.#operationRunner];
     migrate(ctx.storage);
     // If an invocation died between committing work and scheduling the wake-up for it, nothing else
     // would ever schedule it. Any activation of this object repairs that.
@@ -852,6 +885,10 @@ export class BrainAgent extends DurableObject<Env> {
 
   // ------------------------------------------------------------------ the wake cycle
 
+  async workflowEventReady(repository:string) {
+    if (this.#workflows.runtime.eventReady(repository)) await this.#wakeBy(Date.now());
+  }
+
   async alarm(): Promise<void> {
     this.#listed();
     let failed = false;
@@ -880,6 +917,10 @@ export class BrainAgent extends DurableObject<Env> {
         // Messages this run dealt with no longer show that they are being handled: at once, not after the runs that follow.
         await this.#marks.clear(Date.now());
         if (this.#store.meta("active_run")) break;
+      }
+      if (this.env.TEAM_WORKFLOWS === "dispatch") {
+        await this.#workflows.runtime.due(Date.now());
+        await this.#outbox.flush();
       }
       // And any whose removal is due again, also when no run was made.
       await this.#marks.clear(Date.now());

@@ -64,6 +64,16 @@ export class BudgetControl {
     const save = (value: string) => this.store.sql.exec("INSERT OR REPLACE INTO budget_controls(event,decision) VALUES (?,?)", event.id, value);
     const meter = "control_tokens:" + today;
     if (!decision && bytes(event.text) > 2048) { save("budget"); return "budget"; }
+    // The authenticated, exact-name stop remains available with an empty control reserve.
+    // Other natural requests go through the bounded interpretation below.
+    const explicit = !decision && (this.host.env.TEAM_WORKFLOWS === "shadow" || this.host.env.TEAM_WORKFLOWS === "dispatch")
+      && /^(?:stop workflow\s+|停止工作流[：:\s]+)([^\r\n]+)$/iu.exec(event.text.trim());
+    if (explicit) {
+      const matches = (await this.targets(event)).filter(t => t.kind === "workflow" && t.label.toLowerCase() === explicit[1].trim().toLowerCase());
+      if (matches.length !== 1) { save("clarify"); return "clarify"; }
+      decision = "stop:" + matches[0].key;
+      save(decision);
+    }
     if (!decision && Number(this.store.meta(meter) ?? 0) >= limit) { save(deferred); return "budget"; }
     const targets = await this.targets(event);
     if (!decision) {

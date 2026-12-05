@@ -577,6 +577,28 @@ export async function handleGithubWebhook(request: Request, env: Env): Promise<R
   // and nothing of what we did ourselves. And words an update was told from that were taken back.
   const update = watches.update(type, payload, env.GITHUB_APP_ID || undefined);
   if (update) await registry(env).takeUpdate(tenant, update, { ...update, ...(installation ? { installation } : {}), ...(direct && !mentionUnavailable ? { mention: direct.reply_to!.address } : {}) });
+  if (env.TEAM_WORKFLOWS === "dispatch" && installation && typeof repoName === "string" &&
+      /^[\w.-]+\/[\w.-]+$/.test(repoName) && Number.isSafeInteger(payload.repository?.id)) {
+    const ci = ciSignal(type, payload);
+    const fact = opened ? { trigger: "watch." + opened.kind, revision: ["opened",opened.kind,opened.object_id], occurred: opened.opened_at, number: opened.number } :
+      update ? { trigger: "watch." + update.watch, revision: ["update",update.event_key], occurred: update.at, number: update.number } :
+      ci ? { trigger: "ci." + ci.source, revision: [ci.source,ci.object,ci.head,ci.context,ci.attempt,ci.state,ci.revision],
+        occurred: Date.parse(ci.revision), head: ci.head } : undefined;
+    const facts = fact ? [fact] : [];
+    if (direct && !direct.data?.reply_only && !mentionUnavailable && Number.isSafeInteger(direct.data?.revision)) {
+      const trigger = type === "issues" ? "mention.issue" : type === "pull_request" ? "mention.pr" :
+        type === "pull_request_review_comment" ? "mention.line" : "mention.comment";
+      facts.push({ trigger, revision: fact?.revision ?? [direct.source_id,String(direct.data!.revision)],
+        occurred:Number(direct.data!.revision), number:Number(direct.data!.number) });
+    }
+    for (const item of facts) {
+      if (!Number.isFinite(item.occurred)) continue;
+      const { revision, ...fields } = item;
+      const { digest } = await import("./declarations/content");
+      await registry(env).recordWorkflowEvent(tenant, { ...fields, key: await digest(revision), event:type,
+        repository:repoName.toLowerCase(), repositoryId:payload.repository.id, installation });
+    }
+  }
   const gone = materialGoneOf(type, payload);
   if (gone) await registry(env).watchMaterialGone(tenant, gone.repo_id, gone.ref);
 

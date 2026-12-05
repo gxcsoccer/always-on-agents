@@ -5,6 +5,7 @@
  * Every tool must be safe to execute twice with the same call id: after a crash the Brain re-runs
  * any tool call that has no recorded output.
  */
+import type { WorkflowWords } from "./workflow-chat-view";
 import { isCommitId } from "../git-object-id";
 import type { TimerProbe } from "../connectors/types";
 import type { ToolDefinition } from "../model/openai";
@@ -25,6 +26,7 @@ export interface ToolHost {
   memoryRead(path: string): unknown;
   memoryWrite(path: string, content: string): unknown;
   memoryDelete(path: string): unknown;
+  workflow?(call: string, words: WorkflowWords): Promise<unknown>;
   setTimer(callId: string, delaySeconds: number, note: string, repeatEverySeconds: number | null, stopAfterReminding?: boolean, reads?: string[], acts?: { action: "request_reviewers"; repo: string }[], probe?: TimerProbe): unknown;
   listTimers(): unknown;
   cancelTimer(id: string): unknown;
@@ -119,6 +121,16 @@ export const LIST_REPO_WATCHES: ToolDefinition = tool(
   {},
 );
 
+const workflowOps = ["list","create","edit","takeover","pause","resume","stop","delete","answer"];
+export const WORKFLOW_TOOL = tool("team_workflow",
+  "Manage persistent team playbooks in this conversation. Create, edit, takeover and resume produce an exact preview sent by the host. Finish that turn without sending another message. List to resolve a name. Ask about ambiguous targets or missing details. For a reply to a preview call answer: the host reads the person's actual message. Never supply their decision, identity, grants, quota or destination. Only request a schedule fallback after the person chooses it. Pause, stop or delete only the single workflow the person requests.",
+  { operation: {type:"string",enum:workflowOps}, workflowName: nullable("string"),
+    playbook: {type:["string","null"],enum:["prReview","ciFollowUp","issueTriage","releaseNotes",null]},
+    repository: nullable("string"), markdown: {...nullable("string"), description:"Exact requested playbook text. Null keeps the bundled or existing instructions."},
+    events:{type:["array","null"],items:{type:"string"},description:"Declared event keys, e.g. watch.pr, watch.pr.review, ci.check_run. Null keeps current triggers; [] explicitly removes them."},
+    schedule:{...nullable("string"),description:"Five-field cron, e.g. 0 9 * * 1-5. Empty string removes a schedule, null keeps it."},
+    timeZone:nullable("string"), tools:{type:["array","null"],items:{type:"string"},description:"Declared GitHub tool keys. Use only capabilities requested by the person."},
+    stopWhen:nullable("string"), language:{type:["string","null"],enum:["en","zh-CN",null]} });
 /** A connector's tool, as the model is told about it. */
 export function describeTool(name: string, description: string, properties: Record<string, unknown>): ToolDefinition {
   return tool(name, description, properties);
@@ -341,6 +353,12 @@ function route(host: ToolHost, call: ToolCall, a: Record<string, any>): unknown 
       return host.memoryWrite(text(a.path, "path", 200), text(a.content, "content", 64_000, true));
     case "memory_delete":
       return host.memoryDelete(text(a.path, "path", 200));
+    case "team_workflow":
+      if (!host.workflow || !workflowOps.includes(a.operation) ||
+          ["workflowName","playbook","repository","markdown","schedule","timeZone","stopWhen","language"].some(k => a[k] != null && typeof a[k] !== "string") ||
+          ["events","tools"].some(k => a[k] != null && (!Array.isArray(a[k]) || !a[k].every((v: unknown) => typeof v === "string"))))
+        throw Error("invalid or unavailable workflow operation");
+      return host.workflow(call.call_id, { ...a, name: a.workflowName } as WorkflowWords);
     case "set_timer":
       // (A call made before reads was asked for, carried out again as it was made: it reads none.)
       if (a.reads === undefined) a.reads = [];

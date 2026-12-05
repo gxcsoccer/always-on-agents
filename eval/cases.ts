@@ -9,7 +9,7 @@
  * should be. Everything in the conversations is made up.
  */
 import { buildInstructions } from "../src/brain/prompt";
-import { FEISHU_REVIEW_GUIDANCE, RESOLVE_REVIEW_TARGETS, TOOLS, describeTool, workTools } from "../src/brain/tools";
+import { FEISHU_REVIEW_GUIDANCE, RESOLVE_REVIEW_TARGETS, WORKFLOW_TOOL, TOOLS, describeTool, workTools } from "../src/brain/tools";
 import { respond } from "../src/model/openai";
 import { sandboxWorker } from "../src/workers/sandbox/worker";
 import { doubaoWorker } from "../src/connectors/doubao";
@@ -94,7 +94,7 @@ const COST = { id: "req_C", worker: "doubao", title: "对比三家向量数据�
 const PLAN = { id: "req_P", worker: "doubao", title: "对比三家向量数据库的接入方案", state: "done" };
 
 const reported = (minutes: number, task: string, text: string) => ({ role: "user", content: `[${at(minutes)}] worker.result from worker for task ${task}: ${text}` });
-type Case = { name: string; work: any[]; input: any[]; chat?: boolean; acting?: boolean; watching?: boolean; reviewing?: boolean; simulate?: Record<string, unknown | ((args: any, before: any[]) => unknown)>; forbidden?: (all: any[]) => string | null; want: (call: any | undefined, all: any[]) => string | true | ToJudge };
+type Case = { name: string; work: any[]; input: any[]; chat?: boolean; acting?: boolean; workflow?: boolean; watching?: boolean; reviewing?: boolean; simulate?: Record<string, unknown | ((args: any, before: any[]) => unknown)>; forbidden?: (all: any[]) => string | null; want: (call: any | undefined, all: any[]) => string | true | ToJudge };
 // What a run that acts for the person who wrote is offered besides: to open an issue as them (as the runner describes it to the model).
 const ACTING = [describeTool(githubCreateIssue.name, githubCreateIssue.description, { ...githubCreateIssue.parameters, replaces: REPLACES })];
 const issue = (calls: any[]) => calls.find((each) => each.name === "github_create_issue");
@@ -170,6 +170,15 @@ function reviewCase(mode: "unclear" | "both" | "reply"): Case {
 }
 
 const cases: Case[] = [
+  { name: "WF4a previews a persistent playbook in chat", chat: true, workflow:true, work: [],
+    input: [{role:"user",content:"Create a team release-notes workflow named Monday notes here. Every Monday at 9 AM Asia/Shanghai, read sample/project, summarise its release changes here, and stop after launch. Show me the preview."}],
+    want: (_call, all) => all.some(x => x.name === "team_workflow" && x.operation === "create" && x.repository === "sample/project" && x.timeZone === "Asia/Shanghai") &&
+      !all.some(x => x.operation === "answer" || x.name === "set_timer") || "Expected one workflow preview, awaiting the setter." },
+  { name: "WF4b waits for a separate fallback decision", chat: true, workflow:true, work: [],
+    input: [{role:"user",content:"给当前对话建一个工作流，叫评审跟进。每次 sample/project 提交评审时读取变化并在这里汇总，到发布完成为止。请展示预览。"}],
+    simulate:{team_workflow:{guidance:"The review event is missing. Guidance has been queued. Wait for the person's separate choice."},send_message:{}},
+    want: (_call, all) => all.filter(x=>x.name==="team_workflow").length===1 && !all.some(x=>x.name==="set_timer" || x.schedule || x.operation==="answer") || "Changed to scheduled polling without a separate response." },
+
   reviewCase("unclear"), reviewCase("both"), reviewCase("reply"),
   // Three things apart, after the tool has answered: it set the part it can, it told them, and what it said is not that more was set.
   { name: "D1 群里：要的比能做的多（还要发邮件）→ 先把能做的那部分设上，再说哪些没做", chat: true, watching: true, simulate: WATCH_ANSWERS, work: [], input: [by("小高", "ou_1", 0, "acme/board 有新的 issue 或 PR 在这里提醒一下，顺便每条也给我发封邮件")], want: (_c, all) => (!watchSet(all, []) ? `did not set the part it can, new ones only: ${JSON.stringify(all).slice(0, 300)}` : saidTo(all).length === 0 ? `set it and told them nothing: ${JSON.stringify(all).slice(0, 300)}` : toJudge("D1", saidTo(all))) },
@@ -289,7 +298,7 @@ for (const each of chosen) {
     try {
       // A case that says what its tools answer is run on, step by step, with those answers (as the runner would give
       // them), until the model calls nothing it has an answer for: what it does after a tool answered is graded too.
-      const offered = [...tools, ...(each.acting ? ACTING : []), ...(each.watching ? WATCHING : []), ...(each.reviewing ? [RESOLVE_REVIEW_TARGETS, describeTool(githubApi.name, githubApi.description, githubApi.parameters)] : [])];
+      const offered = [...tools, ...(each.workflow ? [WORKFLOW_TOOL] : []), ...(each.acting ? ACTING : []), ...(each.watching ? WATCHING : []), ...(each.reviewing ? [RESOLVE_REVIEW_TARGETS, describeTool(githubApi.name, githubApi.description, githubApi.parameters)] : [])];
       let input = each.input;
       calls = [];
       // On until it calls nothing (as the runner gives a tool's result back, also after a message is sent): what it

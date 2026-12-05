@@ -1,3 +1,4 @@
+import { WorkflowEvents, type WorkflowFact } from "./workflow-events";
 import type { Entry } from "./connectors/declarations";
 /**
  * The tenant registry: who the tenants are, which API key belongs to which tenant, and how external
@@ -180,6 +181,28 @@ export class Registry extends DurableObject<Env> {
     if (!guidanceEnabled(this.env)) return;
     this.#setup.install(tenant,installation);
     return this.#setup.version(tenant,installation);
+  }
+
+  // An aggregate for a verified workflow preview. Include only selected watch kinds. Incomplete
+  // history (for example CI signals) is reported separately by the caller.
+  async recordWorkflowEvent(tenant: string, fact: WorkflowFact) {
+    if (this.env.TEAM_WORKFLOWS !== "dispatch") return;
+    const listeners = new WorkflowEvents(this.ctx.storage.sql).record(tenant, fact, Date.now());
+    // Notification only accelerates the cursor read. A lost wake is recovered by the listener's alarm.
+    this.ctx.waitUntil(Promise.allSettled(listeners.map(l => this.env.BRAIN.getByName(l.brain).workflowEventReady(fact.repository))));
+  }
+  readWorkflowEvents(tenant: string, resource: number, installation: string, brain: string, keys: string[], since: number, after: number) {
+    if (this.env.TEAM_WORKFLOWS !== "dispatch" || !brain.startsWith(tenant + ":")) return [];
+    return new WorkflowEvents(this.ctx.storage.sql).read(tenant,resource,installation,brain,keys,since,after);
+  }
+
+  workflowWatchVolume(tenant: string, repository: string, id: number, kinds: string[], windowMs: number) {
+    const since = Date.now() - WATCH_KEPT_MS;
+    return this.ctx.storage.sql.exec<{ samples: number; batches: number; first: number | null }>(
+      `SELECT count(*) AS samples, count(DISTINCT CAST(received_at / ? AS INTEGER)) AS batches, min(received_at) AS first
+       FROM watch_intake WHERE tenant=? AND repo_id=? AND received_at>=? AND json_extract(opened,'$.repo')=?
+       AND coalesce(json_extract(opened,'$.watch'),json_extract(opened,'$.kind')) IN (SELECT value FROM json_each(?))`,
+      Math.max(1, windowMs), tenant, id, since, repository, JSON.stringify(kinds)).one();
   }
 
   async githubSetupFor(target: RepoSetup, features: GuidedFeature[], requester?: SetupRequester) {
