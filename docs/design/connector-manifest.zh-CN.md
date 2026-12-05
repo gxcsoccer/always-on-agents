@@ -39,12 +39,15 @@ src/connectors/github/skills/review.{en,zh-CN}.md
 
 以下 TypeScript 类型定义首版序列化契约，`?` 表示可选。提供方行为取决于顺序时保留数组顺序。空的需求列表表示该动作未声明额外事件或权限，调用人仍需通过鉴权。以下五类 GitHub 示例组成一组可互相解析的声明。名称为拟议注册名，示例本身不授予权限。
 
+本文新增的名称均为拟议契约，包括 `HostPorts`、`mayDisclose`、`lowWrite`、`proposeHighWrite`、团队技能类型及 `WorkSpec`。迁移表链接到现行 API。
+
 ```typescript
 type Key = string
 type Handler = string                       // static adapter binding, checked by slot
 type Text = { en: string; "zh-CN": string }
 type Header = { key: Key; revision: number; label: Text }
-type Identity = "installation" | "personalOAuth" | "localLogin"
+type GrantIdentity = "installation" | "personalOAuth" | "localLogin"
+type Identity = GrantIdentity | "anonymous"
 type Place = "direct" | "group" | "resourceThread"
 type Via = "callerCard" | "callerReply" | "providerReply"
 type Policy = "never" | "once" | "always" | "auto" | "steered"
@@ -57,15 +60,16 @@ type Schema =
 type Need = { key: Key; label: Text; reason: Text; events: Key[];
   permissions: Record<Key, "read" | "write">; when?: Handler }
 type Connection = Header & { kind: "connection"; identities: {
-  kind: Identity; location: "provider" | "device"; auth: Handler; revoke: Handler;
-  scope: Handler }[]; requirements: Need[]; observe: Handler; fixLink: Handler }
+  kind: GrantIdentity; location: "provider" | "device"; auth: Handler; revoke: Handler;
+  scope: Handler }[]; anonymousPublicRead?: true; requirements: Need[]; observe: Handler; fixLink: Handler }
 type Gate = { mode: Policy; via: Via[] }
 type Tool = Header & { kind: "tool"; description: Text; input: Schema; output: Schema;
-  connection: Key; identities: Identity[]; needs: Key[]; approval: Gate;
+  connection: Key; needs: Key[]; approval: Gate;
   source: Handler; audience: Handler } & (
-  | { tier: "read" | "lowWrite"; execute: Handler }
-  | { tier: "proposeHighWrite"; freeze: Handler; routes: {
-      via: Via; as: Identity; verify: Handler }[]; recheck: Handler; send: Handler; readback: Handler })
+  | { tier: "read"; identities: Identity[]; execute: Handler }
+  | { tier: "lowWrite"; identities: GrantIdentity[]; execute: Handler }
+  | { tier: "proposeHighWrite"; identities: GrantIdentity[]; freeze: Handler; routes: {
+      via: Via; as: GrantIdentity; verify: Handler }[]; recheck: Handler; send: Handler; readback: Handler })
 type Channel = Header & { kind: "channel"; connection: Key; places: Place[];
   verify: Handler; dedupe: Handler; normalize: Handler; routeReply: Handler;
   standing: Handler; deliver: Handler }
@@ -84,7 +88,9 @@ type Bundle = { schemaVersion: 1; connector: Key; declarations: Decl[] }
 
 ### Connection · GitHub 账号与安装
 
-`connections.ts` 为每种已支持身份定义认证、当前资源范围和撤销操作。凭据句柄留在持有方。`observe` 读取提供方证据，`fixLink` 只向有资格处理的人给出入口。示例只发布已有服务端路径；只有设备适配器能证明本机账号、限定作用范围并撤销授权时，才可以注册 `localLogin`。
+`connections.ts` 为每种持凭据身份定义认证、当前资源范围和撤销操作。凭据句柄留在持有方。`observe` 读取提供方证据，`fixLink` 只向有资格处理的人给出入口。示例只发布已有服务端路径；只有设备适配器能证明本机账号、限定作用范围并撤销授权时，才可以注册 `localLogin`。
+
+`anonymous` 可以在没有提供方凭据的情况下读取符合条件的公开内容。适配器核验端点和查询参数，读取仓库时校验仓库名、稳定 ID 和公开可见性，只返回可公开的字段。披露前宿主重验来源依据和目标受众。摘要同时使用私有资料时，接收人必须满足两处来源的可见条件。设置任务的人仍由已验证的入口身份标识。写入、私有资源和无法证明可公开的内容均不适用匿名身份。[公开字段筛选](../../src/connectors/github-public.ts) · [凭据策略](../../src/connectors/github-policy.ts)
 
 ```typescript
 const text = (en: string, zh: string): Text => ({ en, "zh-CN": zh })
@@ -96,10 +102,11 @@ const github: Connection = {
     { kind: "personalOAuth", location: "provider", auth: "personalAuth",
       revoke: "dropGrant", scope: "currentAccountAccess" }
   ],
+  anonymousPublicRead: true,
   requirements: [
     { key: "readReviews", label: text("Read reviews", "读取评审"),
       reason: text("Read reviews from this pull request.", "读取这个 PR 的评审。"),
-      events: [], permissions: { pull_requests: "read" } },
+      events: [], permissions: { pull_requests: "read" }, when: "usesCredentialedRead" },
     { key: "receiveReviews", label: text("Receive reviews", "接收评审事件"),
       reason: text("Wake the subscription when a review arrives.", "收到新评审时唤醒订阅。"),
       events: ["pull_request_review"], permissions: { pull_requests: "read" },
@@ -107,6 +114,9 @@ const github: Connection = {
     { key: "comment", label: text("Post a PR comment", "发表 PR 评论"),
       reason: text("Publish the requested comment on this PR.", "在这个 PR 发表指定评论。"),
       events: [], permissions: { pull_requests: "write" } },
+    { key: "mergePull", label: text("Merge a pull request", "合并 PR"),
+      reason: text("Merge the approved revision into its verified base.", "将获批的版本合入已核实的目标分支。"),
+      events: [], permissions: { contents: "write", pull_requests: "read" } },
     { key: "vote", label: text("Submit a review", "提交评审"),
       reason: text("Send the requested vote on this revision.", "对指定版本提交本人确认的投票。"),
       events: [], permissions: { pull_requests: "write" } }
@@ -114,7 +124,7 @@ const github: Connection = {
 }
 ```
 
-### Tool · 读取、评论或提议投票
+### Tool · 读取、评论、提议投票或合并
 
 `tools.ts` 定义输入输出、可用身份、实际效果、审批和披露。单一效果的适配器也必须校验即将发出的请求。通用 API 工具保留公开名称和入参，再按实际方法、路径和载荷映射到已注册的动作；识别不出或效果更大就拒绝。高影响工具没有 `execute` 槽。只有持有持久认领记录的宿主执行器能调用 `send`。
 
@@ -126,7 +136,7 @@ const read: Tool = {
   kind: "tool", key: "review.read", revision: 1, label: text("Read reviews", "读取评审"),
   description: text("Read reviews on a pull request.", "读取指定 PR 的评审。"),
   input: target, output: { type: "array", maxItems: 100, items: { type: "string" } },
-  connection: "account", identities: ["installation", "personalOAuth"], needs: ["readReviews"],
+  connection: "account", identities: ["installation", "personalOAuth", "anonymous"], needs: ["readReviews"],
   tier: "read", approval: { mode: "never", via: [] }, execute: "readReviews",
   source: "tagReadSource", audience: "checkDestination"
 }
@@ -152,9 +162,30 @@ const vote: Tool = {
   ], recheck: "voteStillEligible", send: "sendPersonalVote", readback: "readReviewReceipt",
   source: "tagReadSource", audience: "checkDestination"
 }
+const merge: Tool = {
+  kind: "tool", key: "pull.merge", revision: 1, label: text("Propose a merge", "提议合并 PR"),
+  description: text("Request approval to merge a specific PR revision.", "请求批准合并指定的 PR 版本。"),
+  input: { type: "object", properties: { ...target.properties,
+    merge_method: { type: "string", enum: ["merge", "squash", "rebase"] },
+    sha: { type: "string", maxLength: 64 }
+  }, required: ["repository", "pull"], additionalProperties: false },
+  output: { type: "string", enum: ["pending", "refused"] },
+  connection: "account", identities: ["personalOAuth", "installation"], needs: ["mergePull"],
+  tier: "proposeHighWrite", approval: { mode: "always", via: ["callerCard", "callerReply", "providerReply"] },
+  freeze: "freezeMerge", routes: [
+    { via: "callerCard", as: "personalOAuth", verify: "verifyRequestingWriter" },
+    { via: "callerReply", as: "personalOAuth", verify: "verifyRequestingWriter" },
+    { via: "providerReply", as: "installation", verify: "verifyTargetDiscussionWriter" }
+  ], recheck: "mergeStillEligible", send: "sendFrozenMerge", readback: "readMergeReceipt",
+  source: "tagReadSource", audience: "checkDestination"
+}
 ```
 
-低影响写使用第一种结构，把 `tier` 设为 `lowWrite`，声明评论入参、实际写权限和已评审的写处理器，幂等键由宿主提供。GitHub 提交 `COMMENT` 与 `APPROVE` 可以走同一端点，前者是评论，后者是高影响投票。撤回一项可归属的旧写入继续沿用原有资格及回执检查。[现有分级](../../src/connectors/github-policy.ts)
+低影响写使用 `lowWrite` 结构，声明评论入参、实际写权限和已评审的写处理器，幂等键由宿主提供。GitHub 提交 `COMMENT` 与 `APPROVE` 可以走同一端点，前者是评论，后者是高影响投票。撤回一项可归属的旧写入继续沿用原有资格及回执检查。[现有分级](../../src/connectors/github-policy.ts)
+
+对 `PUT /repos/{repo}/pulls/{n}/merge`，`approvedRoute` 校验路径、合并方式（默认 `merge`）和可选的完整提交 ID。`freezeWrite` 核对请求的源版本，冻结 PR ID、源和目标分支的版本与引用、源仓库 ID 及合并方式。宿主只将适用于该仓库 ID 和 PR 编号的候选 `routes` 写入 `OperationRequest`。请求人确认可选用 `personal` 及其绑定的账号和授权代次。走安装身份时，必须由当前对目标有写权限的人在 GitHub 回答已冻结的问题。认领前重验问题、回复、批准人的写权限和具体的 `OperationRequest.installation`。安装 ID 和批准人均由宿主核实。[路径和冻结效果](../../src/connectors/github-approved-write.ts) · [合格执行身份](../../src/connectors/github-propose-operation.ts) · [持久化的请求](../../src/connectors/github-operation.ts)
+
+关闭 issue 或 PR 走受支持的 `PATCH`，请求 `state: closed`，冻结对象种类、ID 和初始打开状态。签名提交从沙箱提案入口进入，冻结分支、预期 head、标题、消息和各文件的动作与摘要。适配器读回新提交、父提交和变更，并记录签名状态。两种操作都只使用该请求中冻结的合格路径。[签名提交读回](../../src/connectors/github-signed-commit.ts)
 
 ### Channel · 验证事件与回复
 
@@ -207,10 +238,23 @@ const reviewCheck: Trigger = {
   }
 }
 const bundle: Bundle = { schemaVersion: 1, connector: "github",
-  declarations: [github, read, comment, vote, discussion, reviewSkill, reviewsArrived, reviewCheck] }
+  declarations: [github, read, comment, vote, merge, discussion, reviewSkill, reviewsArrived, reviewCheck] }
 ```
 
 `triggers.ts` 声明可绑定的来源，导入文件不创建活跃订阅。事件须匹配已绑定的稳定对象键。定时实例保存所选频率、时区、设置人和活跃代次。示例展示窄用途读取；迁移还须保留已上线的 `github_api` 探针、原资源/字段校验、指纹算法、范围与基线。只在相同冻结授权、声明版本和投影下比较成功的读取。指纹相同按现有上限连续跳过至多六次；变化、证据不足或达到强制刷新点时走正常受预算约束的轮次。授权失效不能借用别的身份。[探针](../../src/connectors/github-probe.ts) · [定时器宿主](../../src/brain/runner.ts) · [#319](https://github.com/gxcsoccer/always-on-agents/pull/319)
+
+兼容适配器须逐字段保留已存的 `TimerProbe`。声明保存载荷类型和处理器名称，每个定时绑定在 `args.schedule.probeInput` 保存具体值。预览须核实该触发器声明了定时探针，并用声明的类型和校验器检查传入的载荷。[现行载荷与钩子](../../src/connectors/types.ts) · [GitHub 字段投影](../../src/connectors/github-probe.ts)
+
+| 现行字段 | 契约与迁移规则 |
+| --- | --- |
+| `TimerProbe.connector` | 核对已固定触发器引用的连接器，调用旧钩子时补回此值。`changeProbe` 无需重复存储它。 |
+| `repository` | 存入 `probeInput.repository`，与绑定资源和设置人原有读取权限核对。 |
+| `resources[].path` | 按原顺序保存。GitHub 接受 1 至 3 个资源，逐条核验路径属于该仓库，并拒绝查询串。 |
+| `resources[].fields` | 每个资源保留 1 至 8 条有序字段路径。读取器只接受这些路径上的受支持标量或 null。 |
+| `resources[].last` | 保留每个资源的布尔值。为真时通过有界分页读取列表末项，为假时从对象中读取。 |
+| `timerProbe.readTool` | `changeProbe.readTool` 引用已注册的读取能力。迁移 `github_api` 时保留工具名，并强制校验效果为读取。 |
+| `timerProbe.validate(resource)` | `changeProbe.input` 声明载荷类型，`changeProbe.validate` 用现有提供方校验器检查还原后的载荷。 |
+| `timerProbe.fingerprint(context, resource)` | `changeProbe.fingerprint` 接收已校验载荷和宿主提供的只读 `ProbeContext`。保留有序投影的摘要算法，返回 `undefined` 时唤醒普通回合。 |
 
 ## 4. 审批与执行
 
@@ -226,7 +270,19 @@ const bundle: Bundle = { schemaVersion: 1, connector: "github",
 
 高影响动作的入口**只能创建提案**。冻结结构化操作、稳定对象、预期修订、参数摘要、请求事件修订、受众、到期时间、合格的批准与执行身份组合，以及授权代次或安装范围。卡片和回复都要核对作者、原始事件及其修订。提供方讨论渠道还需核对原提问和批准人当前写权限。个人评审投票只允许请求人确认、本人账号执行。合并还可允许目标讨论区里有写权限的人确认、限定安装执行。CI 推送保留仅提供方批准、请求人可否决的更窄路径。不同路径不能互借授权或批准人。
 
-现有资源所有者串行处理决定。`pending → approved | refused | expired`；认领前来的合格叫停或否决仍优先，包括已经批准的情况。之后 `approved → claimed → settled`。一次原子认领前，重验原始依据、授权代次、目标、策略和租约。调用及目标版本的唯一认领只准一次外部写入。提供方响应丢失或进程重启后只允许读回核对。分别记录 `done`、`reached`（目标已达成但无法归因）、`unknown` 和 `refused`。认领后才叫停如实说明发送已开始。保留 §27 的限次补问、投递和到期规则。影子对照只比判定，不投票、不发送。
+资源所有者串行处理决定。当前实现分别记录审批、执行结果和回执投递。[决定与认领](../../src/brain/github-operations.ts) · [结果与投递](../../src/brain/github-operation-runner.ts)
+
+| RFC 生命周期 | 当前存储或返回值 |
+| --- | --- |
+| 已提出 / 等待批准 | `github_operations.phase = pending`，在有效期内等待合格决定。 |
+| 已批准 | `approved` 记录合格批准。认领前收到有效否决或依据被撤回，仍可阻止发送。 |
+| 已否决 / 已撤回 | `refused` 表示合格否决。`withdrawn` 表示待批准或已批准的提案失效，例如 GitHub 问题或已采纳的批准回复被编辑或删除。 |
+| 已到期 | 状态类型包含 `expired`。当前实现以 `expires` 为准，到期即停止接受决定。执行器写入拒绝回执，并将仍待批准或已批准的行置为 `withdrawn`。即使行中仍是 `pending`，也须检查期限。 |
+| 已认领 | 重验依据、授权、目标、策略和租约，再以原子操作完成 `approved → claimed`，取得唯一发送权。响应丢失或崩溃后只能读回核对。 |
+| 已结算 / 已投递 | 执行器把 `OperationReceipt` 一次性写入 `github_operation_jobs.result`，记录 `done`、`reached`、`unknown` 或 `refused`。即使已有结果，已认领行仍可保持 `claimed`。任务的 `delivered` 标记来源端已确认收到回执。 |
+| 后到的决定 | 决定处理器对已认领行返回 `late`，对其他非活动提案返回 `closed`。两者均不改审批状态，也不记录第二次决定。 |
+
+保留 §27 的限次补问、投递及跨重启到期规则。影子对照只记录判定差异。
 
 读回时先确认原对象和预期效果。若提供方返回可追溯到本次已认领写入的唯一结果 ID，或在发送时间窗内找到唯一匹配冻结执行身份、目标和动作的事件，才记为 `done`。例如，合并回查还须核对合并提交 SHA。目标 issue 已关闭，但由别人关闭、时间对不上或事件记录不完整，记为 `reached`。无法确认原对象或预期状态时记为 `unknown`。后续只读证据补齐可更新原回执，不能据此再发送写入。[GitHub 写入回查](../../src/connectors/github-approved-write.ts)
 
@@ -240,8 +296,9 @@ type Json = null | boolean | number | string | Json[] | { [key: string]: Json }
 type Entry = { issuer: Key; realm: Ref; subject: Ref }
 type Ctx = { tenant: Ref; agent: Ref; event: Ref; trace: Ref; entry: Entry;
   person: Ref | null; place: Ref; resource: Ref; definitionDigest: string }
-type Frozen = { connector: Key; entry: Entry; kind: Identity; account: Ref; grant: Ref;
-  generation: Ref; resource: Ref; place: Ref; basisRevision: Ref }
+type Frozen = { connector: Key; entry: Entry; resource: Ref; place: Ref; basisRevision: Ref } & (
+  | { kind: GrantIdentity; account: Ref; grant: Ref; generation: Ref }
+  | { kind: "anonymous"; account?: never; grant?: never; generation?: never })
 type Proof = { resource: Ref; revision: Ref; source: Ref; audiences: Ref[] }
 type CapabilityFacts = { events: Key[]; permissions: Record<Key, "read" | "write"> }
 type Readiness = { state: "ready" | "operator" | "installation_owner" | "syncing" | "unknown";
@@ -307,7 +364,7 @@ type TeamSkillDraft = { scope: WorkScope; title: string; markdown: string;
 type TeamSkillRevision = { ref: TeamSkillRef; title: string; markdown: string;
   authoredBy: Entry; confirmationEvent: Ref; forkedFrom?: DefinitionRef<"skill"> }
 type TriggerBinding = { trigger: DefinitionRef<"trigger">; args: {
-  input: Json; schedule?: { expression: string; timeZone: string } } }
+  input: Json; schedule?: { expression: string; timeZone: string; probeInput?: Json } } }
 type WorkSpec = { scope: WorkScope; triggers: [TriggerBinding, ...TriggerBinding[]];
   skill: SkillRef; allowedTools: DefinitionRef<"tool">[]; destination: Ref }
 type WorkProposal = Omit<WorkSpec, "skill"> & {

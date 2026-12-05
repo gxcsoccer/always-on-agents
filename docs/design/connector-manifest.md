@@ -39,12 +39,15 @@ A declaration is addressed by `(connector, kind, key, revision)`. References bel
 
 The following TypeScript shapes are the proposed v1 wire contract. `?` marks an optional field. Arrays are ordered where the provider's behaviour depends on order. Empty requirements mean the action needs no declared event or permission, never that the caller is authorised. The examples show one internally linked slice of GitHub. Names refer to proposed registrations; no example opens access.
 
+Every new symbol in this RFC, including `HostPorts`, `mayDisclose`, `lowWrite`, `proposeHighWrite`, the team-skill types and `WorkSpec`, denotes a proposed contract. The migration tables link to current APIs.
+
 ```typescript
 type Key = string
 type Handler = string                       // static adapter binding, checked by slot
 type Text = { en: string; "zh-CN": string }
 type Header = { key: Key; revision: number; label: Text }
-type Identity = "installation" | "personalOAuth" | "localLogin"
+type GrantIdentity = "installation" | "personalOAuth" | "localLogin"
+type Identity = GrantIdentity | "anonymous"
 type Place = "direct" | "group" | "resourceThread"
 type Via = "callerCard" | "callerReply" | "providerReply"
 type Policy = "never" | "once" | "always" | "auto" | "steered"
@@ -57,15 +60,16 @@ type Schema =
 type Need = { key: Key; label: Text; reason: Text; events: Key[];
   permissions: Record<Key, "read" | "write">; when?: Handler }
 type Connection = Header & { kind: "connection"; identities: {
-  kind: Identity; location: "provider" | "device"; auth: Handler; revoke: Handler;
-  scope: Handler }[]; requirements: Need[]; observe: Handler; fixLink: Handler }
+  kind: GrantIdentity; location: "provider" | "device"; auth: Handler; revoke: Handler;
+  scope: Handler }[]; anonymousPublicRead?: true; requirements: Need[]; observe: Handler; fixLink: Handler }
 type Gate = { mode: Policy; via: Via[] }
 type Tool = Header & { kind: "tool"; description: Text; input: Schema; output: Schema;
-  connection: Key; identities: Identity[]; needs: Key[]; approval: Gate;
+  connection: Key; needs: Key[]; approval: Gate;
   source: Handler; audience: Handler } & (
-  | { tier: "read" | "lowWrite"; execute: Handler }
-  | { tier: "proposeHighWrite"; freeze: Handler; routes: {
-      via: Via; as: Identity; verify: Handler }[]; recheck: Handler; send: Handler; readback: Handler })
+  | { tier: "read"; identities: Identity[]; execute: Handler }
+  | { tier: "lowWrite"; identities: GrantIdentity[]; execute: Handler }
+  | { tier: "proposeHighWrite"; identities: GrantIdentity[]; freeze: Handler; routes: {
+      via: Via; as: GrantIdentity; verify: Handler }[]; recheck: Handler; send: Handler; readback: Handler })
 type Channel = Header & { kind: "channel"; connection: Key; places: Place[];
   verify: Handler; dedupe: Handler; normalize: Handler; routeReply: Handler;
   standing: Handler; deliver: Handler }
@@ -84,7 +88,9 @@ type Bundle = { schemaVersion: 1; connector: Key; declarations: Decl[] }
 
 ### Connection · GitHub accounts and installations
 
-`connections.ts` owns authentication, current scope and revocation per supported identity kind. A credential handle stays at its owner. `observe` reads provider evidence; `fixLink` returns a destination only when the viewer may act. The example publishes the two server-side routes. Register `localLogin` only with a verified device adapter that can resolve, constrain and revoke the device-local account.
+`connections.ts` owns authentication, current scope and revocation per credential-bearing identity kind. A credential handle stays at its owner. `observe` reads provider evidence; `fixLink` returns a destination only when the viewer may act. The example publishes the two server-side routes. Register `localLogin` only with a verified device adapter that can resolve, constrain and revoke the device-local account.
+
+`anonymous` may execute a public read without a provider credential. The adapter checks the endpoint and query, verifies the repository's name, stable ID and public visibility for repository reads, and returns only the public projection. The host rechecks the source evidence and destination before disclosure. If a summary also uses private material, its audience must satisfy both sources. The verified entry still identifies the human setter. Writes, private resources and unverified public projections are ineligible. [Public projection](../../src/connectors/github-public.ts) · [Credential policy](../../src/connectors/github-policy.ts)
 
 ```typescript
 const text = (en: string, zh: string): Text => ({ en, "zh-CN": zh })
@@ -96,10 +102,11 @@ const github: Connection = {
     { kind: "personalOAuth", location: "provider", auth: "personalAuth",
       revoke: "dropGrant", scope: "currentAccountAccess" }
   ],
+  anonymousPublicRead: true,
   requirements: [
     { key: "readReviews", label: text("Read reviews", "读取评审"),
       reason: text("Read reviews from this pull request.", "读取这个 PR 的评审。"),
-      events: [], permissions: { pull_requests: "read" } },
+      events: [], permissions: { pull_requests: "read" }, when: "usesCredentialedRead" },
     { key: "receiveReviews", label: text("Receive reviews", "接收评审事件"),
       reason: text("Wake the subscription when a review arrives.", "收到新评审时唤醒订阅。"),
       events: ["pull_request_review"], permissions: { pull_requests: "read" },
@@ -107,6 +114,9 @@ const github: Connection = {
     { key: "comment", label: text("Post a PR comment", "发表 PR 评论"),
       reason: text("Publish the requested comment on this PR.", "在这个 PR 发表指定评论。"),
       events: [], permissions: { pull_requests: "write" } },
+    { key: "mergePull", label: text("Merge a pull request", "合并 PR"),
+      reason: text("Merge the approved revision into its verified base.", "将获批的版本合入已核实的目标分支。"),
+      events: [], permissions: { contents: "write", pull_requests: "read" } },
     { key: "vote", label: text("Submit a review", "提交评审"),
       reason: text("Send the requested vote on this revision.", "对指定版本提交本人确认的投票。"),
       events: [], permissions: { pull_requests: "write" } }
@@ -114,7 +124,7 @@ const github: Connection = {
 }
 ```
 
-### Tool · read, comment or propose a vote
+### Tool · read, comment, propose a vote or merge
 
 `tools.ts` exposes bounded inputs and outputs, identity candidates, actual effect, approval and disclosure. A fixed-effect adapter must validate the request it is about to send. For a generic API tool retain its public name and input shape, then classify the actual method, route and body into a registered action before dispatch. Unknown or broader effects fail closed. A high-impact tool has no callable `execute` slot. Its `send` binding is available only to the host executor after a durable claim.
 
@@ -126,7 +136,7 @@ const read: Tool = {
   kind: "tool", key: "review.read", revision: 1, label: text("Read reviews", "读取评审"),
   description: text("Read reviews on a pull request.", "读取指定 PR 的评审。"),
   input: target, output: { type: "array", maxItems: 100, items: { type: "string" } },
-  connection: "account", identities: ["installation", "personalOAuth"], needs: ["readReviews"],
+  connection: "account", identities: ["installation", "personalOAuth", "anonymous"], needs: ["readReviews"],
   tier: "read", approval: { mode: "never", via: [] }, execute: "readReviews",
   source: "tagReadSource", audience: "checkDestination"
 }
@@ -152,9 +162,30 @@ const vote: Tool = {
   ], recheck: "voteStillEligible", send: "sendPersonalVote", readback: "readReviewReceipt",
   source: "tagReadSource", audience: "checkDestination"
 }
+const merge: Tool = {
+  kind: "tool", key: "pull.merge", revision: 1, label: text("Propose a merge", "提议合并 PR"),
+  description: text("Request approval to merge a specific PR revision.", "请求批准合并指定的 PR 版本。"),
+  input: { type: "object", properties: { ...target.properties,
+    merge_method: { type: "string", enum: ["merge", "squash", "rebase"] },
+    sha: { type: "string", maxLength: 64 }
+  }, required: ["repository", "pull"], additionalProperties: false },
+  output: { type: "string", enum: ["pending", "refused"] },
+  connection: "account", identities: ["personalOAuth", "installation"], needs: ["mergePull"],
+  tier: "proposeHighWrite", approval: { mode: "always", via: ["callerCard", "callerReply", "providerReply"] },
+  freeze: "freezeMerge", routes: [
+    { via: "callerCard", as: "personalOAuth", verify: "verifyRequestingWriter" },
+    { via: "callerReply", as: "personalOAuth", verify: "verifyRequestingWriter" },
+    { via: "providerReply", as: "installation", verify: "verifyTargetDiscussionWriter" }
+  ], recheck: "mergeStillEligible", send: "sendFrozenMerge", readback: "readMergeReceipt",
+  source: "tagReadSource", audience: "checkDestination"
+}
 ```
 
-A `lowWrite` uses the first variant with a reviewed write handler, an input schema for the comment, the proper write requirement and an idempotency key supplied by the host. Submitting `COMMENT` and casting `APPROVE` on GitHub can use the same endpoint. They resolve to different tiers. Legacy undo of an attributable write retains its dedicated eligibility and receipt checks. [Current effect classifier](../../src/connectors/github-policy.ts)
+A `lowWrite` declares a reviewed write handler, an input schema for the comment, the proper write requirement and an idempotency key supplied by the host. Submitting `COMMENT` and casting `APPROVE` on GitHub can use the same endpoint. They resolve to different tiers. Legacy undo of an attributable write retains its dedicated eligibility and receipt checks. [Current effect classifier](../../src/connectors/github-policy.ts)
+
+For `PUT /repos/{repo}/pulls/{n}/merge`, `approvedRoute` validates the path, merge method (default `merge`) and optional full commit ID. `freezeWrite` checks the requested head and pins the PR ID, head and base revisions, refs, head repository ID and method. The host materialises only eligible `routes` on the verified `OperationRequest` for that repository ID and PR number. Caller confirmation can select `personal` with its account and grant generation. A reply to the pinned GitHub question can select `installation` only if the human author currently has write access to the target. Before claim, recheck the question, reply, writer and concrete `OperationRequest.installation`. The model supplies neither the installation ID nor the approver. [Route and frozen effect](../../src/connectors/github-approved-write.ts) · [Eligible executors](../../src/connectors/github-propose-operation.ts) · [Stored request](../../src/connectors/github-operation.ts)
+
+Closing an issue or PR uses the supported `PATCH` with `state: closed` and pins the object kind, ID and open state. A signed commit enters through the sandbox proposal path and pins the branch, expected head, title, message and file actions with their digests. Its adapter checks the resulting commit, parent and changes and records the signature status. Both use the eligible routes frozen for that request. [Signed commit readback](../../src/connectors/github-signed-commit.ts)
 
 ### Channel · verified events and replies
 
@@ -207,10 +238,23 @@ const reviewCheck: Trigger = {
   }
 }
 const bundle: Bundle = { schemaVersion: 1, connector: "github",
-  declarations: [github, read, comment, vote, discussion, reviewSkill, reviewsArrived, reviewCheck] }
+  declarations: [github, read, comment, vote, merge, discussion, reviewSkill, reviewsArrived, reviewCheck] }
 ```
 
 `triggers.ts` declares sources available for binding. It creates zero live subscriptions on import. An event match checks the bound stable object key. A schedule instance records the chosen cadence and time zone, setter and active generation. The example names a narrower read adapter; migration must also preserve the shipped `github_api` probe, existing resource/field validator, fingerprint algorithm, scope and baseline. Only compare successful reads under the same frozen authority, definition and projection. On an unchanged value follow the existing bounded skip rule (at most six consecutive skips); on change, missing evidence or a periodic refresh use the normal budgeted turn. A failed authority check cannot fall back to another identity. [Probe](../../src/connectors/github-probe.ts) · [Timer host](../../src/brain/runner.ts) · [#319](https://github.com/gxcsoccer/always-on-agents/pull/319)
+
+The compatibility adapter preserves each stored `TimerProbe` field. The declaration owns the schema and handler names. The binding stores concrete values at `args.schedule.probeInput`. Preview accepts this payload only for a declared schedule probe whose schema and validator accept it. [Current payload and hook](../../src/connectors/types.ts) · [GitHub projection](../../src/connectors/github-probe.ts)
+
+| Current field | Contract and migration rule |
+| --- | --- |
+| `TimerProbe.connector` | Check against the connector of the pinned trigger reference. Restore this value when calling the old hook. It has no separate field on `changeProbe`. |
+| `repository` | Store at `probeInput.repository`. Verify against the bound resource and original read authority. |
+| `resources[].path` | Keep paths in order. GitHub accepts 1–3 resources, verifies each path against the repository and rejects query strings. |
+| `resources[].fields` | Preserve 1–8 ordered field paths per resource. The read must yield supported scalars or null at these paths. |
+| `resources[].last` | Keep the boolean per resource. True selects the final list item with bounded pagination. False projects from an object. |
+| `timerProbe.readTool` | `changeProbe.readTool` references the registered read capability. Migration of `github_api` must retain the tool name and enforce the read tier. |
+| `timerProbe.validate(resource)` | `changeProbe.input` describes the payload shape. `changeProbe.validate` applies the provider validator to the reconstructed payload. |
+| `timerProbe.fingerprint(context, resource)` | `changeProbe.fingerprint` receives the validated payload and host-supplied read-only `ProbeContext`. Preserve the digest of ordered projections. `undefined` wakes an ordinary turn. |
 
 ## 4. Approval and execution
 
@@ -226,7 +270,19 @@ Evaluate the live effect floor, tool, deployment/agent and workflow policies on 
 
 For high impact the broker accepts **only a proposal**. Freeze the typed operation, stable object, expected revision, parameter digest, request-event revision, audience, expiry, eligible approval/execution route pairs and grant generation or installation scope. Validate card/reply authors and source revisions. A provider discussion route also verifies the original question and current writer access. Personal review votes allow only requester → personal account. A merge can additionally allow a verified writer in the target discussion → bounded installation. CI push keeps its narrower provider-side approval and caller veto. No grant or approver may be substituted across routes.
 
-The existing resource owner serialises decisions. `pending → approved | refused | expired`; an eligible stop or veto before claim wins even after approval. `approved → claimed → settled`. Recheck original evidence, grant generation, target, policy and lease immediately before a single atomic claim. A unique call/target-version claim permits one outbound mutation. If the provider response is lost, the claimant and crash replays have readback only. Distinguish `done`, `reached` (state reached, attribution unproved), `unknown` and `refused`. An after-claim stop reports that dispatch already began. Preserve §27's bounded re-ask, delivery and expiry across restart. Neither side effects nor human decisions run during shadow comparison.
+The resource owner serialises decisions. Approval, execution and delivery each have a separate record. [Decision and claim](../../src/brain/github-operations.ts) · [Receipt and delivery](../../src/brain/github-operation-runner.ts)
+
+| RFC lifecycle | Current storage or return |
+| --- | --- |
+| Offered / awaiting | `github_operations.phase = pending`. The proposal awaits an eligible decision until expiry. |
+| Approved | `approved` records an eligible decision. A timely veto or withdrawal can still prevent dispatch. |
+| Vetoed / withdrawn | `refused` records an eligible veto. `withdrawn` invalidates a pending or approved proposal, for example after the GitHub question or winning reply is edited or deleted. |
+| Expired | The phase type includes `expired`. Today the deadline in `expires` closes admission immediately. The runner writes a refused receipt and changes a still-pending or approved row to `withdrawn`. Consumers must check the deadline, even if the row still says `pending`. |
+| Claimed | Atomic `approved → claimed` reserves the single dispatch after rechecking evidence, grant, target, policy and lease. A lost response or crash permits readback only. |
+| Settled / delivered | The runner writes an `OperationReceipt` once to `github_operation_jobs.result` with state `done`, `reached`, `unknown` or `refused`. A claimed row can stay `claimed` after settlement. The job’s `delivered` flag records acknowledgement by the origin. |
+| Later decision | The decision handler returns `late` for a claimed row and `closed` for other inactive proposals. Neither response changes phase or records another decision. |
+
+Preserve §27's bounded re-ask, delivery and expiry across restart. Shadow comparison records decisions without applying votes or sending writes.
 
 Readback first verifies the original object and requested effect. Record `done` only if the provider returns a unique result ID attributable to this claimed write, or a unique matching event in the send window ties the action and target to the frozen executor. Merge readback also checks the merge commit SHA. A closed issue with a different actor, an ambiguous timestamp or an incomplete event history is `reached`. If the original object or intended state cannot be verified, record `unknown`. Later read-only evidence can update the same receipt without resending the write. [GitHub write readback](../../src/connectors/github-approved-write.ts)
 
@@ -240,8 +296,9 @@ type Json = null | boolean | number | string | Json[] | { [key: string]: Json }
 type Entry = { issuer: Key; realm: Ref; subject: Ref }
 type Ctx = { tenant: Ref; agent: Ref; event: Ref; trace: Ref; entry: Entry;
   person: Ref | null; place: Ref; resource: Ref; definitionDigest: string }
-type Frozen = { connector: Key; entry: Entry; kind: Identity; account: Ref; grant: Ref;
-  generation: Ref; resource: Ref; place: Ref; basisRevision: Ref }
+type Frozen = { connector: Key; entry: Entry; resource: Ref; place: Ref; basisRevision: Ref } & (
+  | { kind: GrantIdentity; account: Ref; grant: Ref; generation: Ref }
+  | { kind: "anonymous"; account?: never; grant?: never; generation?: never })
 type Proof = { resource: Ref; revision: Ref; source: Ref; audiences: Ref[] }
 type CapabilityFacts = { events: Key[]; permissions: Record<Key, "read" | "write"> }
 type Readiness = { state: "ready" | "operator" | "installation_owner" | "syncing" | "unknown";
@@ -307,7 +364,7 @@ type TeamSkillDraft = { scope: WorkScope; title: string; markdown: string;
 type TeamSkillRevision = { ref: TeamSkillRef; title: string; markdown: string;
   authoredBy: Entry; confirmationEvent: Ref; forkedFrom?: DefinitionRef<"skill"> }
 type TriggerBinding = { trigger: DefinitionRef<"trigger">; args: {
-  input: Json; schedule?: { expression: string; timeZone: string } } }
+  input: Json; schedule?: { expression: string; timeZone: string; probeInput?: Json } } }
 type WorkSpec = { scope: WorkScope; triggers: [TriggerBinding, ...TriggerBinding[]];
   skill: SkillRef; allowedTools: DefinitionRef<"tool">[]; destination: Ref }
 type WorkProposal = Omit<WorkSpec, "skill"> & {
