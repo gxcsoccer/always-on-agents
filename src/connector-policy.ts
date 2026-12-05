@@ -4,6 +4,10 @@ export type Decision = "allow" | "wait" | "refuse";
 export type Route = { via: Via; as: Identity };
 type Layer = "tool" | "deployment" | "agent" | "workflow";
 type Origin = Layer | "effect";
+export interface OnceApproval {
+  holds(call: string, layer: Layer, revision: string, route: Route): boolean;
+  remember(call: string, layer: Layer, revision: string, route: Route, evidence: string): void;
+}
 export type Rule = Gate & { revision: string; deny?: true };
 type Hold = { origin: Origin; revision: string; mode: Policy | "proposal"; routes: Route[] };
 export type PolicyResult = {
@@ -25,7 +29,8 @@ export interface PolicyInput {
   originalCaller: boolean;
   model?: Partial<Record<Layer, { call: string; revision: string; verdict: "waive" | "human" | "failed" }>>;
   owner: "eligible" | "refused";
-  receipt?: Route & { call: string };
+  receipt?: Route & { call: string; evidence?: string };
+  once?: OnceApproval;
   // In-memory holds for this same frozen proposal before a policy refresh.
   previous?: PolicyResult;
 }
@@ -64,7 +69,6 @@ export function evaluatePolicy(input: PolicyInput): PolicyResult {
     )
       continue;
     if (rule.mode === "steered" && !input.originalCaller) refusals.push(layer);
-    // A verified decision is per call. Until 1C owns durable once approvals, once is always.
     holds.push({
       origin: layer,
       revision: rule.revision,
@@ -88,7 +92,18 @@ export function evaluatePolicy(input: PolicyInput): PolicyResult {
   );
   if (holds.length && !eligible.length) refusals.push("no_common_route");
   const satisfied = !!receipt && receipt.call === call && eligible.some((r) => sameRoute(r, receipt));
-  const pending = satisfied ? [] : holds.map((h) => ({ ...h, routes: h.routes.map((r) => ({ ...r })) }));
+  // All layers must agree on one route. Never carry an approval into a proposal or release an
+  // outstanding gate from an older version on the strength of another call's approval.
+  const once = !refusals.length && input.tier !== "proposeHighWrite" ? input.once : undefined;
+  const reusable = holds.filter((h): h is Hold & { origin: Layer } => h.mode === "once" && h.origin !== "effect" &&
+    input.rules[h.origin]?.mode === "once" && input.rules[h.origin]?.revision === h.revision);
+  if (once && satisfied && receipt?.evidence) {
+    for (const h of reusable) once.remember(call, h.origin, h.revision, receipt, receipt.evidence);
+  }
+  const usePrior = !satisfied && !!once && reusable.length > 0 && eligible.some(route =>
+    reusable.every(h => once.holds(call, h.origin, h.revision, route)));
+  const remaining = usePrior ? holds.filter(h => !reusable.some(r => r === h)) : holds;
+  const pending = satisfied ? [] : remaining.map((h) => ({ ...h, routes: h.routes.map((r) => ({ ...r })) }));
   return {
     call,
     decision: refusals.length ? "refuse" : pending.length ? "wait" : "allow",
