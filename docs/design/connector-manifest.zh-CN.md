@@ -228,6 +228,8 @@ const bundle: Bundle = { schemaVersion: 1, connector: "github",
 
 现有资源所有者串行处理决定。`pending → approved | refused | expired`；认领前来的合格叫停或否决仍优先，包括已经批准的情况。之后 `approved → claimed → settled`。一次原子认领前，重验原始依据、授权代次、目标、策略和租约。调用及目标版本的唯一认领只准一次外部写入。提供方响应丢失或进程重启后只允许读回核对。分别记录 `done`、`reached`（目标已达成但无法归因）、`unknown` 和 `refused`。认领后才叫停如实说明发送已开始。保留 §27 的限次补问、投递和到期规则。影子对照只比判定，不投票、不发送。
 
+读回时先确认原对象和预期效果。若提供方返回可追溯到本次已认领写入的唯一结果 ID，或在发送时间窗内找到唯一匹配冻结执行身份、目标和动作的事件，才记为 `done`。例如，合并回查还须核对合并提交 SHA。目标 issue 已关闭，但由别人关闭、时间对不上或事件记录不完整，记为 `reached`。无法确认原对象或预期状态时记为 `unknown`。后续只读证据补齐可更新原回执，不能据此再发送写入。[GitHub 写入回查](../../src/connectors/github-approved-write.ts)
+
 ## 5. 宿主接口与状态归属
 
 以下签名约定跨边界传递的值。`Ref` 是租户内不透明引用；秘密材料保存在凭据持有方。`Ctx`、`Claim` 由宿主创建，不能出现在工具入参中或由模型构造。编译时按槽位的类型解析每个 `Handler`。事务、时钟、去重和身份选择归宿主；适配器提供平台证据和实际请求编码。
@@ -336,9 +338,21 @@ type WorkHooks = {
 
 **控制作用于整组触发器。** 暂停提升代次，使全部事件订阅、定时触发、排队批次和未认领操作的旧代次失效。停止还会撤销注册、取消闹钟；外部清理尚在进行时，代次校验已生效。恢复须重新核验、开启新代次。删除为绑定留下墓碑及必要审计引用。已认领的写入保留原回执。每次编辑均须带版本条件，重新预览确认。同一地点具备等效权限的协作者可以提出编辑或叫停。若继续沿用原设置人的授权，须由原设置人确认新代次；协作者若用自己的已验证授权启用，预览须明示新设置人并由其确认。在途工作不会改借协作者的授权。
 
+**运行状态由谁持有。** `GET /running` 从已有持有者读取状态。Registry 持有 watch 与地点绑定，范围所属的 Brain 持有定时器、待审批提案和等待授权的工作。聚合行携带所有者引用和原版本；暂停或停止须交给对应所有者已有的控制路径，由它重验调用人和版本。页面刷新只读，无需建立新的生命周期存储或状态机。[Registry](../../src/registry.ts) · [Brain 存储](../../src/brain/schema.ts)
+
 ## 7. GitHub 迁移清单
 
 下表按集成基线 `f40c6794` 的 `src/connectors/` 盘点。列出的是已有文件，归属一栏是拟议的落点。第二步保留公开工具名、回执、灰度开关和已有持久化键。
+
+GitHub 适配器只按实际请求分类一次，再把结果映射到下表。共享宿主直接执行对应声明的契约，遇到无法分类的效果就拒绝。[GitHub 分级真源](../../src/connectors/github-policy.ts)
+
+| GitHub 分类 | 声明层落点 | 语义 |
+| --- | --- | --- |
+| `read` | Tool · `read` | 按资源、身份与受众读取。 |
+| `low` | Tool · `lowWrite` | 在已核实的请求和幂等约束下写入。 |
+| `high` | Tool · `proposeHighWrite` | 生成冻结提案，交给 §27 批准和认领。 |
+| `subscribe` | Trigger 绑定 | 核验设置人、资源与地点，按订阅绑定管理生命周期。 |
+| `app` | Connection 安装范围 | 由连接适配器核验安装覆盖范围并管理安装令牌，仅供宿主使用。 |
 
 | 当前文件 | 拟议归属 |
 | --- | --- |
@@ -379,9 +393,9 @@ type WorkHooks = {
 | 页面 | 拟议接口 | 可复用证据与待补投影 |
 | --- | --- | --- |
 | 就绪 | `GET /readiness` | 已有安装和能力检查，新增逐动作所需与实获事件/权限、状态、原因及有资格者可用的修复链接。 |
-| 授权 | `GET /authorizations`、`DELETE /authorizations/{id}` | 已有按入口查询和撤权，新增人、入口、账号、种类、关联/最近使用时间。普通成员只看和撤销自己的授权。 |
+| 授权 | `GET /authorizations`、`DELETE /authorizations/{id}` | 普通成员只能查看和撤销自己的授权。只有授权本人能看到自己的提供方登录名。agent 管理员查看他人授权时只返回授权种类、状态、关联及最近使用时间、入口类型。服务端在生成响应前过滤登录名，详情接口遵循同一规则。 |
 | 绑定 | `GET /bindings`、`DELETE /bindings/{id}` | 已有版本化 Registry 关系，新增地点 ↔ 资源、创建人/时间及可否解除。 |
-| 运行中 | `GET /running`、`POST /running/{id}/pause`、`POST /running/{id}/stop` | 汇总 watch、timer、approval、waiting-on-auth 的地点、冻结身份、下次触发或已等多久，以及可适用的控制。结束尚未认领的等待不会撤掉别人的授权。 |
+| 运行中 | `GET /running`、`POST /running/{id}/pause`、`POST /running/{id}/stop` | 查询只读汇总 Registry 的 watch/绑定及 Brain 的定时器、审批和授权等待，展示地点、执行依据、下次触发或开始等待的时间。暂停和停止只调用原所有者已支持的控制操作；结束等待不会撤销别人的授权。 |
 | 团队技能 | `GET /playbooks/{id}`、`POST /playbooks/preview`、`POST /playbooks/confirm`、`POST /playbooks/{id}/pause`、`DELETE /playbooks/{id}` | 拟新增按范围保存的修订记录，用于查看正文、派生、编辑、暂停和删除。聊天与控制台共用权限、预览摘要和版本检查。 |
 | 写入记录 | `GET /writes` | 从各操作回执投影动作/对象、请求人、执行人、原事件引用、批准人/方式（卡片、回复或提供方讨论）及 `done/reached/refused/unknown`。打开原处另验权限。 |
 
@@ -390,6 +404,8 @@ type WorkHooks = {
 ## 10. 小步迁移、风险与验收
 
 每个实现 PR 均须让 `pnpm check` 以 0 退出。以冻结的 GitHub 基线同时保住成功与拒绝行为。迁移对比公开工具结构、相同权限下可见的工具、用户看见的消息、外部调用次数、回执、披露和持久状态转换。可复用[审批竞争](../../test/github-operations.test.ts)、[冻结评审](../../test/github-frozen-review.test.ts)、[订阅更新](../../test/repo-watch-updates.test.ts)、[定时授权](../../test/github-scheduled-authority.test.ts)和[定时器](../../test/timers.test.ts)等原测试。以下是后续实现的验收标准。
+
+**实现依赖。** 注册表与声明类型（1A）、GitHub 现有分类和模块映射、基于已验证入口的迁移对照都可以先做。探针契约已随 [#319](https://github.com/gxcsoccer/always-on-agents/pull/319) 合入 `github-integration`，可直接适配。只有写入跨入口关联后的 `personId` 审计字段，以及使用真实关联/解绑执行跨入口验收，才依赖 [#320](https://github.com/gxcsoccer/always-on-agents/issues/320) 的身份模型落地。此前保留已验证的 `entryIdentity`，无法证明的 `personId` 留空；单入口测试与合成样例可先行。
 
 | PR | 改动及进入下一步前的检验 |
 | --- | --- |

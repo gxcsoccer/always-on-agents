@@ -228,6 +228,8 @@ For high impact the broker accepts **only a proposal**. Freeze the typed operati
 
 The existing resource owner serialises decisions. `pending → approved | refused | expired`; an eligible stop or veto before claim wins even after approval. `approved → claimed → settled`. Recheck original evidence, grant generation, target, policy and lease immediately before a single atomic claim. A unique call/target-version claim permits one outbound mutation. If the provider response is lost, the claimant and crash replays have readback only. Distinguish `done`, `reached` (state reached, attribution unproved), `unknown` and `refused`. An after-claim stop reports that dispatch already began. Preserve §27's bounded re-ask, delivery and expiry across restart. Neither side effects nor human decisions run during shadow comparison.
 
+Readback first verifies the original object and requested effect. Record `done` only if the provider returns a unique result ID attributable to this claimed write, or a unique matching event in the send window ties the action and target to the frozen executor. Merge readback also checks the merge commit SHA. A closed issue with a different actor, an ambiguous timestamp or an incomplete event history is `reached`. If the original object or intended state cannot be verified, record `unknown`. Later read-only evidence can update the same receipt without resending the write. [GitHub write readback](../../src/connectors/github-approved-write.ts)
+
 ## 5. Host ports and state ownership
 
 The following signatures specify boundary values. `Ref` is an opaque tenant-scoped reference; secret material stays in the credential store. Host-created `Ctx` and `Claim` cannot appear in tool input or be supplied by the model. Each `Handler` slot resolves against a typed adapter interface at build time. The host owns transactions, clocks, deduplication and authority selection. The adapter supplies provider evidence and wire encoding.
@@ -336,9 +338,21 @@ The first pending envelope opens a bounded coalescing window (proposed default: 
 
 **Controls apply to the complete trigger set.** Pause increments the generation and blocks all event subscriptions, schedule ticks, queued batches and unclaimed effects from the old generation. Stop also retires registrations and cancels alarms; the generation check takes effect even while external cleanup is pending. Resume requires revalidation and a fresh generation. Delete tombstones the binding and retains required audit references. Already claimed writes keep their original receipts. An edit follows preview and confirmation with a version precondition. A peer with equivalent authority may propose an edit or stop in the same place. If the change keeps the original setter's grant, that setter confirms the new generation. A peer activating under their own verified grant must be shown and confirmed as the new setter. In-flight work never inherits a peer's grant.
 
+**Who owns running work.** `GET /running` reads from the existing owners. The Registry owns watches and place bindings. The scope's Brain owns timers, pending proposals and work waiting for authorisation. Each projected row carries its owner reference and version. Pause or stop calls that owner's existing control path, which rechecks the actor and version. Refreshing the view is read-only and introduces no lifecycle store or state machine. [Registry](../../src/registry.ts) · [Brain storage](../../src/brain/schema.ts)
+
 ## 7. GitHub migration inventory
 
 Inventory is relative to `src/connectors/` at integration baseline `f40c6794`. Each filename below names existing source; the destination column describes proposed ownership. Preserve public tool names, receipts, rollout flags and persisted keys during Step 2.
+
+The GitHub adapter classifies the actual request once and maps the result as follows. The shared host enforces the resulting declaration contract. An unclassified effect is refused. [GitHub classifier](../../src/connectors/github-policy.ts)
+
+| GitHub classification | Declaration contract | Meaning |
+| --- | --- | --- |
+| `read` | Tool · `read` | Read under the verified identity, resource and audience. |
+| `low` | Tool · `lowWrite` | Write under a verified request with call-level idempotency. |
+| `high` | Tool · `proposeHighWrite` | Freeze the proposal for §27 approval and claim. |
+| `subscribe` | Trigger binding | Verify setter, resource and place. The binding owns the subscription lifecycle. |
+| `app` | Connection installation scope | The connection adapter checks installation coverage and handles installation tokens on the host. |
 
 | Current files | Destination |
 | --- | --- |
@@ -379,9 +393,9 @@ One fixed connector page. Chat owns self-service setup and provider confirmation
 | View | Proposed API | Existing evidence → new projection |
 | --- | --- | --- |
 | Readiness | `GET /readiness` | Installation and capability checks → per-action required vs granted events/permissions, status, explanation, eligible repair link. |
-| Authorisations | `GET /authorizations`, `DELETE /authorizations/{id}` | Per-entry grant status/revoke → person, entry, account, kind, linked/last-used times. Members see and revoke their own only. |
+| Authorisations | `GET /authorizations`, `DELETE /authorizations/{id}` | Members see and revoke only their own grants. Only the grant holder sees their provider login. For another person's grant, an agent admin sees identity kind, state, linked/last-used times and entry type only. The server omits the login before serialisation, including in detail views. |
 | Bindings | `GET /bindings`, `DELETE /bindings/{id}` | Versioned Registry links → place ↔ resource, creator/time and permitted unlink. |
-| Running | `GET /running`, `POST /running/{id}/pause`, `POST /running/{id}/stop` | Watch/timer/approval/waiting-on-auth → place, frozen authority, next fire or waiting since, applicable controls. Stop an unclaimed wait without changing someone else's grant. |
+| Running | `GET /running`, `POST /running/{id}/pause`, `POST /running/{id}/stop` | Read-only projection over Registry watches/bindings and Brain timers, proposals and auth waits. Show place, authority, next fire or waiting-since time. Pause/stop dispatches only supported controls to the existing owner. Stopping a wait preserves the other person's grant. |
 | Team playbooks | `GET /playbooks/{id}`, `POST /playbooks/preview`, `POST /playbooks/confirm`, `POST /playbooks/{id}/pause`, `DELETE /playbooks/{id}` | Proposed scoped revision store → view the text, fork, edit, pause and delete. Chat and console share owner checks, preview digests and version preconditions. |
 | Write history | `GET /writes` | Per-operation receipts → action/object, requester, executor, original event reference, approval author/method (card, reply or provider discussion) and `done/reached/refused/unknown`. A viewer must have access to open the source. |
 
@@ -390,6 +404,8 @@ Step 5 can deliver readiness, authorisations and bindings first, running work se
 ## 10. Small migration PRs, failure modes and acceptance
 
 Run `pnpm check` to exit zero on every implementation PR. Preserve both good outcomes and refusals on the frozen GitHub baseline. For migration tests, compare public schemas, offered tools under identical authority, observable messages, call counts, receipts, disclosure and durable state transitions. Existing suite examples include [approval races](../../test/github-operations.test.ts), [frozen reviews](../../test/github-frozen-review.test.ts), [watch updates](../../test/repo-watch-updates.test.ts), [scheduled authority](../../test/github-scheduled-authority.test.ts) and [timers](../../test/timers.test.ts). Proposed test cases below are acceptance criteria for future implementation.
+
+**Implementation dependencies.** Registry/types (1A), the GitHub classifier and module mapping, and migration comparisons under a verified entry can start immediately. [#319](https://github.com/gxcsoccer/always-on-agents/pull/319) already merged the probe contract into `github-integration`. Populating person-linked audit fields and running cross-entry acceptance against real link/unlink behaviour depend on the identity model in [#320](https://github.com/gxcsoccer/always-on-agents/issues/320). Until then retain the verified `entryIdentity`, leave an unproved `personId` null, and exercise single-entry cases and synthetic fixtures independently.
 
 | PR | Change and check before advancing |
 | --- | --- |
