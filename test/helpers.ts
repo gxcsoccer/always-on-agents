@@ -22,6 +22,14 @@ const validTables = new Set<string>();
 const invalidTools: string[] = [];
 afterEach(() => { expect(invalidTools.splice(0)).toEqual([]); });
 
+/** The outputs of tool calls, as the model saw them in its most recent request. */
+export function toolOutputs(): any[] {
+  return modelCalls
+    .at(-1)
+    .input.filter((item: any) => item.type === "function_call_output")
+    .map((item: any) => JSON.parse(item.output));
+}
+
 export function installFakeModel() {
   script.length = 0;
   modelCalls.length = 0;
