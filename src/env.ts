@@ -70,8 +70,8 @@ export interface Env {
    * nor does its own upkeep. Unset: every connector is on. What was already under way is left to end as it ends.
    */
   CONNECTORS_OFF?: string;
-  /** Comma-separated GitHub dispatch modes, e.g. github-read,github-write. Each surface accepts one mode,
-   * optionally suffixed with -shadow. An unset binding serves native handlers. Invalid lists are rejected. */
+  /** Comma-separated github-read, github-write and github-triggers modes, optionally suffixed with -shadow.
+   * An unset or invalid list serves all native handlers. An invalid list logs one error per isolate. */
   CONNECTOR_DECLARATIONS?: string;
   /** A single deployment-wide token, used only when no App is configured. For local development. */
   GITHUB_TOKEN?: string;

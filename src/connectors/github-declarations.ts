@@ -122,12 +122,12 @@ export const githubPins = {
   discussionStanding: pinGithubDispatch("discussionStanding", "standing", () => commentStanding),
   discussionDelivery: pinGithubDispatch("discussionDelivery", "deliver", () => nativeGithubDelivery),
   boundRepository: pin("boundRepository", "resource", () => readingIdentity),
-  openedMatch: pin("openedMatch", "match", () => openedOf),
-  updateMatch: pin("updateMatch", "match", () => updateOf),
+  openedMatch: pinGithubDispatch("openedMatch", "match", () => openedOf),
+  updateMatch: pinGithubDispatch("updateMatch", "match", () => updateOf),
   ciMatch: pin("ciMatch", "match", () => ciSignal),
   mentionMatch: pin("mentionMatch", "match", () => normalize),
-  validateProbe: pin("validateProbe", "validate", () => githubProbe.validate),
-  probeFingerprint: pin("probeFingerprint", "fingerprint", () => githubProbe.fingerprint),
+  validateProbe: pinGithubDispatch("validateProbe", "validate", () => githubProbe.validate),
+  probeFingerprint: pinGithubDispatch("probeFingerprint", "fingerprint", () => githubProbe.fingerprint),
 };
 
 const send: Extract<Binding, {slot: "send"}> = {

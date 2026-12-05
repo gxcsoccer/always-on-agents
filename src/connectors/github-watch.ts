@@ -11,6 +11,7 @@
  * what is said outright not to be so ends the watching (the chat, or the repository's being seen there) or drops the
  * one thing (it is no longer there).
  */
+import { acceptsGithubWatch, triggerMode } from "./github-trigger-dispatch";
 import { membershipVerdict, personalVerdict, type ItemVerdict } from "./github-scheduled-authority";
 import { WATCH_EVENTS as EVENT, guidanceEnabled, missing, readiness, watchRequirements, type Readiness } from "./github-capabilities";
 import { githubFetch } from "./github-call";
@@ -806,6 +807,7 @@ const REACH_UNKNOWN = "it could not be found out from GitHub just now how GitHub
  * not sent them) is left out, with why, and the rest are set. Not known just now: nothing set.
  */
 async function reachesEach(env: Env, tenant: string, name: string, bases: WatchKind[], updates: WatchKind[], hidden: boolean): Promise<{ by: Partial<Record<WatchKind, WatchReach>>; note?: string; left: string[] } | { missing: string }> {
+  if (triggerMode(env) !== "off" && !await acceptsGithubWatch(env, name, [...bases, ...updates])) return { missing: REACH_UNKNOWN };
   const base = bases.length > 0 ? await reaches(env, tenant, name, bases, hidden) : { by: {} };
   if ("missing" in base) return base;
   const by = { ...base.by };
@@ -1103,6 +1105,7 @@ async function setForMember(context: ToolContext, dest: Dest, name: string, id: 
   const gaps = new Set<string>();
   const missingEvents = new Set<string>();
   const requested = [...bases, ...updateKinds(bases, aspects)];
+  if (triggerMode(env) !== "off" && !await acceptsGithubWatch(env, name, requested)) return { error: UNSEEN };
   for (const kind of requested) {
     const reach = await kindState(env, scope.tenant, name, kind, false, state, async () => setup ??= await appSetup(env, true), true);
     if (reach.state === "unknown") return { error: REACH_UNKNOWN };

@@ -5,8 +5,11 @@ import { SyntheticWork } from "../src/brain/synthetic-work";
 import { compareTrigger, probeTurn, tickDue, turnBudget, type Definition, type VerifiedEvent } from "../src/connector-triggers";
 import { compileCatalog, type Catalog, type Registration } from "../src/connectors/declarations/compile";
 import type { Json, Trigger } from "../src/connectors/declarations";
-import { githubRegistration } from "../src/connectors/github-declarations";
-import { watchTriggerMatches } from "../src/connectors/github-watch-trigger";
+import { githubChangeProbe, githubWatchMatchers, prepareGithubTriggers } from "../src/connectors/github-trigger-dispatch";
+import { githubCatalogue } from "../src/connectors/github-dispatch";
+import type { Env } from "../src/env";
+import { githubPins, githubRegistration } from "../src/connectors/github-declarations";
+import { watchHandoffPort, watchTriggerMatches } from "../src/connectors/github-watch-trigger";
 import { githubProbe } from "../src/connectors/github-probe";
 import type { TimerProbe } from "../src/connectors/types";
 import { bindings, bundle, files } from "./fixtures/connector-adapters/sample/adapter";
@@ -165,4 +168,62 @@ it("matches declared watch subscriptions with independent delivery and activatio
   expect(watchTriggerMatches(subscription, issue, 10, null)).toBe(false);
   expect(watchTriggerMatches(subscription, issue, 10, 20)).toBe(true);
   expect(watchTriggerMatches(subscription, issue, null, 20)).toBe(false);
+});
+
+it("only invokes the serving webhook matcher and reports a difference without replaying the event", async () => {
+  const payload = { action: "opened", repository: { id: 7, full_name: repository },
+    pull_request: { id: 8, number: 1, created_at: new Date(0).toISOString() } };
+  const compiled = vi.fn(() => undefined);
+  const pin = vi.spyOn(githubPins.openedMatch, "nativeForOwner").mockReturnValue(compiled);
+  const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    const open = async (mode: string) => (await githubWatchMatchers({ ...env, CONNECTOR_DECLARATIONS: mode } as Env,
+      "pull_request", true)).opened("pull_request", payload);
+    expect(await open("")).toMatchObject({ repo: repository, object_id: 8 });
+    expect(pin).not.toHaveBeenCalled();
+    expect(await open("github-triggers-shadow")).toMatchObject({ repo: repository, object_id: 8 });
+    expect(compiled).not.toHaveBeenCalled();
+    expect(await open("github-read,github-write,github-triggers")).toBeUndefined();
+    expect(compiled).toHaveBeenCalledTimes(1);
+    expect(warning.mock.calls).toEqual(Array(2).fill([JSON.stringify({ event: "trigger_shadow_mismatch", site: "watch" })]));
+  } finally {
+    pin.mockRestore();
+    warning.mockRestore();
+  }
+});
+
+it("contains a broken comparison validator and preserves the selected probe input", async () => {
+  const runtime = async (mode: string) => (await prepareGithubTriggers({ ...env, CONNECTOR_DECLARATIONS: mode } as Env))!;
+  const observed = await runtime("github-triggers-shadow"), serving = await runtime("github-triggers");
+  const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    const broken = () => { throw Error("unavailable"); };
+    const legacy = { ...projection, extra: true };
+    const result = githubChangeProbe(serving, legacy, { ...githubProbe, validate: broken });
+    expect(result).toMatchObject({ valid: true, readTool: githubProbe.readTool });
+    expect(result?.input).toEqual(projection);
+    const pin = vi.spyOn(githubPins.validateProbe, "nativeForOwner").mockImplementation(broken);
+    try {
+      expect(githubChangeProbe(observed, legacy, githubProbe)?.input).toBe(legacy);
+      expect(() => githubChangeProbe(serving, legacy, githubProbe)).toThrow("unavailable");
+    } finally { pin.mockRestore(); }
+    expect(warning.mock.calls).toEqual(Array(2).fill([JSON.stringify({ event: "trigger_shadow_error", site: "probe" })]));
+  } finally { warning.mockRestore(); }
+});
+
+it("checks a persisted setter watch binding before handing the verified event to its owner", async () => {
+  const definition = (await githubCatalogue()).trigger("watch.pr");
+  const binding = { definition, generation: 3, resource: "resource-7", delivery: "delivery-1", place: authority.place };
+  const claim = vi.fn(async () => "claimed" as const);
+  const port = watchHandoffPort(binding, claim);
+  const signal = { connector: "github", trigger: "watch.pr", channel: "repository", event: "pull_request",
+    resource: binding.resource, delivery: binding.delivery };
+  for (const changed of [{ delivery: "other" }, { resource: "other" }, { event: "issues" }, { trigger: "watch.issue" }, { channel: "other" }]) {
+    expect(await port.recheckBeforeHandoff(3, { ...signal, ...changed }, authority.place)).toBe("void");
+  }
+  expect(await port.recheckBeforeHandoff(2, signal, authority.place)).toBe("void");
+  expect(await port.recheckBeforeHandoff(3, signal, "other")).toBe("void");
+  expect(claim).not.toHaveBeenCalled();
+  expect(await port.recheckBeforeHandoff(3, signal, authority.place)).toBe("claimed");
+  expect(claim).toHaveBeenCalledTimes(1);
 });

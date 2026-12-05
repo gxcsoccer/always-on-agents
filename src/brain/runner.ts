@@ -1,3 +1,4 @@
+import { githubChangeProbe, prepareGithubTriggers, skipGithubProbe, triggerMode } from "../connectors/github-trigger-dispatch";
 import { compareTrigger, probeTurn, turnBudget } from "../connector-triggers";
 import { registeredProbe } from "../registered-triggers";
 /**
@@ -962,8 +963,11 @@ export class Runner {
     let resource: TimerProbe;
     try { resource = JSON.parse(row.probe); } catch { return; }
     if (!resource || typeof resource.connector !== "string") return;
+    const triggers = resource.connector === "github" && triggerMode(this.#b.env) !== "off" ? await prepareGithubTriggers(this.#b.env) : undefined;
     const actor = this.actingFor(runId);
-    const hook = connector(resource.connector)?.timerProbe;
+    const native = connector(resource.connector)?.timerProbe;
+    const selected = triggers && githubChangeProbe(triggers, resource, native);
+    const hook = selected ?? native;
     const original = actor?.delegated?.grants?.find(g => g.repo === resource.repository);
     const stands = () => {
       const current = this.actingFor(runId)?.delegated;
@@ -971,17 +975,18 @@ export class Runner {
       return this.#stillActive(runId) !== undefined && current?.timer === timer && grant !== undefined &&
         !grant.withdrawn && !grant.paused && JSON.stringify(grant) === JSON.stringify(original) && delegationStands(this.#s, timer, current.made) === "live";
     };
-    const current = actor?.delegated && hook && isOn(this.#b.env, resource.connector) &&
+    const current = actor?.delegated && hook && (selected?.valid ?? true) && isOn(this.#b.env, resource.connector) &&
       actor.delegated.tools.includes(hook.readTool) && this.#b.toolsOn(actor.connector).some(tool => tool.name === hook.readTool) && stands()
       ? await hook.fingerprint({ env: this.#b.env, scope: this.#s.scope(), origin: actor.origin, person: actor.person,
-          delegated: { ...actor.delegated, stands } }, resource).catch(() => undefined) : undefined;
+          delegated: { ...actor.delegated, stands } }, selected?.input ?? resource).catch(() => undefined) : undefined;
     const digest = current && stands() && /^[a-f0-9]{64}$/.test(current) ? current : undefined;
     const identity = original ? JSON.stringify([original.repo_id, original.setter, original.basis, original.place]) : null;
     const previous = row.identity === identity ? row.previous : null;
-    const skip = digest !== undefined && digest === previous && row.skips < 6 && row.status === "active";
-    compareTrigger("probe", skip, () => probeTurn(registeredProbe(resource.connector, hook?.readTool), {
-      previous: row.previous, current: digest, sameBasis: row.identity === identity, skips: row.skips, active: row.status === "active",
-    }) === "skip", (event, fields) => this.#s.log(event, fields));
+    const nativeSkip = digest !== undefined && digest === previous && row.skips < 6 && row.status === "active";
+    const observation = { previous: row.previous, current: digest, sameBasis: row.identity === identity, skips: row.skips, active: row.status === "active" };
+    const report = (event: string, fields: { site: string }) => this.#s.log(event, fields);
+    const skip = triggers ? skipGithubProbe(triggers, nativeSkip, observation, report) : nativeSkip;
+    if (!triggers) compareTrigger("probe", skip, () => probeTurn(registeredProbe(resource.connector, hook?.readTool), observation) === "skip", report);
     return { timer, identity, previous, stands, current: digest, skip };
   }
 

@@ -19,7 +19,7 @@ pnpm check        # 先做类型检查，再跑全部测试
 
 GitHub Actions 在检查摘要中记录预计是否命中缓存，每次仍实跑全套测试。失败用例附有本地复现命令，恢复和保存缓存的步骤会显示传输耗时。
 
-CI 还会分别在 `github-read`、`github-read-shadow`、`github-write-shadow` 和 `github-read,github-write` 下跑全套测试。连接器对照出现意外差异时，对应检查会失败。在本地复现时使用该任务的完整配置，例如 `CONNECTOR_DECLARATIONS=github-read,github-write pnpm check`。
+CI 还会分别在 `github-read`、`github-read-shadow`、`github-write-shadow`、`github-read,github-write`、`github-triggers-shadow`、`github-triggers` 和 `github-read,github-write,github-triggers` 下跑全套测试。连接器对照出现意外差异时，对应检查会失败。在本地复现时使用该任务的完整配置，例如 `CONNECTOR_DECLARATIONS=github-read,github-write pnpm check`。
 
 ### 在本机演练升级和回滚
 

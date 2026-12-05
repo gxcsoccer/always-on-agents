@@ -857,7 +857,7 @@ export class BrainAgent extends DurableObject<Env> {
     let failed = false;
     try {
       this.#runner.owed(Date.now());
-      this.#timers.fire(Date.now());
+      await this.#timers.fireDue(Date.now(), this.env);
       this.#requests.deadlines(Date.now());
       this.#reminderStrands(Date.now());
       this.#housekeeping(Date.now());

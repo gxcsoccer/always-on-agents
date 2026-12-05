@@ -1,3 +1,5 @@
+import { dueGithubTick, prepareGithubTriggers, triggerMode, type GithubTriggers } from "../connectors/github-trigger-dispatch";
+import type { Env } from "../env";
 /**
  * Timers: a due timer becomes an event in the inbox; it never runs the agent directly. One part
  * of the Brain, on the shared store.
@@ -53,7 +55,14 @@ export class Timers implements Wakes {
    * is hours for one that fires every few minutes and about a year for a weekly one. Set
    * again, it runs as long again.
    */
-  fire(now: number): void {
+  async fireDue(now: number, env: Env) {
+    // A plain reminder or task watchdog has no connector delegation. Re-read due rows inside fire().
+    const due = triggerMode(env) !== "off" && this.#s.rows(
+      "SELECT 1 FROM timers WHERE status='active' AND due_at<=? AND delegation IS NOT NULL LIMIT 1", now).length > 0;
+    this.fire(now, due ? await prepareGithubTriggers(env) : undefined);
+  }
+
+  fire(now: number, triggers?: GithubTriggers): void {
     this.#s.transaction(() => {
       // Firings of one timer that piled up before only one was kept waiting: the latest stands for them all.
       this.#s.sql.exec(
@@ -81,8 +90,11 @@ export class Timers implements Wakes {
         const waiting = Boolean(timer.every_s) && this.#s.rows("SELECT 1 FROM inbox WHERE source = 'timer' AND status = 'pending' AND json_extract(principal, '$.id') = ? LIMIT 1", timer.id).length > 0;
         // The last one says that it ended, and stands in place of one still waiting: one reminder, not two.
         if (last && waiting) this.#s.sql.exec("UPDATE inbox SET status = 'done' WHERE source = 'timer' AND status = 'pending' AND json_extract(principal, '$.id') = ?", timer.id);
-        const fire = !stale && (!waiting || last);
-        compareTrigger("timer", fire, () => tickDue(timer.every_s ? "recurring" : "once", Boolean(stale), Boolean(waiting), last),
+        let fire = !stale && (!waiting || last);
+        if (triggers && timer.delegation) {
+          fire = dueGithubTick(triggers, fire, timer.every_s ? "recurring" : "once", Boolean(stale), Boolean(waiting), last,
+            (event, fields) => this.#s.log(event, fields));
+        } else compareTrigger("timer", fire, () => tickDue(timer.every_s ? "recurring" : "once", Boolean(stale), Boolean(waiting), last),
           (event, fields) => this.#s.log(event, fields));
         if (fire) {
           this.#s.insertEvent({

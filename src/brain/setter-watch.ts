@@ -1,5 +1,8 @@
 import { compareTrigger } from "../connector-triggers";
-import { watchTriggerMatches } from "../connectors/github-watch-trigger";
+import { prepareGithubTriggers, triggerMode, type GithubTriggers } from "../connectors/github-trigger-dispatch";
+import type { EventBindingPort } from "../connectors/declarations";
+import { scopeName } from "../events";
+import { watchHandoffPort, watchSignal, watchTriggerMatches } from "../connectors/github-watch-trigger";
 import type { Env } from "../env";
 import { MAX_WATCHED_REPOS, WATCH_DEADLINE_MS, registry, type WatchKind } from "../registry";
 import { guidanceEnabled } from "../connectors/github-capabilities";
@@ -97,7 +100,7 @@ export class SetterWatches {
     return ok;
   }
 
-  #eligible(row: Subscription, event: SetterEvent): boolean {
+  #eligible(row: Subscription, event: SetterEvent, triggers?: GithubTriggers): boolean {
     const spec = JSON.parse(row.spec) as SetterWatchSpec;
     const kind = "watch" in event ? event.watch : event.kind;
     const subscribed = spec.kinds.includes(kind);
@@ -106,8 +109,10 @@ export class SetterWatches {
     const start = subscribed ? row.active_at : setupAt;
     const eligible = row.active_at !== null && start != null && start <= Math.min(event.received_at, "at" in event ? event.at : event.opened_at)
       && spec.installation === event.installation && spec.repoId === event.repo_id && spec.repo === event.repo;
-    compareTrigger("watch", eligible, () => watchTriggerMatches(spec, event, row.active_at, setupAt),
-      (name, fields) => this.store.log(name, fields));
+    const report = (name: string, fields: { site: string }) => this.store.log(name, fields);
+    if (triggers) return triggers.choose("watch", () => eligible,
+      c => watchTriggerMatches(spec, event, row.active_at, setupAt, c.trigger), Object.is, report);
+    compareTrigger("watch", eligible, () => watchTriggerMatches(spec, event, row.active_at, setupAt), report);
     return eligible;
   }
 
@@ -116,9 +121,10 @@ export class SetterWatches {
     const idem = "event_key" in event ? `watch-setter-event:${event.repo_id}:${event.event_key}` : `watch:${this.store.scope().id}:${event.repo_id}:${event.kind}:${event.object_id}`;
     const queued = () => this.store.rows("SELECT 1 FROM outbox WHERE idem = ?", idem).length > 0;
     if (queued() || Date.now() >= event.deadline) return true;
+    const triggers = triggerMode(this.host.env) === "off" ? undefined : await prepareGithubTriggers(this.host.env);
     for (const version of versions) {
       const row = this.#row(version);
-      if (!row || !this.#eligible(row, event)) continue;
+      if (!row || !this.#eligible(row, event, triggers)) continue;
       const check = await this.#check(row);
       if (check === "later") return false;
       if (check !== "yes") continue;
@@ -127,12 +133,28 @@ export class SetterWatches {
       if (read === "later") return false;
       if (read === "no") this.#end(row, true);
       if (typeof read === "string") continue;
-      const enqueue = await this.#check(row);
-      if (enqueue === "later") return false;
-      if (enqueue === "yes" && this.#local(row) === "yes") {
-        if (!queued() && Date.now() < event.deadline) this.host.enqueue(idem, "setter-event", { version, event }, spec.dest);
-        return true;
-      }
+      const claim = async (): ReturnType<EventBindingPort["recheckBeforeHandoff"]> => {
+        const standing = await this.#check(row);
+        if (standing === "later") return;
+        if (standing !== "yes" || this.#local(row) !== "yes") return "void";
+        if (queued()) return "already_claimed";
+        if (Date.now() >= event.deadline) return "void";
+        this.host.enqueue(idem, "setter-event", { version, event }, spec.dest);
+        return "claimed";
+      };
+      // Both modes hand off through the existing outbox receipt. The declaration port sees
+      // a verified signal and a generation scoped to this immutable subscription version.
+      let result;
+      if (triggers?.serving) {
+        const signal = { ...watchSignal(event), delivery: idem };
+        const scope = this.store.scope();
+        const definition = triggers.serving.trigger(signal.trigger);
+        const port = watchHandoffPort({ definition, generation: row.created_at, resource: JSON.stringify([spec.installation, spec.repoId]),
+          place: scopeName({ tenant: scope.tenant, kind: "chat", id: spec.dest.chat }), delivery: idem }, claim);
+        result = await port.recheckBeforeHandoff(row.created_at, signal, scopeName(scope));
+      } else result = await claim();
+      if (result === undefined) return false;
+      if (result !== "void" || Date.now() >= event.deadline) return true;
     }
     return true;
   }
@@ -143,6 +165,7 @@ export class SetterWatches {
       return "send" as const;
     };
     if (kind === "setter-stop") return late(Date.now()) ? "void" : send("本群的一项个人关注已停止，后续不会再收到这项关注的更新。");
+    const triggers = item.event && triggerMode(this.host.env) !== "off" ? await prepareGithubTriggers(this.host.env) : undefined;
     const row = this.#row(item.version);
     if (!row) return "void";
     const spec = JSON.parse(row.spec) as SetterWatchSpec;
@@ -187,7 +210,7 @@ export class SetterWatches {
       const cadence = [spec.kinds.some(k => k === "pr" || k === "issue") && "新建时通知", spec.kinds.some(k => k.includes(".")) && "后续更新在工作时间推送"].filter(Boolean).join("，");
       return send(`使用设置人的 GitHub 授权${watched}${missing}。 ${link}\n${cadence && cadence + "。"}此仓库的更新摘要将对本群所有成员可见。取消关注或授权失效后停止。`);
     }
-    if (!this.#eligible(row, event) || expired()) return "void";
+    if (!this.#eligible(row, event, triggers) || expired()) return "void";
     if (hours && !withinHours(Date.now(), hours)) return { hold: Math.min(deadline, nextWithin(Date.now(), hours)) };
     const read = await setterSummary(this.host.env, tenant, spec, event).catch(() => "later" as const);
     if (read === "no") this.#end(row, true);

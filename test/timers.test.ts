@@ -2,6 +2,7 @@ import { runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 
+import type { Env } from "../src/env";
 import { BrainStore } from "../src/brain/store";
 import { Timers } from "../src/brain/timers";
 
@@ -46,6 +47,28 @@ describe("timers", () => {
       part.fire(NOW + 1);
       expect(events(store)).toHaveLength(1);
     });
+  });
+
+  it("keeps delegated tick receipts across cutover, replay and rollback", async () => {
+    const fireAcross = async (modes: string[]) => within(async (part, store) => {
+      timer(store, "once", NOW);
+      timer(store, "recurring", NOW, { every_s: 60, data: { until: NOW + 120_000 } });
+      const delegation = JSON.stringify({ repos: ["sample/project"], person: "setter" });
+      store.sql.exec("UPDATE timers SET delegation = ?", delegation);
+      for (const [index, mode] of modes.entries()) {
+        const worker = { ...env, CONNECTOR_DECLARATIONS: mode } as Env;
+        await part.fireDue(NOW + index * 60_000, worker);
+        await part.fireDue(NOW + index * 60_000, worker);
+      }
+      expect(events(store).map(e => [e.source_id, e.status])).toEqual([
+        [`once:${NOW}`, "pending"], [`recurring:${NOW}`, "done"], [`recurring:${NOW + 120_000}`, "pending"],
+      ]);
+      expect(store.rows("SELECT DISTINCT delegation FROM timers")).toEqual([{ delegation }]);
+      return { events: events(store), timers: timers(store) };
+    });
+    const native = await fireAcross(["", "", ""]);
+    expect(await fireAcross(["", "github-triggers", "github-triggers-shadow"])).toEqual(native);
+    expect(await fireAcross(["github-triggers", "github-triggers-shadow", ""])).toEqual(native);
   });
 
   it("leaves a timer that is not due yet, and ones that are cancelled or done", async () => {
