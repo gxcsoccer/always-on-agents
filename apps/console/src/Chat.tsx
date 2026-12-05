@@ -1,6 +1,5 @@
 import { Fragment, useEffect, useRef, useState } from "react";
 import {
-  awaitingHistory,
   type AcceptedInput,
   elapsed,
   runStatus,
@@ -33,6 +32,7 @@ export function Chat({
   name,
   avatar,
   messages,
+  pending,
   active,
   send,
   older,
@@ -48,20 +48,13 @@ export function Chat({
   name: string;
   avatar: string;
   messages: Message[];
+  pending: AcceptedInput[];
   active: boolean;
   older?: React.ReactNode;
   works: WorkSummary[];
   openWork: (id: string) => void;
-  send: (text: string, id: string, replyTo?: string) => Promise<RunTarget | null | undefined>;
+  send: (text: string, id: string, replyTo?: string) => Promise<void>;
 }) {
-  const [receipts, setReceipts] = useState<AcceptedInput[]>([]);
-  const pending = awaitingHistory(receipts, messages);
-  useEffect(() => {
-    setReceipts((old) => {
-      const left = awaitingHistory(old, messages);
-      return left.length === old.length ? old : left;
-    });
-  }, [messages]);
   const [quote, setQuote] = useState<Message>();
   const [initial, prefill] = useState<{ text: string }>();
   const links = chatWorkLinks(messages, works);
@@ -177,7 +170,12 @@ export function Chat({
                 status={
                   openRun
                     ? {
-                        label: "已提交",
+                        ...("outcome" in input.run
+                          ? {
+                              ...runStatus(input.run.outcome),
+                              duration: elapsed(input.run, now ?? Date.now()),
+                            }
+                          : { label: "已提交" }),
                         detailLabel: "查看这次处理的详情",
                         onDetails: (source) => openRun(input.run, source),
                       }
@@ -199,12 +197,7 @@ export function Chat({
         clearQuote={() => setQuote(undefined)}
         send={async (text, id) => {
           pinned.current = true;
-          const run = await send(text, id, quote?.id);
-          if (run)
-            setReceipts((old) => [
-              ...old.filter((r) => r.id !== "p:" + id),
-              { id: "p:" + id, text, run },
-            ]);
+          await send(text, id, quote?.id);
           prefill(undefined);
         }}
       />

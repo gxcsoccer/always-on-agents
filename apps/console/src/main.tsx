@@ -9,7 +9,13 @@ import "./components/components.css";
 import { Button, PageHeader, Panel, PanelRow } from "./ui";
 import { Chat, type Message } from "./Chat";
 import { RunDetails } from "./RunDetails";
-import { sameRun, type RunTarget, type RunPanel } from "./run-status";
+import {
+  awaitingHistory,
+  type AcceptedInput,
+  sameRun,
+  type RunTarget,
+  type RunPanel,
+} from "./run-status";
 import { Members } from "./Members";
 import { canManageAgent, roleName, webRooms, type Agent, type Viewer } from "./workspace";
 import { Login } from "./Login";
@@ -53,6 +59,14 @@ function Conversation({
   openWork: (id: string) => void;
 }) {
   const [messages, setMessages] = useState<Message[]>([]);
+  const [receipts, setReceipts] = useState<AcceptedInput[]>([]);
+  const pending = awaitingHistory(receipts, messages);
+  useEffect(() => {
+    setReceipts((old) => {
+      const left = awaitingHistory(old, messages);
+      return old.length === left.length ? old : left;
+    });
+  }, [messages]);
   const [now, setNow] = useState(Date.now);
   const returnTo = useRef<HTMLElement | null>(null);
   const hasOpenRun = messages.some((m) => m.run && m.run.ended_at === null);
@@ -72,6 +86,15 @@ function Conversation({
     }
   }, [panelOpen, active]);
   const updateRun = useCallback((scope: string, panel: RunPanel) => {
+    const run = {
+      turn_id: panel.turn_id,
+      scope,
+      outcome: panel.outcome,
+      reason_code: panel.reason_code,
+      ended_at: panel.ended_at,
+      started_at: panel.started_at,
+    };
+    setReceipts((old) => old.map((input) => (sameRun(input.run, run) ? { ...input, run } : input)));
     setMessages((list) =>
       list.map((m) =>
         !m.run || !sameRun(m.run, { turn_id: panel.turn_id, scope })
@@ -216,6 +239,7 @@ function Conversation({
             openWork={openWork}
             name={agent.name}
             avatar={avatar}
+            pending={pending}
             messages={messages}
             older={
               older && (
@@ -232,7 +256,14 @@ function Conversation({
                   replyTo,
                 });
                 setRetry((i) => i + 1);
-                return receipt.run;
+                if (receipt.run) {
+                  const run = receipt.run,
+                    messageId = "p:" + id;
+                  setReceipts((old) => [
+                    ...old.filter((r) => r.id !== messageId),
+                    { id: messageId, text, run },
+                  ]);
+                }
               } catch (e) {
                 if (e instanceof ApiError && [401, 404].includes(e.status)) onExpired();
                 throw e;

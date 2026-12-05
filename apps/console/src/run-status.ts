@@ -12,7 +12,7 @@ export type { WebRunReference, RunPanel };
 export const sameRun = (a?: RunTarget | null, b?: RunTarget | null) =>
   !!a && !!b && a.turn_id === b.turn_id && a.scope === b.scope;
 
-export type AcceptedInput = { id: string; text: string; run: RunTarget };
+export type AcceptedInput = { id: string; text: string; run: RunTarget | WebRunReference };
 export function awaitingHistory(
   receipts: AcceptedInput[],
   messages: { id: string; run?: RunTarget | null }[],
