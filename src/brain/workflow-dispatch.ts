@@ -353,7 +353,7 @@ export class WorkflowDispatcher {
         });
         return "quiet";
       }
-      if (!message) {
+      if (!message || (this.turns && hasDecisionField(message))) {
         this.turns?.decide(run,"unknown","missing_evidence");
         release("done");
         return "quiet";
@@ -399,6 +399,14 @@ export class WorkflowDispatcher {
       await this.wakeNext(q, generation);
     }
   }
+}
+
+/** A decision-shaped final response belongs to the dispatcher, including unsupported decisions. */
+function hasDecisionField(text: string): boolean {
+  try {
+    const parsed: unknown = JSON.parse(text);
+    return typeof parsed === "object" && parsed !== null && Object.hasOwn(parsed,"decision");
+  } catch { return false; }
 }
 
 /** Inspect only a terminal assistant output from this call. Tool results and historical messages cannot close the batch. */

@@ -243,6 +243,8 @@ export class Outbox implements Wakes {
     if (mention.length > 0) this.names(idem, mention, bound?.names?.() ?? {});
     // Private by what the words carry: what a run read from outside or did for one person, or the system's own words of
     // something not every reader of the chat's record may see (a repository's, say), however they were kept.
+    if (!already && this.#s.turns && bound?.run && !runId)
+      this.#s.turns.link("outbox",idem,this.#s.turns.from("run",bound.run));
     if (bound?.private || (runId && (this.#b.sawOutside(runId) || this.#s.meta(`personal:${runId}`) !== undefined))) this.#s.sql.exec("UPDATE outbox SET private = 1 WHERE idem = ?", idem);
     if (runId) this.#b.requests.stampGuards(runId);
     return { ok: true };

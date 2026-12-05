@@ -1,7 +1,9 @@
+import type { RunOutcome } from "../run-panel";
 import type { BrainStore } from "../brain/store";
 import { privateSessionKey } from "../events";
 
 export const webSessionKey = privateSessionKey("web", {});
+export type WebRunReference = { turn_id: string; scope: string; outcome: RunOutcome; started_at: number; ended_at: number | null };
 export interface ChatMessage {
   id: string;
   author: "person" | "agent";
@@ -9,6 +11,7 @@ export interface ChatMessage {
   at: number;
   quote: string | null;
   seq: number;
+  run?: WebRunReference | null;
 }
 // Both sides are visible only in this person's web conversation. Draft, withdrawn and undelivered
 // answers aren't messages the person received. Keep the existing Brain retention policy.
@@ -72,12 +75,25 @@ export function webMessages(
   const ascending = direction === "after";
   const comparison = ascending ? ">" : "<";
   const order = ascending ? "ASC" : "DESC";
-  const rows = store.rows<ChatMessage>(
-    `SELECT id, author, text, at, quote, seq FROM (${visible}) JOIN web_timeline ON message=id
-    WHERE ?2 IS NULL OR seq ${comparison} ?2 ORDER BY seq ${order} LIMIT 51`,
-    webSessionKey,
-    cursor,
-  );
+  const page = `SELECT id, author, text, at, quote, seq FROM (${visible}) JOIN web_timeline ON message=id
+    WHERE ?2 IS NULL OR seq ${comparison} ?2 ORDER BY seq ${order} LIMIT 51`;
+  let rows: ChatMessage[];
+  if (store.turns) {
+    // Only join the already visible page. Old messages and system notices can lack a proved turn.
+    type Record = ChatMessage & { turn_id:string|null; outcome:RunOutcome; started:number; ended:number|null };
+    const scope = store.scopeName();
+    const found = store.rows<Record>(`SELECT page.*,t.id AS turn_id,t.outcome,t.started,t.ended FROM (${page}) page
+      LEFT JOIN outbox o ON page.author='agent' AND o.id=CAST(substr(page.id,3) AS INTEGER)
+      LEFT JOIN turn_origins native ON native.kind='run' AND native.source=o.run_id
+      LEFT JOIN turn_origins delivery ON delivery.kind='outbox' AND delivery.source=o.idem
+      LEFT JOIN turn_origins request ON request.kind='request' AND request.source=o.continuation
+      LEFT JOIN turn_runs t ON t.id=coalesce(native.turn,delivery.turn,request.turn) ORDER BY page.seq ${order}`,webSessionKey,cursor);
+    rows = found.map(({turn_id,outcome,started,ended,...message}) => message.author === "agent"
+      ? {...message,run:turn_id ? {turn_id,scope,outcome,started_at:started,ended_at:ended} : null}
+      : message);
+  } else {
+    rows = store.rows<ChatMessage>(page,webSessionKey,cursor);
+  }
   const messages = rows.slice(0, 50);
   return { messages: ascending ? messages : messages.reverse(), more: rows.length > 50 };
 }

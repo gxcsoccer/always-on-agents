@@ -124,7 +124,7 @@ it("claims only the invited tenant and keeps both sides of a quoted conversation
   const read = async (cookie = owner) =>
     (
       (await (await request(url, undefined, cookie)).json()) as {
-        messages: { id: string; text: string; quote: string | null }[];
+        messages: { id: string; text: string; quote: string | null; run?: import("../src/web/history").WebRunReference | null }[];
       }
     ).messages;
   const id = crypto.randomUUID();
@@ -140,6 +140,12 @@ it("claims only the invited tenant and keeps both sides of a quoted conversation
   await wake(brain);
   const rows = await read();
   expect(rows.map((x) => x.text)).toEqual([sent.text, "Check the delivery receipt."]);
+  expect(rows[0]).not.toHaveProperty("run");
+  if (env.RUN_OUTCOMES === "record") {
+    const canonical = await runInDurableObject(brain,(_brain,state) => state.storage.sql.exec("SELECT id AS turn_id,outcome,started AS started_at,ended AS ended_at FROM turn_runs").one());
+    expect(rows[1].run).toEqual({...canonical,scope:`${tenant}:user:${person}`});
+    expect(rows[1].run?.outcome).toBe("delivered");
+  } else expect(rows[1]).not.toHaveProperty("run");
   expect(
     (
       await request(
