@@ -38,7 +38,7 @@ function WorkflowIndex({ agent, params, navigate, onExpired }: Props) {
     base = "/a/" + agent + "/workflows";
   const path =
     "agents/" + agent + "/workflows" + (cursor ? "?" + new URLSearchParams({ cursor }) : "");
-  const feed = useWorkFeed<{ items: WorkflowItem[]; nextCursor?: string }>(path, onExpired);
+  const feed = useWorkFeed<{ items: WorkflowItem[]; nextCursor?: string; incomplete?: true }>(path, onExpired);
   return (
     <section className="aoa work-list workflow-page">
       <PageHeader title={workflowPageTitle} />
@@ -51,7 +51,7 @@ function WorkflowIndex({ agent, params, navigate, onExpired }: Props) {
       ) : (
         <>
           {!feed.data.items.length ? (
-            <p>这里还没有你可以查看的工作流。</p>
+            !feed.data.incomplete && <p>这里还没有你可以查看的工作流。</p>
           ) : (
             <div className="workflow-table">
               <div className="workflow-cols" aria-hidden="true">
@@ -100,6 +100,9 @@ function WorkflowIndex({ agent, params, navigate, onExpired }: Props) {
               ))}
             </div>
           )}
+          {feed.data.incomplete && (
+            <p className="workflow-list-note">部分会话暂时无法确认，未在此列出。</p>
+          )}
           <div className="access-pager">
             {cursor && <Button onClick={() => navigate(base)}>回到首页</Button>}
             {feed.data.nextCursor && (
@@ -121,7 +124,7 @@ function WorkflowIndex({ agent, params, navigate, onExpired }: Props) {
 function WorkflowView({ agent, id, params, navigate, onExpired, works }: Props & { id: string }) {
   const path = "agents/" + agent + "/workflows/" + id,
     base = "/a/" + agent + "/workflows";
-  const { data: detail, error, refresh } = useWorkFeed<WorkflowDetailResponse>(path, onExpired);
+  const { data: detail, error, refresh, invalidate } = useWorkFeed<WorkflowDetailResponse>(path, onExpired);
   const item = detail && !error && !("view" in detail) ? detail : undefined;
   const [busy, setBusy] = useState(false),
     [notice, setNotice] = useState("");
@@ -180,6 +183,11 @@ function WorkflowView({ agent, id, params, navigate, onExpired, works }: Props &
       if ([403, 404, 409, 412].includes(status)) {
         attempt.current = null;
         refresh();
+      }
+      if (status === 503) {
+        invalidate();
+        setNotice("暂时无法确认这个工作流的状态，请稍后重试。");
+        return;
       }
       setNotice(
         status === 412

@@ -157,7 +157,7 @@ export function MyAuthorizations({
     </section>
   );
 }
-const hiddenImpactNote = "另有私聊里的提醒或工作流也会暂停，未在此列出。";
+const hiddenImpactNote = "另有未在此列出的提醒或工作流也可能暂停。";
 
 function AuthorizationDetail({ name, agent, id, onExpired, navigate }: Props & { id: string }) {
   const path = grants(agent) + "/" + id;

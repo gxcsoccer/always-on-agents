@@ -33,7 +33,7 @@ A web member signs in, chooses this agent and requests a code through a same-ori
 
 In **Settings → Account → Chat identity**, request a code and send it in a one-to-one Feishu chat with the named agent. Reply to the confirmation prompt there. Back in the browser, check the displayed chat account before confirming. A refreshed page can resume the pending attempt or request a replacement code. **Settings → My authorizations** links to the same flow when linking is available. Unlinking in Account removes access through the link and keeps the original grants and workflows.
 
-Account and My authorizations offer a retry when the chat identity cannot be verified. The revoke preview and receipt indicate when other affected work is private, without naming or counting it. On a known private workflow link, an admin outside its source audience sees the status and, when authorized, the stop control.
+Account and My authorizations offer a retry when the chat identity cannot be verified. A partial workflow list tells the member some places could not be verified. The revoke preview and receipt indicate when additional work may be affected, without identifying or counting private or unverified dependencies. On a known private workflow link, an admin outside its source audience sees the status and, when authorized, the stop control.
 
 ### Resolve visibility on every request
 
