@@ -11,6 +11,8 @@ export interface ChatMessage {
   at: number;
   quote: string | null;
   seq: number;
+  /** Assistant replies omit this field when recording is off. With recording on, null means
+   * the reply has no recorded turn. Only a non-null reference can open a detail panel. */
   run?: WebRunReference | null;
 }
 // Both sides are visible only in this person's web conversation. Draft, withdrawn and undelivered

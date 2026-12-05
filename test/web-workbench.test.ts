@@ -161,6 +161,13 @@ it("claims only the invited tenant and keeps both sides of a quoted conversation
   expect(JSON.stringify(modelCalls.at(-1).input)).toContain("Check the delivery receipt.");
   const second = await member("sub-real", email);
   expect(await read(second)).toHaveLength(4);
+  if (env.RUN_OUTCOMES === "record") {
+    await runInDurableObject(brain,(_brain,state) => {
+      // An older delivery can survive without a recorded logical turn.
+      state.storage.sql.exec("DELETE FROM turn_runs WHERE id=?", rows[1].run!.turn_id);
+    });
+    expect((await read(second))[1].run).toBeNull();
+  }
   await runInDurableObject(reg(), (_instance, state) => {
     state.storage.sql.exec("DELETE FROM web_members WHERE tenant = ?", tenant);
   });
