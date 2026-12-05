@@ -69,7 +69,7 @@ const reasons: Record<ReasonCode, string> = {
 };
 const advice: Partial<Record<RunOutcome, string>> = {
   delivery_unconfirmed: "可以先到原会话核对，避免重复发送。",
-  send_failed: "请检查目标渠道的连接和发送权限。",
+  send_failed: "请检查目标渠道是否允许发送消息。",
   execution_error: "可先核对执行记录，再决定是否重新交办。",
 };
 export function runStatus(outcome: RunOutcome) {
