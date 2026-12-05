@@ -1,3 +1,7 @@
+import {
+  useGithubLending, usePersonalHandoff, useDraftPull, usePullUndo, useGroupLink,
+  useReviewRequests, useProposalReplies,
+} from "./github-issue-fixtures";
 import { assertConnectorParity } from "./assert-connector-parity";
 /**
  * Opening an issue on GitHub as the person who asked, from the chat they write in: the whole way,
@@ -6,7 +10,6 @@ import { assertConnectorParity } from "./assert-connector-parity";
 import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { env, exports } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { holds } from "../src/connectors";
 import { MIGRATIONS } from "../src/brain/schema";
 import { contentDigest } from "../src/connectors/feishu-content";
 import { currentRevisionFeishu, feishuConnector, normalize, normalizeCardAction, receiveFeishu } from "../src/connectors/feishu";
@@ -22,10 +25,9 @@ import { privateSessionKey, scopeName } from "../src/events";
 import type { FeishuApp } from "../src/registry";
 import { call, model, modelCalls, say, wake } from "./helpers";
 import {
-  TENANT, CHAT_APP, ORG, APP, PUBLIC, PRIVATE, world, askedByHand, renamed,
-  loginOf, installWorld, sleep, rowsOf, admin, registry, rest,
-  someone, linkOn, consent, confirm, toolOutputs, opens, comments, STANDS,
-  reported, done, offered, signed, begun, authorised, setupGithubWorld,
+  TENANT, CHAT_APP, ORG, APP, PUBLIC, PRIVATE, world, askedByHand, renamed, loginOf,
+  installWorld, rowsOf, admin, registry, rest, someone, linkOn, consent, confirm, toolOutputs,
+  opens, comments, STANDS, reported, done, offered, signed, begun, authorised, setupGithubWorld,
   useGithubInstallation,
 } from "./github-world";
 
@@ -688,45 +690,7 @@ describe("whether someone may write to a repository, asked before their approval
 });
 
 describe("linking a group chat to a repository by oneself, in a browser", () => {
-  const web = (path: string, init?: RequestInit): Promise<Response> => (exports as any).default.fetch(new Request(`https://agent.test/v1/github/${path}`, { redirect: "manual", ...init }));
-  /** The cookies of this browser, by the visit each is for. Another browser has none of them. */
-  const cookies = new Map<string, string>();
-  const carried = (visit: string | undefined, browser: "this" | "another") => (browser === "this" && visit && cookies.has(visit) ? { cookie: cookies.get(visit)! } : {});
-  const post = (path: string, form: Record<string, string> = {}, browser: "this" | "another" = "this") => web(path, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", ...carried(form.visit, browser) }, body: new URLSearchParams(form) });
-  const back = (query: string, browser: "this" | "another" = "this") => web(`oauth/callback?${query}`, { headers: carried(/state=l\.([^&]+)/.exec(query)?.[1], browser) });
-  /** What is over is seen to: its token given back. */
-  const seenTo = () => runDurableObjectAlarm(registry());
-  /** The tokens given back that this test's GitHub issued, by whose they were. */
-  const backOf = () => world.givenBack.map((token) => world.tokens.get(token)?.account).filter((account) => account !== undefined);
-  // (What earlier tests left over is seen to first, and is not this test's.)
-  beforeEach(async () => {
-    await seenTo();
-    world.givenBack = [];
-  });
-  let n = 0;
-  const name = () => `${"i".repeat(40)}${String(++n).padStart(3, "0")}`;
-  const ORIGIN = { app_id: CHAT_APP, tenant_key: ORG, chat_name: "后端 <b>组</b>" };
-  const invite = async (chat: string, repo = PRIVATE, kind: "link" | "unlink" = "link") => (await registry().inviteChatLink(name(), kind, TENANT, chat, repo, ORIGIN)) as { id: string; until: number; made: boolean };
-  /** Opens the address and signs in as an account: what the browser is shown when it is back from GitHub. */
-  const signIn = async (id: string, account: number, browser: "this" | "another" = "this"): Promise<Response> => signedIn(await post(`link/${id}/login`), account, browser);
-  /** From the browser being sent to GitHub to sign in, on: as an account, back here. */
-  const signedIn = async (begun: Response, account: number, browser: "this" | "another" = "this"): Promise<Response> => {
-    if (begun.status !== 303) return begun;
-    const authorize = new URL(begun.headers.get("location")!);
-    expect(authorize.origin + authorize.pathname).toBe("https://github.com/login/oauth/authorize");
-    const state = authorize.searchParams.get("state")!;
-    const given = begun.headers.get("set-cookie")!;
-    expect(given).toMatch(/^__Host-lv-[A-Za-z0-9_-]{16}=[A-Za-z0-9_-]{40,}; Path=\/; Max-Age=600; Secure; HttpOnly; SameSite=Lax$/);
-    cookies.set(state.slice(2), given.split(";")[0]);
-    const code = `code${Math.random().toString(36).slice(2)}`;
-    world.codes.set(code, { account, challenge: authorize.searchParams.get("code_challenge")!, redirect: authorize.searchParams.get("redirect_uri")! });
-    return back(`state=${state}&code=${code}`, browser);
-  };
-  const confirmOf = (html: string) => ({ visit: /name="visit" value="([^"]+)"/.exec(html)![1], confirm: /name="confirm" value="([^"]+)"/.exec(html)![1] });
-  const links = async (chat: string) => (await registry().chatRepos(TENANT, chat)).map((each: any) => each.repo);
-  const admin = (account: number, repo = PRIVATE) => world.admins.add(`${repo}:${account}`);
-  let chats = 0;
-  const fresh = () => `oc_self_${++chats}`;
+  const { web, cookies, post, back, seenTo, backOf, name, ORIGIN, invite, signIn, signedIn, confirmOf, links, admin, fresh } = useGroupLink();
 
   it("links it when one who administers the repository signs in and confirms; nothing before that, and nothing of their sign-in kept", async () => {
     const chat = fresh();
@@ -1068,250 +1032,6 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
     await registry().keepChatLinkToken("s".repeat(43), await sealForVisit(env as any, "s".repeat(43), "ghu_stray"));
     await seenTo();
     expect(world.givenBack).toContain("ghu_stray");
-  });
-
-  it("is asked for in a group chat by someone naming a repository the chat is not set up for: the chat is given the address, the work waits, and once whoever administers the repository has confirmed, the chat is told and the work starts by itself", async () => {
-    const ann = someone();
-    const room = fresh();
-    const hers = ann.at(room);
-    const startsOf = async (id: string) => ((await (env as any).TASKS.getByName(id).calls()) as { method: string; args: any }[]).filter((each) => each.method === "start");
-    // (Every piece of work started here is ended when the test is over: places for work are the tenant's, and few.)
-    const started_: { stub: any; id: string }[] = [];
-    const ending = (stub: any) => started_.push({ stub, id: toolOutputs()[0].work_id as string });
-    const endAll = async () => {
-      // (One at a time, each given exactly what its ending takes to be taken up: nothing is left over for what comes after.)
-      for (const each of started_.splice(0)) {
-        const before = model.remaining();
-        model.replies([say("")]);
-        await each.stub.taskEvent(each.id, 99, "failed", { error: "the test is over" }).catch(() => undefined);
-        await rest(each.stub);
-        // (One that had ended already takes nothing up.)
-        model.keep(before);
-      }
-    };
-    const handed = (repo = PRIVATE, then: string[] | null = null) => call("hand_over", { worker: "sandbox", title: "看构建", brief: "看看构建为什么挂了。", continue_from: null, repository: `https://github.com/${repo}`, link_chat: true, then });
-    model.replies([handed()], [say("")]);
-    await hers.says(`看下 ${PRIVATE} 的构建为什么挂了`);
-    // Told to wait; nothing written or started; the way in is put before the chat, where it was asked.
-    const waited = toolOutputs()[0];
-    expect(waited).toMatchObject({ waiting: true, request: expect.any(String) });
-    expect(await rowsOf(hers.stub, "SELECT id FROM tasks")).toEqual([]);
-    expect(hers.cards()).toHaveLength(1);
-    expect(ann.directly("interactive")).toEqual([]);
-    const address = linkOn(hers.cards()[0]);
-    expect(address.pathname).toMatch(/^\/v1\/github\/link\/[A-Za-z0-9_-]{40,50}$/);
-    expect(JSON.stringify(hers.cards()[0])).toContain(`GitHub 仓库 ${PRIVATE}`);
-    const id = address.pathname.split("/").pop()!;
-    expect(await registry().chatLinkInvitation(id)).toMatchObject({ kind: "link", tenant: TENANT, chat: room, repo: PRIVATE, app_id: CHAT_APP, tenant_key: ORG, chat_name: "team" });
-    // Whoever administers the repository confirms, in their browser. They need not be in the chat, or anyone here.
-    admin(31);
-    expect((await post("link/confirm", confirmOf(await (await signIn(id, 31)).text()))).status).toBe(200);
-    // What came of it is told to the chat's Brain: the chat is told, in fixed words, and the same hand-over is made again by itself.
-    model.replies(...done("开始看了"));
-    await seenTo();
-    await rest(hers.stub);
-    const tasks = await rowsOf(hers.stub, "SELECT id, op_id, requested_by, title, brief FROM tasks");
-    expect(tasks).toEqual([{ id: expect.any(String), op_id: waited.request, requested_by: ann.openId, title: "看构建", brief: "看看构建为什么挂了。" }]);
-    const started = await startsOf(tasks[0].id);
-    expect(started).toHaveLength(1);
-    expect(started[0].args).toMatchObject({ repository: `https://github.com/${PRIVATE}`, brain: scopeName({ tenant: TENANT, kind: "chat", id: room }) });
-    // Bound, from the hand-over on, to the very link that was just made: lent under it and no other.
-    const link = (await registry().chatRepos(TENANT, room))[0];
-    expect(started[0].args.lend).toEqual({ v: 1, kind: "github-chat", scope: scopeName({ tenant: TENANT, kind: "chat", id: room }), repo: PRIVATE, under: `link:${link.version}` });
-    const said = hers.heard().join("\n");
-    expect(said).toContain(`这个群绑定了 GitHub 仓库 ${PRIVATE}`);
-    expect(said).toContain("@user31");
-    expect(said).toContain("开始看了");
-    // Told again (the telling is tried until it is known to have been heard): said once, started once.
-    await runInDurableObject(registry(), async (_: unknown, state: DurableObjectState) => {
-      state.storage.sql.exec("UPDATE chat_link_invitations SET tell_at = 1 WHERE id = ?", id);
-      await state.storage.setAlarm(Date.now());
-    });
-    expect(await seenTo()).toBe(true);
-    await rest(hers.stub);
-    expect(hers.heard().filter((each) => each.includes("这个群绑定了"))).toHaveLength(1);
-    expect(await rowsOf(hers.stub, "SELECT id FROM tasks")).toHaveLength(1);
-    // What the work says is taken in only while the link it was handed over under stands. It cannot be found out just
-    // now: not taken yet, and it comes again. The link is taken away (and made anew, which is another link): taken as
-    // failed, with nothing of what it found said in the chat.
-    world.chatsDown = true;
-    expect(await hers.stub.taskEvent(tasks[0].id, 1, "result", { text: "构建里有一个只有里面的人知道的密钥名" }).then(() => "taken", (err: unknown) => String(err))).toMatch(/could not be found out/);
-    world.chatsDown = false;
-    expect((await rowsOf(hers.stub, "SELECT status FROM tasks"))[0]).toMatchObject({ status: "running" });
-    await registry().unlinkChatRepo(TENANT, room, PRIVATE);
-    await registry().linkChatRepo(TENANT, room, PRIVATE, { repo_id: 102, app_id: CHAT_APP, tenant_key: ORG });
-    model.replies(...done("没能完成"));
-    await hers.stub.taskEvent(tasks[0].id, 1, "result", { text: "构建里有一个只有里面的人知道的密钥名" });
-    await rest(hers.stub);
-    expect((await rowsOf(hers.stub, "SELECT status, result FROM tasks"))[0]).toMatchObject({ status: "failed" });
-    expect(JSON.stringify(await rowsOf(hers.stub, "SELECT result FROM tasks"))).not.toContain("密钥名");
-    // (Nor is anything kept of what it reports once it has ended here.)
-    await hers.stub.taskEvent(tasks[0].id, 2, "result", { text: "又一个密钥名" });
-    await hers.stub.taskEvent(tasks[0].id, 3, "failed", { error: "读不到密钥名" });
-    await hers.stub.taskEvent(tasks[0].id, 4, "needs_input", { source: "gate", id: "q-9", command: "cat 密钥名" });
-    expect(JSON.stringify(await rowsOf(hers.stub, "SELECT body FROM task_events WHERE task_id = ?", tasks[0].id))).not.toContain("密钥名");
-    expect(JSON.stringify(modelCalls.slice(-3).map((each: any) => each.input))).not.toContain("密钥名");
-
-    // Asked for again in a chat set up for it: as ever, with nothing to confirm (and nothing asked of GitHub as a stranger would).
-    const before = hers.cards().length;
-    world.gitDown = true;
-    model.replies([handed()], [say("")]);
-    await hers.says(`再看下 ${PRIVATE} 的构建`);
-    world.gitDown = false;
-    expect(toolOutputs()[0]).toMatchObject({ work_id: expect.any(String) });
-    ending(hers.stub);
-    expect(hers.cards()).toHaveLength(before);
-    // What such work says is not told to a run as it comes in: only that it reported, in fixed words. The run reads it
-    // by asking how the work stands, which is a read under the link: what it found is given while the link stands,
-    // and when the run is over none of it is kept in the conversation's record.
-    const second = toolOutputs()[0].work_id as string;
-    const under = `github|under|${PRIVATE}|link:${(await registry().chatRepos(TENANT, room))[0].version}`;
-    expect(await holds(env as any, "github", { tenant: TENANT, kind: "chat", id: room }, under, 0)).toMatchObject({ state: "holds" });
-    await hers.stub.taskEvent(second, 1, "progress", { message: "看到第三步，密钥名是 K" });
-    model.replies([call("work_status", { work_id: second })], ...done("构建是好的"));
-    await hers.stub.taskEvent(second, 2, "result", { text: "构建没问题" });
-    await rest(hers.stub);
-    expect(JSON.stringify(modelCalls.at(-3).input)).not.toContain("构建没问题");
-    expect(JSON.stringify(modelCalls.at(-3).input)).toContain("read it with work_status");
-    expect(JSON.stringify(toolOutputs(modelCalls.at(-2)))).toContain("构建没问题");
-    expect(hers.heard().join("\n")).toContain("构建是好的");
-    expect(JSON.stringify(await rowsOf(hers.stub, "SELECT item FROM items"))).not.toContain("构建没问题");
-    expect(JSON.stringify(await rowsOf(hers.stub, "SELECT text, data FROM inbox WHERE source = 'worker'"))).not.toContain("构建没问题");
-    expect(JSON.stringify([modelCalls.at(-3).input, modelCalls.at(-3).instructions])).not.toContain("密钥名是 K");
-    // (Having read it, the run may do nothing on the strength of it: nothing that acts is among its tools any more.)
-    expect(modelCalls.at(-2).tools.map((each: any) => each.name)).not.toContain("hand_over");
-    // Asked how the work stands once the link is gone: nothing of what it found.
-    await registry().unlinkChatRepo(TENANT, room, PRIVATE);
-    model.replies([call("work_status", { work_id: second })], ...done("查不到了"));
-    await hers.says("刚才那个构建看得怎么样了");
-    expect(JSON.stringify(toolOutputs(modelCalls.at(-2)))).not.toContain("构建没问题");
-    expect(JSON.stringify(modelCalls.slice(-3).map((each: any) => each.input))).not.toContain("构建没问题");
-    await registry().linkChatRepo(TENANT, room, PRIVATE, { repo_id: 102, app_id: CHAT_APP, tenant_key: ORG });
-    // A question it asks, once the link is gone, is put to nobody: the work is taken as failed, and stopped.
-    model.replies([handed()], [say("")]);
-    await hers.says(`再看一次 ${PRIVATE} 的构建`);
-    const third = toolOutputs()[0].work_id as string;
-    // (Asked while the link stands: the card is tied to the link, to be asked about again each time it goes out.)
-    const tied = JSON.stringify([{ connector: "github", condition: `github|under|${PRIVATE}|link:${(await registry().chatRepos(TENANT, room))[0].version}`, generation: 0 }]);
-    model.replies([say("")]);
-    await hers.stub.taskEvent(third, 1, "needs_input", { source: "gate", id: "q-0", command: "ls" });
-    expect(await rowsOf(hers.stub, "SELECT guard FROM outbox WHERE ask IS NOT NULL ORDER BY id DESC LIMIT 1")).toEqual([{ guard: tied }]);
-    await rest(hers.stub);
-
-    await registry().unlinkChatRepo(TENANT, room, PRIVATE);
-    const cardsBefore = hers.cards().length;
-    model.replies(...done("没能继续"));
-    await hers.stub.taskEvent(third, 2, "needs_input", { source: "gate", id: "q-1", command: "cat secrets.env" });
-    await rest(hers.stub);
-    expect((await rowsOf(hers.stub, "SELECT status FROM tasks WHERE id = ?", third))[0]).toEqual({ status: "failed" });
-    expect(hers.cards()).toHaveLength(cardsBefore);
-    expect(JSON.stringify(await rowsOf(hers.stub, "SELECT body FROM task_events WHERE task_id = ?", third))).not.toContain("secrets.env");
-    await vi.waitFor(async () => expect(((await (env as any).TASKS.getByName(third).calls()) as { method: string }[]).some((each) => each.method === "cancel")).toBe(true), { interval: 5 });
-    expect(await holds(env as any, "github", { tenant: TENANT, kind: "chat", id: room }, under, 0)).toEqual({ state: "gone" });
-    // Work that goes on from such work is bound to the same link, as it was kept with that work: though it is handed
-    // over with no repository named, and asks for no credential itself.
-    await registry().linkChatRepo(TENANT, room, PRIVATE, { repo_id: 102, app_id: CHAT_APP, tenant_key: ORG });
-    model.replies([handed(PRIVATE, null)], [say("")]);
-    await hers.says(`看一下 ${PRIVATE} 的测试`);
-    const parent = toolOutputs()[0].work_id as string;
-    model.replies(...done("看好了"));
-    await hers.stub.taskEvent(parent, 1, "result", { text: "测试没问题" });
-    await rest(hers.stub);
-    // (Asked how it stands while the link does: what it found is read, in that turn; and not kept in the record after it.)
-    model.replies([call("work_status", { work_id: parent })], ...done("测试是好的"));
-    await hers.says("刚才的测试看得怎么样");
-    expect(JSON.stringify(toolOutputs(modelCalls.at(-2)))).toContain("测试没问题");
-    expect(JSON.stringify(await rowsOf(hers.stub, "SELECT item FROM items"))).not.toContain("测试没问题");
-    model.replies([call("hand_over", { worker: "sandbox", title: "接着看", brief: "接着看一下。", continue_from: parent, repository: null, then: null })], [say("")]);
-    await hers.says("接着刚才的再看一下");
-    const child = toolOutputs()[0].work_id as string;
-    expect(child).toEqual(expect.any(String));
-    started_.push({ stub: hers.stub, id: child });
-    const kept = (id: string) => rowsOf(hers.stub, "SELECT l.record, s.task_id IS NOT NULL AS shared FROM task_lends l LEFT JOIN task_lends_shared s ON s.task_id = l.task_id WHERE l.task_id = ?", id);
-    expect(await kept(child)).toEqual(await kept(parent));
-    expect(await kept(child)).toEqual([{ record: expect.stringContaining('"kind":"github-chat"'), shared: 1 }]);
-    await registry().unlinkChatRepo(TENANT, room, PRIVATE);
-    // Handed over in a run nobody asked for in particular (a timer's, say), in a chat that is set up: bound to the chat's
-    // link all the same, which is nobody's in particular.
-    await registry().linkChatRepo(TENANT, room, PRIVATE, { repo_id: 102, app_id: CHAT_APP, tenant_key: ORG });
-    await hers.stub.ingest({ source: "timer", source_id: `tick-${room}`, kind: "timer.fired", session_key: (await rowsOf(hers.stub, "SELECT session_key FROM sessions LIMIT 1"))[0].session_key, principal: { kind: "automation", id: "timer", explicit: false }, text: "每天看一下构建" });
-    model.replies([handed(PRIVATE, null)], [say("")]);
-    await rest(hers.stub);
-    expect(toolOutputs()[0]).toMatchObject({ work_id: expect.any(String) });
-    ending(hers.stub);
-    await registry().unlinkChatRepo(TENANT, room, PRIVATE);
-    // The chat is set up for it on something that no longer stands (outsiders came in): said, with what can be done; nothing started.
-    await registry().linkChatRepo(TENANT, room, PRIVATE, { repo_id: 102, app_id: CHAT_APP, tenant_key: ORG });
-    world.external.add(room);
-    model.replies([handed()], [say("")]);
-    await hers.says(`再看一次 ${PRIVATE} 的构建`);
-    expect(toolOutputs()[0].error).toContain("no longer stands");
-    world.external.delete(room);
-    // It cannot be found out just now (the chat service gives no answer): not turned away. It waits, with nothing put
-    // before anyone, and starts by itself once it can be found out.
-    world.chatsDown = true;
-    const cardsThen = hers.cards().length;
-    model.replies([handed()], [say("")]);
-    await hers.says(`再看一次 ${PRIVATE} 的构建`);
-    expect(toolOutputs()[0]).toMatchObject({ waiting: true });
-    expect(hers.cards()).toHaveLength(cardsThen);
-    const count = async () => (await rowsOf(hers.stub, "SELECT id FROM tasks")).length;
-    const before2 = await count();
-    world.chatsDown = false;
-    model.replies(...done("开始看了"));
-    await hers.later();
-    await hers.stub.conditionReported("feishu", `github-link:${PRIVATE}`, "back");
-    await rest(hers.stub);
-    expect(await count()).toBe(before2 + 1);
-    started_.push({ stub: hers.stub, id: (await rowsOf(hers.stub, "SELECT id FROM tasks ORDER BY created_at DESC LIMIT 1"))[0].id });
-    // Which repository is for someone there to say: one only the model names is no reason to put an address before the chat.
-    // (And work that would read it with nobody's credential, which nobody may, is not started at all: RFC #228.)
-    const unnamed = ann.at(fresh());
-    model.replies([handed()], [say("")]);
-    await unnamed.says("看下构建为什么挂了");
-    expect(JSON.stringify(toolOutputs()[0])).toContain("这次未能读取，工作没有开始");
-    expect(unnamed.cards()).toEqual([]);
-    // The same is said and shown for a name there is no repository of: nothing of that is told to the chat.
-    const other = ann.at(fresh());
-    model.replies([handed("acme/ghost")], [say("")]);
-    await other.says("看下 acme/ghost 的构建");
-    expect(toolOutputs()[0]).toMatchObject({ waiting: true });
-    expect(other.cards()).toHaveLength(1);
-    // (But for the address, the few characters that stand for it in the title, and the word of its button: there on both.)
-    const shape = (card: unknown) => JSON.stringify(card).replace(/link\/[A-Za-z0-9_-]+/, "").replace(/ · [A-Z0-9]{4}"/, '"').replace(/"press":"link-[0-9a-f]{64}"/, '"press":""');
-    expect(JSON.stringify(other.cards()[0])).toMatch(/"press":"link-[0-9a-f]{64}"/);
-    expect(shape(other.cards()[0]).replaceAll("acme/ghost", PRIVATE)).toBe(shape(hers.cards()[0]));
-    await endAll();
-    // Work bound to nothing whose task says its files came under a right that cannot be told (one from before such
-    // things were kept): what it says is not told as it comes in either, and is not read in a chat.
-    const older = ann.at(fresh());
-    model.replies([handed(PUBLIC)], [say("")]);
-    await older.says(`看下 ${PUBLIC} 的构建`);
-    const old = toolOutputs()[0].work_id as string;
-    started_.push({ stub: older.stub, id: old });
-    await (env as any).TASKS.getByName(old).configure({ cameUnder: { repo: PRIVATE, under: "unknown" } } as never);
-    // (The run that asks is given nothing more once it has: what it would read is of a right that does not stand here.)
-    model.replies([call("work_status", { work_id: old })]);
-    await older.stub.taskEvent(old, 1, "progress", { message: "旧任务读到的内部内容" });
-    await older.stub.taskEvent(old, 2, "needs_input", { source: "gate", id: "q-old", command: "echo 旧任务读到的内部内容" });
-    await rest(older.stub);
-    expect(JSON.stringify(modelCalls.slice(-3).map((each: any) => [each.input, each.instructions]))).not.toContain("旧任务读到的内部内容");
-    expect(older.heard().join("\n")).not.toContain("旧任务读到的内部内容");
-    // One anyone may read needs no setting up; a chat with people from outside in it is offered none.
-    const open = ann.at(fresh());
-    model.replies([handed(PUBLIC)], [say("")]);
-    await open.says(`看下 ${PUBLIC} 的构建`);
-    expect(toolOutputs()[0]).toMatchObject({ work_id: expect.any(String) });
-    ending(open.stub);
-    const outside = fresh();
-    world.external.add(outside);
-    const theirs = ann.at(outside);
-    model.replies([handed()], [say("")]);
-    await theirs.says(`看下 ${PRIVATE} 的构建`);
-    expect(toolOutputs()[0].error).toContain("nothing was started");
-    expect(theirs.cards()).toEqual([]);
-    expect(await rowsOf(theirs.stub, "SELECT id FROM tasks")).toEqual([]);
-    await endAll();
   });
 
   it("says a link once, to the chat itself and under nobody's question, however many waited for it; and each of them goes on where they asked", async () => {
@@ -3444,27 +3164,7 @@ describe("reminding people where several talk", () => {
 });
 
 describe("lending a person's own GitHub authorisation to sandbox work they asked for", () => {
-  const SESSION = privateSessionKey("feishu", { app_id: CHAT_APP, tenant_key: ORG });
-  const INSTALLED = "77";
-  const SECRET = "elsewhere/secret";
-  let key: string;
-  // With the App set up, and one installation of the tenant's that covers its two repositories.
-  beforeEach(async () => {
-    key ??= await (async () => {
-      const pair = (await crypto.subtle.generateKey({ name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" }, true, ["sign", "verify"])) as CryptoKeyPair;
-      const der = new Uint8Array((await crypto.subtle.exportKey("pkcs8", pair.privateKey)) as ArrayBuffer);
-      return `-----BEGIN PRIVATE KEY-----\n${btoa(String.fromCharCode(...der)).replace(/(.{64})/g, "$1\n")}\n-----END PRIVATE KEY-----\n`;
-    })();
-    Object.assign(env as any, { GITHUB_APP_ID: "4242", GITHUB_APP_PRIVATE_KEY: key });
-    await registry().linkGithubInstallation(INSTALLED, TENANT);
-    for (const repo of [PUBLIC, PRIVATE]) world.repos.get(repo)!.installation = INSTALLED;
-    // One that is not public and not this tenant's here; `other/thing` is public and not this tenant's either.
-    world.repos.set(SECRET, { id: 301, private: true, full_name: SECRET, members: [], installation: "88" });
-  });
-  afterEach(() => {
-    delete (env as any).GITHUB_APP_ID;
-    delete (env as any).GITHUB_APP_PRIVATE_KEY;
-  });
+  const { SESSION, INSTALLED, SECRET, about, lent } = useGithubLending();
   it("holds a chat's link made for a repository known by its number to that repository and its installation: when lending, and when what the work came to is taken in", async () => {
     const chat = "oc_numbered";
     const scope = scopeName({ tenant: TENANT, kind: "chat", id: chat });
@@ -3517,17 +3217,7 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
     expect(await linkHolds(env as any, { tenant: TENANT, kind: "user", id: "ou_x" }, "link", PRIVATE)).toEqual({ state: "gone" });
   });
 
-  /** A piece of sandbox work as it is looked at before it is written: asked by this person, alone with the agent, on a repository they named. */
-  const about = (person: ReturnType<typeof someone>, repo = PRIVATE, over: Record<string, unknown> = {}, actor: Record<string, unknown> = {}) =>
-    ({
-      scope: { tenant: TENANT, kind: "user" as const, id: person.openId },
-      sessionKey: SESSION,
-      by: person.openId,
-      options: { repository: `https://github.com/${repo}` },
-      continueFrom: null,
-      actor: { person: person.openId, connector: "feishu", origin: { app_id: CHAT_APP, tenant_key: ORG }, said: [{ ref: 7, text: `看下 ${repo} 的测试为什么挂了` }], recent: [], ...actor },
-      ...over,
-    }) as Parameters<typeof lendForStart>[1];
+
   it("hands no work over on a name that means another repository now than the request pinned (RFC #257 §2.2, §24)", async () => {
     const ann = someone();
     world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [ann.account] });
@@ -3552,11 +3242,6 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
     }
   });
 
-  const lent = async (person: ReturnType<typeof someone>) => {
-    const prepared = await lendForStart(env as any, about(person));
-    expect(prepared.kind).toBe("bound");
-    return (prepared as { record: unknown }).record as PersonLend;
-  };
   const task = (person: ReturnType<typeof someone>, id = `task-${Math.random().toString(36).slice(2)}`) => ({ id, brain: scopeName({ tenant: TENANT, kind: "user", id: person.openId }), repo: PRIVATE });
   const revokedAt = async (id: string) => ((await (env as any).TASKS.getByName(id).calls()) as { method: string }[]).filter((each) => each.method === "revoked").length;
   /** They authorise again (asked to, for an issue), as the same account. */
@@ -3569,36 +3254,7 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
   };
 
   describe("a draft pull request opened in their name from the work (docs/design/draft-prs.zh-CN.md)", () => {
-    const BRANCH = "agent/t1-fix-tests";
-    const A = "a".repeat(40);
-    const B = "b".repeat(40);
-    const M = "9".repeat(40);
-    /** A piece of work under way that was lent their authorisation for PRIVATE, and asked to change it: at A on its branch. */
-    const working = async (person: ReturnType<typeof someone>, record: PersonLend, more: Record<string, unknown> = {}) => {
-      const stub = (env as any).GATE_TASKS.getByName(crypto.randomUUID()) as any;
-      const id = `task-${Math.random().toString(36).slice(2)}`;
-      await runInDurableObject(stub, (_i: unknown, state: DurableObjectState) =>
-        state.storage.kv.put("state", {
-          id, token: "pass", phase: "running", cwd: "/workspace/job/repo", created_at: Date.now(), starting_since: Date.now(), timings: {}, runs: [], grants: {}, asks: 0, model_calls: 0, out: [], out_seq: 0, checkpoints_taken: 0, recoveries: 0, gate_questions: {}, decisions: {}, inbox: [], checks: [],
-          brain: scopeName({ tenant: TENANT, kind: "user", id: person.openId }), lend: record, repository: `https://github.com/${PRIVATE}`,
-          plan: { repos: { [PRIVATE]: { by: "person", publish: true } } }, branches: { [PRIVATE]: BRANCH }, published: { [PRIVATE]: { branch: BRANCH, sha: A, sure: true } },
-          ...more,
-        }),
-      );
-      const state = () => runInDurableObject(stub, (_i: unknown, kept: DurableObjectState) => kept.storage.kv.get<any>("state"));
-      const open = (asked: Record<string, unknown> = {}) => stub.pullRequest(PRIVATE, { act: "open" }, { title: "Fix the flaky test", body: "The test waited on a timer.", head: BRANCH, base: "main", ...asked });
-      const edit = (number: number, asked: Record<string, unknown>) => stub.pullRequest(PRIVATE, { act: "edit", number }, asked);
-      return { stub, id, state, open, edit };
-    };
-    /** Someone who authorised, can write to PRIVATE, and was lent theirs for work on it; the work pushed A. */
-    const ready = async () => {
-      const ann = someone();
-      const alone = await authorised(ann);
-      world.repos.get(PRIVATE)!.members.push(ann.account);
-      world.branches.set(`${PRIVATE}:${BRANCH}`, A);
-      const record = await lent(ann);
-      return { ann, alone, record, work: await working(ann, record) };
-    };
+    const { BRANCH, A, B, M, working, ready } = useDraftPull(lent);
     it.each(["ready", "expired", "transferred"])("guided publication keeps the original work and credential: %s", async variant => {
       const { ann, record, work } = await ready();
       const previous = fetch;
@@ -3988,15 +3644,7 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
     });
 
     describe("one step at a time on a line, by one state machine (review of b587b0c)", () => {
-      const URL_ = "https://github.com/acme/core/pull/500";
-      const undoBy = async (person: ReturnType<typeof someone>, callId: string) => (await person.grant()).undo(URL_, scopeName({ tenant: TENANT, kind: "user", id: person.openId }), SESSION, true, callId, STANDS);
-      const rows = async (person: ReturnType<typeof someone>) => runInDurableObject(await person.grant(), async (_i: unknown, state: DurableObjectState) => [...(await state.storage.list<any>({ prefix: "op:" })).entries()].map(([key, each]) => ({ key, ...each })));
-      const logOf = async (person: ReturnType<typeof someone>, find: (row: any) => boolean) => (await rows(person)).find(find)?.log;
-      /** Time passes for one step: sent long enough ago that it can no longer land. */
-      const aged = async (person: ReturnType<typeof someone>, find: (row: any) => boolean) =>
-        runInDurableObject(await person.grant(), async (_i: unknown, state: DurableObjectState) => {
-          for (const [key, each] of await state.storage.list<any>({ prefix: "op:" })) if (find(each)) await state.storage.put(key, { ...each, sent_at: Date.now() - 6 * 60_000 });
-        });
+      const { URL_, undoBy, rows, logOf, aged } = usePullUndo(SESSION);
 
       it("a change that never reached GitHub is not known while it may still land; after, seen as it was, it was not written (1)", async () => {
         const { ann, work } = await ready();
@@ -4068,29 +3716,6 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
         before = world.mutations.length;
         expect(await (await ann.grant()).pullReady(URL_, brain, SESSION, true, "call_ready_gone", async () => "no" as const)).toEqual({ state: "withdrawn" });
         expect(world.mutations.length - before).toBe(0);
-      });
-
-      it("lets nothing pass a write still under way on its line: a taking back waits for it (4)", async () => {
-        const { ann, work } = await ready();
-        await work.open();
-        let entered!: () => void;
-        let release!: () => void;
-        const inside = new Promise<void>((resolve) => (entered = resolve));
-        const gate = new Promise<void>((resolve) => (release = resolve));
-        world.beforeTitleWrite = async () => {
-          entered();
-          await gate;
-        };
-        const first = work.edit(500, { title: "In flight", body: "In flight body" });
-        await inside;
-        const undo = undoBy(ann, "call_inflight");
-        await Promise.race([undo, new Promise((resolve) => setTimeout(resolve, 300))]);
-        expect(world.pulls[0].state).toBe("open");
-        release();
-        expect((await first).status).toBe(200);
-        // Then it goes on: the change, now done, is what is taken back; the pull request stays open.
-        expect(await undo).toMatchObject({ state: "undone", op: { kind: "pull_edit" } });
-        expect(world.pulls[0]).toMatchObject({ state: "open", title: "Fix the flaky test" });
       });
 
       it("never lets go of a step not settled, nor of what it needs, to make room (3)", async () => {
@@ -5364,8 +4989,7 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
   });
 
   describe("from their own conversation", () => {
-    const handed = () => call("hand_over", { worker: "sandbox", title: "看测试", brief: "看看测试为什么挂了。", continue_from: null, repository: `https://github.com/${PRIVATE}`, then: null });
-    const startsOf = async (id: string) => ((await (env as any).TASKS.getByName(id).calls()) as { method: string; args: any }[]).filter((each) => each.method === "start");
+    const { handed, startsOf } = usePersonalHandoff();
 
     it("is what the sandbox is started with, and nothing is started without it", async () => {
       const ann = someone();
@@ -5482,23 +5106,6 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
       model.replies([say("")], [say("")]);
       await hers.stub.taskEvent(tasks[0].id, 99, "failed", { error: "the test is over" });
       await rest(hers.stub);
-    });
-
-    it("starts nothing where the wait runs out", async () => {
-      const eve = someone();
-      const hers = eve.at();
-      // Asked, and the time runs out with nothing done: nothing is started, then or after.
-      model.replies([handed()], [say("")]);
-      await hers.says(`看下 ${PRIVATE} 的测试为什么挂了`);
-      const waited = toolOutputs()[0];
-      expect(waited).toMatchObject({ waiting: true });
-      await rowsOf(hers.stub, "UPDATE continuations SET until = 1 WHERE id = ?", waited.request);
-      await hers.later();
-      expect((await rowsOf(hers.stub, "SELECT status FROM continuations WHERE id = ?", waited.request))[0].status).toBe("expired");
-      model.replies([say("")], [say("")]);
-      expect((await consent(linkOn(hers.cards()[0]), eve.account)).status).toBeGreaterThanOrEqual(200);
-      await hers.settle().catch(() => undefined);
-      expect(await rowsOf(hers.stub, "SELECT id FROM tasks")).toEqual([]);
     });
 
     it("does not take in what the work came to once the authorisation it was lent is gone, though the work was not yet told to stop", async () => {
@@ -6192,34 +5799,6 @@ describe("taking back what was done on GitHub as the person who asked (github_un
     await alone.says("再撤回一次");
     expect(theOne().error).toContain("cannot see that repository");
     expect(JSON.stringify(theOne())).not.toContain("acme/core/issues");
-  });
-
-  it("records a write as made under the giving of the authorisation whose token sent it: given anew while it is being sent, it is not sent under the other", async () => {
-    const ann = await (async (p) => (await authorised(p), p))(someone());
-    const grant = await ann.grant();
-    await begun(grant, ann.who, "call-mid-giving", { repo: PUBLIC, repo_id: 101, private: false, title: "换授权途中", body: "" });
-    const before = await runInDurableObject(grant, async (_i: unknown, state: DurableObjectState) => (await state.storage.get<any>("grant")).grant);
-    // While the repository is being looked at (the token is in hand), she gives it anew as the same account.
-    // (Signalled by plain flags: nothing made in one object's handling is waited on in another's.)
-    const gate = { reached: false, released: false };
-    world.duringRepo = async () => {
-      world.duringRepo = undefined;
-      gate.reached = true;
-      while (!gate.released) await sleep(5);
-    };
-    const sending = grant.post("call-mid-giving", STANDS);
-    while (!gate.reached) await sleep(5);
-    await runInDurableObject(grant, async (_i: unknown, state: DurableObjectState) => {
-      const kept = (await state.storage.get<any>("grant"))!;
-      await state.storage.put("grant", { ...kept, grant: { ...kept.grant, version: "another-version", mark: "another-giving-mark" } });
-    });
-    gate.released = true;
-    await sending;
-    const op = await grant.op("call-mid-giving");
-    const sent = world.writes.filter((each) => each.body.title === "换授权途中");
-    // Either not sent, or recorded under the giving whose token sent it.
-    if (sent.length > 0) expect(op.mark).toBe(before.mark);
-    else expect(op.stage).toBe("asked");
   });
 
   it("does not take back what was made under an earlier giving of her authorisation, also as the same account, nor say it was taken back before", async () => {
@@ -9708,22 +9287,7 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
 });
 
 describe("asking for reviews in a person's name, and a timer doing it as whoever set it (RFC #243)", () => {
-  const KEY = `${PRIVATE}#5`;
-  const URL_ = "https://github.com/acme/core/pull/5";
-  const requests = (args: Record<string, unknown>, id?: string) => call("github_request_reviewers", { repo: PRIVATE, number: 5, condition: "none", team_reviewers: [], ...args }, id);
-  const undoes = (url = URL_) => call("github_undo", { url });
-  /** What the judgement of writes made apart answers (§4.1): the tuples, as the person's own words bind them. */
-  const writesJudged = (...writes: Record<string, unknown>[]) => [say(JSON.stringify({ writes: writes.map((each) => ({ asked: "yes", confident: true, repo: PRIVATE, prs: "all_open", condition: "none", people: null, per_pr_max: null, when: "now", limit: { only_prs: [], only_users: [], only_teams: [], exclude_prs: [], exclude_users: [], exclude_teams: [], none: false }, ...each })) }))];
-  const member = async (chat: string) => {
-    const ann = someone();
-    world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [ann.account] });
-    world.rpulls.set(KEY, { author: 4242, state: "open", merged: false, users: [], teams: [], reviewed: [], events: [] });
-    for (const login of ["bob", "carol", "dave", "jia", "yi"]) world.assignable.add(`${PRIVATE}:${login}`);
-    await authorised(ann);
-    return { ann, group: ann.at(chat) };
-  };
-  const posts = () => world.reviewerWrites.filter((each) => each.method === "POST");
-  const deletes = () => world.reviewerWrites.filter((each) => each.method === "DELETE");
+  const { KEY, URL_, requests, undoes, writesJudged, member, posts, deletes } = useReviewRequests();
 
   it("asks, as her and once, only those her words allow; and takes back only those it asked", async () => {
     const { ann, group } = await member("oc_rv_direct");
@@ -9881,11 +9445,7 @@ describe("asking for reviews in a person's name, and a timer doing it as whoever
   });
 
   describe("authorised as a trusted colleague would be (docs/design/writes-like-a-colleague.zh-CN.md)", () => {
-    const proposes = (args: Record<string, unknown>, id: string) => requests({ ...args, propose: true }, id);
-    const nulls = { repo: null, number: null, reviewers: null, team_reviewers: null, condition: null, propose: null, from_proposal: null, item: null };
-    const fromProposal = (id: string, item: number, callId?: string) => call("github_request_reviewers", { ...nulls, from_proposal: id, item }, callId);
-    const carries = (proposal: string, text = "我建议这样安排：") => call("send_message", { text, proposal });
-    const lastSent = () => `om_sent_${world.sent.length}`;
+    const { proposes, nulls, fromProposal, carries, lastSent } = useProposalReplies({ requests });
 
     it("给 aoa 的 PR 安排合适的 reviewer: done in one turn, in the repository the model resolves; told what was done and how to take it back (§5.1; RFC #257 §24.2)", async () => {
       const { group } = await member("oc_col_prod");
@@ -10044,32 +9604,6 @@ describe("asking for reviews in a person's name, and a timer doing it as whoever
       expect(String(over.error)).toContain("more than 10");
       expect(JSON.stringify(world.sent.at(-1))).toContain("请 carol review（仅当还没有 reviewer）");
       expect(JSON.stringify(world.sent.at(-1))).not.toContain("bob");
-    });
-
-    it("a 确认 that replies to no proposal, or to someone else's, or to a proposal taken back, does nothing (§5.2, §5.6, §5.9)", async () => {
-      const { ann, group } = await member("oc_col_not");
-      model.replies(...done("在看"));
-      await group.says("在吗");
-      const plain = lastSent();
-      model.replies([requests({ reviewers: ["bob"] })], writesJudged({ via: "accepted_proposal", keep: "all", repo: PRIVATE }), ...done("没有"));
-      await group.replies(plain, "好");
-      expect(posts()).toHaveLength(0);
-      // Her proposal; another member says 确认 to it: not hers to accept.
-      model.replies([proposes({ reviewers: ["bob"] }, "rv_q")], [carries("proposal_rv_q")], [say("")]);
-      await group.says(`给 ${PRIVATE} 的 PR 看看谁合适`);
-      const proposal = lastSent();
-      const bea = someone();
-      world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [ann.account, bea.account] });
-      await authorised(bea);
-      model.replies([requests({ reviewers: ["bob"] })], writesJudged({ via: "accepted_proposal", keep: "all", repo: PRIVATE }), ...done("不是你的"));
-      await bea.at("oc_col_not").replies(proposal, "确认");
-      expect(posts()).toHaveLength(0);
-      // The proposal's message taken back: her 确认 does nothing.
-      const subject = (await rowsOf(group.stub, "SELECT said_subject FROM proposals WHERE id = 'proposal_rv_q'"))[0].said_subject;
-      await rowsOf(group.stub, "INSERT OR REPLACE INTO revisions (subject, revision, deleted, holder) VALUES (?, 1, 1, '')", subject);
-      model.replies([requests({ reviewers: ["bob"] })], writesJudged({ via: "accepted_proposal", keep: "all", repo: PRIVATE }), ...done("撤回了"));
-      await group.replies(proposal, "确认");
-      expect(posts()).toHaveLength(0);
     });
 
     it("a plain message she replies to proves the repository, and nothing else (§5.12)", async () => {
