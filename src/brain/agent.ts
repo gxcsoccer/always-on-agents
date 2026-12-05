@@ -1,5 +1,6 @@
 import type { ConnectorViewer } from "../connector-viewer";
-import { sameEntry, type TurnAuthority } from "../run-panel";
+import { mayStopTurn } from "./turn-stops";
+import { openOutcome, sameEntry, type TurnAuthority } from "../run-panel";
 import { verifiedGithubEntry } from "../connectors/github-viewer";
 import { lowReply, lowHolds } from "./github-low-approvals";
 import { githubWriteMode } from "../connectors/github-dispatch";
@@ -441,7 +442,8 @@ export class BrainAgent extends DurableObject<Env> {
       this.ctx.waitUntil(shadow(() => observeDisclosure(r, sources, visible)));
       if (!visible) return false;
     }
-    return this.#operationChat.stands(r,winner);
+    if (this.#store.stops.fenced("run",r.origin.run)) return false;
+    return await this.#operationChat.stands(r,winner) && !this.#store.stops.fenced("run",r.origin.run);
   }
 
   async #operationVisible(id:string) {
@@ -892,7 +894,7 @@ export class BrainAgent extends DurableObject<Env> {
 
   // ------------------------------------------------------------------ the wake cycle
 
-  async readTurnPanel(id: string, viewer: ConnectorViewer) {
+  async #turnAccess(id: string, viewer: ConnectorViewer) {
     const scope = this.#store.scope();
     const turns = this.#store.turns;
     const record = turns?.get(id);
@@ -901,15 +903,37 @@ export class BrainAgent extends DurableObject<Env> {
     const registeredAdmin = viewer.role === "agentAdmin" && await registry(this.env).isConnectorAdmin(scope.tenant,viewer.entry);
     const owner = sameEntry(authority.entry,viewer.entry);
     let member = false;
-    if (authority.entry?.issuer === "feishu" && authority.entry.realm === viewer.entry.realm) {
+    if (viewer.entry.issuer === "feishu" && authority.entry?.issuer === "feishu" && authority.entry.realm === viewer.entry.realm) {
       const who = await verifiedGithubEntry(this.env,scope.tenant,viewer.entry);
       if (who) member = scope.kind === "user" ? owner && scope.id === who.open_id :
         scope.kind === "chat" && await standsInChat(this.env,who.chat_app_id,scope.id,who.open_id,who.tenant_key) === "yes";
     }
     if (!registeredAdmin && !member) return null;
-    const current = turns.get(id);
-    if (!current) return null;
-    return turns.panel(current,member && owner,false,viewer.entry);
+    const inputs = this.#store.stops.inputs(id);
+    const batch = authority.kind === "workflow" && this.#store.rows<{source:string}>("SELECT source FROM turn_origins WHERE kind='workflow' AND turn=?",id)[0]?.source;
+    const controller = !!batch && member && await this.#workflows.mayStopBatch(batch,viewer.entry);
+    const admin = registeredAdmin && await registry(this.env).isConnectorAdmin(scope.tenant,viewer.entry);
+    if (!member && !admin) return null;
+    return { detailed:member && owner, canControl:mayStopTurn(viewer.entry,inputs,member,admin,controller), inputs };
+  }
+
+  async readTurnPanel(id: string, viewer: ConnectorViewer) {
+    const access = await this.#turnAccess(id,viewer);
+    const turns = this.#store.turns;
+    const record = turns?.get(id);
+    if (!access || !turns || !record) return null;
+    return turns.panel(record,access.detailed,openOutcome(record.outcome) && access.canControl,viewer.entry);
+  }
+
+  async stopTurn(id: string, viewer: ConnectorViewer, revision: number) {
+    const access = await this.#turnAccess(id,viewer);
+    if (!access?.canControl || !viewer.entry || !this.#store.turns?.get(id)) return null;
+    // New members of a coalesced batch need their own authorization.
+    if (JSON.stringify(access.inputs) !== JSON.stringify(this.#store.stops.inputs(id))) return null;
+    const result = this.#store.stops.stop(id,revision,viewer.entry,request=>this.#requests.endRequest(request,"cancelled","the turn was stopped"));
+    const record = this.#store.turns.get(id)!;
+    if (result === "stopped") await this.#wakeBy(Date.now());
+    return {result, panel:this.#store.turns.panel(record,access.detailed,false,viewer.entry)};
   }
 
   async workflowEventReady(repository:string) {
@@ -920,6 +944,7 @@ export class BrainAgent extends DurableObject<Env> {
     this.#listed();
     let failed = false;
     try {
+      await this.#store.stops.settle((session,task) => this.#tasks.cancel(session,task));
       this.#runner.owed(Date.now());
       await this.#timers.fireDue(Date.now(), this.env);
       this.#requests.deadlines(Date.now());
@@ -974,6 +999,8 @@ export class BrainAgent extends DurableObject<Env> {
   async #rearm(): Promise<void> {
     const now = Date.now();
     const candidates: number[] = [];
+    const cancellation = this.#store.stops.nextWakeAt();
+    if (cancellation !== null) candidates.push(cancellation);
     const active = this.#runner.activeRun();
     if (active) candidates.push(active.retry_at ?? now + 1_000);
     else if (this.#store.rows("SELECT 1 FROM inbox WHERE status = 'pending' LIMIT 1").length > 0) candidates.push(now + 200);

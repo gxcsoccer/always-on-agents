@@ -93,13 +93,14 @@ export function notSteered(store: BrainStore, task: string, binding: ReviewBindi
     AND (json_extract(i.principal, '$.id') = ? OR i.run_id = r.run_id) LIMIT 1`, task, since, binding.who).length;
 }
 
-export async function postCheckedReview(env: Env, worker: Worker | undefined, task: string, b: ReviewBinding, text: unknown): Promise<ReviewOutcome> {
+export async function postCheckedReview(env: Env, worker: Worker | undefined, task: string, b: ReviewBinding, text: unknown, stopped = () => false): Promise<ReviewOutcome> {
   const proof = await pinnedReview(worker)?.readEvidence(env, task);
   if (!proof) return { state: "incomplete", reason: "执行器没有提供该任务的审阅记录" };
   if (proof.task !== task) return { state: "incomplete", reason: "审阅记录属于另一个任务" };
   if (proof.base !== b.target.base.sha || proof.head !== b.target.head.sha) return { state: "incomplete", reason: "审阅记录的 base 或 head 与冻结的提交不符" };
   if (proof.text !== text) return { state: "incomplete", reason: "任务报告与执行器保存的审阅内容不一致" };
   if (proof.restricted !== false) return { state: "restricted", source: sourceCategory(proof.source) };
+  if (stopped()) return {state:"incomplete",reason:"The turn was stopped."};
   return publishReviewReport(env, b, task, proof.text);
 }
 

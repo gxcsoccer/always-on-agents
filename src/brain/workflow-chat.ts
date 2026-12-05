@@ -699,6 +699,18 @@ export class WorkflowChat {
       async () => !!(await owner.pending(source.actor, p.ref)) && !!this.source(this.event(p.source)),
     );
   }
+  /** Evaluate the existing workflow owner's control policy for this exact firing and saved generation. */
+  async mayStopBatch(batch: string, entry: ChatSource["actor"]["entry"]): Promise<boolean> {
+    const job = this.store.rows<{id:string; generation:number; source:string; config:string}>(`SELECT j.id,j.generation,j.source,j.config FROM workflow_jobs j
+      JOIN workflow_batches b ON j.id=b.binding AND j.generation=b.generation WHERE b.id=?`,batch)[0];
+    if (!job) return false;
+    const source: ChatSource = JSON.parse(job.source);
+    if (entry.issuer !== source.actor.entry.issuer || entry.realm !== source.actor.entry.realm) return false;
+    const actor = { ...source.actor, entry };
+    const owner = this.owner({...source,actor},await catalog(),JSON.parse(job.config));
+    return !!await owner.mayControl(actor,job.id) && this.store.rows("SELECT 1 FROM workflow_jobs WHERE id=? AND generation=?",job.id,job.generation).length > 0;
+  }
+
   async stopTargets(event: InboxRow): Promise<StopTarget[]> {
     const source = this.source(event);
     if (!source || (this.ports.revisit && !(await this.ports.revisit(event)))) return [];

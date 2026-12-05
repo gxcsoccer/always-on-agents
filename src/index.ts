@@ -45,8 +45,8 @@ export default {
         // Awaited here, so that something going wrong in it is answered as that below, not left to the platform.
         return await admin(request, env, path.slice(2), url);
       }
-      if (path[1] === "agents" && path[3] === "runs" && path.length === 5) {
-        return await runPanelRoute(request,env,path[2],path[4]);
+      if (path[1] === "agents" && path[3] === "runs" && (path.length === 5 || (path.length === 6 && path[5] === "stop"))) {
+        return await runPanelRoute(request,env,path[2],path[4],path[5] === "stop");
       }
       if (path[1] === "agents" && path[3] === "connectors") {
         const readiness = path[5] === "readiness" && path.length === 6;

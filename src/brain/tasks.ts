@@ -813,6 +813,7 @@ export class Tasks implements Wakes {
       const looked = attach.length > 0 ? this.#a.look(run, sessionKey, attach) : undefined;
       // The task and its row in the index of work exist together or not at all.
       this.#s.transaction(() => {
+        if (this.#s.stops.fenced("run",run.id)) throw new Error("The turn was stopped.");
         this.#s.sql.exec(
           "INSERT INTO tasks (id, op_id, worker, title, brief, session_key, requested_by, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
           id,
@@ -1012,6 +1013,7 @@ export class Tasks implements Wakes {
       if (live !== "yes") return (basisNow = live), undefined;
       const given = this.#material(String(task.id));
       if (!given) return (withheld = true), Promise.resolve(undefined);
+      if (this.#s.stops.fenced("task",String(task.id))) return undefined;
       this.#startSent(String(task.id));
       return within(worker.start!(this.#b.env, { id: task.id, brief, title: String(task.title ?? ""), options, brain: this.#s.scopeName(), ...(typeof task.requested_by === "string" ? { by: task.requested_by } : {}), ...this.#lendOf(String(task.id)), accept_by: Number(task.created_at) + ACCEPT_WITHIN_MS, bounds, ...(follows !== null ? { continue_from: follows } : {}), ...given }), Math.max(1, until - Date.now())).catch(() => undefined);
     };
@@ -1351,6 +1353,7 @@ export class Tasks implements Wakes {
       }
       let answer: Started | undefined;
       try {
+        if (this.#s.stops.fenced("task",row.task_id)) continue;
         this.#startSent(row.task_id);
         answer = await within(worker.start(this.#b.env, { id: row.task_id, brief: String(task.brief), title: String(task.title ?? ""), options: own(worker, JSON.parse(row.options) as Record<string, unknown>), brain: this.#s.scopeName(), ...(typeof task.requested_by === "string" ? { by: task.requested_by } : {}), ...this.#lendOf(row.task_id), accept_by: started + ACCEPT_WITHIN_MS, bounds: this.#boundsOf(task), ...(from ? { continue_from: from } : {}), ...given }), Math.min(left(), CONFIRM_CALL_MS));
       } catch {
@@ -1924,7 +1927,8 @@ export class Tasks implements Wakes {
     let body = report;
     let gone = false;
     let worker: Worker | undefined;
-    const review = taskReview(this.#s, taskId);
+    const stopped = () => this.#s.stops.fenced("task",taskId);
+    const review = !stopped() && taskReview(this.#s, taskId) || undefined;
     let reviewOutcome: ReviewOutcome | undefined;
     if (review && kind === "progress") body = { text: "Review in progress." };
     const reviewQuestion = review && kind === "needs_input";
@@ -1988,7 +1992,7 @@ export class Tasks implements Wakes {
       const existing = this.#s.meta(`pr_review_receipt:${taskId}`);
       if (!existing) {
         reviewOutcome = kind === "result" && !gone && notSteered(this.#s, taskId, review)
-          ? await postCheckedReview(this.#b.env, worker, taskId, review, body.text)
+          ? await postCheckedReview(this.#b.env, worker, taskId, review, body.text, stopped)
           : { state: "incomplete", reason: kind === "failed" ? "审阅任务执行失败" : kind === "lost" ? "审阅任务已失联" : gone ? "审阅请求或读取权限已失效" : "原请求后收到了新的指示" };
         // Leave the numbered report in the worker outbox until the unclaimed review can be checked again.
         if (reviewOutcome.state === "retryable") throw new Error("Review was not claimed. Retry this report.");
@@ -2014,7 +2018,7 @@ export class Tasks implements Wakes {
       // What work came to, or failed on, or asks, reported after the work has ended here: nobody was
       // asked whether what it was allowed under stands, and nothing of it is taken in. So nothing of what it
       // says is kept either, only that it was reported and what was spent.
-      if ((kind === "result" || kind === "failed" || kind === "needs_input") && TERMINAL_TASK.has(String(task.status))) body = { ...(body.usage !== undefined ? { usage: body.usage } : {}), ...(body.model_calls !== undefined ? { model_calls: body.model_calls } : {}) };
+      if (stopped() || ((kind === "result" || kind === "failed" || kind === "needs_input") && TERMINAL_TASK.has(String(task.status)))) body = { ...(body.usage !== undefined ? { usage: body.usage } : {}), ...(body.model_calls !== undefined ? { model_calls: body.model_calls } : {}) };
       this.#s.sql.exec("INSERT INTO task_events (task_id, seq, kind, body, at) VALUES (?, ?, ?, ?, ?)", taskId, seq, kind, JSON.stringify(body), Date.now());
 
       const text = typeof body.message === "string" ? body.message : typeof body.text === "string" ? body.text : "";
@@ -2026,6 +2030,11 @@ export class Tasks implements Wakes {
         if (spent > 0) this.#b.spend(Math.min(spent, 50_000_000));
         return spent;
       };
+      if (stopped()) {
+        const terminal = kind === "result" || kind === "failed" || kind === "lost";
+        if (terminal && !TERMINAL_TASK.has(task.status)) this.#set(taskId,kind === "result" ? "succeeded" : kind,{});
+        return {known:true,wake:false,terminal,spent:spend()};
+      }
       let applied = true;
       // Any word from the worker shows that it began: one whose start was not answered is running from here on.
       if (task.status === "unconfirmed" && (kind === "progress" || kind === "recovered")) {
