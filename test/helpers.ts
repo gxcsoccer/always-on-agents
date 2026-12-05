@@ -18,6 +18,7 @@ const script: (Output[] | { status: number; body: string })[] = [];
 /** The request bodies the Brain sent to the model. */
 export const modelCalls: any[] = [];
 let workerDecision: string | undefined;
+const workerReadings = new Map<string, string>();
 
 // Check every serialized variant, even in runs where the Brain catches provider errors.
 const validTables = new Set<string>();
@@ -35,6 +36,7 @@ export function toolOutputs(): any[] {
 export function installFakeModel() {
   script.length = 0;
   workerDecision = undefined;
+  workerReadings.clear();
   modelCalls.length = 0;
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
@@ -53,8 +55,10 @@ export function installFakeModel() {
     }
     modelCalls.push(body);
     if (body.text?.format?.name === "worker_approval_reply") {
-      if (workerDecision === "unavailable") return new Response("unavailable", { status: 400 });
-      return Response.json({ status: "completed", output: [say(JSON.stringify({ decision: workerDecision ?? "uncertain" }))] });
+      const parts = JSON.parse(body.input[0].content).member_reply as { line: string }[];
+      const result = workerReadings.get(parts.map(part => part.line).join("\n")) ?? workerDecision;
+      if (result === "unavailable") return new Response("unavailable", { status: 400 });
+      return Response.json({ status: "completed", output: [say(JSON.stringify({ decision: result ?? "uncertain" }))] });
     }
     const next = script.shift();
     if (!next) throw new Error("the fake model was called more often than the test scripted");
@@ -64,7 +68,10 @@ export function installFakeModel() {
 }
 
 export const model = {
-  workerReply(decision: "approve" | "veto" | "uncertain" | "unavailable") { workerDecision = decision; },
+  workerReply(decision: "approve" | "veto" | "uncertain" | "unavailable", words?: string) {
+    if (words === undefined) workerDecision = decision;
+    else workerReadings.set(words, decision);
+  },
   replies(...outputs: Output[][]) {
     script.push(...outputs);
   },

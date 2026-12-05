@@ -36,7 +36,7 @@ In Feishu the question is a card with buttons. Pressing a button is the same as 
 
 | Rule | Enforced in |
 |---|---|
-| Any eligible member can refuse in plain words under the question, or at the same destination when the question is unambiguous. This also applies while a decision is queued or waiting for its worker receipt. | `Tasks.answer`, `decidingReply` |
+| Any eligible member can refuse in plain words under the question, or at the same destination when the question is unambiguous. For a separate message the model must identify a refusal of the actual worker action. Unrelated chat leaves the question open. If the reader is unavailable the worker waits. These checks also apply to queued replies and unacknowledged decisions. | `Tasks.answer`, `decidingReply` |
 | A refusal from **any** member wins over an approval, whichever came first, including one still waiting in the inbox. | `Tasks.answer` |
 | A refusal that arrives after the worker already acted on an approval is reported as too late, and the approval stays attributed to whoever gave it. | `Tasks.answer`, `TaskSandbox.answer` |
 

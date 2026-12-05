@@ -1180,16 +1180,44 @@ describe("tasks and approvals", () => {
     expect(await answersSent(id)).toEqual([]);
   });
 
-  it("gives a bystander's plain refusal precedence over the requester's later consent", async () => {
+  it.each([
+    ["carol", "别忘了周五开会"],
+    ["bob", "I am not sure lunch is ready"],
+  ])("keeps %s's unrelated chat from vetoing the worker action: %s", async (user, words) => {
+    const { stub, id } = await taskAwaitingApproval();
+    model.workerReply("uncertain", words);
+    model.replies([say("")]);
+    await stub.ingest(message(words, { user, session_key: "chat" }));
+    await wake(stub);
+    model.workerReply("approve", "同意");
+    expect(await reply(stub, id, "bob", "同意")).toMatchObject({ ok: true, decided_by: "bob" });
+    expect(await answersSent(id)).toMatchObject([{ decision: "allow" }]);
+  });
+
+  it.each(["这个先别跑，会删生产数据", "我反对执行这项操作"])("gives a bystander's plain refusal precedence over the requester's later consent: %s", async words => {
     const { stub, id } = await taskAwaitingApproval();
     model.replies([say("")]);
-    await stub.ingest(message("不行，这一步先等等", { user: "carol", session_key: "chat" }));
+    model.workerReply("veto", words);
+    await stub.ingest(message(words, { user: "carol", session_key: "chat" }));
     await wake(stub);
     model.workerReply("approve");
     expect((await reply(stub, id, "bob", "同意")).error).toContain("refuses this");
     expect(await answersSent(id)).toHaveLength(0);
     expect(await reply(stub, id, "bob", "请按她的意思暂停", "deny")).toMatchObject({ ok: true, decided_by: "carol" });
     expect(await answersSent(id)).toMatchObject([{ decision: "deny" }]);
+  });
+
+  it("leaves an approval pending when a possible refusal cannot be read, then retries", async () => {
+    const { stub, id, code } = await taskAwaitingApproval();
+    const words = "别忘了周五开会";
+    model.workerReply("unavailable", words);
+    model.replies([say("")]);
+    await stub.ingest(message(words, { user: "carol", session_key: "chat" }));
+    await wake(stub);
+    expect((await reply(stub, id, "bob", `approve ${code}`)).error).toContain("could not be checked");
+    expect(await answersSent(id)).toHaveLength(0);
+    model.workerReply("uncertain", words);
+    expect(await reply(stub, id, "bob", `approve ${code}`)).toMatchObject({ ok: true, decided_by: "bob" });
   });
 
   it("keeps worker-written claims separate from an ambiguous member reply", async () => {
@@ -1295,6 +1323,7 @@ describe("tasks and approvals", () => {
     // that the refusal behind it is not part of the run that handles the approval.
     const chatter = "x".repeat(49_000);
     for (let i = 0; i < 3; i++) await stub.ingest(message(chatter, { user: "carol", session_key: "chat" }));
+    model.workerReply("veto", "不行");
     await stub.ingest(message("不行", { user: "carol", session_key: "chat" }));
 
     model.replies([call("answer_task", { task_id: id, decision: "allow", reason: "" })], [say("")], [say("")]);
@@ -1328,12 +1357,14 @@ describe("tasks and approvals", () => {
     // The worker has the approval, but its acknowledgement was lost: the task row still shows the question.
     const reopen = () =>
       runInDurableObject(stub, (_instance: unknown, state: DurableObjectState) => {
+        state.storage.sql.exec("UPDATE outbox SET closed=NULL WHERE idem=?", `ask:${id}:1`);
         state.storage.sql.exec("UPDATE tasks SET status = 'needs_input', pending = json_object('id', 'q-1', 'code', ?, 'ask', (SELECT idem FROM outbox WHERE idem LIKE 'ask:%' LIMIT 1), 'asked_at', 0) WHERE id = ?", code, id);
       });
     await reopen();
 
     // Someone asks about something else; the model tries again. The recorded approval is delivered again.
-    expect(await reply(stub, id, "carol", "how is it going?")).toMatchObject({ ok: true, decision: "allow", decided_by: "bob" });
+    model.workerReply("uncertain", "别忘了周五开会");
+    expect(await reply(stub, id, "carol", "别忘了周五开会")).toMatchObject({ ok: true, decision: "allow", decided_by: "bob" });
     expect((await answersSent(id)).map((a: any) => a.decision)).toEqual(["allow", "allow"]);
 
     // A refusal now is judged afresh and sent, but the worker already acted on the approval, and the
