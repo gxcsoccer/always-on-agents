@@ -76,8 +76,10 @@ export class TurnRuns {
     return true;
   }
   merge(member: string, canonical: string) {
-    if (member !== canonical && this.decide(member,"merged","coalesced"))
+    if (member !== canonical && this.decide(member,"merged","coalesced")) {
       this.db.exec("UPDATE turn_runs SET merged_into=? WHERE id=?",canonical,member);
+      this.db.exec("UPDATE turn_runs SET revision=revision+1 WHERE id=?",canonical);
+    }
   }
   claim(run: string, inputs: {id:number}[]) {
     const ids = inputs.map(e => this.from("inbound",String(e.id)));
@@ -103,7 +105,14 @@ export class TurnRuns {
   input(sqlId: number, e: InboundEvent, now: number) {
     const parent = e.source === "worker" ? this.from("task",e.principal.id) : undefined;
     if (parent) this.link("inbound",String(sqlId),parent);
-    const id = parent ?? this.admit("inbound",String(sqlId),inputAuthority(e),now);
+    const authority = inputAuthority(e);
+    if (authority.kind === "timer" && e.principal.kind === "timer" && e.kind === "timer") {
+      const row = this.db.exec<{delegation:string|null}>("SELECT delegation FROM timers WHERE id=?",e.principal.id).toArray()[0];
+      const setter = row?.delegation && JSON.parse(row.delegation);
+      if (setter?.connector === "feishu" && setter.origin?.app_id && setter.origin.tenant_key && setter.person)
+        authority.entry = {issuer:"feishu",realm:JSON.stringify([setter.origin.app_id,setter.origin.tenant_key]),subject:setter.person};
+    }
+    const id = parent ?? this.admit("inbound",String(sqlId),authority,now);
     if (!parent) this.db.exec("UPDATE turn_runs SET input_ref=? WHERE id=?",sqlId,id);
     this.start(id,"input:"+sqlId,"inbound","receive",now);
     this.end(id,"input:"+sqlId,now);

@@ -311,6 +311,7 @@ export class Requests implements Wakes {
       this.#s.setMeta(`waited:${id}`, JSON.stringify({ request: twice.id, run: run.id }));
       return { waiting: true, request: twice.id, note: shows ? WAITING_NOTE : UNDER_WAY_NOTE };
     }
+    if (this.#s.stops.fenced("run",run.id)) throw new Error("The turn was stopped.");
     this.#keeping(waiting.interaction, () => {
       // A way in meant for the person alone goes to them directly: where that is, the connector
       // says from where the request verifiably came and who made it. The tool names no address.

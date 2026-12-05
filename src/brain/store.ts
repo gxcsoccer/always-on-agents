@@ -5,6 +5,7 @@
  */
 import { type InboundEvent, type Scope, type Target, parseScope } from "../events";
 
+import { TurnStops } from "./turn-stops";
 import { TurnRuns } from "./turn-runs";
 
 export type Row = Record<string, any>;
@@ -47,6 +48,7 @@ export class BrainStore {
   readonly #ctx: DurableObjectState;
 
   readonly turns?: TurnRuns;
+  readonly stops = new TurnStops(this);
 
   constructor(ctx: DurableObjectState, outcomeMode?: string) {
     this.#ctx = ctx;
@@ -132,6 +134,7 @@ export class BrainStore {
     // What it supersedes is what still waits under its key (what has been taken up is left alone),
     // and is kept, as dropped. Under the key is only what was said to be so here: nothing a
     // connector happens to put in an event's own data counts.
+    const stoppedWorker = event.source === "worker" && this.stops.fenced("task",event.principal.id);
     const latest = event.supersedes;
     const KEY = "json_extract(data, '$.supersedes.key')";
     const before = latest ? this.rows<{ at: number; void: number }>("SELECT at, void FROM latest_states WHERE source = ? AND key = ?", event.source, latest.key)[0] : undefined;
@@ -157,9 +160,9 @@ export class BrainStore {
       event.reply_to ? JSON.stringify(event.reply_to) : null,
       Date.now(),
       // (Written as it stands from the first: one that came late, or only ends the others, never waits.)
-      latest && (late || latest.void) ? "dropped" : "pending",
+      stoppedWorker || (latest && (late || latest.void)) ? "dropped" : "pending",
     );
-    if (this.turns && !late && !latest?.void) {
+    if (this.turns && !stoppedWorker && !late && !latest?.void) {
       const stored = this.rows<{id:number; received_at:number}>("SELECT id,received_at FROM inbox WHERE source=? AND source_id=?",event.source,event.source_id)[0];
       this.turns.input(stored.id,event,stored.received_at);
     }

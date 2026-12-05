@@ -1,11 +1,12 @@
-import { apiError, connectorViewer, invisible } from "./connector-viewer";
+import { apiError, apiJson, connectorViewer, invisible } from "./connector-viewer";
 import { digest } from "./connectors/declarations/content";
 import type { Env } from "./env";
 import { parseScope, scopeName } from "./events";
 
-export async function runPanelRoute(request: Request, env: Env, agent: string, id: string): Promise<Response> {
+export async function runPanelRoute(request: Request, env: Env, agent: string, id: string, stop = false): Promise<Response> {
   if (env.RUN_OUTCOMES !== "record") return invisible();
-  if (request.method !== "GET") return apiError(405,"method_not_allowed","Use GET.");
+  const method = stop ? "POST" : "GET";
+  if (request.method !== method) return apiError(405,"method_not_allowed",`Use ${method}.`);
   const viewer = await connectorViewer(request,env,agent,false);
   if (viewer instanceof Response) return viewer;
   const scope = new URL(request.url).searchParams.get("scope");
@@ -14,7 +15,16 @@ export async function runPanelRoute(request: Request, env: Env, agent: string, i
     const address = parseScope(scope);
     if (address.tenant !== agent || scopeName(address) !== scope) return invisible();
   } catch { return invisible(); }
-  const panel = await env.BRAIN.getByName(scope).readTurnPanel(id,viewer);
+  const brain = env.BRAIN.getByName(scope);
+  if (stop) {
+    const body = await request.json<{expected_revision?: number}>().catch(() => null);
+    const expected = body?.expected_revision;
+    if (!Number.isSafeInteger(expected) || expected! < 1) return apiError(400,"invalid_revision","Supply the positive expected_revision.");
+    const result = await brain.stopTurn(id,viewer,expected!);
+    if (!result) return invisible();
+    return apiJson(result.panel,result.result === "stale" ? 409 : 200);
+  }
+  const panel = await brain.readTurnPanel(id,viewer);
   if (!panel) return invisible();
   // Reauthorize and hash the admitted representation. Membership and receipt detail can change at the same outcome revision.
   const etag = '"' + panel.revision + "-" + await digest(JSON.stringify(panel)) + '"';

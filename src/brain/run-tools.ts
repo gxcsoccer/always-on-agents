@@ -1139,6 +1139,7 @@ export class RunTools {
           };
           let result: unknown;
           try {
+            if (this.#s.stops.fenced("run",run.id)) throw new Error("The turn was stopped.");
             result = await found.run({
               lowApproval,
               githubLowPolicy: (scope, tool, repo, args) => checkLowApproval(this.#s, this.#b.env,

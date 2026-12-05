@@ -211,6 +211,7 @@ export class Outbox implements Wakes {
   }
 
   enqueue(idem: string, sessionId: string, runId: string | null, text: string, ask?: ApprovalQuestion, review?: CodeReview, bound?: { continuation?: Continuation; interaction?: string; target?: string; authored?: boolean; mention?: (target: string) => string[]; names?: () => Record<string, string>; run?: string | null; private?: boolean }): { ok: true } {
+    if (this.#s.stops.fenced("run",bound?.run ?? runId) || this.#s.stops.fenced("request",bound?.continuation?.id) || this.#s.stops.fenced("outbox",idem)) return {ok:true};
     const { target, own } = this.whereTo(sessionId, { ...bound, run: bound?.run ?? runId });
     if (!target) throw new Error("there is nowhere to send a message in this conversation");
     const now = Date.now();
@@ -577,6 +578,7 @@ export class Outbox implements Wakes {
       if (!markStarted()) throw new GithubDeliveryChanged();
       githubClaimed = true;
     };
+    if (this.#s.stops.fenced("run",row.run_id) || this.#s.stops.fenced("outbox",row.idem) || this.#s.stops.fenced("request",row.continuation)) return false;
     if (target.connector !== "github") this.#s.sql.exec("UPDATE outbox SET started = 1, uncertain = 1, first_attempt_at = COALESCE(first_attempt_at, ?), wire = ? WHERE id = ?", Date.now(), wire, row.id);
     try {
       // The time it was written goes along, so a retry looks for an earlier attempt in the same place every time.
@@ -587,7 +589,7 @@ export class Outbox implements Wakes {
       // If an earlier attempt had in fact been posted, that is when people could first answer it.
       const sentAt = receipt?.posted_at ?? Date.now();
       this.#s.transaction(() => {
-        const sent = this.#s.rows<{ private: number; guard: string | null; reads: string | null }>("UPDATE outbox SET status = 'sent', sent_at = ?, error = NULL, receipt = ? WHERE id = ? AND status = ? RETURNING private, guard, reads", sentAt, receipt ? JSON.stringify(receipt) : null, row.id, status)[0];
+        const sent = this.#s.rows<{ private: number; guard: string | null; reads: string | null }>("UPDATE outbox SET status = 'sent', sent_at = ?, error = NULL, receipt = ? WHERE id = ? AND (status = ? OR (status = 'unverified' AND started=1 AND error='turn_stopped_after_claim')) RETURNING private, guard, reads", sentAt, receipt ? JSON.stringify(receipt) : null, row.id, status)[0];
         // (The system's words of a watched repository: what they told is kept with the very step that keeps them sent.)
         if (sent && this.#s.turns) {
           if (row.ask && !row.closed) this.#s.turns.decide(this.#s.turns.from("outbox",row.idem),"waiting_confirmation","question_shown");
@@ -668,7 +670,7 @@ export class Outbox implements Wakes {
       // that is what is recorded, not that it failed. Approval questions keep their own reckoning.
       const gaveUp = uncertain && window !== undefined ? "unverified" : "dead";
       this.#s.transaction(() => {
-        this.#s.sql.exec("UPDATE outbox SET status = ?, attempts = ?, next_at = ?, error = ?, uncertain = ? WHERE id = ?", dead ? gaveUp : status, attempts, nextAt, why, uncertain ? 1 : 0, row.id);
+        this.#s.sql.exec("UPDATE outbox SET status = ?, attempts = ?, next_at = ?, error = ?, uncertain = ? WHERE id = ? AND status = ?", dead ? gaveUp : status, attempts, nextAt, why, uncertain ? 1 : 0, row.id, status);
         // (The system's words of a watched repository given up on: what they were to tell is settled in this same step.)
         if (dead && isWatchWords(row.idem)) this.#b.watchFailed(row, gone ? "gone" : gaveUp);
         // (A reminder's notice given up on: never delivered, to be asked again.)
