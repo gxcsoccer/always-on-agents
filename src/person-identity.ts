@@ -1,10 +1,15 @@
 import type { Entry } from "./connectors/declarations";
 
-/** The authenticated entry is always first. Only the other entry may extend read visibility. */
-export type ViewerEntries = readonly [authenticated: Entry] | readonly [authenticated: Entry, linked: Entry];
+/** Recheck the generation before acting through a linked entry. */
+export type ViewerLink = { entry: Entry; generation: number };
+
+/** The actor stays first. Its counterpart can expose owned records and authorize their stop or revocation. */
+export type ViewerEntries = readonly [authenticated: Entry] | readonly [authenticated: Entry, linked: ViewerLink];
+
+export type ViewerAttribution = { actor: Entry; on_behalf_of?: Entry };
 
 /** Return the live counterpart in this tenant, or null. The storage owner checks the current link and membership. */
-export type LookupViewerLink = (tenant: string, authenticated: Entry) => Promise<Entry | null>;
+export type LookupViewerLink = (tenant: string, authenticated: Entry) => Promise<ViewerLink | null>;
 
 const noViewerLink: LookupViewerLink = async () => null;
 
