@@ -1,8 +1,8 @@
 import { Fragment, useEffect, useRef, useState } from "react";
 import { Prose } from "./Prose";
-import { dayOf, type WorkSummary } from "./work";
+import { attentionFor, dayOf, type WorkSummary } from "./work";
 import { chatWorkLinks } from "./chat-work";
-import { Composer } from "./components/Composer";
+import { Button, Composer, Message as ChatMessage, ReplyStatus } from "./ui";
 import { WorkbenchIcon } from "./components/WorkbenchIcon";
 const clock = new Intl.DateTimeFormat("zh-CN", {
   hour: "2-digit",
@@ -47,7 +47,7 @@ export function Chat({
     if (active && pinned.current) end.current?.scrollIntoView({ block: "nearest" });
   }, [active, messages.at(-1)?.id]);
   return (
-    <section className="chat">
+    <section className="aoa chat">
       <div
         className="chat-scroll"
         onScroll={(e) => {
@@ -62,9 +62,9 @@ export function Chat({
             <p>把第一件事交给我，做完会在这里告诉你。</p>
             <div className="examples">
               {["帮我梳理一个问题", "整理一份本周进展", "帮我提炼一段文字"].map((x) => (
-                <button key={x} onClick={() => prefill({ text: x })}>
+                <Button key={x} onClick={() => prefill({ text: x })}>
                   {x}
-                </button>
+                </Button>
               ))}
             </div>
           </div>
@@ -80,42 +80,40 @@ export function Chat({
                     {dayOf(m.at)}
                   </time>
                 )}
-                <article
-                  className={"message " + m.author}
-                  aria-label={m.author === "person" ? "你" : name}
-                >
-                  {m.author === "agent" && <img className="message-avatar" src={avatar} alt="" />}
-                  <div className="message-content">
-                    {m.quote && <blockquote>{m.quote}</blockquote>}
-                    {m.author === "person" ? (
-                      <p className="bubble">{m.text}</p>
-                    ) : (
-                      <Prose text={m.text} />
-                    )}
-                    <div className="message-tools">
-                      <time dateTime={new Date(m.at).toISOString()}>{clock.format(m.at)}</time>
+                <ChatMessage
+                  speaker={m.author === "person" ? "mine" : "agent"}
+                  name={m.author === "person" ? "你" : name}
+                  avatar={avatar}
+                  time={clock.format(m.at)}
+                  quote={m.quote ?? undefined}
+                  actions={
+                    <>
                       {links.get(m.id)?.map(({ work, label }, _, siblings) => (
-                        <button
-                          className="work-link"
+                        <ReplyStatus
                           key={work.id}
-                          onClick={() => openWork(work.id)}
-                          title={work.title}
-                          aria-label={label + "，" + work.title}
-                        >
-                          {label}
-                          {siblings.length > 1 && " · " + work.title}
-                        </button>
+                          label={work.state}
+                          level={attentionFor(work)}
+                          context={siblings.length > 1 ? work.title : undefined}
+                          detailLabel={label + "，" + work.title}
+                          onDetails={() => openWork(work.id)}
+                        />
                       ))}
                       <button
                         className="message-reply"
                         aria-label="引用回复"
                         onClick={() => setQuote(m)}
                       >
-                        <WorkbenchIcon name="reply" /> 回复
+                        <WorkbenchIcon name="reply" size={14} /> 回复
                       </button>
-                    </div>
-                  </div>
-                </article>
+                    </>
+                  }
+                >
+                  {m.author === "agent" ? (
+                    <Prose text={m.text} />
+                  ) : (
+                    <p className="preserve">{m.text}</p>
+                  )}
+                </ChatMessage>
               </Fragment>
             ))}
             <div ref={end} />

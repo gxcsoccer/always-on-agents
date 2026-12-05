@@ -308,7 +308,7 @@ svg[data-icon] {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font: 600 15px/22px var(--aoa-ui);
+  font: var(--aoa-type-body-strong);
   letter-spacing: -0.015em;
 }
 .toolbar-leading,
@@ -417,8 +417,7 @@ svg[data-icon] {
     -webkit-box-orient: vertical;
     white-space: normal;
     overflow-wrap: anywhere;
-    font-size: 14px;
-    line-height: 19px;
+    font: var(--aoa-type-body-strong);
   }
   .workspace-toolbar :is(.work-crumb, .to-chat) {
     justify-content: center;

@@ -21,6 +21,6 @@ export async function api<T>(path: string, data?: object, signal?: AbortSignal):
   });
   const body = await response.json().catch(() => ({}));
   if (!response.ok)
-    throw new ApiError(response.status, body.error || "暂时无法连接工作台，请重试。");
+    throw new ApiError(response.status, body.error || "暂时无法访问工作台，请重试。");
   return body;
 }

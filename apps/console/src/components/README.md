@@ -10,7 +10,7 @@ The table below describes the existing workbench components, available at `/comp
 
 | Component | Used in | Contract |
 | --- | --- | --- |
-| WorkspaceSidebar | Conversation, work and settings | The workspace menu shows each role. The same component serves the desktop sidebar, icon rail and mobile drawer. Conversation and All work are the two primary destinations. The total stays with All work. Shortcuts follow underneath, with pending decisions first, then the latest updates. Work titles share one leading edge. Completed rows show their timestamp, and other rows also show their status icon at the trailing edge. |
+| WorkspaceSidebar | Signed-in workspace | The Web channel opens the viewer’s conversation. All work lists recent shortcuts. Settings in the footer contains account actions and, for managers, membership controls. |
 | WorkspaceToolbar | All signed-in pages | Use one page title, with optional work status and page action. In the chat show workspace context when the sidebar is hidden. |
 | SidebarToggle | Desktop toolbar and component gallery | A single Tabler split-pane glyph uses a circular keyboard outline. Its tooltip names the current action and shows ⇧⌘S on Mac or Ctrl+Shift+S on other desktop platforms. |
 | SectionTabs | Members, work detail and evidence | Place inside Radix Tabs.Root. Match values to panels. Supply an unavailable reason to disable an evidence tab and skip it during arrow-key navigation. |
@@ -35,7 +35,7 @@ Export plain SVG paths with `fill="none"` and `stroke="currentColor"` on the roo
 - Open a work from the list, switch to its trace, reload and expand a record. Browser Back should return directly to the original list.
 - Select file changes on a step that has them, then select a step without changes. The step body should appear. Arrow keys should visit available panels.
 - In the gallery, switch work states, inspect a failed span and send a two-line sample. Repeat at a narrow width, in dark mode and with reduced motion.
-- Open the workspace menu with the keyboard and dismiss it with Escape. Focus returns to its trigger. Switch from an owner to a member and verify the settings row disappears.
+- Open the workspace menu with the keyboard and dismiss it with Escape. Focus returns to its trigger. Switch from an owner to a member and verify that account settings remain available and membership management is hidden.
 - In chat, each work has one link among the loaded messages. An open question takes priority, then a delivered terminal report, then the latest related message. Only the confirmed report uses the result label.
 - At 320px the detail title has up to two lines and the status sits beside the tabs. After closing the drawer, Tab continues from the navigation button.
 - Select the current workspace with a pointer, then press Shift or a letter. Tab away and Shift+Tab back to reveal a rounded outline around the row. Check the system highlight in forced colors.
