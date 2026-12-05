@@ -2,7 +2,7 @@
 
 [简体中文](team-workflows.zh-CN.md) · Proposed · Steps 3 and 4 of the [connector-manifest plan](connector-manifest.md)
 
-One team wants a quiet notification when a PR merges. Another wants to read each substantive review, try one CI repair and ask about merging once two approvals stand. Both should be able to describe that in chat, see exactly what will run, and change their minds there. The same connector can serve both. This RFC specifies the product and its acceptance criteria. The manifest supplies the declaration and execution contracts. [Manifest §6](connector-manifest.md#6-what-the-model-sees-and-what-a-workflow-will-need) · [GitHub integration §27](github-integration.zh-CN.md#27-第-7-步的实现说明)
+One team wants a weekly draft of its release notes. Another wants to read each substantive review, try one CI repair and ask about merging once two approvals stand. Both should be able to describe that in chat, see exactly what will run, and change their minds there. The same connector can serve both. This RFC specifies the product and its acceptance criteria. The manifest supplies the declaration and execution contracts. [Manifest §6](connector-manifest.md#6-what-the-model-sees-and-what-a-workflow-will-need) · [GitHub integration §27](github-integration.zh-CN.md#27-第-7-步的实现说明)
 
 ## 1. A workflow the team can own
 
@@ -34,7 +34,7 @@ The setter or a verified member with equivalent rights to the **same place, reso
 
 For example, two reviews on the same head and a failed check may all arrive together. The model can read whether the reviews still count, discover the failure belongs to an earlier head, and propose merging the current one if the playbook allows. The merge owner still checks the exact head, branch protections and approval. If a change request stands instead, the model can send one concise question or stay quiet. The same binding and runtime support both outcomes.
 
-## 3. Five bundled GitHub playbooks
+## 3. Four bundled GitHub playbooks
 
 Each block contains the **playbook text** the setter adopts. Triggers and tools are starting suggestions expressed as capabilities. Preview resolves them to available versioned declarations, operation bounds and effects. A missing adapter is a visible gap. Each example uses the current repository and conversation only after the host can establish both. A team can replace the playbook text or compose other declared triggers and tools without a new handler. A new external effect requires a reviewed capability.
 
@@ -61,14 +61,6 @@ Each block contains the **playbook text** the setter adopts. Triggers and tools 
 **Triggers** · Issue opened or substantive edit. **Tools** · Read issue, search, list existing labels and report here. Optional low-impact add-label on matching issues. The default has no close, assignment or public comment.
 
 **Chat** · “Triage incoming issues but let us choose labels.” → “I’ll compare new reports with open issues and suggest labels here. GitHub stays read-only. Enable?” → “Yes.”
-
-### Watch one PR until it merges
-
-> Check whether this PR has merged. Keep quiet while it remains open and unchanged. After verifying the merge, report it once here and finish this watch. If it closes unmerged, report that distinct outcome and stop. If its state cannot be established, retry within the previewed limits.
-
-**Triggers** · PR state changes, optionally a low-frequency scheduled read with a change probe. **Tools** · Read the bound PR, report here and finish this binding at the previewed terminal condition. No merge capability. Update the final receipt and delivery intent durably so a duplicate close event has no second effect.
-
-**Chat** · “Tell me here when this PR lands.” → “I’ll watch this PR until it merges or closes, and tell you once how it ended. Enable?” → “OK.”
 
 ### Release notes
 
@@ -120,7 +112,7 @@ Within the connector console, **Running** (`/running`) links to **Team playbooks
 | Delivery slice | Evidence required to proceed |
 | --- | --- |
 | 3A · Definitions, forks and lifecycle | Publish a bundled revision and fork it into a scoped team skill with no code change. Edit the fork while the original runs. A stale reply, a revoked grant and an unauthorized member activate nothing. A replayed confirmation creates exactly one generation. |
-| 3B · Dispatch and bundled playbooks | Execute all five on fixtures. For the four-trigger custom example, deliver one review twice and one CI failure inside the window. Expect one model turn with two ordered envelopes. Pause before dispatch yields zero turns. Replay after restart yields zero additional sends. Verify one approved repair at most and the release-note cursor across delivery failure. |
+| 3B · Dispatch and bundled playbooks | Execute all four on fixtures. For the four-trigger custom example, deliver one review twice and one CI failure inside the window. Expect one model turn with two ordered envelopes. Pause before dispatch yields zero turns. Replay after restart yields zero additional sends. Verify one approved repair at most and the release-note cursor across delivery failure. |
 | 4 · Chat and capability guidance | Run Chinese and English conversations for create, edit, takeover, pause, resume and delete. Verify disclosures, natural confirmation and wrong-person/wrong-revision refusals. A missing review event offers guidance or a separately accepted fallback. A stop remains usable when ordinary work is budget-parked. |
 | 5 handoff · Console projection | Compare Running, skill revision, gap and write receipts with chat for the same viewer. A less privileged viewer sees neither private titles nor revealing counts. A second connector can use these lifecycle and conversation contracts without a new dispatch branch or screen. |
 
@@ -128,8 +120,10 @@ The owner has already settled who may activate, edit, stop and set quotas, and h
 
 | Decision for the owner | Recommended default |
 | --- | --- |
-| Which settings ship with the five playbooks? | Offer all five individually. Start with observation and chat reporting. Surface each conditional external effect in its own preview. Enable a supported repair path only on explicit adoption. |
+| Which settings ship with the four playbooks? | Offer all four individually. Start with observation and chat reporting. Surface each conditional external effect in its own preview. Enable a supported repair path only on explicit adoption. |
 | How much work can one workflow consume? | Start at 200,000 tokens per workflow per UTC day, eight model steps per turn and one repair attempt per incident. An administrator can tune ceilings. The existing tighter ceiling always wins. |
 | How should bursts and cycles be bounded? | Use the fixed one-second window, one active turn, 32 envelopes per batch, 256 pending envelopes per binding and at most three downstream workflow hops per causal chain. Record overflows and measure delay and suppressed echoes before adjusting. |
 | How long is a preview valid, and how does an old version return? | Expire an unanswered preview after 15 minutes. Resume, restore and upgrade all start from a fresh diff and confirmation. A stopped workflow can be forked into a new draft. |
 | How widely can a team share a playbook? | Start within its declared scope. Offer an explicit copy of disclosable instructions for a different scope with a new setter, destination and preview. Measure successful chat-only setups, unnecessary turns and duplicate deliveries before enabling broader discovery. |
+
+Tracking one PR until merge is deferred because it overlaps with PR watch updates and timers. Later we’ll decide whether it becomes a workflow, stays a watch, or joins the review loop as a “notify on merge” option.
