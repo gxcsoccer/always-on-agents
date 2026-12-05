@@ -1,5 +1,6 @@
-import { apiError, apiJson, invisible, type ConnectorViewer } from "./connector-viewer";
-import type { Affects, GrantImpact } from "./workflow-types";
+import type { PlaceVisibility } from "./connectors/github-viewer";
+import { apiError, apiJson, invisible, workflowViewer, type ConnectorViewer } from "./connector-viewer";
+import { appendImpact, type Affects, type GrantImpact } from "./workflow-types";
 import type { Env } from "./env";
 import { workflowPlaces } from "./workflow-index";
 
@@ -8,13 +9,13 @@ export async function authorizationImpact(
   env: Env,
   tenant: string,
   grant?: GrantImpact,
+  visible?: (scope: string) => Promise<PlaceVisibility>,
 ): Promise<Affects> {
   const affects: Affects = { timers: [], workflows: [] };
   if (grant)
     for await (const scope of workflowPlaces(env, tenant, { grant: grant.name })) {
-      const found = await env.BRAIN.getByName(scope).authorizationImpact(tenant, grant);
-      affects.timers.push(...found.timers);
-      affects.workflows.push(...found.workflows);
+      const found = await env.BRAIN.getByName(scope).authorizationImpact(tenant, grant, !visible || (await visible(scope)) === true);
+      appendImpact(affects, found, true);
     }
   return affects;
 }
@@ -62,7 +63,9 @@ export async function workflowsApi(
     (cursors.length && (id || !pos))
   )
     return apiError(400, "invalid_query", "Supply a valid list cursor.");
+  const authority = await workflowViewer(env, viewer);
   const items = [];
+  let incomplete = false;
   let last: Position | undefined;
   for await (const scope of workflowPlaces(env, viewer.tenant, {
     id,
@@ -81,7 +84,8 @@ export async function workflowsApi(
           "invalid_precondition",
           "Supply one quoted version and a valid idempotency key.",
         );
-      const outcome = await brain.consoleStop(viewer, { id, version, key });
+      const outcome = await brain.consoleStop(authority, { id, version, key });
+      if (outcome === "unavailable") return apiError(503,"temporarily_unavailable","Group membership could not be verified.");
       if (outcome === "missing") return invisible();
       if (outcome === "forbidden")
         return apiError(
@@ -95,12 +99,17 @@ export async function workflowsApi(
         return apiError(409, "idempotency_conflict", "This key was used for another stop.");
       return apiJson(outcome);
     }
-    const rows = await brain.consoleWorkflows(
-      viewer,
+    const place = await brain.consoleWorkflows(
+      authority,
       id,
       pos && pos.scope === scope ? pos.id : "",
       21 - items.length,
     );
+    if (place.incomplete) {
+      if (id) return apiError(503,"temporarily_unavailable","Group membership could not be verified.");
+      incomplete = true;
+    }
+    const rows = place.rows;
     if (id) {
       if (!rows[0]) return invisible();
       const response = apiJson(rows[0]);
@@ -108,10 +117,10 @@ export async function workflowsApi(
       return response;
     }
     for (const row of rows) {
-      if (items.length === 20) return apiJson({ items, nextCursor: encodeCursor(last!) });
+      if (items.length === 20) return apiJson({ items, nextCursor: encodeCursor(last!), ...(incomplete && {incomplete:true}) });
       items.push(row);
       last = { scope, id: row.id };
     }
   }
-  return id ? invisible() : apiJson({ items });
+  return id ? invisible() : apiJson({ items, ...(incomplete && {incomplete:true}) });
 }

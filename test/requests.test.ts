@@ -170,10 +170,10 @@ describe("requests that wait, by themselves", () => {
       const id = turns.admit("request",current.id,{kind:"chat",entry:person},10,"deciding");
       requests.shown({idem:"invite:" + current.interaction,interaction:current.interaction,target:TARGET},"reached");
       const waiting = turns.get(id)!;
-      expect(turns.panel(waiting,true,true,person).wait).toEqual({deadline_at:current.until,on:{label:"你",ref:"self"}});
-      expect(turns.panel(waiting,false,false,{...person,realm:"other"}).wait?.on).toBeNull();
+      expect(turns.panel(waiting,true,true,{entry:person}).wait).toEqual({deadline_at:current.until,on:{label:"你",ref:"self"}});
+      expect(turns.panel(waiting,false,false,{entry:{...person,realm:"other"}}).wait?.on).toBeNull();
       requests.endRequest(current.id,status,"closed by owner");
-      expect(turns.panel(turns.get(id)!,true,true,person)).toMatchObject({outcome:"unknown",reason_code:"missing_evidence",ended_at:expect.any(Number),wait:null,can:{stop:false}});
+      expect(turns.panel(turns.get(id)!,true,true,{entry:person})).toMatchObject({outcome:"unknown",reason_code:"missing_evidence",ended_at:expect.any(Number),wait:null,can:{stop:false}});
     });
   });
 

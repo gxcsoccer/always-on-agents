@@ -50,14 +50,16 @@ export default {
         return await admin(request, env, path.slice(2), url);
       }
       if (path[1] === "agents" && path[3] === "runs" && (path.length === 5 || (path.length === 6 && path[5] === "stop"))) {
-        return await runPanelRoute(request,env,path[2],path[4],path[5] === "stop");
+        try {
+          return await runPanelRoute(request,env,path[2],path[4],path[5] === "stop");
+        } catch {
+          return apiError(503,"temporarily_unavailable","Run information is temporarily unavailable.");
+        }
       }
       if (path[1] === "agents" && path[3] === "workflows") {
         try {
           const viewer = await connectorViewer(request,env,path[2],false);
           if (viewer instanceof Response) return viewer;
-          if (viewer.role === "agentAdmin" && (!viewer.entry || !await registry(env).isConnectorAdmin(viewer.tenant,viewer.entry)))
-            return apiError(403,"forbidden","This entry cannot use the agent admin view.");
           return await workflowsApi(request,url,viewer,env,path.slice(4));
         } catch {
           return apiError(503,"temporarily_unavailable","Workflow information is temporarily unavailable.");

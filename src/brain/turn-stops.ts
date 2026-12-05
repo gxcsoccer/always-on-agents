@@ -1,14 +1,14 @@
-import type { Entry } from "../connectors/declarations";
-import { openOutcome, sameEntry, type TurnAuthority } from "../run-panel";
+import { ownedBy, type ViewerIdentity, type ViewerAttribution } from "../person-identity";
+import { openOutcome, type TurnAuthority } from "../run-panel";
 import type { BrainStore } from "./store";
 
 /** Tenant agent admins may stop any admitted turn, including non-workflow webhook events, which are admin-only. */
-export function mayStopTurn(actor: Entry, inputs: TurnAuthority[], member: boolean, admin: boolean, workflowControl: boolean) {
+export function mayStopTurn(viewer: ViewerIdentity, inputs: TurnAuthority[], member: boolean, admin: boolean, workflowControl: boolean) {
   if (!inputs.length) return false;
   if (admin) return true;
   return member && inputs.every(input => {
-    if (input.kind === "workflow") return workflowControl;
-    return (input.kind === "chat" || input.kind === "timer") && sameEntry(actor, input.entry);
+    if (input.kind === "workflow") return workflowControl && (!viewer.linked || ownedBy(viewer,input.entry));
+    return (input.kind === "chat" || input.kind === "timer") && ownedBy(viewer, input.entry);
   });
 }
 
@@ -31,7 +31,7 @@ export class TurnStops {
       "SELECT 1 FROM turn_origins o JOIN turn_stops s ON o.turn=s.turn WHERE o.kind=? AND o.source=?", kind, source).length > 0;
   }
 
-  stop(id: string, revision: number, actor: Entry, closeRequest: (id: string) => void): "stopped" | "stale" | "closed" {
+  stop(id: string, revision: number, attribution: ViewerAttribution, closeRequest: (id: string) => void): "stopped" | "stale" | "closed" {
     const store = this.store;
     const result = store.transaction(() => {
       const turns = store.turns!;
@@ -42,8 +42,8 @@ export class TurnStops {
       const now = Date.now();
       store.sql.exec("CREATE TABLE IF NOT EXISTS turn_stops(turn TEXT PRIMARY KEY REFERENCES turn_runs(id) ON DELETE CASCADE, actor TEXT NOT NULL, expected INTEGER NOT NULL, at INTEGER NOT NULL)");
       store.sql.exec("CREATE TABLE IF NOT EXISTS turn_stop_tasks(task TEXT PRIMARY KEY, session TEXT NOT NULL, next_at INTEGER NOT NULL)");
-      store.sql.exec("INSERT INTO turn_stops VALUES(?,?,?,?)", id, JSON.stringify(actor), revision, now);
-      turns.decide(id,"stopped","authorized_stop",actor);
+      store.sql.exec("INSERT INTO turn_stops VALUES(?,?,?,?)", id, JSON.stringify(attribution.actor), revision, now);
+      turns.decide(id,"stopped","authorized_stop",attribution.actor);
       const sources = (kind: string) => store.rows<{source:string}>("SELECT source FROM turn_origins WHERE kind=? AND turn=?",kind,id).map(row => row.source);
       for (const input of sources("inbound")) store.sql.exec("UPDATE inbox SET status='dropped' WHERE id=? AND status='pending'",input);
       for (const run of sources("run")) {
@@ -66,7 +66,7 @@ export class TurnStops {
       const owned = `(run_id IN (SELECT source FROM turn_origins WHERE turn=? AND kind='run') OR idem IN (SELECT source FROM turn_origins WHERE turn=? AND kind='outbox') OR continuation IN (SELECT source FROM turn_origins WHERE turn=? AND kind='request'))`;
       store.sql.exec(`UPDATE outbox SET status=CASE WHEN uncertain=1 THEN 'unverified' ELSE 'withdrawn' END,text='',ask=NULL,error=CASE WHEN uncertain=1 THEN 'turn_stopped_after_claim' ELSE NULL END
         WHERE status IN ('pending','draft') AND ${owned}`,id,id,id);
-      store.audit("(system)", "turn.stopped", {turn:id, revision});
+      store.audit("(system)", "turn.stopped", {turn:id, revision, ...attribution});
       return "stopped";
     });
     if (result === "stopped") this.hasStops = true;

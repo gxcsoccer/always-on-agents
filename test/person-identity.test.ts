@@ -3,6 +3,7 @@ import { expect, it, vi } from "vitest";
 import { connectorViewer } from "../src/connector-viewer";
 import type { Env } from "../src/env";
 import { actingFor, ownedBy, resolveViewerEntries } from "../src/person-identity";
+import { Registry } from "../src/registry";
 import { invite, member, origin, reg, request } from "./web-session";
 
 it("keeps the signed-in entry as the only viewer before link storage is enabled", async () => {
@@ -43,7 +44,16 @@ it("retains the authenticated web actor and inherits admin only through a live l
   const http = new Request(origin + "/v1/web/agents/" + tenant + "/runs/test", { headers: { Cookie: cookie } });
   const viewer = () => connectorViewer(http, env as unknown as Env, tenant, false, lookup);
   await reg().setConnectorAdmins(tenant, [chat]);
-  expect(await viewer()).toEqual({ tenant, entry: web, linked: link, role: "agentAdmin" });
+  // This tenant is outside the production lookup allowlist in the test configuration.
+  const stored = vi.spyOn(Registry.prototype, "lookupViewerLink").mockResolvedValue(link);
+  try {
+    const spoofed = new Request(http, {headers: {Cookie: cookie, "X-Aoa-Viewer": JSON.stringify({entry: chat, viewerRole:"agentAdmin"})}});
+    expect(await connectorViewer(spoofed, env as unknown as Env, tenant, false)).toEqual({tenant, entry:web, role:"member"});
+    expect(stored).not.toHaveBeenCalled();
+  } finally {
+    stored.mockRestore();
+  }
+  expect(await viewer()).toEqual({ tenant, entry: web, linked: link, role: "agentAdmin", adminViaLink: true });
   lookup.mockResolvedValue(null);
   expect(await viewer()).toEqual({ tenant, entry: web, role: "member" });
   await reg().setConnectorAdmins(tenant, [web]);

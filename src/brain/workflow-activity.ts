@@ -81,15 +81,20 @@ export function activity(
       limit,
     )
     .map(withRun);
-  const parked = s.rows<{ at: number | null }>(
-    `SELECT cast(m.value AS INTEGER) AS at FROM workflow_batches b
-    LEFT JOIN workflow_marks m ON m.tenant=b.tenant AND m.binding=b.binding AND m.key=b.id AND m.kind='parkedAt'
-    WHERE b.tenant=? AND b.binding=? AND b.generation=? AND b.state='parked' LIMIT 1`,
-    ...args,
-    generation,
-  )[0];
+  const parked = parkedWorkflow(s, id, generation);
   const history = [...lifecycle, ...recentTurns]
     .sort((a, b) => (b.at ?? -Infinity) - (a.at ?? -Infinity))
     .slice(0, limit);
   return { usageToday, recentTurns: history, parked };
+}
+
+export function parkedWorkflow(s: BrainStore, id: string, generation: number) {
+  return s.rows<{ at: number | null }>(
+    `SELECT cast(m.value AS INTEGER) AS at FROM workflow_batches b
+    LEFT JOIN workflow_marks m ON m.tenant=b.tenant AND m.binding=b.binding AND m.key=b.id AND m.kind='parkedAt'
+    WHERE b.tenant=? AND b.binding=? AND b.generation=? AND b.state='parked' LIMIT 1`,
+    s.scope().tenant,
+    id,
+    generation,
+  )[0];
 }

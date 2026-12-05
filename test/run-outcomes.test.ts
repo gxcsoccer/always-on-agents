@@ -51,7 +51,7 @@ describe("persisted turn outcomes", () => {
     expect(turns.decide(a,"delivered","channel_accepted")).toBe(true);
     expect(turns.decide(a,"executing","task_accepted")).toBe(false);
     const persisted = new TurnRuns(state.storage.sql);
-    const panel = persisted.panel(persisted.get(a)!,true,false,null);
+    const panel = persisted.panel(persisted.get(a)!,true,false,{entry:null});
     expect(panel).toMatchObject({outcome:"delivered",reason_code:"channel_accepted",steps:[],deliveries:[],subject:null,root_trace_id:null,can:{stop:false}});
   }));
 
@@ -174,12 +174,28 @@ describe("persisted turn outcomes", () => {
     turns.decide(id,"waiting_confirmation","question_shown",member,now+1000);
     turns.start(id,"question","receipt","send",now,"question");
     turns.end(id,"question",now+20,false,"accepted");
-    const personal = turns.panel(turns.get(id)!,true,false,member);
-    const trimmed = turns.panel(turns.get(id)!,false,false,null);
+    const personal = turns.panel(turns.get(id)!,true,false,{entry:member});
+    const trimmed = turns.panel(turns.get(id)!,false,false,{entry:null});
     expect(personal).toMatchObject({outcome:"waiting_confirmation",wait:{deadline_at:now+1000},subject:{kind:"person"},steps:[{duration_ms:20}],deliveries:[{receipt:{state:"accepted"}}]});
     expect(trimmed).toMatchObject({outcome:personal.outcome,revision:personal.revision,subject:null,steps:[],deliveries:[]});
     turns.decide(id,"expired","wait_deadline");
     expect(turns.decide(id,"deciding","wait_resumed")).toBe(false);
+  }));
+
+  it("recognizes the scoped linked owner in the requester, waiting and stopped person references", () => withStorage(state => {
+    const turns = new TurnRuns(state.storage.sql);
+    const member = {issuer:"feishu",realm:"tenant",subject:"member"};
+    const web = {issuer:"web",realm:"tenant",subject:"account"};
+    const audience = {entry:web,linked:{entry:member,generation:1}};
+    const self = {label:"你",ref:"self"};
+    const id = turns.admit("request","owner",{kind:"chat",entry:member},Date.now(),"deciding");
+    turns.decide(id,"waiting_confirmation","question_shown",member);
+    expect(turns.panel(turns.get(id)!,true,true,audience)).toMatchObject({
+      requested_by:self,subject:{kind:"person",...self},wait:{on:self},
+    });
+    turns.decide(id,"stopped","authorized_stop",member);
+    expect(turns.panel(turns.get(id)!,true,false,audience)).toMatchObject({stopped_by:self});
+    expect(turns.panel(turns.get(id)!,false,false,{entry:web})).toMatchObject({requested_by:null,subject:null,stopped_by:null});
   }));
 
   it("closes a finished silent chat only when its remaining work has settled", () => withStorage(state => {
@@ -194,7 +210,7 @@ describe("persisted turn outcomes", () => {
     turns.settleChat("chat");
     const final = turns.get(id)!;
     expect(final).toMatchObject({ outcome:"unknown",reason:"missing_evidence",ended:expect.any(Number) });
-    expect(turns.panel(final,true,true,null).can.stop).toBe(false);
+    expect(turns.panel(final,true,true,{entry:null}).can.stop).toBe(false);
     turns.settleChat("chat");
     expect(turns.get(id)?.revision).toBe(final.revision);
   }));
@@ -224,7 +240,7 @@ describe("persisted turn outcomes", () => {
     store.insertEvent({...input,source_id:"replacement",text:"current",supersedes:{...input.supersedes,at:2}});
     const final = turns.get(first)!;
     expect(final).toMatchObject({outcome:"unknown",reason:"missing_evidence",merged_into:null});
-    expect(turns.panel(final,true,true,null).can.stop).toBe(false);
+    expect(turns.panel(final,true,true,{entry:null}).can.stop).toBe(false);
     expect(store.rows("SELECT status FROM inbox ORDER BY id")).toEqual([{status:"dropped"},{status:"pending"}]);
   }));
 

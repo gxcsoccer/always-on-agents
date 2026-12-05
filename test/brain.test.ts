@@ -1114,7 +1114,7 @@ describe("tasks and approvals", () => {
       const panel = () => runInDurableObject(stub, (_, state) => {
         const turns = new TurnRuns(state.storage.sql);
         const turn = turns.get(turns.from("task",id)!)!;
-        return turns.panel(turn,true,true,null);
+        return turns.panel(turn,true,true,{entry:null});
       });
       await stub.taskEvent(id, 2, kind, {text:"No change was made."});
       if (kind === "lost") expect(await panel()).toMatchObject({outcome:"unknown",can:{stop:false}});

@@ -1,17 +1,18 @@
-import type { ConnectorViewer } from "../connector-viewer";
+import { adminAttribution, linkIsCurrent, liveViewerAdmin, type WorkflowViewer } from "../connector-viewer";
+import { actingFor, ownedBy, type ViewerAttribution } from "../person-identity";
 import { grantName, repositoryOf } from "../connectors/github-grant";
-import type { WorkflowDetail, WorkflowItem, WorkflowTrigger } from "../workflow-types";
+import type { OperationalWorkflowDetail, WorkflowDetail, WorkflowItem, WorkflowTrigger } from "../workflow-types";
 import type { Entry } from "../connectors/declarations";
 import { digest, snapshot } from "../connectors/declarations/content";
 import { standsInChat } from "../connectors/feishu-docs";
 import { chatFactsFor } from "../connectors/feishu-api";
 import { chatIs } from "../connectors/feishu-docs";
-import { githubEntry, verifiedGithubEntry } from "../connectors/github-viewer";
+import { githubEntry, workflowPlaceVisible } from "../connectors/github-viewer";
 import { teamWorkflowsEnabled, type Env } from "../env";
 import { registry } from "../registry";
 import type { BrainStore } from "./store";
 import { BindingControls } from "./synthetic-work";
-import { activity } from "./workflow-activity";
+import { activity, parkedWorkflow } from "./workflow-activity";
 import { definitions, has, workflowName, type Confirmed } from "./workflow-records";
 import { bindingAuthority, sameValue } from "./workflow-definition";
 
@@ -35,26 +36,13 @@ function creator(s: BrainStore, id: string, def: Confirmed): Entry {
   )[0];
   return row ? JSON.parse(row.value).author : def.active.spec.setter.entry;
 }
-type ViewerAuthority = {
-  entry: Entry | null;
-  admin: boolean;
-  who: Awaited<ReturnType<typeof verifiedGithubEntry>>;
-};
-async function viewerAuthority(env: Env, viewer: ConnectorViewer): Promise<ViewerAuthority> {
-  const who = await verifiedGithubEntry(env, viewer.tenant, viewer.entry);
-  const admin =
-    viewer.role === "agentAdmin" &&
-    !!viewer.entry &&
-    (await registry(env).isConnectorAdmin(viewer.tenant, viewer.entry));
-  return { entry: viewer.entry, who, admin };
-}
-function canControl(authority: ViewerAuthority, setter: Entry) {
-  return authority.admin || (!!authority.who && sameValue(authority.entry, setter));
+function canControl(authority: WorkflowViewer, setter: Entry) {
+  return authority.admin || (!!authority.who && ownedBy(authority.viewer, setter));
 }
 async function visibleRepository(
   env: Env,
   tenant: string,
-  authority: ViewerAuthority,
+  authority: WorkflowViewer,
   name: string,
   id: string,
 ) {
@@ -76,20 +64,34 @@ async function visibleRepository(
 export async function workflowPage(
   env: Env,
   s: BrainStore,
-  viewer: ConnectorViewer,
+  authority: WorkflowViewer,
   id?: string,
   after = "",
   limit = 21,
 ) {
   const scope = s.scope();
-  if (scope.tenant !== viewer.tenant || !viewer.entry) return [];
+  const { viewer, who, admin, chat } = authority;
+  if (scope.tenant !== viewer.tenant || !viewer.entry) return {rows:[], incomplete:false};
   let rows = definitions(s, id, after);
-  if (!rows.length) return [];
-  const authority = await viewerAuthority(env, viewer);
-  const { who, admin } = authority;
+  if (!rows.length) return {rows:[], incomplete:false};
+  // The web session has no consent to open chat DMs in stage A.
+  const visible = await workflowPlaceVisible(env, scope, viewer, who, admin);
+  if (visible === "unknown") return {rows:[], incomplete:true};
+  if (!visible) {
+    if (!id || !admin || scope.kind !== "user") return {rows:[], incomplete:false};
+    // A known definition can be stopped without disclosing its place or admitting a run listing.
+    const def = JSON.parse(rows[0].value) as Confirmed;
+    const { state, generation } = def.active;
+    const parked = state === "active" && has(s, "workflow_batches") && parkedWorkflow(s, id, generation);
+    return {rows:[{
+      view: "operational", id, status: parked ? "paused" : state, generation,
+      etag: await version(s, id, def), can: { stop: state !== "stopped" },
+    } satisfies OperationalWorkflowDetail], incomplete:false};
+  }
   const repos = new Map<string, { fullName: string } | undefined>();
   const items: (WorkflowItem & Partial<Pick<WorkflowDetail, "etag" | "recentTurns">>)[] = [];
-  let standing: boolean | undefined;
+  let standing: Awaited<ReturnType<typeof standsInChat>> | undefined = viewer.linked && !admin ? "yes" : undefined;
+  let incomplete = false;
   const names = new Map<string, string>();
   const named: { name?: string } = {};
   for (;;) {
@@ -97,26 +99,19 @@ export async function workflowPage(
       const def = JSON.parse(row.value) as Confirmed;
       const { spec, generation } = def.active;
       const by = creator(s, row.id, def);
-      const owns = sameValue(spec.setter.entry, viewer.entry);
-      if (!admin && !((who && owns) || (who && sameValue(viewer.entry, by)))) {
+      const owns = ownedBy(viewer, spec.setter.entry);
+      if (!admin && !((who && owns) || (who && ownedBy(viewer, by)))) {
         if (
           !who ||
           scope.kind !== "chat" ||
-          viewer.entry.issuer !== spec.setter.entry.issuer ||
-          viewer.entry.realm !== spec.setter.entry.realm
+          chat?.issuer !== spec.setter.entry.issuer ||
+          chat.realm !== spec.setter.entry.realm
         )
           continue;
-        standing ??=
-          (await standsInChat(
-            env,
-            who.chat_app_id,
-            scope.id,
-            who.open_id,
-            who.tenant_key,
-            named,
-          )) === "yes";
-        if (standing && named.name) names.set(spec.setter.entry.realm, named.name);
-        if (!standing) continue;
+        standing ??= await standsInChat(env, who.chat_app_id, scope.id, who.open_id, who.tenant_key, named);
+        if (standing === "unknown") incomplete = true;
+        if (standing !== "yes") continue;
+        if (named.name) names.set(spec.setter.entry.realm, named.name);
       }
       if (scope.kind === "chat" && !names.has(spec.setter.entry.realm)) {
         const origin = githubEntry(viewer.tenant, spec.setter.entry);
@@ -148,7 +143,7 @@ export async function workflowPage(
           : "unknown";
       const record = def.pauseAuthorization;
       const authorization =
-        reason === "grant_revoked" && record?.id && (admin || sameValue(record.entry, viewer.entry))
+        reason === "grant_revoked" && record?.id && (admin || ownedBy(viewer, record.entry))
           ? { id: record.id, member: record.entry.subject }
           : undefined;
       const bindings = spec.bindings ?? [];
@@ -183,7 +178,7 @@ export async function workflowPage(
       const runsAs: WorkflowItem["runsAs"] = {
         kind: personal ? "personal" : grant.kind === "anonymous" ? "public" : "installation",
       };
-      if (personal && (admin || sameValue(grant.entry, viewer.entry))) {
+      if (personal && (admin || ownedBy(viewer, grant.entry))) {
         runsAs.memberId = grant.entry.subject;
       }
       const last = recentTurns[0];
@@ -220,7 +215,7 @@ export async function workflowPage(
         ...(status === "stopped"
           ? {
               stoppedAt: def.stoppedAt ?? null,
-              ...(def.stoppedBy && (admin || sameValue(viewer.entry, def.stoppedBy))
+              ...(def.stoppedBy && (admin || ownedBy(viewer, def.stoppedBy))
                 ? { stoppedBy: { memberId: def.stoppedBy.subject } }
                 : {}),
             }
@@ -229,28 +224,32 @@ export async function workflowPage(
         ...(last ? { lastTurn: { at: last.at, outcome: last.outcome, workId: last.workId, ...(last.run !== undefined && { run: last.run }) } } : {}),
         ...(id ? { recentTurns, etag: await version(s, id, def) } : {}),
       });
-      if (items.length >= limit) return items;
+      if (items.length >= limit) return {rows:items, incomplete};
     }
     if (id || rows.length < 100) break;
     after = rows[rows.length - 1].id;
     rows = definitions(s, id, after);
   }
-  return items;
+  return {rows:items, incomplete};
 }
 
 export async function stopWorkflow(
   env: Env,
   s: BrainStore,
   storage: DurableObjectStorage,
-  viewer: ConnectorViewer,
+  role: WorkflowViewer,
   input: StopInput,
   cleanup: (id: string) => void,
 ) {
   const { id, key, version: expected } = input;
+  const {viewer} = role;
   if (!viewer.entry || viewer.tenant !== s.scope().tenant || !has(s, "team_workflows"))
     return "missing";
   const db = registry(env);
-  const role = await viewerAuthority(env, viewer);
+  const scope = s.scope();
+  const sourceMember = await workflowPlaceVisible(env, scope, viewer, role.who, role.admin);
+  if (sourceMember === "unknown") return "unavailable";
+  if (!sourceMember && !(role.admin && scope.kind === "user")) return "missing";
   const actor = JSON.stringify(snapshot(viewer.entry));
   const receiptKey = JSON.stringify([actor, key]);
   const receipt = () =>
@@ -263,19 +262,35 @@ export async function stopWorkflow(
   const row = definitions(s, id)[0];
   const def = row && (JSON.parse(row.value) as Confirmed | undefined);
   if (prior) {
-    const old = JSON.parse(prior.value) as StopInput & { result: StopResult; asAdmin?: boolean };
-    if (old.id === id && (old.asAdmin ? role.admin : !!role.who))
-      return old.version === expected ? old.result : "conflict";
+    const old = JSON.parse(prior.value) as StopInput & { result: StopResult; asAdmin?: boolean; attribution?: ViewerAttribution };
+    const represented = old.attribution?.on_behalf_of;
+    if (old.id === id) {
+      if (represented && !ownedBy(viewer,represented)) return "missing";
+      const admitted = old.asAdmin ? await liveViewerAdmin(env,viewer) :
+        !!role.who && (!represented || await linkIsCurrent(env,viewer));
+      if (admitted) return old.version === expected ? old.result : "conflict";
+    }
   }
   if (!def) return "missing";
-  if (!canControl(role, def.active.spec.setter.entry))
-    return (await workflowPage(env, s, viewer, id)).length ? "forbidden" : "missing";
+  if (!canControl(role, def.active.spec.setter.entry)) {
+    const page = await workflowPage(env, s, role, id);
+    if (page.incomplete) return "unavailable";
+    return page.rows.length ? "forbidden" : "missing";
+  }
   const target = JSON.stringify([s.scopeName(), id, expected]);
   const existing = await db.workflowStopKey(viewer.tenant, actor, key);
   if (existing && existing !== target) return "conflict";
   const etag = await version(s, id, def);
   if (etag !== expected || def.active.state === "stopped") return "changed";
   if ((await db.workflowStopKey(viewer.tenant, actor, key, target)) !== target) return "conflict";
+  const setter = def.active.spec.setter.entry;
+  const asOwner = sourceMember && !!role.who && ownedBy(viewer,setter);
+  const attribution = asOwner ? actingFor(viewer,setter) : adminAttribution(viewer,viewer.entry);
+  const authorized = asOwner ? (!attribution.on_behalf_of || await linkIsCurrent(env,viewer)) : await liveViewerAdmin(env,viewer);
+  if (!authorized) {
+    await db.releaseWorkflowStopKey(viewer.tenant, actor, key, target);
+    return "missing";
+  }
   const committed = receipt();
   if (committed) return (JSON.parse(committed.value) as { result: StopResult }).result;
   const spec = def.active.spec;
@@ -316,7 +331,8 @@ export async function stopWorkflow(
         receiptKey,
         JSON.stringify({
           ...input,
-          asAdmin: !sameValue(viewer.entry, def.active.spec.setter.entry),
+          asAdmin: !asOwner,
+          attribution,
           result: { id, status: "stopped", generation: result.generation },
         }),
       );

@@ -39,9 +39,25 @@ export type WorkflowItem = {
 };
 export type WorkflowDetail = WorkflowItem & { recentTurns: WorkflowTurn[]; etag: string };
 
+/** Known private definition, viewed with admin standing outside its source audience. */
+export type OperationalWorkflowDetail = Pick<WorkflowDetail, "id" | "status" | "generation" | "etag" | "can"> & {
+  view: "operational";
+};
+export type WorkflowDetailResponse = WorkflowDetail | OperationalWorkflowDetail;
+
 export type Affects = {
+  hasHiddenDependents?: true;
   timers: { id: string; name: string }[];
   workflows: { id: string; name: string }[];
 };
+/** Both previews and revoke receipts report undisclosed dependencies as a single bit. */
+export function appendImpact(total: Affects, place: Affects, visible: boolean) {
+  if (visible) {
+    total.timers.push(...place.timers);
+    total.workflows.push(...place.workflows);
+  }
+  if (place.hasHiddenDependents || (!visible && (place.timers.length || place.workflows.length)))
+    total.hasHiddenDependents = true;
+}
 export type RevokedGrant = { id?: string; version: string; at: number; workflowsOnly?: true };
 export type GrantImpact = { name: string; account: string; generation: string; entry: Entry };
