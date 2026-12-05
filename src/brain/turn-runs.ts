@@ -150,13 +150,25 @@ export class TurnRuns {
       this.db.exec("UPDATE turn_runs SET revision=revision+1 WHERE id=?",canonical);
     }
   }
+  /** Only a delivered, open worker question is evidence that this turn is waiting on a person. */
+  recordWorkerWait(turn: string | undefined): boolean {
+    if (!turn) return false;
+    const row = this.db.exec<{requested_by:string|null}>(`
+      SELECT t.requested_by FROM turn_origins a JOIN tasks t ON t.id=a.source
+      JOIN outbox o ON o.idem=json_extract(t.pending,'$.ask')
+      WHERE a.kind='task' AND a.turn=? AND t.status='needs_input' AND o.status='sent' AND o.closed IS NULL
+      ORDER BY o.id DESC LIMIT 1`,turn).toArray()[0];
+    if (!row) return false;
+    this.decide(turn,"waiting_confirmation","question_shown",this.waitEntry(turn,row.requested_by));
+    return true;
+  }
   claim(run: string, inputs: {id:number}[]) {
     const ids = inputs.map(e => this.from("inbound",String(e.id)));
     const canonical = ids[0];
     if (!canonical) return;
     this.link("run",run,canonical);
     for (const member of ids) if (member) this.merge(member,canonical);
-    this.decide(canonical,"deciding","input_admitted");
+    if (!this.recordWorkerWait(canonical)) this.decide(canonical,"deciding","input_admitted");
   }
   start(id: string, key: string, stage: Stage, operation: string, at: number, outbound?: string) {
     const row = this.get(id);

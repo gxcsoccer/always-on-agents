@@ -97,7 +97,7 @@ export class OperationRunner {
       const result = JSON.parse(j.result) as OperationReceipt;
       if (r.op.kind === "signed" && r.origin.task && result.state === "done" && result.oid)
         await this.env.TASKS.getByName(r.origin.task).noteSignedCommit(r, result.oid);
-      await origin.githubOperationOutcome(r, result);
+      await origin.githubOperationOutcome(r, result, j.ticket !== null);
       this.store.sql.exec("UPDATE github_operation_jobs SET delivered=1 WHERE id=?", j.id);
       return;
     }

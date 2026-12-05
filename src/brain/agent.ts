@@ -429,11 +429,42 @@ export class BrainAgent extends DurableObject<Env> {
     if (authUntil !== undefined && Date.now() >= authUntil) return false;
     if (!await this.#operations.open(r)) return false;
     const row = this.#operations.row(r.id);
-    if (!await this.env.BRAIN.getByName(r.origin.brain).githubShowOperation(r,row.expires,authUntil)) return false;
+    if (!await this.env.BRAIN.getByName(r.origin.brain).githubShowOperation(r,row.expires,authUntil)) {
+      if (r.origin.task) await this.#operations.withdrawIfTaskStopped(r.id);
+      return false;
+    }
     this.#operationRunner.track(r);
     if (r.installation) await this.#operations.askGithub(r.id);
     await this.#wakeBy(Date.now());
     return true;
+  }
+
+  taskTurnStopped(task: string): boolean { return this.#store.stops.fenced("task",task); }
+
+  /** The repository owns the approval. Its originating Brain owns the stop fence. */
+  async withdrawStoppedWorkerOperation(id: string) {
+    const withdrawn = await this.#operations.withdrawIfTaskStopped(id);
+    if (withdrawn) await this.#wakeBy(Date.now());
+    return withdrawn;
+  }
+
+  #workerOperations(task: string) {
+    return this.#store.rows<{id:string;repo:string}>(`SELECT id,json_extract(proposal,'$.repo') AS repo
+      FROM github_operation_origins WHERE expires>? AND json_extract(proposal,'$.origin.task')=?`,Date.now(),task);
+  }
+
+  #closeStoppedQuestions(task: string) {
+    this.#tasks.withdrawStoppedQuestion(task);
+    for (const {id} of this.#workerOperations(task)) {
+      this.#store.sql.exec("INSERT OR IGNORE INTO github_operation_chat_closed(request) VALUES(?)",id);
+      this.#store.sql.exec("UPDATE github_operation_chats SET reminded=1 WHERE id=?",id);
+      for (const card of [id,id+":again"]) {
+        this.#store.turns?.link("outbox",card,this.#store.turns.from("task",task));
+        this.#store.sql.exec("UPDATE outbox SET closed=? WHERE idem=? AND ask IS NOT NULL AND closed IS NULL",
+          JSON.stringify({state:"withdrawn",reason:"turn_stopped"}),card);
+        this.#tasks.showClosed(card);
+      }
+    }
   }
 
   async githubOperationPhase(id: string): Promise<string> {
@@ -453,8 +484,8 @@ export class BrainAgent extends DurableObject<Env> {
       this.ctx.waitUntil(shadow(() => observeDisclosure(r, sources, visible)));
       if (!visible) return false;
     }
-    if (this.#store.stops.fenced("run",r.origin.run)) return false;
-    return await this.#operationChat.stands(r,winner) && !this.#store.stops.fenced("run",r.origin.run);
+    const stopped = () => this.#store.stops.fenced("run",r.origin.run) || this.#store.stops.fenced("task",r.origin.task);
+    return !stopped() && await this.#operationChat.stands(r,winner) && !stopped();
   }
 
   async #operationVisible(id:string) {
@@ -565,7 +596,7 @@ export class BrainAgent extends DurableObject<Env> {
 
   async githubOperationHeld(id:string,nonce:string): Promise<HeldOperation|null> { return this.#operationRunner.held(id,nonce); }
 
-  async githubOperationOutcome(r:OperationRequest,result:OperationReceipt) {
+  async githubOperationOutcome(r:OperationRequest,result:OperationReceipt,claimed = true) {
     if(r.origin.brain!==this.#store.scopeName())return;
     try {
       await this.#workflows.runtime.effects.operation(r,result);
@@ -575,12 +606,16 @@ export class BrainAgent extends DurableObject<Env> {
     const visible=await operationPlaceStands(this.env,r);
     const detail=result.state==="done"?"操作已完成":result.state==="reached"?"目标状态已达成，归属未确认":result.state==="refused"?"操作未执行":"操作结果未知";
     const text=visible?[r.repo+(r.number ? " #"+r.number : ""),detail,result.status?"GitHub HTTP "+result.status:"",r.op.kind==="merge" && result.state==="done"?"合并无法撤销。":"",result.oid??"",result.signature ? "GitHub 签名核验："+result.signature : "",result.reviewId?"review #"+result.reviewId:""].filter(Boolean).join(" · "):"GitHub 操作已处理，当前对话无法核对详情。";
+    // A stop withdraws unclaimed work. A claimed provider operation can still finish,
+    // and its actual receipt belongs at the original destination even after the stop.
+    if (!claimed && result.state === "refused" && r.origin.task && this.taskTurnStopped(r.origin.task)) return;
     this.#sayFixed(r.id+":result",r.origin.target,text);
     await this.#wakeBy(Date.now());
   }
 
   async githubShowOperation(r: OperationRequest, expires: number, authUntil?: number): Promise<boolean> {
     if (!await this.githubBasisStands(r) || !await operationPlaceStands(this.env,r) || (authUntil !== undefined && Date.now() >= authUntil)) return false;
+    if (r.origin.task && this.taskTurnStopped(r.origin.task)) return false;
     this.#store.sql.exec("INSERT OR IGNORE INTO github_operation_origins(id,proposal,expires) VALUES (?,?,?)",r.id,JSON.stringify(r),expires);
     const shown = !r.personal || this.#operationChat.register(r,expires);
     if (shown) await this.#wakeBy(Date.now());
@@ -603,6 +638,7 @@ export class BrainAgent extends DurableObject<Env> {
   }
 
   async githubOperationDecision(input: OperationAnswer): Promise<string> {
+    if (await this.withdrawStoppedWorkerOperation(input.id)) return "closed";
     const result = input.button ? await this.#operations.chat(input) : this.#operations.fileWords(input);
     if (result === "approved" || result === "filed") await this.#wakeBy(Date.now());
     return result;
@@ -712,6 +748,8 @@ export class BrainAgent extends DurableObject<Env> {
     }
     const subject = event.data?.subject;
     if (typeof subject === "string") this.#revisions.revise(subject, Number(event.data?.revision ?? 0), false, String(event.data?.holder ?? ""));
+    if (event.kind === "message" && typeof event.data?.question === "string" && this.#store.stops.fenced("outbox", event.data.question))
+      return { accepted:true, duplicate:false };
     const inserted = this.#store.insertEvent(event);
     // The fixed words about listening, from a member here: taken at once and without the model, and
     // done with as they are taken, so that no run takes them up (see #listeningSaid).
@@ -966,7 +1004,7 @@ export class BrainAgent extends DurableObject<Env> {
     if (!access.ownStop && !await liveViewerAdmin(this.env,viewer)) return null;
     // New members of a coalesced batch need their own authorization.
     if (JSON.stringify(access.inputs) !== JSON.stringify(this.#store.stops.inputs(id))) return null;
-    const result = this.#store.stops.stop(id,revision,access.attribution,request=>this.#requests.endRequest(request,"cancelled","the turn was stopped"));
+    const result = this.#store.stops.stop(id,revision,access.attribution,request=>this.#requests.endRequest(request,"cancelled","the turn was stopped"), task=>this.#closeStoppedQuestions(task));
     const record = this.#store.turns.get(id)!;
     if (result === "stopped") await this.#wakeBy(Date.now());
     return {result, panel:this.#store.turns.panel(record,access.detailed,false,access.audience)};
@@ -1020,7 +1058,11 @@ export class BrainAgent extends DurableObject<Env> {
     this.#listed();
     let failed = false;
     try {
-      await this.#store.stops.settle((session,task) => this.#tasks.cancel(session,task));
+      await this.#store.stops.settle((session,task) => Promise.all([
+        this.#tasks.cancel(session,task),
+        ...this.#workerOperations(task).map(({id,repo}) =>
+          this.env.BRAIN.getByName(scopeName({tenant:this.#store.scope().tenant,kind:"repo",id:repo})).withdrawStoppedWorkerOperation(id)),
+      ]));
       this.#runner.owed(Date.now());
       await this.#timers.fireDue(Date.now(), this.env);
       this.#requests.deadlines(Date.now());
@@ -1807,12 +1849,15 @@ export class BrainAgent extends DurableObject<Env> {
 
   async webWorkDecision(id: string, askId: string, option: "allow" | "deny") {
     if (!workRow(this.#store, id)) return "missing";
+    const stopped = () => this.#store.stops.fenced("task",id);
+    if (stopped()) return "stopped";
     const key = "decision:" + askId;
     const prior = () => this.#store.rows<{text:string}>("SELECT text FROM inbox WHERE source='web' AND source_id=?",key)[0];
     const same = (text:string) => text.startsWith(option === "allow" ? "approve " : "deny ");
     const previous = prior();
     if (previous) return same(previous.text) ? "accepted" : "stale";
     if ((await this.#tasks.guardsOf(id)).length || await this.#tasks.stands(id) !== "holds") return "stale";
+    if (stopped()) return "stopped";
     const row = workRow(this.#store,id);
     const ask = row && decisionFor(row);
     if (!this.#tasks.materialAvailable(id) || !ask || ask.id !== askId || (option === "allow" && !ask.canApprove)) return "stale";
@@ -1822,6 +1867,7 @@ export class BrainAgent extends DurableObject<Env> {
       principal:{kind:"human",explicit:true,id:this.#store.scope().id},
       text:(option === "allow" ? "approve " : "deny ")+ask.code,
       data:{direct:true,card:true,question:ask.id}, reply_to:{connector:"web",address:{session:webSessionKey}}});
+    if (stopped()) return "stopped";
     const kept=prior();
     return kept && same(kept.text) ? "accepted" : "stale";
   }

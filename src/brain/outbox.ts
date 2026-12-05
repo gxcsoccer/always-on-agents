@@ -592,10 +592,10 @@ export class Outbox implements Wakes {
       // If an earlier attempt had in fact been posted, that is when people could first answer it.
       const sentAt = receipt?.posted_at ?? Date.now();
       this.#s.transaction(() => {
-        const sent = this.#s.rows<{ private: number; guard: string | null; reads: string | null }>("UPDATE outbox SET status = 'sent', sent_at = ?, error = NULL, receipt = ? WHERE id = ? AND (status = ? OR (status = 'unverified' AND started=1 AND error='turn_stopped_after_claim')) RETURNING private, guard, reads", sentAt, receipt ? JSON.stringify(receipt) : null, row.id, status)[0];
+        const sent = this.#s.rows<{ private: number; guard: string | null; reads: string | null; closed:string|null }>("UPDATE outbox SET status = 'sent', sent_at = ?, error = NULL, receipt = ? WHERE id = ? AND (status = ? OR (status = 'unverified' AND started=1 AND error='turn_stopped_after_claim')) RETURNING private, guard, reads, closed", sentAt, receipt ? JSON.stringify(receipt) : null, row.id, status)[0];
         // (The system's words of a watched repository: what they told is kept with the very step that keeps them sent.)
         if (sent && this.#s.turns) {
-          if (row.ask && !row.closed) {
+          if (row.ask && !sent.closed) {
             const turn = this.#s.turns.from("outbox",row.idem);
             this.#s.turns.decide(turn,"waiting_confirmation","question_shown",this.#s.turns.taskWaitEntry(turn,row.idem));
           }
