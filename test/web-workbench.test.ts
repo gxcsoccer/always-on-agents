@@ -5,27 +5,11 @@ import { expect, it, vi } from "vitest";
 import type { Env } from "../src/env";
 import type { ChatMessage } from "../src/web/history";
 import worker from "../src/index";
-import { registry } from "../src/registry";
+import { origin, reg, request, member, invite } from "./web-session";
 import { TurnRuns } from "../src/brain/turn-runs";
 import { call, installFakeModel, model, modelCalls, say, wake } from "./helpers";
 
-const origin = "https://agent.test";
 const audience = "workbench-test.apps.googleusercontent.com";
-const reg = () => registry(env as unknown as Env);
-const request = (path: string, body?: object, cookie = "", extra: Record<string, string> = {}) =>
-  (exports as any).default.fetch(
-    new Request(origin + "/v1/" + path, {
-      method: body ? "POST" : "GET",
-      headers: {
-        Origin: origin,
-        "Content-Type": "application/json",
-        "X-AOA-Web": "1",
-        Cookie: cookie,
-        ...extra,
-      },
-      body: body && JSON.stringify(body),
-    }),
-  ) as Promise<Response>;
 const key = generateKeyPair("RS256", { extractable: true });
 async function google() {
   const pair = await key;
@@ -59,27 +43,6 @@ async function challenge() {
     cookie: getCookie(r, "__Host-aoa-login"),
   };
 }
-async function member(sub: string, email: string) {
-  const token = await reg().openWebSession({
-    sub,
-    email,
-    nonce: crypto.randomUUID(),
-    expires: Date.now() + 60000,
-  });
-  if (!token || !("token" in token)) throw new Error("expected an invited test identity");
-  return "__Host-aoa-session=" + token.token;
-}
-async function invite(tenant: string, email: string) {
-  await reg().createTenant(tenant, tenant);
-  const r = await request(`admin/tenants/${tenant}/web-owner-invitation`, { email }, "", {
-    Authorization: "Bearer test-admin",
-  });
-  expect(r.status).toBe(201);
-  return new URLSearchParams(
-    new URL(((await r.json()) as { invitation: string }).invitation).hash.slice(1),
-  ).get("invite")!;
-}
-
 it("verifies Google signature, audience and browser nonce before issuing a non-replayable session", async () => {
   await invite("google-pilot", "trial@gmail.com");
   const sign = await google();
