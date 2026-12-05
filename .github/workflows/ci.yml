@@ -116,3 +116,48 @@ jobs:
       - run: pnpm check
         env:
           TMPDIR: /dev/shm
+
+  measure-worker-storage:
+    if: github.head_ref == 'test/measure-worker-suite-contention'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CI: "true"
+      VITEST_MAX_WORKERS: 3
+      CONNECTOR_DECLARATIONS: github-read,github-write,github-triggers
+      TEAM_WORKFLOWS: dispatch
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Compare the same tests and worker count on this runner
+        shell: bash
+        run: |
+          set -eu
+          df -h /tmp /dev/shm
+          for backend in disk tmpfs; do
+            root="$RUNNER_TEMP"
+            if [ "$backend" = tmpfs ]; then root=/dev/shm; fi
+            dir=$(mktemp -d "$root/aoa-suite.XXXXXX")
+            stat -f -c 'MEASURE fs=%T' "$dir"
+            rc=0
+            start=$SECONDS
+            TMPDIR="$dir" AOA_TEST_TIMINGS="$RUNNER_TEMP/$backend.json" pnpm exec vitest run --no-cache > "$RUNNER_TEMP/$backend.log" 2>&1 || rc=$?
+            echo "MEASURE backend=$backend seconds=$((SECONDS-start)) exit=$rc"
+            tail -12 "$RUNNER_TEMP/$backend.log"
+            python3 - "$RUNNER_TEMP/$backend.json" <<'PYDATA'
+          import json, sys
+          from pathlib import Path
+          expected = set(['attributes a CI commit only to its matching tenant, repository and installation', 'authenticates the backend, fixes the tenant to the path, and returns static actions without provider evidence', 'is decided by where the task was started and for which repository; who asked for it changes nothing yet', "is asked for with what it is for: to write with, or only to read with; and none to read with is the deployment's own", 'are off where recording is, and say nothing of a chat recording was never turned on in', 'are on by default where recording is, with the built-in scope, from when recording was turned on', 'starts nothing by its deadline alone, where the person authorised only after it was over (review of 2de133e, 2)', 'says that it is not known whether work began when the sandbox did not answer, keeps saying so, and finds out by itself', 'says that work already handed over may still be finished, when it is stopped while waiting for a new authorisation', 'invites again when the token it holds can no longer be read', "is never connected by a press on the card, also where the invitation's repository was fixed: the account's owner is told to use the address, and there it is connected as ever", 'keeps for taking back only steps that changed something (3): the same text again, or a ready someone else made, is not one', 'does nothing more once they give up their authorisation, or authorise as someone else', "reads one of the organisation's that is not public with the asker's own authorisation, asking for it first, in their private chat and in a group of the organisation's own", 'review storage: a normal personally bound task leaves no use marker after withdrawal and completion', 'links through the signed DM before browser confirmation, keeps the workflow private and fences a stale unlink', 'in a single send: one judged before the link was made anew is not sent once its time falls before T', 'activates a pre-guidance waiting row once without a webhook or a new watch version'])
+          rows = [c for f in json.load(open(sys.argv[1]))['testResults'] for c in f['assertionResults']]
+          for c in rows:
+              if c['title'] in expected: print('MEASURE case', c['status'], round(c['duration'] or 0), c['title'])
+          values = sorted(c['duration'] for c in rows if c['status'] == 'passed')
+          print('MEASURE total', len(rows), 'passed', len(values), 'p95', round(values[int(len(values)*.95)]), 'p99', round(values[int(len(values)*.99)]))
+          PYDATA
+            rmdir "$dir" 2>/dev/null || true
+          done
