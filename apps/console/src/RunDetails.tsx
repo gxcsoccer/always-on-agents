@@ -19,7 +19,7 @@ import type { WorkSummary } from "./work";
 const origins = { chat: "对话", workflow: "工作流", timer: "定时任务", event: "渠道事件" };
 const stages: Record<Stage, string> = {
   inbound: "接收请求",
-  assistant: "助手处理",
+  assistant: "处理请求",
   executor: "执行任务",
   receipt: "发送回复",
 };
