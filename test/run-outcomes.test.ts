@@ -105,8 +105,8 @@ describe("persisted turn outcomes", () => {
     db.exec("INSERT INTO meta(key,value) VALUES('workflow-grant-prompt:binding',?)",
       JSON.stringify({idem:"workflow-grant:"+questionKey,expires:now+1000}));
     new WorkflowQueue(state.storage,"fixture","binding");
-    db.exec("CREATE TABLE IF NOT EXISTS workflow_jobs(id TEXT PRIMARY KEY,generation INTEGER)");
-    db.exec("INSERT INTO workflow_jobs(id,generation) VALUES('binding',1)");
+    db.exec("CREATE TABLE IF NOT EXISTS workflow_jobs(id TEXT PRIMARY KEY,generation INTEGER,source TEXT,config TEXT,started INTEGER)");
+    db.exec("INSERT INTO workflow_jobs(id,generation,source,config,started) VALUES('binding',1,'{}','{}',?)",old);
     db.exec("INSERT INTO workflow_batches(id,binding,generation,state) VALUES('batch','binding',1,'sealed')");
     const parent = turns.admit("workflow","batch",workflow,old);
     const input = turns.admit("workflow_input",JSON.stringify(["binding","input"]),workflow,old);
