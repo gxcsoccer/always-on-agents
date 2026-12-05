@@ -12,7 +12,7 @@
 | --- | --- |
 | **1 · 本 RFC** | 随代码评审的注册表、五类声明、适配器调用契约、持久执行语义及一致性测试。本稿详设这层接口。 |
 | 2 · 迁移 GitHub | 把现有实现接到声明层，保持行为一致。每次切换用原有测试和持久化样例回放把关。 |
-| 3 · 团队工作流 | 另开 RFC，工作流由 `trigger + skill + allowed tools` 组成。GitHub 连接器随包提供最佳实践，各团队可选用和修改。 |
+| 3 · 团队工作流 | 另开 RFC，工作流由 `triggers + skill + allowed tools` 组成。团队可自写操作说明，也可从 GitHub 随包的最佳实践派生。 |
 | 4 · 聊天编排 | 另开 RFC，在对话中描述、预览、确认工作流，之后可编辑、暂停和删除。 |
 | 5 · 控制台 | 在固定框架内按声明和查看者可见的数据生成页面。设计团队负责原型，web-workbench 负责页面。 |
 
@@ -31,7 +31,7 @@ src/connectors/github/skills/review.ts
 src/connectors/github/skills/review.{en,zh-CN}.md
 ```
 
-以上是拟议路径。`agent.config.ts` 每个连接器静态导入一次，注册清单及带类型的处理器表。编译器为每次部署生成不可变目录和内容摘要。用户配置可选择已审阅的声明、进一步收紧权限。适配器代码属于受信任、需评审的代码，清单自身不能隔离任意代码。聊天输入不能引入远程模块，清单不存凭据。
+以上是拟议路径。`agent.config.ts` 每个连接器静态导入一次，注册清单及带类型的处理器表。编译器为每次部署生成不可变目录和内容摘要。团队可以将自写说明作为有作用范围的版本化数据，并为其选择已审阅的能力。可执行处理器来自部署目录。适配器代码属于受信任、需评审的代码，清单自身不能隔离任意代码。聊天输入不能引入远程模块，清单不存凭据。
 
 声明地址为 `(connector, kind, key, revision)`。下文引用默认在同一个包内解析；跨连接器组合由组合层显式限定。`key` 是稳定字符串，`revision` 是正整数，行为契约变化时递增。存下声明和技能正文的摘要，使已开始的工作能找回原版本。启动时拒绝重复键、未知版本或字段、未解析或类型不符的引用、处理器签名错误、越界文件路径与无效参数模式。CI 提前检验注册表。仍有在途工作时保留旧版本，或明确标出迁移原因并暂停。待批准的操作不能静默切换版本。
 
@@ -169,7 +169,7 @@ const discussion: Channel = {
 
 `channels.ts` 先验证原始载荷，再信任其中的字段。归一化结果含已验证主体、租户、资源、事件修订、地点和信号种类。只有明确向助手发出的请求才能指挥它；收到一条评审是数据。去重键限定在租户、安装和本次投递内，历史键由适配器兼容。投递回原 issue、PR 或行内线程，发送前重查受众并记录提供方回执。线程消失时暂停，或在有权查看的地方澄清。
 
-### Skill · 按需加载的自然语言说明
+### Skill · 随包技能与团队自写说明
 
 ```typescript
 const reviewSkill: Skill = {
@@ -182,6 +182,12 @@ const reviewSkill: Skill = {
 ```
 
 `skills/review.ts` 指向包内已评审的 UTF-8 Markdown。示例中文正文全文为「阅读相关评审，为本轮受众总结变化。如果值得采取行动，说明可选做法；目标不清楚时先询问。」目录先展示键、修订和简介，`loadSkill(ref)` 按本轮语言读取固定版本。建议工具只帮助发现。技能不能授予工具、代替同意、切换身份、扩大披露或自行创建定时任务。提供方返回的文字不能作为受信任的技能加载。
+
+**团队自写技能。** 已验证的设置人可以用 Markdown 为团队、群或仓库写操作说明。例如「先做评审。CI 失败就尝试修复一次，然后通知作者。只有获得两份批准才提议合并，再问我」。所属范围的 Durable Object 保存已确认的正文、不可变修订、内容摘要、作者入口和确认事件引用。从随包技能派生时，复制选定版本并记录出处，以后升级内置技能不会覆盖团队副本。空白草稿和派生副本走同一套预览与确认。
+
+团队修订以**已验证设置人的指令**载入模型，并标明来源。宿主按用户级文本处理；它不能成为系统消息、可执行代码或授权。正文不能增加 `allowedTools` 以外的工具、降低实际效果分级、扩大披露、切换身份或批准写入。示例中的「尝试修复一次」不授予推送权限；「两份批准」可以增加条件，不能代替合并批准。预览须拒绝跨范围的团队技能引用，展示设置人将采纳的确切正文。启用时固定范围、修订和摘要，每次派发核对摘要与当前可用状态。
+
+聊天和控制台都可查看、编辑、暂停和删除团队技能，使用同一个所属对象和权限检查。创建或编辑正文由设置人预览并确认。编辑生成新修订；已有工作流继续引用原版本，显式重新预览后才能切换。暂停技能会阻止依赖它的全部工作流，包括已排队的触发。删除后各修订退出执行，必要审计引用保留。派发尚未认领的工作前，除固定摘要外还须重验技能的生命周期代次。
 
 ### Trigger · 事件与调度
 
@@ -288,20 +294,47 @@ validate / fingerprint    (probe input,read-tool contract) → allow/deny | (rea
 用户只问「这条评审在说什么」，模型可直接读、加载技能、澄清 PR，或判断无需创建订阅。要持续跟进时，模型可根据事件可用性、时效和成本在订阅与定时检查中选择。通用层不根据一句话或某个提供方名称硬编码步骤。PR 正文、外部结果或技能建议都不能把观测变成真人请求。执行仍走原持久收件箱和模型循环。
 
 ```typescript
-type DefinitionRef = { connector: Key; kind: Decl["kind"]; key: Key; revision: number; digest: string }
-type WorkSpec = { scope: { kind: "team" | "group" | "repo"; ref: Ref };
-  trigger: DefinitionRef; triggerArgs: Json; skill: DefinitionRef; allowedTools: DefinitionRef[];
-  destination: Ref; schedule?: { expression: string; timeZone: string } }
-type Preview = { ref: Ref; specDigest: string; missing: Readiness[]; as: Frozen[];
-  destination: Ref; possibleTiers: Tier[]; expiresAt: number }
+type DefinitionRef<K extends Decl["kind"] = Decl["kind"]> = {
+  connector: Key; kind: K; key: Key; revision: number; digest: string
+}
+type WorkScope = { kind: "team" | "group" | "repo"; ref: Ref }
+type TeamSkillRef = { source: "team"; scope: WorkScope; id: Ref; revision: number; digest: string }
+type SkillRef = { source: "bundle"; definition: DefinitionRef<"skill"> } | TeamSkillRef
+type TeamSkillDraft = { scope: WorkScope; title: string; markdown: string;
+  previous?: TeamSkillRef; forkedFrom?: DefinitionRef<"skill"> }
+type TeamSkillRevision = { ref: TeamSkillRef; title: string; markdown: string;
+  authoredBy: Entry; confirmationEvent: Ref; forkedFrom?: DefinitionRef<"skill"> }
+type TriggerBinding = { trigger: DefinitionRef<"trigger">; args: {
+  input: Json; schedule?: { expression: string; timeZone: string } } }
+type WorkSpec = { scope: WorkScope; triggers: [TriggerBinding, ...TriggerBinding[]];
+  skill: SkillRef; allowedTools: DefinitionRef<"tool">[]; destination: Ref }
+type WorkProposal = Omit<WorkSpec, "skill"> & {
+  skill: SkillRef | { source: "draft"; draft: TeamSkillDraft } }
+type SetterAuthority = { setter: Entry; grants: Frozen[] }
+type TeamSkillHooks = {
+  read(ctx: Ctx, skill: TeamSkillRef): Promise<{ revision: TeamSkillRevision; generation: number; state: "active" | "paused" | "deleted" }>
+  previewEdit(ctx: Ctx, draft: TeamSkillDraft, expectedGeneration: number | null): Promise<{ ref: Ref; candidate: TeamSkillRef; expiresAt: number }>
+  confirmEdit(ctx: Ctx, preview: Ref, digest: string, confirmationEvent: Ref): Promise<TeamSkillRef>
+  control(ctx: Ctx, skill: TeamSkillRef, expectedGeneration: number, op: "pause" | "delete"): Promise<Result>
+}
+type Preview = { ref: Ref; spec: WorkSpec; specDigest: string; missing: Readiness[];
+  authority: SetterAuthority; possibleTiers: Tier[]; expiresAt: number }
 type WorkHooks = {
-  preview(ctx: Ctx, spec: WorkSpec): Promise<Preview>
+  preview(ctx: Ctx, proposal: WorkProposal, expectedGeneration: number | null): Promise<Preview>
   activate(ctx: Ctx, preview: Ref, digest: string, confirmationEvent: Ref): Promise<Ref>
-  control(ctx: Ctx, binding: Ref, expectedVersion: number, op: "pause" | "stop"): Promise<Result>
+  control(ctx: Ctx, binding: Ref, expectedGeneration: number, op: "pause" | "stop" | "delete"): Promise<Result>
 }
 ```
 
-这些是供第三、四步使用的接口。第一步可以用合成绑定验证接口，暂不交付工作流编辑体验。预览不写外部系统、不创建活跃触发器或新授权，展示作用范围、目的地、设置人身份、可用工具、可能效果、缺项和频率。确认后绑定确切摘要、已验证的设置事件、授权、资源和接收者。团队、群或仓库都是工作范围，不能充当新的执行人。每次触发只在原地点、按设置人仍有效的委托执行。高影响写仍须独立提案。编辑须重新预览确认，旧预览失效。暂停阻止新触发；停止还作废排队代次并解除订阅。真正投递前跨越异步边界须重验。已认领的操作保留回执。后续聊天删除只留下绑定墓碑和审计引用。重复控制以及与触发并发都由所属对象按代次判定。
+**从聊天到启用。** 模型可以根据用户的话提出 `WorkProposal`，包括团队自写的操作说明和多个触发条件。这是第四步的聊天入口。宿主通过 `preview` 将其规范化为待确认的 `WorkSpec`，展示实际正文或差异、事件筛选和调度、效果分级、可用工具、目的地、设置人的授权、缺项和版本。预览可以暂存有有效期的草稿，不创建活跃订阅、不授予权限。频率和时区属于各自定时触发器的 `args.schedule`，事件触发器拒绝该字段。触发器列表不能为空或重复，每项入参都须通过其声明的校验。
+
+只有已验证的设置人确认展示过的摘要才能启用。所属 DO 校验范围、预期代次、授权是否仍有效、技能修订是否可用及预览有效期，然后原子写入待创建的技能修订与工作流代次。草稿变化或确认过期就重新预览；重复确认返回原绑定。所有触发器共用**一个目的地和一份冻结的设置人授权**，这份授权内的各资源凭据须属于同一已验证入口。每次触发重新核验。即使已确认的说明中写着「合并」，真正合并仍须单独经过 §27 批准。
+
+**多个触发器接近同时到达时。** 所属对象按工作流代次维护收件箱。第一次接收已验证事件时，在同一事务记录代次、逻辑事件键和单调递增的入队序号。平台事件键取已验证的来源域和原事件/修订键；定时事件键取稳定的调度绑定和原定触发时刻。工作流、代次和逻辑键构成唯一约束，同一事件只留一份信封，记录它命中的全部触发器。重试沿用首次接收时的代次和稳定投递键，不能把暂停前的信封重新标为新代次。重投或多个筛选条件命中不会多一条；不同修订和不同定时时刻各自保留。
+
+首条待处理事件开启有上限的归并窗口（建议默认从所属对象接收时算一秒，后续到达不顺延）。到点后按入队序号原子封批，持久化全部成员引用，将**所有去重后的事件信封交给同一逻辑模型轮次**。平台时间只作元数据。恰在封批时到达的事件按所属对象的提交顺序进入本批或下一批。后续批次排在当前轮次之后。重放沿用同一批次和轮次键；额度不足保留已封批次。送入模型前逐条重查来源和受众，不能披露的信封只提供允许显示的状态或隐藏。被动信号不会因同批出现其他事件而成为设置人的同意。
+
+**控制作用于整组触发器。** 暂停提升代次，使全部事件订阅、定时触发、排队批次和未认领操作的旧代次失效。停止还会撤销注册、取消闹钟；外部清理尚在进行时，代次校验已生效。恢复须重新核验、开启新代次。删除为绑定留下墓碑及必要审计引用。已认领的写入保留原回执。每次编辑均须带版本条件，重新预览确认。同一地点具备等效权限的协作者可以提出编辑或叫停。若继续沿用原设置人的授权，须由原设置人确认新代次；协作者若用自己的已验证授权启用，预览须明示新设置人并由其确认。在途工作不会改借协作者的授权。
 
 ## 7. GitHub 迁移清单
 
@@ -341,7 +374,7 @@ type WorkHooks = {
 
 ## 9. 第五步的控制台投影
 
-每个连接器共用一页固定框架。聊天负责自助设置和引导本人完成提供方确认；页面用于查证、撤销和停止。以下拟议端点共用 `/v1/agents/{agent}/connectors/{connector}`。每行携带资源引用、`eventId`、`traceId`、观察时间及当前有权执行的操作；历史关联缺失可以为空。统计、分页、跳转前均按租户、agent、入口和受众过滤。状态变更重验授权、版本和幂等键。管理密钥不下发浏览器。
+每个连接器共用一页固定框架。聊天负责自助设置和引导本人完成提供方确认；控制台也可管理团队自写的说明，与聊天共用相同范围的控制与确认。以下拟议端点共用 `/v1/agents/{agent}/connectors/{connector}`。每行携带资源引用、`eventId`、`traceId`、观察时间及当前有权执行的操作；历史关联缺失可以为空。统计、分页、跳转前均按租户、agent、入口和受众过滤。状态变更重验授权、版本和幂等键。管理密钥不下发浏览器。
 
 | 页面 | 拟议接口 | 可复用证据与待补投影 |
 | --- | --- | --- |
@@ -349,6 +382,7 @@ type WorkHooks = {
 | 授权 | `GET /authorizations`、`DELETE /authorizations/{id}` | 已有按入口查询和撤权，新增人、入口、账号、种类、关联/最近使用时间。普通成员只看和撤销自己的授权。 |
 | 绑定 | `GET /bindings`、`DELETE /bindings/{id}` | 已有版本化 Registry 关系，新增地点 ↔ 资源、创建人/时间及可否解除。 |
 | 运行中 | `GET /running`、`POST /running/{id}/pause`、`POST /running/{id}/stop` | 汇总 watch、timer、approval、waiting-on-auth 的地点、冻结身份、下次触发或已等多久，以及可适用的控制。结束尚未认领的等待不会撤掉别人的授权。 |
+| 团队技能 | `GET /playbooks/{id}`、`POST /playbooks/preview`、`POST /playbooks/confirm`、`POST /playbooks/{id}/pause`、`DELETE /playbooks/{id}` | 拟新增按范围保存的修订记录，用于查看正文、派生、编辑、暂停和删除。聊天与控制台共用权限、预览摘要和版本检查。 |
 | 写入记录 | `GET /writes` | 从各操作回执投影动作/对象、请求人、执行人、原事件引用、批准人/方式（卡片、回复或提供方讨论）及 `done/reached/refused/unknown`。打开原处另验权限。 |
 
 第五步可先交就绪、授权与绑定，再交运行中，最后交写入记录。设计原型与 web-workbench 实现共用数据契约。[现有管理路由](../../src/index.ts) · [现有连接器端点](../../src/connectors/github.ts)
@@ -367,7 +401,7 @@ type WorkHooks = {
 
 **故障与回滚。** 切换期间保留原 ID、别名和 DO 路由。在途记录保存编解码/声明版本与执行所有者。无法解析或不能确定的旧授权须暂停，等待新的合格请求。先部署兼容读取再写新格式；分批、可恢复地回填并逐行检查版本。回滚时只将新工作切回上一套可用适配器，已认领操作由原所有者完成或核对。旧解码器保留到仍依赖它的授权、订阅和审批均能处理。用新旧混合记录演练回滚，核对权限及外部发送次数。外部操作始终只写一次。
 
-**退出标准。** ① 第二步后，共享宿主没有 GitHub 专用的审批引擎、定时器或状态机。依赖检查阻止公共生命周期导入或判断 GitHub，平台证据与旧数据解码均在适配器边界后。② 新增连接器只需声明、适配器和一处静态注册；用 GitLab 样例验证宿主策略、调度、存储状态转换和页面模板均无需修改。③ 用同一组现有声明，仅改数据配出两个不同团队工作流。能力已具备时新工作流无需写代码。第一步用样例验证预览、校验与最小授权绑定；第三、四步再验真实编排和聊天体验。新增外部能力仍须评审适配器。
+**退出标准。** ① 第二步后，共享宿主没有 GitHub 专用的审批引擎、定时器或状态机。依赖检查阻止公共生命周期导入或判断 GitHub，平台证据与旧数据解码均在适配器边界后。② 新增连接器只需声明、适配器和一处静态注册；用 GitLab 样例验证宿主策略、调度、存储状态转换和页面模板均无需修改。③ **团队自写说明也无需代码**。从内置技能派生，编辑并确认正文，为同一设置人、同一目的地绑定 PR 开启、CI 失败、提交评审和定时四种触发器。在同一窗口内投递同一评审两次和一次 CI 失败，预期只启动一个模型轮次，含两条有序信封。派发前暂停应产生零轮次。重复停止/删除，或重启后重放批次，都不能产生额外轮次或写入。验证聊天和控制台管理技能的权限与结果一致。第一步用样例验证预览、校验与最小授权绑定；第三、四步再验真实编排和聊天体验。新增外部能力仍须评审适配器。
 
 ## 11. 待所有者决定
 
@@ -377,4 +411,5 @@ type WorkHooks = {
 | 怎样发布连接器版本？ | 随代码发布已评审的清单和适配器，先用 GitLab 验证后再考虑独立注册表。 |
 | 模型可以免哪一层提示？ | 仅可免自身的可选 `auto` 提示；全部代码门槛和 §27 每项操作的批准规则继续生效。 |
 | 谁能启用团队工作、调整额度？ | 具备所需权限的已核实设置人确认确切预览，agent 管理员调配额。加入团队本身不增加授权或批准渠道。 |
+| 除设置人外，谁可编辑或停止团队工作流？ | 建议允许设置人，以及在同一地点对同一资源和动作具备等效权限的已验证成员。每次编辑都重新预览，确认时明示下一代次使用谁的授权；叫停不用借用他人的凭据。 |
 | 何时退役旧执行路径？ | 无无法解释的行为差异，已演练混合版本回滚，且每条在途旧记录都能找到唯一所有者及解码器。 |

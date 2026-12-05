@@ -12,7 +12,7 @@ Adopt eve’s **declaration model** and keep **Cloudflare Workers + Durable Obje
 | --- | --- |
 | **1 · This RFC** | A reviewed registry, five declarations, typed adapter calls, durable execution contracts and conformance tests. Design the interfaces below. |
 | 2 · GitHub migration | Bind the current GitHub implementation to the layer without changing behaviour. Existing tests and replay fixtures protect every cutover. |
-| 3 · Team workflows | Separate RFC for `trigger + skill + allowed tools`. GitHub ships editable best-practice playbooks. Each team chooses its own. |
+| 3 · Team workflows | Separate RFC for `triggers + skill + allowed tools`. Teams write their own playbook or fork a bundled GitHub best practice. |
 | 4 · Chat orchestration | Separate RFC for describing, previewing and confirming a workflow, then editing, pausing or deleting it in chat. |
 | 5 · Console | Generate a fixed connector page from declarations and viewer-filtered evidence. Design owns the prototype, web-workbench the page. |
 
@@ -31,7 +31,7 @@ src/connectors/github/skills/review.ts
 src/connectors/github/skills/review.{en,zh-CN}.md
 ```
 
-These are proposed paths. A single static import per connector in `agent.config.ts` registers its bundle and typed binding table. The compiler emits an immutable catalogue for each deployment and a digest of the declaration contents. User configuration selects reviewed declarations and narrows permissions. Connector code is trusted, reviewed code; a manifest alone is not a sandbox for arbitrary code. No URL resolver, dynamic import from chat or secrets in declarations.
+These are proposed paths. A single static import per connector in `agent.config.ts` registers its bundle and typed binding table. The compiler emits an immutable catalogue for each deployment and a digest of the declaration contents. Teams can write scoped playbooks as versioned data and select reviewed capabilities for them. The deployed catalogue supplies the executable handlers. Connector code is trusted, reviewed code; a manifest alone is not a sandbox for arbitrary code. No URL resolver, dynamic import from chat or secrets in declarations.
 
 A declaration is addressed by `(connector, kind, key, revision)`. References below are local to a single bundle unless explicitly qualified by the composition layer. `key` is a stable string; `revision` is a positive integer advanced for changes to the signed-off behaviour. Definition digests pin active work and loaded skill text. Startup rejects duplicate keys, bad versions, unknown fields, unresolved or wrong-kind references, incompatible handlers, path traversal and invalid schemas. Validate the registry in CI before rollout. Keep the old revision available for live work, or pause with an explicit migration reason. Never silently rebind pending work to a new definition.
 
@@ -169,7 +169,7 @@ const discussion: Channel = {
 
 `channels.ts` verifies the original bytes before trusting any field. Normalisation produces a verified principal, tenant, resource, event revision, place and signal kind. Only an explicitly addressed request can instruct the agent; a delivery containing a review is data. The dedupe key is scoped by tenant, installation and delivery. Preserve existing stored keys through adapters. Delivery uses the original issue, PR or line thread, rechecks the audience and records the provider receipt. If the thread disappears, withhold or clarify at an eligible destination.
 
-### Skill · reviewed playbook, loaded on demand
+### Skill · bundled playbook and team-authored text
 
 ```typescript
 const reviewSkill: Skill = {
@@ -182,6 +182,12 @@ const reviewSkill: Skill = {
 ```
 
 `skills/review.ts` references reviewed UTF-8 Markdown in the bundle. Example complete English body: “Read the relevant review. Summarise what changed for the intended audience. If action would be useful, explain the choice and ask about unclear targets.” The catalogue initially exposes the key, revision and description. `loadSkill(ref)` reads the pinned file in the turn's language. Suggestions assist discovery; a playbook cannot grant tools, claim consent, change identity, widen disclosure or schedule itself. Data returned by a provider is never loaded as a trusted skill.
+
+**Team-authored skill.** A verified setter can write Markdown for a team, group or repo. For example: “Review first. If CI fails, try one fix and notify the author. Propose a merge only after two approvals, then ask me.” The scope's owning Durable Object stores the confirmed text, immutable revision, content digest, author entry and confirmation-event reference. A fork copies a specific bundled revision and records its provenance. Later bundle updates do not overwrite the team's copy. Both a blank draft and a fork use the same preview/confirmation path.
+
+Load a team revision as **the verified setter's instruction**, with its provenance visible to the model. The host treats it as user-level text, never as a system message, executable code or a grant. It cannot add a tool outside `allowedTools`, lower the actual effect tier, broaden the audience, switch identity or approve a write. In the example, “try one fix” does not confer push permission, and “two approvals” can add a condition but cannot authorise a merge. Preview rejects across-scope team skill references and shows the exact text the workflow setter adopts. Activation pins the scope, revision and digest. Dispatch rechecks the digest and current availability.
+
+Chat and console both support reading, editing, pausing and deleting a team playbook through the same owner and access checks. The setter previews and confirms creation or a revised text. A text edit makes a new revision; existing workflows keep their pinned revision until explicitly re-previewed. Pausing the playbook blocks all dependent workflows, including queued firings. Deleting it retires all revisions from execution and preserves the required audit references. Check the playbook's lifecycle generation as well as the pinned digest before any unclaimed work is dispatched.
 
 ### Trigger · events and schedules
 
@@ -288,20 +294,47 @@ For each turn the host intersects the deployed catalogue, active revision, curre
 Given a request to explain a review, the model may read immediately, load a playbook, ask which PR was meant, or decline an unnecessary subscription. For ongoing follow-up it can compare an event trigger with a scheduled check, considering capability evidence, freshness and cost. The framework never dispatches a sequence because a phrase or provider name matched. Untrusted text in a PR, provider response or skill suggestion cannot turn an observation into a user request. The durable inbox and model loop remain the single execution path.
 
 ```typescript
-type DefinitionRef = { connector: Key; kind: Decl["kind"]; key: Key; revision: number; digest: string }
-type WorkSpec = { scope: { kind: "team" | "group" | "repo"; ref: Ref };
-  trigger: DefinitionRef; triggerArgs: Json; skill: DefinitionRef; allowedTools: DefinitionRef[];
-  destination: Ref; schedule?: { expression: string; timeZone: string } }
-type Preview = { ref: Ref; specDigest: string; missing: Readiness[]; as: Frozen[];
-  destination: Ref; possibleTiers: Tier[]; expiresAt: number }
+type DefinitionRef<K extends Decl["kind"] = Decl["kind"]> = {
+  connector: Key; kind: K; key: Key; revision: number; digest: string
+}
+type WorkScope = { kind: "team" | "group" | "repo"; ref: Ref }
+type TeamSkillRef = { source: "team"; scope: WorkScope; id: Ref; revision: number; digest: string }
+type SkillRef = { source: "bundle"; definition: DefinitionRef<"skill"> } | TeamSkillRef
+type TeamSkillDraft = { scope: WorkScope; title: string; markdown: string;
+  previous?: TeamSkillRef; forkedFrom?: DefinitionRef<"skill"> }
+type TeamSkillRevision = { ref: TeamSkillRef; title: string; markdown: string;
+  authoredBy: Entry; confirmationEvent: Ref; forkedFrom?: DefinitionRef<"skill"> }
+type TriggerBinding = { trigger: DefinitionRef<"trigger">; args: {
+  input: Json; schedule?: { expression: string; timeZone: string } } }
+type WorkSpec = { scope: WorkScope; triggers: [TriggerBinding, ...TriggerBinding[]];
+  skill: SkillRef; allowedTools: DefinitionRef<"tool">[]; destination: Ref }
+type WorkProposal = Omit<WorkSpec, "skill"> & {
+  skill: SkillRef | { source: "draft"; draft: TeamSkillDraft } }
+type SetterAuthority = { setter: Entry; grants: Frozen[] }
+type TeamSkillHooks = {
+  read(ctx: Ctx, skill: TeamSkillRef): Promise<{ revision: TeamSkillRevision; generation: number; state: "active" | "paused" | "deleted" }>
+  previewEdit(ctx: Ctx, draft: TeamSkillDraft, expectedGeneration: number | null): Promise<{ ref: Ref; candidate: TeamSkillRef; expiresAt: number }>
+  confirmEdit(ctx: Ctx, preview: Ref, digest: string, confirmationEvent: Ref): Promise<TeamSkillRef>
+  control(ctx: Ctx, skill: TeamSkillRef, expectedGeneration: number, op: "pause" | "delete"): Promise<Result>
+}
+type Preview = { ref: Ref; spec: WorkSpec; specDigest: string; missing: Readiness[];
+  authority: SetterAuthority; possibleTiers: Tier[]; expiresAt: number }
 type WorkHooks = {
-  preview(ctx: Ctx, spec: WorkSpec): Promise<Preview>
+  preview(ctx: Ctx, proposal: WorkProposal, expectedGeneration: number | null): Promise<Preview>
   activate(ctx: Ctx, preview: Ref, digest: string, confirmationEvent: Ref): Promise<Ref>
-  control(ctx: Ctx, binding: Ref, expectedVersion: number, op: "pause" | "stop"): Promise<Result>
+  control(ctx: Ctx, binding: Ref, expectedGeneration: number, op: "pause" | "stop" | "delete"): Promise<Result>
 }
 ```
 
-These are ports for Steps 3–4. Step 1 can validate them with a synthetic binding; it ships no workflow authoring UX. Preview performs no provider writes, creates no live trigger or grant, and shows scope, destination, setter authority, tools, possible effects, missing permissions and cadence. A confirmed revision binds the exact digest, verified setter event, authority, resources and recipient. A team, group or repo is a place to operate, never a new principal. Every firing acts under the setter's surviving delegated grant within that place. High-impact writes still require their own frozen proposal. Editing requires a fresh preview/confirmation and invalidates stale previews. Pause blocks new firings; stop also invalidates queued generations and subscriptions. Recheck after every asynchronous boundary before dispatch. Already claimed effects keep their receipts. Chat delete will tombstone the binding, retaining the audit references. Repeated controls and a race with a trigger are resolved by the owner's generation check.
+**From chat to activation.** The model may propose a `WorkProposal` from the user's words, including original playbook text and several trigger bindings. This is the Step 4 entry point. The host normalises it to a proposed `WorkSpec` in `preview`. Show the actual text or diff, trigger filters and schedules, effect tiers, allowed tools, destination, setter authority, missing requirements and version. Preview may persist an expiring draft; it installs no subscriptions and issues no grants. A schedule's cadence and time zone belong to its own `args.schedule`; event bindings reject that field. Reject empty or duplicate bindings and validate each input against its trigger declaration.
+
+Only confirmation of the displayed digest from the verified setter can activate it. The owning DO checks scope, expected generation, grant standing, active skill revision and preview expiry, then atomically records any new skill revision and the workflow generation. A changed draft or stale confirmation requires a new preview. Confirmation replay returns the existing binding. All triggers share **one destination and one frozen setter authority**; any resource grants in that authority must belong to that same verified entry. Every firing rechecks that authority. A request to merge, even one embedded in a confirmed playbook, still needs its own §27 approval.
+
+**When triggers fire together.** The owner keeps one inbox per workflow generation. On first verified intake, persist the generation, a logical event key and a monotonically increasing intake sequence. For a provider event the key uses the verified source namespace and its durable event/revision key. For a schedule it uses the stable schedule binding and intended fire instant. A unique constraint on workflow, generation and logical key retains one envelope and all matching trigger references. Retries use the original generation and stable delivery key. An envelope accepted before pause cannot be restamped into a new generation. Redelivery and overlapping filters cannot create another envelope; distinct revisions or schedule ticks remain distinct.
+
+The first pending envelope opens a bounded coalescing window (proposed default: one second from owner intake, with no extension on later arrivals). At its deadline atomically seal a batch in intake order, persist its member references and enqueue **one logical model turn with all distinct envelopes**. Provider timestamps remain metadata. A racing arrival belongs to the sealed batch or the next one according to the owner's commit order. Queue later batches behind the current turn. Replay reuses the batch and turn key, and budget deferral keeps the sealed batch. Recheck source and audience per envelope before exposing its contents; an ineligible item contributes only a permissible status or is withheld. A passive signal never becomes setter consent because it shares a batch with another event.
+
+**Controls apply to the complete trigger set.** Pause increments the generation and blocks all event subscriptions, schedule ticks, queued batches and unclaimed effects from the old generation. Stop also retires registrations and cancels alarms; the generation check takes effect even while external cleanup is pending. Resume requires revalidation and a fresh generation. Delete tombstones the binding and retains required audit references. Already claimed writes keep their original receipts. An edit follows preview and confirmation with a version precondition. A peer with equivalent authority may propose an edit or stop in the same place. If the change keeps the original setter's grant, that setter confirms the new generation. A peer activating under their own verified grant must be shown and confirmed as the new setter. In-flight work never inherits a peer's grant.
 
 ## 7. GitHub migration inventory
 
@@ -341,7 +374,7 @@ Run exactly the same conformance cases for missing grant, duplicate event, withd
 
 ## 9. Step 5 console projection
 
-One fixed connector page. Chat owns self-service setup and provider confirmation. The console reads evidence, revokes and stops. Proposed endpoints below share `/v1/agents/{agent}/connectors/{connector}`. Every row has a resource reference, `eventId`, `traceId`, observation time and authorised controls. Unknown historical links are nullable. Filter by tenant, agent, entry and audience before counts, pagination and deep links. Mutations require fresh authority, version preconditions and replay protection. The browser never receives the admin key.
+One fixed connector page. Chat owns self-service setup and provider confirmation. The console also manages team-authored playbooks through the same scoped controls and confirmations as chat. Proposed endpoints below share `/v1/agents/{agent}/connectors/{connector}`. Every row has a resource reference, `eventId`, `traceId`, observation time and authorised controls. Unknown historical links are nullable. Filter by tenant, agent, entry and audience before counts, pagination and deep links. Mutations require fresh authority, version preconditions and replay protection. The browser never receives the admin key.
 
 | View | Proposed API | Existing evidence → new projection |
 | --- | --- | --- |
@@ -349,6 +382,7 @@ One fixed connector page. Chat owns self-service setup and provider confirmation
 | Authorisations | `GET /authorizations`, `DELETE /authorizations/{id}` | Per-entry grant status/revoke → person, entry, account, kind, linked/last-used times. Members see and revoke their own only. |
 | Bindings | `GET /bindings`, `DELETE /bindings/{id}` | Versioned Registry links → place ↔ resource, creator/time and permitted unlink. |
 | Running | `GET /running`, `POST /running/{id}/pause`, `POST /running/{id}/stop` | Watch/timer/approval/waiting-on-auth → place, frozen authority, next fire or waiting since, applicable controls. Stop an unclaimed wait without changing someone else's grant. |
+| Team playbooks | `GET /playbooks/{id}`, `POST /playbooks/preview`, `POST /playbooks/confirm`, `POST /playbooks/{id}/pause`, `DELETE /playbooks/{id}` | Proposed scoped revision store → view the text, fork, edit, pause and delete. Chat and console share owner checks, preview digests and version preconditions. |
 | Write history | `GET /writes` | Per-operation receipts → action/object, requester, executor, original event reference, approval author/method (card, reply or provider discussion) and `done/reached/refused/unknown`. A viewer must have access to open the source. |
 
 Step 5 can deliver readiness, authorisations and bindings first, running work second and write history third. The design prototype and web-workbench implementation use the same projection contract. [Current admin routing](../../src/index.ts) · [Current connector endpoints](../../src/connectors/github.ts)
@@ -367,7 +401,7 @@ Run `pnpm check` to exit zero on every implementation PR. Preserve both good out
 
 **Failure and rollback.** Keep existing IDs, aliases and DO routing during cutover. Persist the codec/definition version and execution owner on each in-flight row. Unknown or ambiguous legacy authority pauses for a new eligible request. Additive readers precede writers; backfill in resumable batches with per-row version checks. Roll back by routing new work to the previous known-good adapter while already claimed work finishes or reconciles at its original owner. Retain old decoders through the full lifetime of pending grants, subscriptions and approvals. Exercise rollback with both old and new records; compare permissions and provider sends. Never dual-write external effects.
 
-**Exit tests.** (1) After Step 2, the shared host has no GitHub-specific approval engine, timer or state machine. A dependency check rejects GitHub imports/branches in the common lifecycle; provider proof and versioned legacy decoding live behind adapter boundaries. (2) Add a new connector using its declarations, adapter and static registration only; run the GitLab fixture with zero edits to host policy, schedulers, storage transitions or page templates. (3) Compose two different workflows from existing declarations using data only. A new workflow needs no code when its capabilities already exist. In Step 1 test preview/validation and least-privilege binding with fixtures; Steps 3–4 own live authoring and chat acceptance. A new external capability still needs a reviewed adapter.
+**Exit tests.** (1) After Step 2, the shared host has no GitHub-specific approval engine, timer or state machine. A dependency check rejects GitHub imports/branches in the common lifecycle; provider proof and versioned legacy decoding live behind adapter boundaries. (2) Add a new connector using its declarations, adapter and static registration only; run the GitLab fixture with zero edits to host policy, schedulers, storage transitions or page templates. (3) Create a team-specific workflow without writing code, **including its own playbook text**. Fork a bundled playbook, edit and confirm it, then attach PR-opened, CI-failed, review-submitted and scheduled triggers to one setter and destination. Deliver the same review twice and a CI failure during the same window: expect one model turn with two ordered envelopes. Pause before dispatch and expect zero turns. Repeat stop/delete and replay the batch after restart; neither path may create another turn or a write. Verify equivalent playbook controls in chat and the console. In Step 1 test preview/validation and least-privilege binding with fixtures; Steps 3–4 own live authoring and chat acceptance. A new external capability still needs a reviewed adapter.
 
 ## 11. Owner decisions
 
@@ -377,4 +411,5 @@ Run `pnpm check` to exit zero on every implementation PR. Preserve both good out
 | How are connector revisions distributed? | Ship reviewed code and declarations together. Test with GitLab before considering an independent registry. |
 | Which policy can the model relax? | Only its own optional `auto` prompt. Keep every code-enforced baseline and §27 operation-specific approval. |
 | Who may activate team work and manage quotas? | A verified setter holding the required authority confirms an exact preview. Agent admins adjust quotas. Team membership alone confers no grant or approval route. |
+| Who besides the setter may edit or stop a team workflow? | The setter and a verified person holding equivalent authority over the same resources and actions in that place. Re-preview every edit. Confirmation explicitly identifies whose grant will run the next generation; a stop needs no borrowed credential. |
 | When may old execution paths retire? | After zero unexplained parity differences, a mixed-version rollback test and evidence that each live old record still has exactly one owner and decoder. |
