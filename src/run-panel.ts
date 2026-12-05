@@ -6,6 +6,7 @@ export const runOutcomes = [
   "unknown", "no_reply", "execution_error", "send_failed", "incomplete", "ineligible",
   "no_change", "nothing_to_report", "stopped", "merged",
 ] as const;
+export type RunReference = { turn_id: string; scope: string };
 export type RunOutcome = typeof runOutcomes[number];
 export const outcomeReasons = {
   queued: ["input_queued"], deciding: ["input_admitted","task_returned","wait_resumed","budget_restored"],
@@ -18,7 +19,7 @@ export const outcomeReasons = {
   nothing_to_report: ["explicit_quiet"], stopped: ["authorized_stop"], merged: ["coalesced"],
 } as const satisfies Record<RunOutcome, readonly string[]>;
 export type ReasonCode = typeof outcomeReasons[RunOutcome][number];
-export type WebRunReference = { turn_id: string; scope: string; outcome: RunOutcome; reason_code: ReasonCode; started_at: number; ended_at: number | null };
+export type WebRunReference = RunReference & { outcome: RunOutcome; reason_code: ReasonCode; started_at: number; ended_at: number | null };
 export type Stage = "inbound" | "assistant" | "executor" | "receipt";
 export type ReasonSubject = { kind: "person" | "workflow" | "authorization"; label: string; ref?: string };
 export type Evidence = { kind: "repository" | "pull_request" | "issue" | "commit" | "check" | "output"; label: string; ref?: string }

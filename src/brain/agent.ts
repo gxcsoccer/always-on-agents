@@ -1,4 +1,5 @@
 import type { ConnectorViewer } from "../connector-viewer";
+import { canonicalTurnIdSql } from "./turn-runs";
 import { mayStopTurn } from "./turn-stops";
 import { openOutcome, sameEntry } from "../run-panel";
 import { verifiedGithubEntry } from "../connectors/github-viewer";
@@ -1769,20 +1770,30 @@ export class BrainAgent extends DurableObject<Env> {
 
   async webPost(id: string, text: string, replyTo?: string) {
     ensureWebTimeline(this.#store);
-    const stored = () => this.#store.rows<{ text: string; reply: string | null }>("SELECT text, json_extract(data, '$.web_reply') AS reply FROM inbox WHERE source = 'web' AND source_id = ?", id)[0];
+    const stored = () => this.#store.rows<{ id: number; text: string; reply: string | null }>("SELECT id, text, json_extract(data, '$.web_reply') AS reply FROM inbox WHERE source = 'web' AND source_id = ?", id)[0];
     const matches = (row: ReturnType<typeof stored>) => row?.text === text && row.reply === (replyTo ?? null);
+    // A new input has its own queued turn. After coalescing, replay returns the main turn;
+    // the original panel still reports "merged" and stops on it do not stop the main turn.
+    const receipt = (row: ReturnType<typeof stored>) => {
+      if (!row || !matches(row)) return "conflict" as const;
+      if (!this.#store.turns) return { accepted: true as const };
+      const [{ turn_id }] = this.#store.rows<{ turn_id: string | null }>(
+        "SELECT " + canonicalTurnIdSql("inbound", "?") + " AS turn_id", String(row.id),
+      );
+      return { accepted: true as const, run: turn_id ? { turn_id, scope: this.#store.scopeName() } : null };
+    };
     const previous = stored();
-    if (previous) return matches(previous) ? "accepted" : "conflict";
+    if (previous) return receipt(previous);
     const quote = replyTo && webQuote(this.#store, replyTo);
     if (replyTo && !quote) return "missing";
-    const { duplicate } = await workSpan("brain.web.receive",{"aoa.message.id":id},()=>this.ingest({
+    await workSpan("brain.web.receive",{"aoa.message.id":id},()=>this.ingest({
       source: "web", source_id: id, kind: "message", session_key: webSessionKey,
       principal: { kind: "human", id: this.#store.scope().id, explicit: true }, text,
       data: { direct: true, ...(quote ? { web_reply: replyTo, replies_to: quote.subject, replied_directly: true, quote_preview: quote.text.slice(0, 500) } : {}) },
       reply_to: { connector: "web", address: { session: webSessionKey } },
     }),span=>recordWorkSpan(this.#store,id,span));
     // Ingest may await connector lookups before inserting. Compare the winning payload on a concurrent retry.
-    return duplicate && !matches(stored()) ? "conflict" : "accepted";
+    return receipt(stored());
   }
 
   /**

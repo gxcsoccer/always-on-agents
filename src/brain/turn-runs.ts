@@ -52,6 +52,14 @@ export function inputAuthority(e: InboundEvent, scope?: Scope): TurnAuthority {
   return { kind: e.source === "timer" ? "timer" : e.kind === "message" ? "chat" : "event", entry };
 }
 
+// Caller SQL supplies a bound parameter or a column of the row already visible to the viewer.
+export function canonicalTurnIdSql(kind: "inbound" | "workflow" | "task", source: string): string {
+  return `(SELECT target.id FROM turn_origins origin
+    JOIN turn_runs member ON member.id=origin.turn
+    JOIN turn_runs target ON target.id=coalesce(member.merged_into,member.id)
+    WHERE origin.kind='${kind}' AND origin.source=${source})`;
+}
+
 /** A scope's own decision record. Sources are stable native keys, never audience credentials. */
 export class TurnRuns {
   constructor(private db: SqlStorage) {
