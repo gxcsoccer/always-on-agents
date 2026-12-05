@@ -26,6 +26,13 @@ const finished = {
   cancelled: "此次关联已取消",
 };
 
+const announcements: Partial<Record<IdentityView["state"], string>> = {
+  ...finished,
+  waiting: "等待聊天端确认。",
+  awaiting_browser: "飞书端已确认，请核对聊天账号。",
+  linked: "已关联飞书身份。",
+};
+
 async function readIdentity(path: string, signal: AbortSignal): Promise<IdentityView> {
   const read = async () => {
     const { data, headers } = await apiResponse<WebIdentityResponse>(path, undefined, signal);
@@ -58,6 +65,8 @@ export function ChatIdentityPanel({
   const [now, setNow] = useState(Date.now);
   const request = useRef<AbortController | null>(null);
   const foreground = useRef(false);
+  const pollNotBefore = useRef(0);
+  const codeHeading = useRef<HTMLHeadingElement>(null);
   const section = useRef<HTMLDivElement>(null);
   const perform = useCallback(
     async (operation: (signal: AbortSignal) => Promise<IdentityView>, poll = false) => {
@@ -68,7 +77,10 @@ export function ChatIdentityPanel({
       request.current = controller;
       foreground.current = !poll;
       setBusy(!poll);
-      if (!poll) setProblem("");
+      if (!poll) {
+        pollNotBefore.current = 0;
+        setProblem("");
+      }
       try {
         const result = await operation(controller.signal);
         if (!controller.signal.aborted) {
@@ -83,8 +95,14 @@ export function ChatIdentityPanel({
           onExpired();
           return;
         }
+        setProblem("");
         if (error instanceof ApiError && error.status === 429 && error.retryAt) {
-          setView({ state: "locked", retryAt: error.retryAt });
+          if (poll) {
+            pollNotBefore.current = error.retryAt;
+            setProblem("暂时无法核对关联进度，到时会自动重试。");
+          } else {
+            setView({ state: "locked", retryAt: error.retryAt });
+          }
         } else if (error instanceof ApiError && error.status === 410) {
           setView({ state: "expired" });
         } else if (
@@ -94,7 +112,7 @@ export function ChatIdentityPanel({
           setView({ state: error.message });
         } else if (error instanceof ApiError && error.message === "linking_unavailable") {
           setView({ state: "unavailable" });
-        } else if (error instanceof ApiError && error.status === 503) {
+        } else if (!poll && error instanceof ApiError && error.status === 503) {
           setView({ state: "unverified" });
         } else if (poll && !(error instanceof ApiError && [403, 404].includes(error.status))) {
           setProblem("暂时无法核对关联进度，稍后会自动重试。");
@@ -138,6 +156,23 @@ export function ChatIdentityPanel({
     if (focus) section.current?.focus();
   }, [focus]);
   const active = view.state === "waiting" || view.state === "awaiting_browser" ? view : null;
+  const codeAttempt = view.state === "waiting" && view.code ? view.attempt : undefined;
+  useEffect(() => {
+    if (codeAttempt) codeHeading.current?.focus();
+  }, [codeAttempt]);
+  const deadline = active?.expires;
+  useEffect(() => {
+    if (deadline === undefined) return;
+    const timer = setTimeout(() => {
+      if (!foreground.current) request.current?.abort();
+      setProblem("");
+      setView((current) =>
+        (current.state === "waiting" || current.state === "awaiting_browser") &&
+        current.expires === deadline ? { state: "expired" } : current,
+      );
+    }, Math.max(0, deadline - Date.now()));
+    return () => clearTimeout(timer);
+  }, [deadline]);
   const timed = active !== null || view.state === "locked";
   useEffect(() => {
     if (!timed) return;
@@ -147,7 +182,7 @@ export function ChatIdentityPanel({
   useEffect(() => {
     if (!active) return;
     const timer = setInterval(() => {
-      if (document.hidden) return;
+      if (document.hidden || Date.now() < pollNotBefore.current) return;
       void perform(async (signal) => {
         const result = await api<LinkChallenge>(
           path + "/challenge?attempt=" + encodeURIComponent(active.attempt),
@@ -202,12 +237,8 @@ export function ChatIdentityPanel({
   const canRespond = !!active && active.expires > now && !busy;
   return (
     <div className="identity-section" tabIndex={-1} ref={section} aria-label="聊天身份">
-      <span className="sr-only" role="status">
-        {view.state === "awaiting_browser"
-          ? "飞书端已确认，请核对聊天账号。"
-          : view.state === "linked"
-            ? "已关联飞书身份。"
-            : ""}
+      <span className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+        {codeAttempt ? "关联码已准备好。" : announcements[view.state]}
       </span>
       <Panel title="聊天身份">
         {view.state === "loading" && <PanelRow title="正在读取聊天身份…" />}
@@ -239,7 +270,7 @@ export function ChatIdentityPanel({
         )}
         {view.state === "waiting" && (
           <div className="identity-step">
-            <h3>{view.code ? "把关联码发给" + name : "等待聊天端确认"}</h3>
+            <h3 ref={codeHeading} tabIndex={-1}>{view.code ? "把关联码发给" + name : "等待聊天端确认"}</h3>
             <p>
               {view.code
                 ? "在飞书里打开和" + name + "的一对一聊天，发送下面的关联码，再按提示回复「确认」。"
@@ -248,7 +279,8 @@ export function ChatIdentityPanel({
             {view.code && view.expires > now && (
               <>
                 <div className="identity-code-row">
-                  <span className="identity-code" aria-label="关联码">
+                  <span className="sr-only">关联码</span>
+                  <span className="identity-code">
                     {view.code}
                   </span>
                   <Button variant="quiet" onClick={copyCode}>
