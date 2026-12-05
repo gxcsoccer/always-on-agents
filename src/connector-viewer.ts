@@ -1,6 +1,7 @@
 import type { Entry } from "./connectors/declarations";
 import type { Env } from "./env";
 import { registry } from "./registry";
+import { resolveViewerEntries } from "./person-identity";
 import { isOn } from "./connectors/off";
 import { SESSION_COOKIE, validWebMutation, webCookie, webOriginConfigured } from "./web/session";
 
@@ -20,17 +21,11 @@ export function isViewerEntry(x: unknown): x is Entry {
     typeof x[k] === "string" && x[k].trim() === x[k] && x[k].length > 0 && x[k].length <= 256 && !/[\u0000-\u001f\u007f]/.test(x[k]));
 }
 
-// Web turns belong to this verified account's opaque person id. Cross-entry ownership
-// requires a proven link; email, directory role and browser headers establish none.
-function resolveViewerEntries(tenant: string, member: { person: string }): [Entry, ...Entry[]] {
-  return [{ issuer: "web", realm: tenant, subject: member.person }];
-}
-
 async function webSessionViewer(db: ReturnType<typeof registry>, agent: string, session?: string): Promise<ConnectorViewer | Response> {
   const member = session && await db.webViewer(session);
   if (!member) return apiError(401, "unauthenticated", "Sign in to the workbench.");
   if (!member.agents.some(a => a.id === agent)) return invisible();
-  const [entry] = resolveViewerEntries(agent, member);
+  const [entry] = await resolveViewerEntries(agent, { issuer: "web", realm: agent, subject: member.person });
   const role = await db.isConnectorAdmin(agent, entry) ? "agentAdmin" : "member";
   return { tenant: agent, entry, role };
 }
