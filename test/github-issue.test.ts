@@ -1,5 +1,5 @@
 import {
-  useGithubLending, usePersonalHandoff, useDraftPull, usePullUndo, useGroupLink,
+  chats, useGithubLending, usePersonalHandoff, useDraftPull, usePullUndo, useGroupLink,
   useReviewRequests, useProposalReplies,
 } from "./github-issue-fixtures";
 import { assertConnectorParity } from "./assert-connector-parity";

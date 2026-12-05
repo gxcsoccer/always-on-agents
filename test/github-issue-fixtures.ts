@@ -89,6 +89,8 @@ export function usePullUndo(SESSION: string) {
   return { URL_, undoBy, rows, logOf, aged };
 }
 
+export let chats = 0;
+
 export function useGroupLink() {
   const web = (path: string, init?: RequestInit): Promise<Response> => (exports as any).default.fetch(new Request(`https://agent.test/v1/github/${path}`, { redirect: "manual", ...init }));
   /** The cookies of this browser, by the visit each is for. Another browser has none of them. */
@@ -127,7 +129,6 @@ export function useGroupLink() {
   const confirmOf = (html: string) => ({ visit: /name="visit" value="([^"]+)"/.exec(html)![1], confirm: /name="confirm" value="([^"]+)"/.exec(html)![1] });
   const links = async (chat: string) => (await registry().chatRepos(TENANT, chat)).map((each: any) => each.repo);
   const admin = (account: number, repo = PRIVATE) => world.admins.add(`${repo}:${account}`);
-  let chats = 0;
   const fresh = () => `oc_self_${++chats}`;
   return { web, cookies, post, back, seenTo, backOf, name, ORIGIN, invite, signIn, signedIn, confirmOf, links, admin, fresh };
 }
