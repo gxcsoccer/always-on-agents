@@ -1,11 +1,11 @@
 import { runInDurableObject } from "cloudflare:test";
 import { env, exports } from "cloudflare:workers";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Env } from "../src/env";
 import type { Entry } from "../src/connectors/declarations";
 import { grantName } from "../src/connectors/github-grant";
 import { Registry, registry } from "../src/registry";
-import { authorised, someone, setupGithubWorld, TENANT, APP } from "./github-world";
+import { authorised, someone, setupGithubWorld, TENANT, APP, PUBLIC, world } from "./github-world";
 
 const deployment = env as unknown as Env;
 const db = () => registry(deployment);
@@ -169,6 +169,57 @@ describe("workbench personal authorizations", () => {
     expect(await (await get(member, "/" + before.id)).json()).toEqual(before);
     expect((await revoke(member, before.id, before.authorization.version!)).status).toBe(200);
     expect((await (await first.grant()).status()).authorised).toBe(false);
+  });
+
+  it("coalesces repeated uses, recording a first use, a different grant, or a stale observation immediately", async () => {
+    await setupGithubWorld();
+    const first = someone();
+    await authorised(first);
+    const stub = deployment.GITHUB_GRANTS.getByName(await grantName(first.who));
+    const repoId = world.repos.get(PUBLIC)!.id;
+    type Use = { generation: number; stamp: string | number; at: number };
+    const read = () => runInDurableObject(stub, (_instance, state) => state.storage.get<Use>("console-use"));
+    const set = (value: Use) => runInDurableObject(stub, (_instance, state) => state.storage.put("console-use", value));
+    const call = () => stub.sees(PUBLIC, repoId);
+    await runInDurableObject(stub, (_instance, state) => state.storage.delete("console-use"));
+    expect(await call()).toMatchObject({ account: first.account });
+    const initial = (await read())!;
+    const recent = { ...initial, at: Date.now() - 60_000 };
+    await set(recent);
+    await Promise.all([call(), call()]);
+    expect(await read()).toEqual(recent);
+    for (const prior of [{ ...recent, generation: recent.generation + 1 }, { ...recent, stamp: "earlier-grant" },
+      { ...recent, at: Date.now() - 6 * 60_000 }]) {
+      await set(prior);
+      await call();
+      const next = (await read())!;
+      expect(next).toMatchObject({ generation: initial.generation, stamp: initial.stamp });
+      expect(next.at).toBeGreaterThan(prior.at);
+    }
+  });
+
+  it.each(["replaced", "dropped"] as const)("never uses a token %s between decryption and checking the stamp", async change => {
+    await setupGithubWorld();
+    const first = someone();
+    await authorised(first);
+    const stub = deployment.GITHUB_GRANTS.getByName(await grantName(first.who));
+    const result = await runInDurableObject(stub, async (grant, state) => {
+      const original = crypto.subtle.decrypt.bind(crypto.subtle);
+      const hook = vi.spyOn(crypto.subtle, "decrypt").mockImplementationOnce(async (...args) => {
+        const plaintext = await original(...args);
+        const stored = (await state.storage.get<any>("grant"))!;
+        if (change === "replaced") stored.grant.version = "replacement";
+        else delete stored.grant;
+        await state.storage.put("grant", stored);
+        return plaintext;
+      });
+      try {
+        const answer = await grant.sees(PUBLIC, world.repos.get(PUBLIC)!.id);
+        expect(hook).toHaveBeenCalledOnce();
+        return answer;
+      } finally { hook.mockRestore(); }
+    });
+    expect(result).toBe(change === "replaced" ? "later" : "unauthorised");
   });
 
   it("pages only the tenant's rows and keeps query, missing and method errors stable", async () => {
