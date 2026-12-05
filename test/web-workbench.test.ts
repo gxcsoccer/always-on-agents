@@ -3,6 +3,7 @@ import { runInDurableObject } from "cloudflare:test";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { expect, it, vi } from "vitest";
 import type { Env } from "../src/env";
+import type { ChatMessage } from "../src/web/history";
 import worker from "../src/index";
 import { registry } from "../src/registry";
 import { TurnRuns } from "../src/brain/turn-runs";
@@ -766,4 +767,43 @@ it.runIf(env.RUN_OUTCOMES === "record")("reauthorizes a bookmarked run against t
   expect((await request(path, undefined, cookie, cached)).status).toBe(304);
   await reg().setConnectorAdmins(tenant, []);
   expect((await request(path, undefined, cookie, cached)).status).toBe(404);
+});
+
+it.runIf(env.RUN_OUTCOMES === "record")("opens a delivered message's run with its owner's cookie and keeps the receipt when stop is requested", async () => {
+  installFakeModel();
+  const tenant = "web-run-from-history";
+  const sub = crypto.randomUUID();
+  const email = sub + "@gmail.com";
+  const invitation = await invite(tenant, email);
+  const cookie = await member(sub, email);
+  const root = "web/agents/" + tenant;
+  const messages = root + "/messages";
+  expect((await request("web/invitations/accept", { invite: invitation }, cookie)).status).toBe(200);
+  const receipt = await request(messages, { id: crypto.randomUUID(), text: "Send me the receipt." }, cookie);
+  expect(receipt.status).toBe(202);
+  const account = await reg().webViewer(cookie.split("=")[1]);
+  if (!account) throw new Error("expected an active web session");
+  model.replies([call("send_message", { text: "Here is the receipt." })], [say("")]);
+  await wake((env as unknown as Env).BRAIN.getByName(tenant + ":user:" + account.person));
+
+  const history = await request(messages, undefined, cookie);
+  expect(history.status).toBe(200);
+  const { messages: rows } = (await history.json()) as { messages: ChatMessage[] };
+  const answer = rows.find(row => row.author === "agent" && row.text === "Here is the receipt.");
+  expect(answer?.run).toMatchObject({ turn_id: expect.any(String), scope: expect.any(String), outcome: "delivered" });
+  const ref = answer!.run!;
+  const run = root + "/runs/" + encodeURIComponent(ref.turn_id);
+  const query = "?" + new URLSearchParams({ scope: ref.scope });
+  expect((await request(run + query)).status).toBe(401);
+  const panel = await request(run + query, undefined, cookie);
+  expect(panel.status).toBe(200);
+  const detail = await panel.json() as { revision: number };
+  expect(detail).toMatchObject({ turn_id: ref.turn_id, outcome: ref.outcome, can: { stop: false } });
+  const stop = run + "/stop" + query;
+  const revision = { expected_revision: detail.revision };
+  expect((await request(stop, revision, cookie, { "X-AOA-Web": "" })).status).toBe(403);
+  // Stopping an already delivered run returns its final receipt with the same revision.
+  const stopped = await request(stop, revision, cookie);
+  expect(stopped.status).toBe(200);
+  expect(await stopped.json()).toMatchObject({ turn_id: ref.turn_id, outcome: "delivered", revision: detail.revision });
 });

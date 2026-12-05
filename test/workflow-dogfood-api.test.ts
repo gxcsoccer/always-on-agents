@@ -439,40 +439,52 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
     const invite = await db.inviteWebOwner(TENANT, email);
     const session = await db.openWebSession({ sub, email, nonce: crypto.randomUUID(), expires: Date.now() + 60_000 });
     if (!invite || !session || !("token" in session)) throw new Error("expected an invited web account");
-    expect(await db.acceptWebOwner(session.token, invite)).toBe(TENANT);
     const account = await db.webViewer(session.token);
     if (!account) throw new Error("expected an active session");
     const webEntry = { issuer: "web", realm: TENANT, subject: account.person };
     const origin = env.PUBLIC_ORIGIN!;
-    const browser = (path: string, method = "GET", headers: Record<string, string> = {}) =>
+    const browser = (path: string, method = "GET", headers: Record<string, string> = {}, csrf = true) =>
       exports.default.fetch(new Request(origin + "/v1/web/agents/" + TENANT + "/" + path, {
         method,
         headers: { Cookie: "__Host-aoa-session=" + session.token, Origin: origin,
-          "X-AOA-Web": "1", "Content-Type": "application/json", ...headers },
+          ...(csrf ? { "X-AOA-Web": "1" } : {}), "Content-Type": "application/json", ...headers },
       }));
 
     // A web owner and a Feishu grant holder on the same tenant remain distinct entries.
     const github = "connectors/github/";
     const auth = github + "authorizations";
-    const claimedOwner = { Authorization: "Bearer " + key,
-      "X-Aoa-Viewer": JSON.stringify({ entry: entry(member), viewerRole: "member" }) };
-    expect((await browser(github + "readiness")).status).toBe(200);
+    const claimedOwner = { "X-Aoa-Viewer": JSON.stringify({ entry: entry(member), viewerRole: "member" }) };
+    expect((await browser(github + "readiness", "GET", { Cookie: "" })).status).toBe(401);
+    expect((await browser(github + "readiness")).status).toBe(404);
+    expect(await db.acceptWebOwner(session.token, invite)).toBe(TENANT);
+    const readiness = await browser(github + "readiness");
+    expect(readiness.status).toBe(200);
+    expect(await readiness.json()).toMatchObject({ agent: TENANT, connector: "github", resource: null });
     expect((await browser(github + "readiness?repository=" + encodeURIComponent(PRIVATE))).status).toBe(404);
+    const own = await browser(auth);
+    expect(own.status).toBe(200);
+    expect(await own.json()).toMatchObject({ authorizations: [] });
     expect(await (await browser(auth, "GET", claimedOwner)).json()).toMatchObject({ authorizations: [] });
+    expect(await (await browser(auth, "GET", { ...claimedOwner, Authorization: "Bearer " + key })).json())
+      .toMatchObject({ authorizations: [] });
     expect((await browser(auth + "/" + row.id, "GET", claimedOwner)).status).toBe(404);
 
-    await activate(fixture, PRIVATE);
+    const chat = await activate(fixture, PRIVATE);
     expect(await (await browser("workflows")).json()).toMatchObject({ items: [] });
 
     await db.setConnectorAdmins(TENANT, [webEntry]);
+    const visible = await browser(auth);
+    expect(visible.status).toBe(200);
+    const grants = await visible.json<{ authorizations: Row[] }>();
+    expect(grants.authorizations).toContainEqual(expect.objectContaining({ id: row.id }));
     const detail = await browser(auth + "/" + row.id);
     expect(detail.status).toBe(200);
     const grant = await detail.json<Row>();
     expect(grant.authorization).toMatchObject({ member: entry(member), providerLogin: loginOf(member.account) });
     expect(grant.authorization).not.toHaveProperty("version");
-    expect((await browser(auth + "/" + row.id, "DELETE", {
-      ...claimedOwner, "If-Match": '"' + row.authorization.version + '"', "Idempotency-Key": "web-revoke",
-    })).status).toBe(404);
+    const revokeHeaders = { "If-Match": '"' + row.authorization.version + '"', "Idempotency-Key": "web-revoke" };
+    expect((await browser(auth + "/" + row.id, "DELETE", revokeHeaders, false)).status).toBe(403);
+    expect((await browser(auth + "/" + row.id, "DELETE", { ...revokeHeaders, ...claimedOwner })).status).toBe(404);
     expect((await authRows(key, member))[0].id).toBe(row.id);
     const list = await browser("workflows");
     expect(list.status).toBe(200);
@@ -480,15 +492,37 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
     const workflow = items.find(item => item.scope.id === fixture.group && item.name === name);
     expect(workflow).toBeDefined();
     const flow = "workflows/" + workflow!.id;
+    await receiveSummary(chat, summary, async () => {
+      await review(201);
+      await review(202, PRIVATE, 8);
+    });
+    const active = await browser(flow);
+    expect(active.status).toBe(200);
+    expect(await active.json()).toMatchObject({ status: "active", recentTurns: [expect.anything()] });
+    // The chat-side owner revokes. The unlinked web account can only observe its effect.
+    expect((await revoke(key, member, row.id, row.authorization.version!, "member-revoke")).status).toBe(200);
+    const beforeReview = modelCalls.length;
+    await review(203);
+    await rest(chat.stub);
+    expect(modelCalls).toHaveLength(beforeReview);
     const current = await browser(flow);
     expect(current.status).toBe(200);
+    expect(await current.json()).toMatchObject({ status: "paused", pauseReason: { code: "grant_revoked" } });
     const stop = { "If-Match": current.headers.get("ETag")!, "Idempotency-Key": "web-stop" };
     expect((await browser(flow + "/stop", "POST", { ...stop, Origin: "https://other.test" })).status).toBe(403);
     const stopped = await browser(flow + "/stop", "POST", stop);
     expect(stopped.status).toBe(200);
     expect(await stopped.json()).toMatchObject({ id: workflow!.id, status: "stopped" });
+    const afterStop = modelCalls.length;
+    await review(204);
+    await rest(chat.stub);
+    expect(modelCalls).toHaveLength(afterStop);
+    expect(chat.heard().filter(text => text === summary)).toHaveLength(1);
     await db.setConnectorAdmins(TENANT, []);
     expect((await browser(flow)).status).toBe(404);
     expect((await browser(flow + "/stop", "POST", stop)).status).toBe(404);
   }, 15_000);
+
+  it.todo("a linked web member can see and revoke their own chat authorization with a session cookie");
+  it.todo("GET /v1/web/agents/{agent}/identity reports the web member's linked chat identity");
 });
