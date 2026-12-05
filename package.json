@@ -12,16 +12,18 @@
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
-    "typecheck": "tsc --noEmit && node --test .github/ci/connector-imports.test.mjs && node .github/ci/github-adapter-digest.mjs",
+    "typecheck": "tsc --noEmit && node --test .github/ci/connector-imports.test.mjs && node .github/ci/github-adapter-digest.mjs && pnpm --filter @aoa/console check",
     "test": "vitest run",
     "tasks": "pnpm --package=vite-plus@1.8.0 dlx vp run",
     "check": "pnpm typecheck && vitest run",
     "eval": "node eval/run.mjs",
     "e2e": "node e2e/local.mjs",
-    "tokens": "node design/build-tokens.mjs"
+    "tokens": "node design/build-tokens.mjs",
+    "console:build": "pnpm --filter @aoa/console build"
   },
   "dependencies": {
     "@cloudflare/sandbox": "1.0.3",
+    "jose": "^6.2.19",
     "yaml": "^2.9.1"
   },
   "devDependencies": {

@@ -9,6 +9,7 @@ import { githubAuthorizations } from "./connectors/github-authorizations";
 import { githubReadiness } from "./connectors/github-readiness";
 import type { Env } from "./env";
 import { registry } from "./registry";
+import { parseMemberChange } from "./web/members";
 import { DEFAULT_LIMITS, LEAST, MODEL_CALL_RESERVE, MOST } from "./limits";
 
 export { BrainAgent } from "./brain/agent";
@@ -26,6 +27,16 @@ export default {
     const path = url.pathname.split("/").filter(Boolean);
     try {
       if (url.pathname === "/healthz") return json({ ok: true });
+      if (env.ASSETS && (request.method === "GET" || request.method === "HEAD") && (url.pathname === "/" || /^\/a\/[a-z0-9][a-z0-9-]{0,39}(?:\/(?:(?:settings\/)?members|works(?:\/[a-f0-9-]{36})?))?\/?$/.test(url.pathname) || url.pathname === "/account/agents")) {
+        // Each release names a different script. An old shell validator must not select a
+        // 304 for the new deep link, or the browser can request a bundle that was retired.
+        const asset = await env.ASSETS.fetch(new Request(new URL("/", url), { method: request.method }));
+        const shell = new Response(asset.body, asset);
+        shell.headers.set("Cache-Control", "no-store");
+        shell.headers.delete("ETag");
+        shell.headers.delete("Last-Modified");
+        return shell;
+      }
       if (path[0] !== "v1") return json({ error: "not found" }, 404);
 
       if (path[1] === "admin") {
@@ -77,6 +88,25 @@ async function admin(request: Request, env: Env, path: string[], url: URL): Prom
       return apiError(400, "invalid_entries", "Supply at most 100 verified entries.");
     await registry(env).setConnectorAdmins(path[1], payload.entries);
     return apiJson({ updated: true });
+  }
+  if (path.length === 3 && path[0] === "tenants" && path[2] === "web-members" && (method === "GET" || method === "POST")) {
+    if (!env.WEB_GOOGLE_CLIENT_ID || !env.PUBLIC_ORIGIN || !isOn(env, "web")) return json({ error: "web sign-in is not configured" }, 503);
+    const change = method === "POST" ? parseMemberChange(await body()) : undefined;
+    if (change === null) return json({ error: "invalid member action, Gmail or role" }, 400);
+    const result = await registry(env).adminWebMembers(path[1], change);
+    return Response.json("error" in result ? { error: result.error } : result.directory, {
+      status: "error" in result ? result.status : 200, headers: { "Cache-Control": "no-store" },
+    });
+  }
+  if (path[0] === "tenants" && path.length === 3 && path[2] === "web-owner-invitation" && method === "POST") {
+    const { email } = await body();
+    if (!env.PUBLIC_ORIGIN || !env.WEB_GOOGLE_CLIENT_ID || !isOn(env, "web")) return json({ error: "web sign-in is not configured" }, 503);
+    if (typeof email !== "string" || email.length > 254 || !/^[a-z0-9.+_-]+@gmail\.com$/i.test(email)) return json({ error: "the pilot owner needs a Gmail address" }, 400);
+    const token = await registry(env).inviteWebOwner(path[1], email);
+    if (!token) return json({ error: "tenant missing or already claimed" }, 409);
+    const invite = new URL("/", env.PUBLIC_ORIGIN);
+    invite.hash = "invite=" + token;
+    return Response.json({ invitation: invite.href }, { status: 201, headers: { "Cache-Control": "no-store" } });
   }
   if (path[0] === "tenants" && path.length === 1 && method === "POST") {
     const { id, name } = await body();
