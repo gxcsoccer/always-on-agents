@@ -4,7 +4,7 @@
 
 ## What the sidebar opens
 
-The live-membership pilot supports Feishu groups of up to **100 members**. Larger groups are omitted from the sidebar, 全部工作 and the badge even for their members. The owner is reviewing whether to explain the limit with a general pilot notice. The notice would disclose no group name, ID or count.
+The live-membership pilot supports Feishu groups of up to **100 members**. Larger groups are omitted from the sidebar, 全部工作 and the badge even for their members. The sidebar shows every pilot viewer the same fixed line, 「部分大群暂不在这里显示」 (“Some large groups are omitted here”). It appears even when the viewer belongs to no such group and carries no group name, ID or count.
 
 **全部工作** shows individual runs and tasks across the viewer’s places. Its badge counts outstanding decisions this person can answer. A new comment, a failed run or a long-running task can appear in the list without increasing the badge. Today the web handler serves the signed-in web member’s private work through one Brain. A task and its linked turn represent one list item. Independent firings remain separate items. [Web route](../../src/web/http.ts) · [Current work rows](../../src/web/works.ts) · [Existing list order](../../src/web/work-list.ts)
 
@@ -59,7 +59,7 @@ Count only distinct decisions addressed to this viewer that the owner still allo
 
 ## Read contracts and rollout
 
-Apply the same ≤100-member Feishu group limit to membership-based directory, binding, work and badge reads. The sidebar and cross-place results omit larger groups and their children even for members. Test this cutoff before enabling either read switch.
+Apply the same ≤100-member Feishu group limit to membership-based directory, binding, work and badge reads. The sidebar and cross-place results omit larger groups and their children even for members. The sidebar renders the fixed pilot notice from the rollout flag alone. Test identical notice text and presence for viewers with zero, one and several large groups before enabling either read switch.
 
 Both `/v1/web/agents/{agent}/…` and `/v1/agents/{agent}/…` share these contracts. List routes accept an opaque cursor and optional filters. `GET bindings` accepts kind and place. `GET works?view=all` accepts channel, status and place. A timer is a work source and binding kind. The only sidebar destination for definitions is 工作流. `Person.ref` is an optional opaque internal route handle scoped to this viewer, omitted when no target is available. It never carries a provider ID. Timer budget is optional. A visible last run exposes outcome and time in the binding list even without a detail link. Hidden or absent last-run metadata yields null for the whole summary. Pause-reason fields follow the native viewer projection, including the restricted delivery notice. For a group member who does not own the revoked grant, omit the whole authorization object, both `id` and `member`. The existing native admin or matching grant-owner projection applies within authorized places. [Native projection](../../src/brain/workflow-console.ts) [Native workflow type](../../src/workflow-types.ts) · [Scoped run reference](../../src/run-panel.ts)
 
