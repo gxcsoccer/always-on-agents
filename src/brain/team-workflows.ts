@@ -14,7 +14,7 @@ import { bindingAuthority, bundleText, defaultLimits, sameValue, toolEffects, ty
 export type DisplayedWorkflow = WorkSpec & { bindings: BoundTrigger[] };
 type Displayed = DisplayedWorkflow;
 type Active = BindingReceipt & { spec: Displayed; confirmation: string };
-export type WorkflowDefinition = { scope: WorkScope; candidate: SkillPin; active?: Active; preview?: string; deleted?: boolean; stoppedBy?:Entry; stoppedAt?:number; pauseReason?: string; pausedAt?:number; pauseAuthorization?:{id:string;entry:Entry} };
+export type WorkflowDefinition = { scope: WorkScope; candidate: SkillPin; active?: Active; preview?: string; deleted?: boolean; stoppedBy?:Entry; stoppedAt?:number; pauseReason?: string; pausedAt?:number; pauseAuthorization?:{id?:string;entry:Entry;previousPause?:string} };
 type Definition = WorkflowDefinition;
 type PreviewRecord = OperationRow & { spec: Displayed; binding: { digest: string; workflowDigest: string }; issued: number };
 type Store = DurableObjectStorage;
@@ -63,6 +63,12 @@ export function activeWorkflow(storage: Store, tenant: string, id: string) {
   if (!row) return;
   const def: Definition = JSON.parse(row.value);
   return !def.deleted && def.active?.state === "active" ? def.active : undefined;
+}
+
+// Used by the Brain after matching the installed grant to the paused definition.
+export async function restoreWorkflowBinding(storage: Store, tenant: string, host: WorkflowHost, previous: NonNullable<WorkflowDefinition["active"]>,
+  spec: WorkSpec, valid: () => boolean, committed: () => void) {
+  return new Definitions(storage,tenant,host).restoreGrant(previous,spec,valid,committed);
 }
 
 class Definitions {
@@ -301,6 +307,37 @@ class Definitions {
       this.put("confirmation", event, { ref, receipt });
       return true;
     });
+  }
+
+  async restoreGrant(previous: Active, spec: WorkSpec, valid: () => boolean, committed: () => void) {
+    const id = spec.revision.pin.id;
+    const live = () => {
+      const def = this.get<Definition>("definition",id);
+      return def && !def.deleted && !def.preview && sameValue(def.candidate,previous.spec.revision.pin) && def.pauseAuthorization && def.pauseReason === "grant_revoked" &&
+        def.active?.state === "paused" && def.active.generation === previous.generation &&
+        sameValue(def.active.spec, previous.spec) && valid() ? def : undefined;
+    };
+    if (!live() || !await this.access(spec.setter,spec.revision.scope,"edit") ||
+        !await this.host.canControl(spec.setter,previous.spec) || !await this.host.stands(spec)) return false;
+    const bindings = this.bindings(spec);
+    const workflowDigest = await digest(spec);
+    const authority = bindingAuthority(spec);
+    const prepared = await bindings.prepareWorkflow(authority,spec.plan.triggers,spec.plan.destination.channel,
+      previous.generation,{digest:workflowDigest,expiresAt:spec.expiresAt});
+    if (!prepared || !sameValue(prepared.triggers,previous.spec.bindings) || !live()) return false;
+    await this.host.beforeConfirm?.(spec);
+    const event = JSON.stringify(["restore-grant",id,previous.generation,workflowDigest]);
+    const restored = await bindings.confirmWorkflow(authority,prepared.ref,prepared.digest,event,workflowDigest,receipt => {
+      const def = live();
+      if (!def) return false;
+      const displayed = {...spec,bindings:prepared.triggers};
+      this.put("definition",id,{...def,preview:undefined,pauseReason:undefined,pauseAuthorization:undefined,pausedAt:undefined,
+        active:{...previous,...receipt,spec:displayed}});
+      this.host.changed?.(id,receipt,spec);
+      committed();
+      return true;
+    });
+    return !!restored;
   }
 
   private decision(ref: string, shown: PreviewRecord, verdict: "approve" | "veto", event: string) {

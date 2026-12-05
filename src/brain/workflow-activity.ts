@@ -1,15 +1,30 @@
 import type { WorkflowTurn as Turn } from "../workflow-types";
 import type { BrainStore } from "./store";
-import { canonicalTurnIdSql } from "./turn-runs";
 import { has } from "./workflow-records";
 
-export function activity(s: BrainStore, id: string, generation: number, limit: number) {
+export function activity(
+  s: BrainStore,
+  id: string,
+  generation: number,
+  limit: number,
+  record: boolean,
+) {
   const now = Date.now(),
     start = Math.floor(now / 86400000) * 86400000;
   const usageToday = { tokens: 0, turns: 0 };
+  const recorded = record && !!s.turns;
+  const lifecycle = recorded
+    ? s.rows<Turn>(
+        `SELECT r.decided AS at,'authorization' AS trigger,r.outcome,
+    r.id AS turnId,NULL AS workId,0 AS tokens FROM turn_origins o JOIN turn_runs r ON r.id=o.turn
+    WHERE o.kind='workflow_lifecycle' AND json_extract(o.source,'$[0]')=? ORDER BY r.decided DESC,r.rowid DESC LIMIT ?`,
+        id,
+        limit,
+      )
+    : [];
   if (!has(s, "workflow_batches"))
     return {
-      recentTurns: [] as Turn[],
+      recentTurns: lifecycle,
       usageToday,
       parked: undefined as { at: number | null } | undefined,
     };
@@ -23,7 +38,7 @@ export function activity(s: BrainStore, id: string, generation: number, limit: n
     )[0]?.value ?? 0,
   );
   // For completed pre-journal batches, release('done') stored completion + 30s in due.
-  const activity = `FROM workflow_batches b LEFT JOIN workflow_marks t ON t.tenant=b.tenant AND t.binding=b.binding AND t.kind='turn' AND t.key=b.id
+  const activity = `FROM workflow_batches b ${recorded ? "LEFT JOIN turn_origins o ON o.kind='workflow' AND o.source=b.id LEFT JOIN turn_runs r ON r.id=o.turn" : ""} LEFT JOIN workflow_marks t ON t.tenant=b.tenant AND t.binding=b.binding AND t.kind='turn' AND t.key=b.id
     WHERE b.tenant=? AND b.binding=? AND (t.key IS NOT NULL OR b.state IN ('done','running','parked') OR b.steps>0 OR b.delivery IS NOT NULL)`;
   const at =
     "coalesce(json_extract(t.value,'$.at'), CASE WHEN b.state='done' THEN b.due-30000 END)";
@@ -33,24 +48,20 @@ export function activity(s: BrainStore, id: string, generation: number, limit: n
     start,
     start + 86400000,
   )[0].n;
-  const rows = s.rows<Turn & { turn_id?: string | null }>(
-    `SELECT ${at} AS at,
-      coalesce((SELECT CASE json_extract(m.value,'$.state') WHEN 'delivered' THEN 'delivered' WHEN 'refused' THEN 'send_failed' WHEN 'unknown' THEN CASE WHEN EXISTS(SELECT 1 FROM outbox WHERE idem=b.delivery AND uncertain=1) THEN 'delivery_unconfirmed' END END FROM workflow_marks m WHERE m.tenant=b.tenant AND m.binding=b.binding AND m.kind='delivery' AND m.key=b.id AND json_extract(m.value,'$.state') IN ('delivered','refused','unknown')),
+  const recentTurns = s.rows<Turn>(
+    `SELECT ${at} AS at,${recorded ? "r.id AS turnId," : ""}
+      coalesce(${recorded ? "r.outcome," : ""}(SELECT CASE json_extract(m.value,'$.state') WHEN 'delivered' THEN 'delivered' WHEN 'refused' THEN 'send_failed' WHEN 'unknown' THEN CASE WHEN EXISTS(SELECT 1 FROM outbox WHERE idem=b.delivery AND uncertain=1) THEN 'delivery_unconfirmed' END END FROM workflow_marks m WHERE m.tenant=b.tenant AND m.binding=b.binding AND m.kind='delivery' AND m.key=b.id AND json_extract(m.value,'$.state') IN ('delivered','refused','unknown')),
        CASE WHEN b.state='parked' THEN 'paused' WHEN b.state='running' AND b.until_at>? THEN 'executing' ELSE 'unknown' END) AS outcome,
       coalesce((SELECT CASE WHEN count(DISTINCT json_extract(value,'$.source'))>1 THEN 'mixed' ELSE min(json_extract(value,'$.source')) END FROM workflow_envelopes WHERE batch=b.id),'unknown') AS trigger,
       coalesce((SELECT id FROM work WHERE id=b.id OR id=b.delivery ORDER BY id LIMIT 1),
        (SELECT w.id FROM github_operation_origins o JOIN work w ON w.id=o.id
         WHERE CASE WHEN json_valid(json_extract(o.proposal,'$.origin.call')) THEN json_extract(json_extract(o.proposal,'$.origin.call'),'$[0]') END=b.id ORDER BY w.created_at DESC,w.id LIMIT 1)) AS workId,
       (SELECT cast(value AS INTEGER) FROM workflow_marks m WHERE m.tenant=b.tenant AND m.binding=b.binding AND kind='turnTokens' AND key=b.id) AS tokens
-      ${s.turns ? ", " + canonicalTurnIdSql("workflow", "b.id") + " AS turn_id" : ""}
     ${activity} ORDER BY at DESC,b.rowid DESC LIMIT ?`,
     now,
     ...args,
     limit,
   );
-  const recentTurns = rows.map(({ turn_id, ...turn }) => turn_id === undefined ? turn : {
-    ...turn, run: turn_id ? { turn_id, scope: s.scopeName() } : null,
-  });
   const parked = s.rows<{ at: number | null }>(
     `SELECT cast(m.value AS INTEGER) AS at FROM workflow_batches b
     LEFT JOIN workflow_marks m ON m.tenant=b.tenant AND m.binding=b.binding AND m.key=b.id AND m.kind='parkedAt'
@@ -58,5 +69,9 @@ export function activity(s: BrainStore, id: string, generation: number, limit: n
     ...args,
     generation,
   )[0];
-  return { usageToday, recentTurns, parked };
+  for (const turn of recentTurns) if (!turn.turnId) delete turn.turnId;
+  const history = [...lifecycle, ...recentTurns]
+    .sort((a, b) => (b.at ?? -Infinity) - (a.at ?? -Infinity))
+    .slice(0, limit);
+  return { usageToday, recentTurns: history, parked };
 }

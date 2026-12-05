@@ -7,7 +7,7 @@ import { standsInChat } from "../connectors/feishu-docs";
 import { chatFactsFor } from "../connectors/feishu-api";
 import { chatIs } from "../connectors/feishu-docs";
 import { githubEntry, verifiedGithubEntry } from "../connectors/github-viewer";
-import type { Env } from "../env";
+import { teamWorkflowsEnabled, type Env } from "../env";
 import { registry } from "../registry";
 import type { BrainStore } from "./store";
 import { BindingControls } from "./synthetic-work";
@@ -130,7 +130,7 @@ export async function workflowPage(
             scope.id,
         );
       }
-      const { usageToday, recentTurns, parked } = activity(s, row.id, generation, id ? 20 : 1);
+      const { usageToday, recentTurns, parked } = activity(s, row.id, generation, id ? 20 : 1, teamWorkflowsEnabled(env));
       const limits = spec.revision.limits;
       const status = def.active.state === "active" && parked ? "paused" : def.active.state;
       const reason =
@@ -148,7 +148,7 @@ export async function workflowPage(
           : "unknown";
       const record = def.pauseAuthorization;
       const authorization =
-        reason === "grant_revoked" && record && (admin || sameValue(record.entry, viewer.entry))
+        reason === "grant_revoked" && record?.id && (admin || sameValue(record.entry, viewer.entry))
           ? { id: record.id, member: record.entry.subject }
           : undefined;
       const bindings = spec.bindings ?? [];
@@ -223,7 +223,7 @@ export async function workflowPage(
             }
           : {}),
         usageToday,
-        ...(last ? { lastTurn: { at: last.at, outcome: last.outcome, workId: last.workId } } : {}),
+        ...(last ? { lastTurn: { at: last.at, outcome: last.outcome, workId: last.workId, ...(last.turnId && {turnId:last.turnId}) } } : {}),
         ...(id ? { recentTurns, etag: await version(s, id, def) } : {}),
       });
       if (items.length >= limit) return items;
@@ -289,6 +289,7 @@ export async function stopWorkflow(
     (result) => {
       const current = definitions(s, id)[0];
       if (current?.value !== row.value) return false;
+      s.sql.exec("DELETE FROM meta WHERE key IN (?,?)","workflow-chat-context:"+id,"workflow-grant-prompt:"+id);
       s.sql.exec(
         "UPDATE team_workflows SET value=? WHERE tenant=? AND kind='definition' AND id=?",
         JSON.stringify({

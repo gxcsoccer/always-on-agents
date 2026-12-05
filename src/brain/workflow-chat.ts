@@ -2,13 +2,16 @@ import { declarationBundles } from "../agent.config";
 import { compileCatalog, type Catalog } from "../connectors/declarations/compile";
 import { digest } from "../connectors/declarations/content";
 import { feishuWorkflowChannel, workflowDelivery, workflowStanding } from "../connectors/feishu-workflow-channel";
-import { DeliveryVoid, isOn } from "../connectors";
+import { DeliveryVoid, isOn, settled } from "../connectors";
 import type { Ctx } from "../connectors/declarations";
 import { teamWorkflowsEnabled, type Env } from "../env";
 import { registry } from "../registry";
 import { scopeName } from "../events";
 import { placeOf } from "./reminders";
 import type { BrainStore, InboxRow, Row } from "./store";
+import { WorkflowGrantRecovery } from "./workflow-grant-recovery";
+import type { GrantContext } from "./workflow-grant-notices";
+import { has, type Confirmed } from "./workflow-records";
 import { WorkflowRuntime } from "./workflow-runtime";
 import { teamWorkflowOwner } from "./team-workflows";
 import { defaultLimits, sameValue, type WorkSpec, type WorkflowHost } from "./workflow-definition";
@@ -75,12 +78,26 @@ function parts(body: string, ref: string) {
 
 export class WorkflowChat {
   readonly runtime: WorkflowRuntime;
+  readonly recovery: WorkflowGrantRecovery;
   constructor(
     private env: Env,
     private storage: DurableObjectStorage,
     private store: BrainStore,
     private ports: Ports,
   ) {
+    this.recovery = new WorkflowGrantRecovery(env,storage,store,{
+      context: (id,def) => this.recoveryContext(id,def),
+      host: async ({source,draft}) => this.host(source,await catalog(),draft),
+      send: (key,source,text) => {
+        if (!this.ports.enqueue) throw Error("Missing workflow outbox");
+        const destination = settled(source.scope,source.session,JSON.parse(source.target));
+        if (!destination) throw Error("Missing original workflow destination");
+        this.ports.enqueue(key,{...source,target:JSON.stringify(destination)},text);
+      },
+      current: event => !!this.source(this.event(event.id)),
+      verify: async event => !!this.source(this.event(event.id)) && (!ports.revisit || await ports.revisit(event)),
+      shown: async (event,subject,text) => !ports.stillShown || await ports.stillShown(event,subject,text),
+    });
     this.runtime = new WorkflowRuntime(env, storage, store, {
       build: async (source, draft) => this.host(source, await catalog(), draft),
       enqueue: (key, source, text) => {
@@ -88,6 +105,33 @@ export class WorkflowChat {
         ports.enqueue(key, source, text);
       },
     });
+  }
+
+  private recoveryContext(id: string, def: Confirmed): GrantContext | undefined {
+    const saved = this.store.meta("workflow-chat-context:"+id);
+    if (saved) return JSON.parse(saved);
+    // Existing dispatch jobs retain the exact destination. Older shadow or paused
+    // definitions can recover it from the accepted preview in the original chat.
+    const job = has(this.store,"workflow_jobs") && this.store.rows<{source:string;config:string}>(
+      "SELECT source,config FROM workflow_jobs WHERE id=?",id)[0];
+    if (job) return {source:JSON.parse(job.source),draft:JSON.parse(job.config)};
+    if (!has(this.store,"workflow_chat_previews")) return;
+    const preview = this.store.rows<Preview>(
+      "SELECT p.* FROM workflow_chat_previews p JOIN team_workflows c ON c.kind='confirmation' AND c.tenant=? AND c.id=? AND json_extract(c.value,'$.ref')=p.ref WHERE p.workflow=?",
+      def.active.spec.setter.tenant,def.active.confirmation,id)[0];
+    if (!preview) return;
+    const source = this.source(this.event(Number(def.active.confirmation)));
+    const actor = def.active.spec.setter, draft: ChatDraft = JSON.parse(preview.draft);
+    if (source && sameValue(source.actor,actor)) return {source,draft};
+    // A retained preview receipt also fixes the audience if its inbound message was pruned.
+    const receipt = this.store.rows<{target:string}>("SELECT target FROM outbox WHERE idem=? AND status='sent'","workflow-preview:"+preview.ref)[0];
+    if (!receipt || actor.entry.issuer !== "feishu") return;
+    const [brain,session] = JSON.parse(actor.place);
+    const [app_id,tenant_key] = JSON.parse(actor.entry.realm);
+    const scope = this.store.scope();
+    const target = settled(scope,session,JSON.parse(receipt.target));
+    if (brain === scopeName(scope) && target && target.address.app_id === app_id)
+      return {source:{actor,scope,session,origin:{app_id,tenant_key},target:JSON.stringify(target)},draft};
   }
 
   private tables() {
@@ -274,7 +318,12 @@ export class WorkflowChat {
       },
       beforeConfirm: spec => registry(this.env).indexWorkflowPlace(this.store.scopeName(),[spec.revision.pin.id],
         spec.grants.flatMap(g => g.connector === "github" && g.kind === "personalOAuth" ? [g.grant] : [])),
-      changed: (id, receipt, spec) => this.runtime.changed(id, receipt, { ...source, actor: spec.setter }, draft),
+      changed: (id, receipt, spec) => {
+        const context = {source:{...source,actor:spec.setter},draft:{...draft,markdown:""}};
+        if (receipt.state === "active") this.store.setMeta("workflow-chat-context:"+id,JSON.stringify(context));
+        if (receipt.state === "stopped") this.store.sql.exec("DELETE FROM meta WHERE key IN (?,?)","workflow-chat-context:"+id,"workflow-grant-prompt:"+id);
+        this.runtime.changed(id,receipt,context.source,draft);
+      },
       currentControl: opts.valid,
       currentReply: (id) => !!opts.answer && id === String(opts.answer.id) && !!this.source(this.event(opts.answer.id)),
       shown: async (ref, hash) => {
@@ -327,7 +376,7 @@ export class WorkflowChat {
     const { actor } = source,
       c = await catalog();
     const names = this.store.rows<Named>("SELECT * FROM workflow_chat_names WHERE place=? ORDER BY name", actor.place);
-    if (words.operation === "answer") return this.answer(event, source, c);
+    if (words.operation === "answer") return await this.recovery.answer(event,source) ?? this.answer(event, source, c);
     if (words.operation === "list") {
       const visible = [];
       for (const item of names) {

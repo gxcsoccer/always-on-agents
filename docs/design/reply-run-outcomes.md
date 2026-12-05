@@ -34,6 +34,7 @@ The table defines the one enum stored on a run. A selected reply also exposes it
 | `incomplete` | 没有完成 | — | Timer occurrence or workflow batch owner closes unmet required work, e.g. `step_limit`. A timer marked `done` only supplies the firing event. |
 | `ineligible` | 按规则没有交办 | — | Admission policy rejects a **concrete delegation request** for the verified initiating principal. A tool missing from the offered set or an ordinary read supplies no such evidence. |
 | `no_change` | 没有变化 | — | Probe owner commits `fingerprint_unchanged` for the skipped occurrence with the skip counter, before any model call. |
+| `resumed` | 已恢复 | v1 | The workflow owner atomically restores the grant-bound generation after checking membership, repository access and budget (`grant_restored`). |
 | `nothing_to_report` | 无需汇报 | — | Dispatcher commits the explicit structured quiet decision (`explicit_quiet`) before releasing the current batch lease. |
 | `stopped` | 已停止 | — | The run owner accepts an authorized stop and fences further work (§3). |
 | `merged` | 已合并 | — | Queue owner seals distinct input turns into one canonical turn. Each absorbed turn references that target. Provider redelivery deduplicates to the original input. |
@@ -47,14 +48,14 @@ At creation the deciding owner supplies an applicable row from the table above a
 | From | Permitted next state and evidence |
 | --- | --- |
 | `queued` | `deciding` when claimed, `merged` when sealed into another turn, `paused` when parked. |
-| `deciding`, `executing` | Move between them on a verified handoff or return. A shown question enables `waiting_confirmation` or `waiting_grant`. A budget/grant checkpoint enables `paused`. A proven final outcome may be `delivered`, `delivery_unconfirmed`, `send_failed`, `partial`, `execution_error`, `incomplete`, `no_reply`, `ineligible`, `no_change` or `nothing_to_report`, only under the respective evidence above. |
+| `deciding`, `executing` | Move between them on a verified handoff or return. A shown question enables `waiting_confirmation` or `waiting_grant`. A budget/grant checkpoint enables `paused`. A proven final outcome may be `delivered`, `delivery_unconfirmed`, `send_failed`, `partial`, `execution_error`, `incomplete`, `no_reply`, `ineligible`, `no_change`, `nothing_to_report` or `resumed`, only under the respective evidence above. |
 | Either `waiting_*` | `deciding` on an authorized answer or grant of the same generation, `expired` on a winning deadline, `paused` on a verified suspension. |
 | `paused` | Return to its recorded open checkpoint only after revalidating the budget, grant and generation. |
 | Any open state | `stopped` on an authorized stop that wins the fence. `unknown` on an explicit reconciliation failure. |
 | `delivery_unconfirmed` | `delivered` on acceptance for the **same final attempt**, or `send_failed` on definitive negative reconciliation of all uncertain sends. A late receipt still settles the attempt after a turn stop. |
 | `unknown` | Reconcile to the specific evidenced outcome only on new authoritative evidence for the same turn and attempt. A stop requires proof the turn is still open. |
 | `delivered` | `answered` only on confirmed text purge with eligible event receipts. |
-| Terminal | `answered`, `partial`, `expired`, `execution_error`, `send_failed`, `no_reply`, `incomplete`, `ineligible`, `no_change`, `nothing_to_report`, `stopped`, `merged` accept no subsequent outcome. A new attempt after terminal closure starts a linked turn. |
+| Terminal | `answered`, `partial`, `expired`, `execution_error`, `send_failed`, `no_reply`, `incomplete`, `ineligible`, `no_change`, `nothing_to_report`, `stopped`, `merged`, `resumed` accept no subsequent outcome. A new attempt after terminal closure starts a linked turn. |
 
 Test every permitted edge with and without its evidence. Enumerate every other enum pair and reject it. Race expiry against confirmation, stop against claim, late receipt against stop, and cleanup against delivery. Replay duplicate and reordered versions after restart. Assert each viewer sees the same committed outcome, including when a subject or an entire step is hidden.
 

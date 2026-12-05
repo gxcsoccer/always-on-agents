@@ -34,6 +34,7 @@
 | `incomplete` | 没有完成 | — | 定时触发或工作流批次结束时仍有必需工作未完成，如 `step_limit`。定时器自身的 `done` 只证明已触发。 |
 | `ineligible` | 按规则没有交办 | — | 准入规则拒绝已核实发起人的**具体交办请求**。仅因工具未提供，或用户只问了读操作，均无法得出此结论。 |
 | `no_change` | 没有变化 | — | 探针在增加跳过计数的同一事务中，为未唤醒模型的本次触发写 `fingerprint_unchanged`。 |
+| `resumed` | 已恢复 | v1 | 工作流持有方核实成员资格、仓库权限与预算后，在同一事务中恢复授权绑定并记录 `grant_restored`。 |
 | `nothing_to_report` | 无需汇报 | — | 调度器在释放当前批次租约前，提交模型明确的结构化静默决定（`explicit_quiet`）。 |
 | `stopped` | 已停止 | — | 运行所属对象接受合资格者的停止请求，阻止后续执行（§3）。 |
 | `merged` | 已合并 | — | 封批时保存每个被并入轮次与主轮次的关联。提供方重送同一输入沿用原记录。 |
@@ -47,14 +48,14 @@
 | 原状态 | 可以转到哪里，需要什么证据 |
 | --- | --- |
 | `queued` | 认领后到 `deciding`，并入主轮次后到 `merged`，有暂停记录到 `paused`。 |
-| `deciding`、`executing` | 按实际交办或回报在两者间转换。已展示提问可以转 `waiting_confirmation` 或 `waiting_grant`。预算或授权断点可以转 `paused`。依据上表各自的事实可以结算为 `delivered`、`delivery_unconfirmed`、`send_failed`、`partial`、`execution_error`、`incomplete`、`no_reply`、`ineligible`、`no_change` 或 `nothing_to_report`。 |
+| `deciding`、`executing` | 按实际交办或回报在两者间转换。已展示提问可以转 `waiting_confirmation` 或 `waiting_grant`。预算或授权断点可以转 `paused`。依据上表各自的事实可以结算为 `delivered`、`delivery_unconfirmed`、`send_failed`、`partial`、`execution_error`、`incomplete`、`no_reply`、`ineligible`、`no_change`、`nothing_to_report` 或 `resumed`。 |
 | 两种 `waiting_*` | 同代次收到有效答复或取得授权后到 `deciding`，超时先提交到 `expired`，确认挂起到 `paused`。 |
 | `paused` | 重新核验额度、授权、代次后只恢复原来记录的开放断点。 |
 | 任一开放状态 | 有权停止且先提交则到 `stopped`，核对证据明确失败可到 `unknown`。 |
 | `delivery_unconfirmed` | **同一次最终投递**有接受证据后到 `delivered`，全部不确定的尝试均被明确否认后才可到 `send_failed`。整轮停止后，迟到回执仍可结算该次投递。 |
 | `unknown` | 只依据同一轮、同一次尝试的新权威证据纠正为相应结果。叫停须先确认该轮仍开放。 |
 | `delivered` | 仅在正文确已清除且保留了合资格的事件凭据时到 `answered`。 |
-| 终态 | `answered`、`partial`、`expired`、`execution_error`、`send_failed`、`no_reply`、`incomplete`、`ineligible`、`no_change`、`nothing_to_report`、`stopped`、`merged` 不再变更。终结后再次尝试另开关联轮次。 |
+| 终态 | `answered`、`partial`、`expired`、`execution_error`、`send_failed`、`no_reply`、`incomplete`、`ineligible`、`no_change`、`nothing_to_report`、`stopped`、`merged`、`resumed` 不再变更。终结后再次尝试另开关联轮次。 |
 
 逐条测试允许的转换及缺少所需证据的情形，枚举并拒绝其余所有状态对。覆盖到期与确认、停止与认领、迟到回执与停止、清理与投递的竞争，以及重启后的重复和乱序版本。同一轮在隐藏原因对象或整步详情后，所有有权查看的人仍看到同一已提交结果。
 

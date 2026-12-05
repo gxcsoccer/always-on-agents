@@ -108,63 +108,75 @@ export async function retryRevocations(env: Env, storage: DurableObjectStorage) 
   }
 }
 
-type TimerResume = {
+type GrantResume = {
   tenant: string;
   name: string;
   account: string;
   generation: number;
+  mark?: string;
   after: string;
 };
 const resumePrefix = "console-resume:";
 
-// Only accounts with a committed console revoke need a resume notification.
-export async function needsTimerResume(storage: DurableObjectStorage, account: string) {
-  return !!(await storage.get("console-paused-account:" + account));
-}
-export function queueTimerResume(
+export function queueGrantResume(
   storage: DurableObjectStorage,
   tenant: string,
   name: string,
   account: string,
   generation: number,
+  mark: string,
 ) {
-  return storage.put(resumePrefix + JSON.stringify([account, generation]), {
+  return storage.put(resumePrefix + JSON.stringify([account, generation, mark]), {
     tenant,
     name,
     account,
     generation,
+    mark,
     after: "",
-  } satisfies TimerResume);
+  } satisfies GrantResume);
 }
-export async function resumeTimers(env: Env, storage: DurableObjectStorage) {
-  const jobs = await storage.list<TimerResume>({ prefix: resumePrefix });
+export async function resumeGrantDependents(env: Env, storage: DurableObjectStorage) {
+  const jobs = await storage.list<GrantResume>({ prefix: resumePrefix });
   let retry = false;
   for (const [key, job] of jobs) {
     try {
-      await backfillWorkflowIndex(env, job.tenant);
+      // An unchanged old job cannot act on a grant since replaced or revoked.
+      const live = await storage.get<{
+        generation: number;
+        bound?: number;
+        grant?: { mark?: string };
+      }>("grant");
+      if (
+        !live ||
+        live.generation !== job.generation ||
+        String(live.bound) !== job.account ||
+        !live.grant ||
+        (job.mark && job.mark !== live.grant.mark)
+      ) {
+        await storage.delete(key);
+        continue;
+      }
+      // Revocation already backfilled the index. Query only this grant's places
+      // on reauthorization, including records created before workflows could resume.
       for (;;) {
         const rows = await registry(env).workflowPlaces(job.tenant, {
           grant: job.name,
           after: job.after,
         });
         for (const { scope } of rows) {
-          await env.BRAIN.getByName(scope).resumeAuthorizationTimers(
+          await env.BRAIN.getByName(scope).resumeAuthorizationDependents(
             job.tenant,
             job.name,
             job.account,
             job.generation,
+            job.mark ?? live.grant.mark,
           );
           job.after = scope;
           await storage.put(key, job);
         }
         if (rows.length < 64) break;
       }
-      await storage.transaction(async (tx) => {
-        await tx.delete(key);
-        const accountKey = "console-paused-account:" + job.account;
-        const revoked = await tx.get<number>(accountKey);
-        if (revoked !== undefined && revoked < job.generation) await tx.delete(accountKey);
-      });
+      await storage.delete(key);
     } catch {
       retry = true;
     }
