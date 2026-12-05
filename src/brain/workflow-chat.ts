@@ -321,7 +321,7 @@ export class WorkflowChat {
       changed: (id, receipt, spec) => {
         const context = {source:{...source,actor:spec.setter},draft:{...draft,markdown:""}};
         if (receipt.state === "active") this.store.setMeta("workflow-chat-context:"+id,JSON.stringify(context));
-        if (receipt.state === "stopped") this.store.sql.exec("DELETE FROM meta WHERE key IN (?,?)","workflow-chat-context:"+id,"workflow-grant-prompt:"+id);
+        if (receipt.state === "stopped") this.store.sql.exec("DELETE FROM meta WHERE key IN (?,?,?)","workflow-chat-context:"+id,"workflow-grant-prompt:"+id,"workflow-grant-notices:"+id);
         this.runtime.changed(id,receipt,context.source,draft);
       },
       currentControl: opts.valid,

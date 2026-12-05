@@ -17,7 +17,7 @@ export function activity(
     ? s.rows<Turn>(
         `SELECT r.decided AS at,'authorization' AS trigger,r.outcome,
     r.id AS turnId,NULL AS workId,0 AS tokens FROM turn_origins o JOIN turn_runs r ON r.id=o.turn
-    WHERE o.kind='workflow_lifecycle' AND json_extract(o.source,'$[0]')=? ORDER BY r.decided DESC,r.rowid DESC LIMIT ?`,
+    WHERE o.kind='workflow_lifecycle' AND json_extract(o.source,'$[0]')=? GROUP BY r.id ORDER BY r.decided DESC,r.rowid DESC LIMIT ?`,
         id,
         limit,
       )

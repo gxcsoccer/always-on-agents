@@ -95,16 +95,14 @@ function state(chat: Chat) {
 function recordedTurns(chat: Chat) {
   return rowsOf(chat.stub, "SELECT state,steps,due FROM workflow_batches WHERE tenant=? ORDER BY rowid", TENANT);
 }
-async function receiveSummary(chat: Chat, text: string, sendReviews: () => Promise<void>) {
+async function receiveSummary(chat: Chat, text: string, sendReviews: () => Promise<void>, expectedBatches = 1) {
   // Hold the clock while delivering events and let the production scheduler set the batch deadline.
   vi.useFakeTimers({ toFake: ["Date"] });
-  const prior = await rowsOf(chat.stub,"SELECT 1 FROM sqlite_master WHERE name='workflow_batches'");
-  const count = prior.length ? (await recordedTurns(chat)).length : 0;
   model.replies([say(text)]);
   await sendReviews();
   await rest(chat.stub);
   const batches = await recordedTurns(chat);
-  expect(batches).toHaveLength(count+1);
+  expect(batches).toHaveLength(expectedBatches);
   expect(batches.at(-1)).toMatchObject({ state: "open", steps: 0 });
   expect(chat.heard()).not.toContain(text);
   expect(batches.at(-1)!.due).toBeGreaterThan(Date.now());
@@ -357,7 +355,7 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
         expect(await panel.json()).toMatchObject({outcome,reason_code:reason});
       }
     }
-    await receiveSummary(chat,"恢复后的新评审。",() => review(106));
+    await receiveSummary(chat,"恢复后的新评审。",() => review(106),2);
 
     model.replies([call("team_workflow", { operation: "stop", workflowName: name })], [say("")]);
     await chat.saysViaFeishu("停止工作流：" + name);
@@ -385,6 +383,13 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
     expect(offered).toHaveLength(1);
     expect(chat.heard()).toContain(offered[0].content.text);
     const parent = sentMessageId(world.sent.indexOf(offered[0]));
+    let promptPanel: string | undefined;
+    if (env.RUN_OUTCOMES === "record") {
+      const row = await visibleWorkflow(fixture);
+      expect(row.lastTurn?.outcome).toBe("waiting_confirmation");
+      expect(row.lastTurn?.turnId).toBeTruthy();
+      promptPanel = "runs/"+row.lastTurn!.turnId+"?scope="+encodeURIComponent(TENANT+":chat:"+group);
+    }
     await replyToPreview(other.at(group),parent,"同意");
     expect(await state(chat)).toMatchObject([{state:"paused"}]);
     await replyToPreview(chat,parent,"现在会恢复吗？");
@@ -392,6 +397,10 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
     await replyToPreview(chat,parent,"同意");
     expect(await state(chat)).toMatchObject([{state:"active",generation:3}]);
     expect(chat.heard().filter(text => text.includes("工作流已恢复"))).toHaveLength(1);
+    if (promptPanel) {
+      const result = await agentRequest(key,member,promptPanel);
+      expect(await result.json()).toMatchObject({outcome:"resumed",reason_code:"grant_restored"});
+    }
     await replyToPreview(chat,parent,"同意");
     expect(await state(chat)).toMatchObject([{state:"active",generation:3}]);
     expect(chat.heard().filter(text => text.includes("工作流已恢复"))).toHaveLength(1);

@@ -289,7 +289,7 @@ export async function stopWorkflow(
     (result) => {
       const current = definitions(s, id)[0];
       if (current?.value !== row.value) return false;
-      s.sql.exec("DELETE FROM meta WHERE key IN (?,?)","workflow-chat-context:"+id,"workflow-grant-prompt:"+id);
+      s.sql.exec("DELETE FROM meta WHERE key IN (?,?,?)","workflow-chat-context:"+id,"workflow-grant-prompt:"+id,"workflow-grant-notices:"+id);
       s.sql.exec(
         "UPDATE team_workflows SET value=? WHERE tenant=? AND kind='definition' AND id=?",
         JSON.stringify({

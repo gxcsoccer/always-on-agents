@@ -152,6 +152,7 @@ export class WorkflowGrantRecovery {
         grant.entry,
         context,
         this.ports.send,
+        change === "resumed" ? approval?.prompt.idem : undefined,
       );
     const blocked = (change: RecoveryIssue) => {
       if (live()) this.store.transaction(() => notice(change));
@@ -352,7 +353,16 @@ export class WorkflowGrantRecovery {
     )
       return;
     if (decision === "deny") {
-      this.store.setMeta(promptKey(prompt.id), JSON.stringify({ ...prompt, declined: true }));
+      this.store.transaction(() => {
+        this.store.setMeta(promptKey(prompt.id), JSON.stringify({ ...prompt, declined: true }));
+        const turns = this.store.turns;
+        turns?.decide(
+          turns.from("workflow_lifecycle", prompt.idem.slice("workflow-grant:".length)),
+          "paused",
+          "grant_revoked",
+          source.actor.entry,
+        );
+      });
       return { declined: true };
     }
     if (await this.recover(prompt.id, prompt.current, { prompt, valid }))

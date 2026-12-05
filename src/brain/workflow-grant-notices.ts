@@ -60,11 +60,25 @@ export function grantNotice(
   entry: Entry,
   context: GrantContext | undefined,
   send: (key: string, source: ChatSource, text: string) => void,
+  approvedPrompt?: string,
 ) {
   const key = JSON.stringify([id, generation, change, attempt]);
   const idem = "workflow-grant:" + key;
+  // A delivered outbox row can be pruned before a delayed grant job is replayed.
+  // Keep the most recent notice of each kind for this generation with the binding.
+  const receipt = "workflow-grant-notices:" + id;
+  const previous: { generation?: number; issued?: Partial<Record<GrantChange, string>> } =
+    JSON.parse(store.meta(receipt) ?? "{}");
+  const issued = previous.generation === generation ? (previous.issued ?? {}) : {};
+  if (issued[change] === attempt) return idem;
+  store.setMeta(receipt, JSON.stringify({ generation, issued: { ...issued, [change]: attempt } }));
   const turns = store.turns;
   if (turns && !turns.from("workflow_lifecycle", key)) {
+    const question =
+      approvedPrompt &&
+      turns.from("workflow_lifecycle", approvedPrompt.slice("workflow-grant:".length));
+    if (question && turns.decide(question, "deciding", "wait_resumed"))
+      turns.link("workflow_lifecycle", key, question);
     const turn = turns.admit(
       "workflow_lifecycle",
       key,
