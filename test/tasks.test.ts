@@ -2923,6 +2923,34 @@ describe("tasks, by themselves", () => {
     });
   });
 
+  it("records the delivered reply after a denial, including a gap after the worker closes", async () => {
+    await runInDurableObject(env.BRAIN.getByName("acme:user:" + crypto.randomUUID()), async (_brain, state) => {
+      const { store, tasks, task, asks, reply, answer } = bench(state, "record");
+      const turns = store.turns!;
+      const id = turns.admit("task", "t1", { kind: "chat", entry: null }, 10, "deciding");
+      task("t1");
+      const question = await asks("t1", 1);
+      turns.decide(id, "waiting_confirmation", "question_shown");
+      reply(`deny ${question.code}`);
+      expect(await answer("t1", "deny")).toMatchObject({ decision: "deny" });
+      await tasks.cancel(SESSION_KEY, "t1");
+      expect(turns.get(id)?.outcome).toBe("unknown");
+
+      // A later reporting run and its delivery receipt have the original turn as their owner.
+      store.sql.exec("INSERT INTO runs(id,session_id,status,started_at) VALUES ('report','s1','done',1)");
+      turns.link("run", "report", id);
+      const [outbound] = store.rows<{ id: number; idem: string; run_id: string; attempts: number }>(
+        "INSERT INTO outbox(idem,run_id,target,text,authored,status,next_at,created_at) VALUES ('msg:report','report',?,'Not done',1,'pending',0,2) RETURNING id,idem,run_id,attempts", TARGET,
+      );
+      turns.settleChat("report");
+      expect(turns.get(id)?.outcome).toBe("unknown");
+      turns.delivery(outbound, "started", 3);
+      store.sql.exec("UPDATE outbox SET status='sent' WHERE id=?", outbound.id);
+      turns.delivery(outbound, "accepted", 4);
+      expect(turns.get(id)).toMatchObject({ outcome: "delivered", reason: "channel_accepted" });
+    });
+  });
+
   it("knows whether a text quotes the code of a question open in a conversation", async () => {
     await within(async ({ tasks, task }) => {
       task("t1", { status: "needs_input", pending: { id: "q1", code: "ABCD" } });

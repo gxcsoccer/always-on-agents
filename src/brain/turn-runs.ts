@@ -178,7 +178,8 @@ export class TurnRuns {
   }
 
   // Persist an addressee only when the person recorded by the wait owner has one
-  // unambiguous originating account. A missing legacy identity stays private.
+  // unambiguous originating account. Another group approver, an ambiguous identity or a
+  // legacy request without that evidence gets the generic waiting message.
   waitEntry(turn: string | undefined, person: string | null | undefined): Entry | null {
     if (!turn || !person) return null;
     const rows = this.db.exec<{ entry: string }>(`SELECT DISTINCT json_extract(authority,'$.entry') AS entry
@@ -198,20 +199,19 @@ export class TurnRuns {
   settleChat(run: string) {
     const turn = this.from("run",run);
     const current = turn && this.get(turn);
-    if (!current || !["deciding","executing","waiting_confirmation","waiting_grant","delivery_unconfirmed"].includes(current.outcome)) return;
+    if (!current || !["deciding","executing","waiting_confirmation","waiting_grant","delivery_unconfirmed","unknown"].includes(current.outcome)) return;
     const closed = this.db.exec<{status:string}>("SELECT status FROM runs WHERE id=?",run).toArray()[0];
     if (closed?.status !== "done") return;
     if (this.hasOutstanding(current.id)) return;
-    if (current.outcome === "waiting_confirmation" || current.outcome === "waiting_grant") {
-      this.decide(turn,"unknown","missing_evidence");
-      return;
-    }
     const replies = this.db.exec<{status:string;refused:number}>(`SELECT status, EXISTS (SELECT 1 FROM spans s WHERE s.turn_id=? AND s.outbound_id=CAST(outbox.id AS TEXT) AND s.receipt='refused') AS refused FROM outbox WHERE run_id=? AND (authored=1 OR idem LIKE 'answer:%') AND ask IS NULL AND interaction IS NULL ORDER BY id`,turn!,run).toArray();
     if (!replies.length) {
       this.decide(turn,"unknown","missing_evidence");
       return;
     }
     if (replies.some(r=>["pending","draft"].includes(r.status))) return;
+    // When a denied request has ended, the normal final reply is evidence of delivery too.
+    if (current.outcome === "waiting_confirmation" || current.outcome === "waiting_grant")
+      this.decide(turn,"deciding","wait_resumed");
     if (replies.every(r=>r.status === "sent")) this.decide(turn,"delivered","channel_accepted");
     else if (replies.some(r=>["unverified","reconciling"].includes(r.status) || (r.status === "dead" && !r.refused))) this.decide(turn,"delivery_unconfirmed","receipt_missing");
     else if (replies.every(r=>r.status === "dead" && r.refused)) this.decide(turn,"send_failed","channel_refused");

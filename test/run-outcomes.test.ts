@@ -95,7 +95,9 @@ describe("persisted turn outcomes", () => {
     turns.decide(turn,"deciding","input_admitted");
     expect(turns.waitEntry(turn,actor.subject)).toBeNull();
     turns.decide(turn,"waiting_confirmation","question_shown",null,null);
+    const initialRevision = turns.get(turn)!.revision;
     expect(turns.decide(turn,"waiting_confirmation","question_shown",actor,100)).toBe(true);
+    expect(turns.get(turn)!.revision).toBe(initialRevision + 1);
     const revision = turns.get(turn)!.revision;
     expect(turns.decide(turn,"waiting_confirmation","question_shown",actor,100)).toBe(false);
     expect(turns.get(turn)!.revision).toBe(revision);
