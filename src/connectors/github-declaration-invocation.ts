@@ -5,7 +5,7 @@ type Args<S extends Slot> = Parameters<Run<S>> extends [AdapterPorts, ...infer A
 type Output<S extends Slot> = Awaited<ReturnType<Run<S>>>;
 type Native = (...args: never[]) => unknown;
 
-/** Native calls still require their original trusted arguments. A future owner supplies
+/** Native calls still require their original trusted arguments. The host supplies
  * that context for exactly one binding. Plain adapter ports, JSON, or a different slot
  * cannot look up a native function or run it. Send is owned separately by the claim winner.
  */
@@ -26,4 +26,17 @@ export function pinGithubSlot<S extends Exclude<Slot, "send">, F extends Native>
     return ports;
   }
   return { binding, forOwner };
+}
+
+/** Native ABIs for the read/channel cutover carry host-owned values that cannot
+ * cross the JSON SDK (a grant stub, an outbox claim, or a complete legacy receipt).
+ * Only these stages can prepare a native executor, and only for their registered binding. */
+export function pinGithubDispatch<S extends "read.execute" | "normalize" | "standing" | "deliver", F extends Native>(
+  name: string, slot: S, resolve: () => F,
+) {
+  const pin = pinGithubSlot(name, slot, resolve);
+  return { ...pin, nativeForOwner(selected: Binding) {
+    if (!Object.is(selected, pin.binding)) throw new Error("unexpected GitHub binding for " + slot);
+    return resolve();
+  } };
 }
