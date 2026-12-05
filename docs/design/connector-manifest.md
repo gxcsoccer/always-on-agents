@@ -12,8 +12,8 @@ Adopt eve’s **declaration model** and keep **Cloudflare Workers + Durable Obje
 | --- | --- |
 | **1 · This RFC** | A reviewed registry, five declarations, typed adapter calls, durable execution contracts and conformance tests. Design the interfaces below. |
 | 2 · GitHub migration | Bind the current GitHub implementation to the layer without changing behaviour. Existing tests and replay fixtures protect every cutover. |
-| 3 · Team workflows | Separate RFC for `triggers + skill + allowed tools`. Teams write their own playbook or fork a bundled GitHub best practice. |
-| 4 · Chat orchestration | Separate RFC for describing, previewing and confirming a workflow, then editing, pausing or deleting it in chat. |
+| 3 · Team workflows | [Team workflows](team-workflows.md) specifies `triggers + skill + allowed tools`. Teams write their own playbook or fork a bundled GitHub best practice. |
+| 4 · Chat orchestration | [Chat orchestration](team-workflows.md#4-orchestrating-in-chat) covers describing, previewing and confirming a workflow, then editing, pausing or deleting it in chat. |
 | 5 · Console | Generate a fixed connector page from declarations and viewer-filtered evidence. Design owns the prototype, web-workbench the page. |
 
 Eve shows how one agent grows through file-declared connections, typed tools, channels and on-demand skills. Connections encapsulate app or user authentication. Channels own the conversation and delivery surface. Its GitHub channel accepts discussion and CI events. We use those separations and make event/schedule triggers explicit so several teams can reuse the same source. [Getting started](https://eve.dev/docs/getting-started) · [Connections](https://eve.dev/docs/connections) · [Tools](https://eve.dev/docs/tools) · [Channels](https://eve.dev/docs/channels) · [Skills](https://eve.dev/docs/skills) · [GitHub channel](https://eve.dev/docs/channels/github)

@@ -12,8 +12,8 @@
 | --- | --- |
 | **1 · 本 RFC** | 随代码评审的注册表、五类声明、适配器调用契约、持久执行语义及一致性测试。本稿详设这层接口。 |
 | 2 · 迁移 GitHub | 把现有实现接到声明层，保持行为一致。每次切换用原有测试和持久化样例回放把关。 |
-| 3 · 团队工作流 | 另开 RFC，工作流由 `triggers + skill + allowed tools` 组成。团队可自写操作说明，也可从 GitHub 随包的最佳实践派生。 |
-| 4 · 聊天编排 | 另开 RFC，在对话中描述、预览、确认工作流，之后可编辑、暂停和删除。 |
+| 3 · 团队工作流 | [团队工作流 RFC](team-workflows.zh-CN.md) 约定 `triggers + skill + allowed tools` 的组成。团队可自写操作说明，也可从 GitHub 随包的最佳实践派生。 |
+| 4 · 聊天编排 | [聊天编排](team-workflows.zh-CN.md#4-在聊天里编排)约定如何在对话中描述、预览、确认工作流，之后可编辑、暂停和删除。 |
 | 5 · 控制台 | 在固定框架内按声明和查看者可见的数据生成页面。设计团队负责原型，web-workbench 负责页面。 |
 
 eve 通过文件声明连接、带类型的工具、会话渠道和按需加载的技能。连接封装应用或用户认证，渠道负责会话和投递，GitHub 渠道可接收讨论与 CI 事件。我们采用这些边界，并把事件与定时触发单独声明，使不同团队可以复用同一来源。[入门](https://eve.dev/docs/getting-started) · [连接](https://eve.dev/docs/connections) · [工具](https://eve.dev/docs/tools) · [渠道](https://eve.dev/docs/channels) · [技能](https://eve.dev/docs/skills) · [GitHub 渠道](https://eve.dev/docs/channels/github)
