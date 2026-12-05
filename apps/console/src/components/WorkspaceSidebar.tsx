@@ -4,6 +4,7 @@ import {
   IconChevronDown,
   IconChevronRight,
   IconFolder,
+  IconGitBranch,
   IconArrowLeft,
   IconBrandGithub,
   IconLock,
@@ -179,6 +180,15 @@ export function WorkspaceSidebar({
               <Badge count={waitingCount} needsAttention label={`${waitingCount} 件待你处理`} />
             )
           }
+        />
+      )}
+      {agent && (
+        <SidebarRow
+          label="工作流"
+          icon={IconGitBranch}
+          compact={compact}
+          current={path === base + "/workflows" || path.startsWith(base + "/workflows/")}
+          onClick={() => navigate(base + "/workflows")}
         />
       )}
       {channels.map((channel) => (

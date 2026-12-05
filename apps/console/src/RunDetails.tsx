@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { AttemptReceipt, Stage } from "../../../src/run-panel";
 import { api, ApiError } from "./api";
 import { useWorkFeed } from "./WorkFeed";
-import { Button, Dialog, Steps, type Step } from "./ui";
+import { Button, Dialog, Disclosure, Facts, Steps, type Step } from "./ui";
 import { WorkbenchIcon } from "./components/WorkbenchIcon";
 import {
   dateTime,
@@ -265,23 +265,15 @@ export function RunDetails({
                 ),
               }}
             />
-            <dl className="run-facts">
-              {Object.entries({
+            <Facts
+              values={{
                 来源: panel.origin.label || origins[panel.origin.kind],
                 发起人: displayName(panel.requested_by),
                 仓库: panel.repository,
                 开始: dateTime(panel.started_at),
                 全程用时: elapsed(panel, now),
-              }).map(
-                ([k, v]) =>
-                  v && (
-                    <div key={k}>
-                      <dt>{k}</dt>
-                      <dd>{v}</dd>
-                    </div>
-                  ),
-              )}
-            </dl>
+              }}
+            />
             {!!items.length && (
               <section>
                 <h3>步骤</h3>
@@ -298,17 +290,13 @@ export function RunDetails({
                       <span>{receiptText(delivery.receipt)}</span>
                     </div>
                     {delivery.attempts.length > 1 && (
-                      <details>
-                        <summary>
-                          <WorkbenchIcon name="disclosure" size={14} />
-                          {delivery.attempts.length} 次投递
-                        </summary>
+                      <Disclosure label={delivery.attempts.length + " 次投递"}>
                         {delivery.attempts.map((a, j) => (
                           <p key={a.attempt_ref}>
                             第 {j + 1} 次 · {receiptText(a.receipt)}
                           </p>
                         ))}
-                      </details>
+                      </Disclosure>
                     )}
                   </div>
                 ))}
