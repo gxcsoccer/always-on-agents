@@ -307,6 +307,13 @@ describe("opt-in workflow dispatch", () => {
       f.due(id);
       await port.dispatch(id,1);
       expect(f.storage.sql.exec("SELECT reason FROM turn_runs WHERE outcome='unknown'").one().reason).toBe("missing_evidence");
+      for (const [i,decision] of [{decision:"unsupported"},{decision:"nothing_to_report",extra:true}].entries()) {
+        await port.receive(id,1,f.event("invalid-"+i));
+        f.outputs.push([{type:"message",role:"assistant",content:[{type:"output_text",text:JSON.stringify(decision)}]}]);
+        f.due(id);
+        await port.dispatch(id,1);
+      }
+      expect(f.storage.sql.exec("SELECT count(*) AS n FROM turn_runs WHERE outcome='unknown'").one().n).toBe(3);
       expect(f.sent).toHaveLength(0);
     }));
   it("updates the release cursor only on evidenced delivery and suppresses only a receipted echo", () =>

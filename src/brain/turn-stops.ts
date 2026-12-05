@@ -21,8 +21,8 @@ export class TurnStops {
   }
 
   inputs(turn: string): TurnAuthority[] {
-    return this.store.rows<{authority:string}>("SELECT authority FROM turn_runs WHERE id=? OR merged_into=? ORDER BY id", turn, turn)
-      .map(row => JSON.parse(row.authority));
+    return this.store.rows<{authority:string; input_ref:number|null}>("SELECT authority,input_ref FROM turn_runs WHERE id=? OR merged_into=? ORDER BY id", turn, turn)
+      .map(row => this.store.turns!.authority(row,this.store.scope()));
   }
 
   fenced(kind: string, source: string | null | undefined): boolean {

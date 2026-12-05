@@ -125,7 +125,7 @@ it("claims only the invited tenant and keeps both sides of a quoted conversation
   const read = async (cookie = owner) =>
     (
       (await (await request(url, undefined, cookie)).json()) as {
-        messages: { id: string; text: string; quote: string | null }[];
+        messages: { id: string; text: string; quote: string | null; run?: import("../src/web/history").WebRunReference | null }[];
       }
     ).messages;
   const id = crypto.randomUUID();
@@ -141,6 +141,32 @@ it("claims only the invited tenant and keeps both sides of a quoted conversation
   await wake(brain);
   const rows = await read();
   expect(rows.map((x) => x.text)).toEqual([sent.text, "Check the delivery receipt."]);
+  expect(rows[0]).not.toHaveProperty("run");
+  let readPanel: (() => Promise<Response>) | undefined;
+  if (env.RUN_OUTCOMES === "record") {
+    const canonical = await runInDurableObject(brain,(_brain,state) => state.storage.sql.exec("SELECT id AS turn_id,outcome,reason AS reason_code,started AS started_at,ended AS ended_at FROM turn_runs").one());
+    expect(rows[1].run).toEqual({...canonical,scope:`${tenant}:user:${person}`});
+    const ref = rows[1].run!;
+    expect(ref).toMatchObject({outcome:"delivered",reason_code:"channel_accepted"});
+    const panelPath = `agents/${tenant}/runs/${encodeURIComponent(ref.turn_id)}?` + new URLSearchParams({scope:ref.scope});
+    const {api_key} = await reg().createTenant(tenant,tenant);
+    const entry = {issuer:"web",realm:tenant,subject:person};
+    const open = (identity: typeof entry) => request(panelPath,undefined,"",{
+      Authorization:"Bearer "+api_key, "X-Aoa-Viewer":JSON.stringify({entry:identity})
+    });
+    readPanel = () => open(entry);
+    const expected = {turn_id:ref.turn_id,outcome:ref.outcome,reason_code:ref.reason_code,started_at:ref.started_at,ended_at:ref.ended_at};
+    const panel = await readPanel();
+    expect(panel.status).toBe(200);
+    expect(await panel.json()).toMatchObject(expected);
+    expect((await open({...entry,subject:"web/other"})).status).toBe(404);
+    expect((await open({...entry,realm:"other-pilot"})).status).toBe(404);
+    // The earlier recorder kept the inbound reference but omitted its web entry.
+    await runInDurableObject(brain,(_brain,state) => {
+      state.storage.sql.exec("UPDATE turn_runs SET authority=? WHERE id=?",JSON.stringify({kind:"chat",entry:null}),ref.turn_id);
+    });
+    expect(await (await readPanel()).json()).toMatchObject(expected);
+  } else expect(rows[1]).not.toHaveProperty("run");
   expect(
     (
       await request(
@@ -156,11 +182,20 @@ it("claims only the invited tenant and keeps both sides of a quoted conversation
   expect(JSON.stringify(modelCalls.at(-1).input)).toContain("Check the delivery receipt.");
   const second = await member("sub-real", email);
   expect(await read(second)).toHaveLength(4);
+  if (env.RUN_OUTCOMES === "record") {
+    const last = (await read(second))[3].run!;
+    await runInDurableObject(brain,(_brain,state) => {
+      // An older delivery can survive without a recorded logical turn.
+      state.storage.sql.exec("DELETE FROM turn_runs WHERE id=?", last.turn_id);
+    });
+    expect((await read(second))[3].run).toBeNull();
+  }
   await runInDurableObject(reg(), (_instance, state) => {
     state.storage.sql.exec("DELETE FROM web_members WHERE tenant = ?", tenant);
   });
   expect((await request(url, undefined, owner)).status).toBe(404);
   expect((await request(url, sent, second)).status).toBe(404);
+  if (readPanel) expect((await readPanel()).status).toBe(404);
   expect((await request("web/invitations/accept", { invite: token }, owner)).status).toBe(403);
 });
 

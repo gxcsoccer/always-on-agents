@@ -1,6 +1,6 @@
 import type { ConnectorViewer } from "../connector-viewer";
 import { mayStopTurn } from "./turn-stops";
-import { openOutcome, sameEntry, type TurnAuthority } from "../run-panel";
+import { openOutcome, sameEntry } from "../run-panel";
 import { verifiedGithubEntry } from "../connectors/github-viewer";
 import { lowReply, lowHolds } from "./github-low-approvals";
 import { githubWriteMode } from "../connectors/github-dispatch";
@@ -902,10 +902,12 @@ export class BrainAgent extends DurableObject<Env> {
     const turns = this.#store.turns;
     const record = turns?.get(id);
     if (!turns || !record || viewer.tenant !== scope.tenant || !viewer.entry) return null;
-    const authority: TurnAuthority = JSON.parse(record.authority);
+    const authority = turns.authority(record,scope);
     const registeredAdmin = viewer.role === "agentAdmin" && await registry(this.env).isConnectorAdmin(scope.tenant,viewer.entry);
     const owner = sameEntry(authority.entry,viewer.entry);
-    let member = false;
+    let member = owner && viewer.entry.issuer === "web" && scope.kind === "user" &&
+      viewer.entry.realm === scope.tenant && viewer.entry.subject === scope.id &&
+      await registry(this.env).hasWebMember(scope.tenant,scope.id);
     if (viewer.entry.issuer === "feishu" && authority.entry?.issuer === "feishu" && authority.entry.realm === viewer.entry.realm) {
       const who = await verifiedGithubEntry(this.env,scope.tenant,viewer.entry);
       if (who) member = scope.kind === "user" ? owner && scope.id === who.open_id :
