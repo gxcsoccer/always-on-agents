@@ -18,7 +18,7 @@ The table defines the one enum stored on a run. A selected reply also exposes it
 | --- | --- | --- | --- |
 | `deciding` | 判断中 | — | Brain admits the inputs and starts deciding what to do (`input_admitted`). |
 | `executing` | 执行中 | v1 | The execution owner accepts a handoff (`task_accepted`), or confirms that the child is running. |
-| `queued` | 排队中 | — | Inbox or workflow queue records admission blocked by a preceding turn (`binding_busy`). |
+| `queued` | 排队中 | v1 | Every newly admitted chat input, timer occurrence and workflow event starts with `input_queued`. Claiming the input advances or merges the turn. |
 | `waiting_confirmation` | 等某人确认 | v1 | Request owner persists an open question and evidence that the eligible person was asked. |
 | `waiting_grant` | 等某人授权 | v1 | Continuation owner records a shown authorization request with its generation and expiry. |
 | `delivered` | 已送达 | v1 | Outbox or workflow delivery owner records channel acceptance for this response. |
@@ -27,7 +27,7 @@ The table defines the one enum stored on a run. A selected reply also exposes it
 | `partial` | 部分完成 | — | Turn owner has a completed part, a specific unmet condition for another, and a reply explaining the gap. Retain references to all three. |
 | `paused` | 已暂停 | — | Budget owner parks the turn on its reservation boundary, or workflow owner suspends its generation after grant revocation. Record checkpoint and reason. Resume requires fresh authority, relevance and budget. |
 | `expired` | 已过期 | v1 | Wait owner atomically wins the deadline race for a still-open question (`wait_deadline`). |
-| `unknown` | 状态未知 | v1 | The owner cannot reconcile evidence (`missing_evidence` or `conflicting_evidence`). A missing worker progress counter alone is insufficient. |
+| `unknown` | 状态未知 | v1 | Missing or conflicting evidence yields `missing_evidence` or `conflicting_evidence`. An unconfirmed worker handoff yields `task_unconfirmed`. |
 | `no_reply` | 没有回复 | — | Chat runner finishes a request that owed a reply with no result, outstanding handoff, wait or outbound message. |
 | `execution_error` | 执行出错 | v1 | Runner or executor records a terminal infrastructure error after retry handling. |
 | `send_failed` | 发送失败 | v1 | Delivery owner has a definitive permanent refusal for the selected send. An uncertain earlier attempt remains visible. |
@@ -68,54 +68,51 @@ A stop targets one scoped turn and its expected revision. The panel’s stop con
 
 For queued work, suppress dispatch. For an active model call or read, abort where supported and discard late output at the fence while settling usage. Check the fence before each new tool, handoff, write claim and send. Cancel owned queued tasks and request cancellation of accepted tasks through their existing owner. Show unconfirmed child cancellation until that owner supplies evidence. An already claimed write or send retains its original receipt and readback path. Stopping the turn never repeats or reverses it. Resumed waits, alarm retries and late task callbacks must respect the fence. Other turns and future firings remain independent.
 
-**Panel read contract.** Both readers receive the same row revision. `RunOutcome` is the enum in §2, `ReasonCode` is the writer’s fixed reason, and `DeliveryReceipt` is the attempt’s native receipt. Times are Unix milliseconds. Return null for an absent or redacted subject and for a missing root trace. Filter deliveries, attempts, steps and references for the viewer before paging or counting. Land the nine v1 writers and read path first. A run with no captured spans returns `steps: []`. `not_reached` lists only stages the owner knows were not reached. Missing or hidden spans cannot establish that. Compute `can.stop` with the stop policy. Supply a subject link and evidence chips only when individually authorized. An operation-only step returns `detail_hidden: true` and empty evidence.
+On an accepted stop the Brain deletes the run’s non-user transcript items and clears text from pending or draft outbox rows. User messages remain in the transcript.
+
+Both routes return the following `RunPanel`. Times are Unix milliseconds. Title, origin label, requester, repository, wait subject, stop actor, reason subject and steps depend on the viewer. A reference to the current viewer carries `ref: "self"`. The console renders it through `displayName` as “你”. [RunPanel](../../src/run-panel.ts) · [displayName](../../apps/console/src/run-status.ts)
 
 ```ts
-type Stage = "inbound" | "assistant" | "executor" | "receipt"
-
-type PanelResponse = {
-  turn_id: string
-  outcome: RunOutcome
-  reason_code: ReasonCode
-  subject: { kind: "person" | "authorization" | "workflow"; label: string; ref?: string } | null
-  started_at: number | null
-  decided_at: number
-  not_reached: Stage[]
-  can: { stop: boolean }
-  revision: number
-  root_trace_id: string | null
-  deliveries: Array<{
-    outbound_ref: string
-    receipt: DeliveryReceipt | null
-    attempts: Array<{ attempt_ref: string; receipt: DeliveryReceipt | null }>
-  }>
-  steps: Array<{
-    trace_id: string
-    span_id: string
-    stage: Stage
-    state: "done" | "active" | "problem"
-    duration_ms: number | null
-    detail_hidden: boolean
-    evidence: Array<{ kind: "repository" | "count" | "output"; label: string; ref?: string }>
-    title: string
-    summary: string | null
-    started_at: number
-    ended_at: number | null
-    output_ref?: string
-  }>
-}
+export type Stage = "inbound" | "assistant" | "executor" | "receipt";
+export type ReasonSubject = { kind: "person" | "workflow" | "authorization"; label: string; ref?: string };
+export type Evidence = { kind: "repository" | "pull_request" | "issue" | "commit" | "check" | "output"; label: string; ref?: string }
+  | { kind: "count"; label: string; value: number; total?: number };
+export type AttemptReceipt = { channel: string; at: number } & (
+  { state: "accepted" | "unconfirmed" } | { state: "refused"; reason_code: "channel_refused" }
+);
+type DisplayRef = {label:string; ref?:string};
+export type PanelStep = {
+  trace_id: string; span_id: string; stage: Stage; state: "done" | "active" | "problem";
+  duration_ms: number | null; detail_hidden: boolean; evidence: Evidence[];
+  title: string; summary: string | null; started_at: number; ended_at: number | null; output_ref?: string;
+};
+export type RunPanel = {
+  turn_id: string; outcome: RunOutcome; reason_code: ReasonCode; subject: ReasonSubject | null;
+  title: string | null; origin: {kind:TurnAuthority["kind"]; label:string|null; ref?:string};
+  requested_by: DisplayRef | null; repository: string | null; ended_at: number | null;
+  wait: {deadline_at:number; on:DisplayRef|null} | null;
+  stopped_by: DisplayRef|null; stopped_at:number|null; merged_into:string|null;
+  decided_at: number; started_at: number; revision: number; root_trace_id: string | null;
+  not_reached: Stage[]; can: { stop: boolean };
+  deliveries: { outbound_ref: string; receipt: AttemptReceipt | null; attempts: {
+    attempt_ref: string; receipt: AttemptReceipt | null;
+  }[] }[];
+  steps: PanelStep[];
+};
 ```
 
 **Worked example · chat → task → delivered.** One turn row persists throughout. The optional reason subject is empty in this example.
 
 | Boundary | Stored `turn_runs.outcome / reason_code` | Span evidence |
 | --- | --- | --- |
-| Chat input admitted | `deciding / input_admitted`, revision 1 | Trace A records the channel receive and the assistant’s model decision. |
-| Task accepted | `executing / task_accepted`, revision 2 | Trace A records the handoff. Trace B starts worker processing with a link to the handoff. |
-| Report returns and final answer is sent | Revision 2 remains until the channel gives a delivery decision. | Trace B ends. Trace C links to B and A and records report processing and the send attempt. |
-| Channel accepts the final answer | `delivered / channel_accepted`, revision 3 | A receipt points to that send. If it arrives later, its short trace links to the original send span. |
+| Inbox admits the input | `queued / input_queued`, revision 1 | The channel has received the input. |
+| Brain claims the turn | `deciding / input_admitted`, revision 2 | Trace A records the model decision. |
+| Worker accepts | `executing / task_accepted`, revision 3 | The worker trace links to the handoff. |
+| Report returns and the channel accepts the reply | The report writes `deciding / task_returned`. Acceptance writes `delivered / channel_accepted`. | The receipt refers to its send attempt. |
 
 ## 4. Retention, expiry and rollout
+
+Shipped housekeeping expires span detail after 30 days. A turn expires based on its last decision, with an exception while native work still owns it, including a pending input or delivery, an active run, task, continuation or workflow batch. After rollback to `off`, existing tables retain the same cleanup schedule.
 
 - **Two retention boundaries.** At the existing 30-day work/text boundary, compact confirmed send and receive evidence into content-free event receipts *before* deleting terminal run/outbox detail. Keep scoped causal keys, event times, channel result, purge marker and the minimum opaque access proofs needed for current authorization. A stub expires by the earliest retention boundary or erasure of the event records supporting that send and receive. Brain currently keeps bodyless inbound identity for 365 days for deduplication and deletes terminal outbound rows at the 30-day work cutoff. The inbound rule does not grant new outbound evidence a 365-day lifetime. Creating a longer-lived final-send event and choosing its lifetime require an owner decision. Keep `answered` unemitted and defer retention changes until the owner decides the outbound-evidence lifetime. [Current housekeeping](../../src/brain/agent.ts) · [Event retention decision §6.7](https://github.com/gxcsoccer/always-on-agents/blob/1c39d0b16e188ae1108ce128031867b38cbb01d2/docs/design/reply-trace.zh-CN.md#67-保留和采样) Drop content, targets in clear text, names, resource references, step summaries and links from the stub. Detailed spans expire with their source evidence per RFC #323. The reader cannot use a transcript copy to recover expired text. In the compaction transaction, change the single run row from `delivered` to `answered` only for a matched, accepted final answer and confirmed text purge. Keep the compact run row through the second boundary. A redacted or unconfirmed delivery keeps its actual outcome. At the second boundary, purge the stubs and causal links. Continue to respect live settlements and native deduplication.
 - **Operation-approval expiry.** Both timeout paths in `Requests.resume` use one guarded expiry transition. Commit the expiry and a uniquely keyed notice intent for the original authorized conversation together. Recheck the route and disclosure at delivery. If the location is no longer admissible, record suppression. An approval that already won prevents expiry. A lost send receipt triggers readback of that attempt. Repeated alarms produce at most one logical notice. The notice cannot resume or authorize the operation.

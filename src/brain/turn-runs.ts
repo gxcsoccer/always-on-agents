@@ -60,6 +60,33 @@ export function canonicalTurnIdSql(kind: "inbound" | "workflow" | "task", source
     WHERE origin.kind='${kind}' AND origin.source=${source})`;
 }
 
+/** Read-only schema discovery also works on a scope rolled back to capture off. */
+export function hasTurnRecords(db: SqlStorage) {
+  return db.exec("SELECT 1 FROM sqlite_master WHERE type='table' AND name='turn_runs'").toArray().length > 0;
+}
+
+export function purgeTurnRecords(db: SqlStorage, before: number, now: number) {
+  if (!hasTurnRecords(db)) return;
+  db.exec("DELETE FROM spans WHERE started_at<?", before);
+  const hasBatchOwners = db.exec(`SELECT name FROM sqlite_master WHERE type='table'
+    AND name IN ('workflow_jobs','workflow_batches')`).toArray().length === 2;
+  // Each owner supplies its native state. A historical panel outcome cannot keep its own record alive.
+  const workflow = hasBatchOwners ? `OR (o.kind='workflow' AND EXISTS (
+    SELECT 1 FROM workflow_batches b JOIN workflow_jobs j ON j.id=b.binding AND j.generation=b.generation
+    WHERE b.id=o.source AND (b.state IN ('open','sealed') OR (b.state='running' AND b.until_at>?2))))` : "";
+  db.exec(`DELETE FROM turn_runs WHERE decided<?1 AND NOT EXISTS (
+    SELECT 1 FROM turn_origins o WHERE o.turn=turn_runs.id AND (
+      (o.kind='run' AND o.source=(SELECT value FROM meta WHERE key='active_run')
+        AND EXISTS (SELECT 1 FROM runs WHERE id=o.source AND status='running')) OR
+      (o.kind='task' AND EXISTS (SELECT 1 FROM tasks WHERE id=o.source AND status IN ('dispatching','running','needs_input','unconfirmed'))) OR
+      (o.kind='request' AND EXISTS (SELECT 1 FROM continuations WHERE id=o.source AND ended_at IS NULL
+        AND until>?2 AND status IN ('waiting','resuming','answering'))) OR
+      (o.kind='inbound' AND EXISTS (SELECT 1 FROM inbox WHERE id=o.source AND status='pending')) OR
+      (o.kind='outbox' AND EXISTS (SELECT 1 FROM outbox WHERE idem=o.source AND status='pending'))
+      ${workflow}
+    ))`, before, now);
+}
+
 /** A scope's own decision record. Sources are stable native keys, never audience credentials. */
 export class TurnRuns {
   constructor(private db: SqlStorage) {
@@ -240,10 +267,6 @@ export class TurnRuns {
       if (typeof row.run_id === "string") this.settleChat(row.run_id);
     }
   }
-  purge(before: number) {
-    this.db.exec("DELETE FROM spans WHERE started_at<?",before);
-    this.db.exec("DELETE FROM turn_runs WHERE decided<? AND outcome NOT IN ('executing','waiting_grant','waiting_confirmation','paused') AND id NOT IN (SELECT a.turn FROM turn_origins a JOIN runs r ON a.source=r.id WHERE a.kind='run' AND r.status='running')",before);
-  }
   panel(turn: Turn, detailed: boolean, canStop: boolean, viewer: Entry | null, repository: string | null = null): RunPanel {
     const spans = this.db.exec<Span>("SELECT * FROM spans WHERE turn_id=? ORDER BY started_at,rowid",turn.id).toArray();
     const deliveries = new Map<string,RunPanel["deliveries"][number]>();
@@ -265,18 +288,18 @@ export class TurnRuns {
         ended_at:s.duration_ms === null ? null : s.started_at+s.duration_ms,duration_ms:s.duration_ms});
     }
     const who: Entry | null = turn.subject ? JSON.parse(turn.subject) : null;
-    const self = sameEntry(who,viewer);
+    const viewerRef = { label: "你", ref: "self" };
+    const subject = sameEntry(who, viewer) ? viewerRef : null;
     const authority: TurnAuthority = JSON.parse(turn.authority);
     const input = detailed && turn.input_ref ? this.db.exec<{text:string|null}>("SELECT text FROM inbox WHERE id=? AND kind='message'",turn.input_ref).toArray()[0] : null;
-    const subject = self ? {label:"Self", ref:"self"} : null;
     return {turn_id:turn.id,outcome:turn.outcome,reason_code:turn.reason,
       title:input?.text?.split(/\r?\n/,1)[0]?.slice(0,160) || null,
-      origin:{kind:authority.kind,label:null},requested_by:detailed && authority.entry ? {label:"Self",ref:"self"} : null,
+      origin:{kind:authority.kind,label:null},requested_by:detailed && sameEntry(authority.entry, viewer) ? viewerRef : null,
       repository:detailed ? repository : null, ended_at:turn.ended,
       wait:(turn.outcome === "waiting_grant" || turn.outcome === "waiting_confirmation") ? {deadline_at:turn.deadline,on:subject} : null,
       stopped_by:turn.outcome === "stopped" ? subject : null,stopped_at:turn.outcome === "stopped" ? turn.decided : null,
       merged_into:detailed ? turn.merged_into : null,
-      subject:self ? {kind:"person",label:"Self"} : null,decided_at:turn.decided,revision:turn.revision,
+      subject:subject ? {kind:"person",...subject} : null,decided_at:turn.decided,revision:turn.revision,
       started_at:turn.started,root_trace_id:detailed ? turn.root_trace : null,
       not_reached:turn.outcome === "no_change" ? ["assistant","executor","receipt"] : [],can:{stop:canStop && openOutcome(turn.outcome)},
       deliveries:[...deliveries.values()],steps};
