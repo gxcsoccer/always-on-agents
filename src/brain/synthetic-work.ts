@@ -29,7 +29,12 @@ function sameRef(a: Definition, b: Definition): boolean {
   return a.connector === b.connector && a.key === b.key && a.digest === b.digest && a.revision === b.revision;
 }
 
-// Only fixture owners construct this port. One object's storage owns one synthetic binding, its queue and receipts.
+export function retireBindingPayloads(db: SqlStorage,binding: string,receipt: Receipt) {
+  db.exec("DELETE FROM synthetic_work WHERE json_extract(key,'$[0]')=? AND (json_extract(key,'$[1]')='live' OR json_extract(key,'$[1]') LIKE 'preview:%' OR json_extract(key,'$[1]') LIKE 'fire:%')", binding);
+  db.exec("INSERT OR REPLACE INTO synthetic_work VALUES(?,?)", JSON.stringify([binding,"retired"]),JSON.stringify(receipt));
+}
+
+// One object's storage owns one synthetic binding, its queue and receipts.
 // There are no network, alarm or dispatch capabilities. Restarting the owner reopens the same SQLite records.
 export class SyntheticWork implements WorkHooks {
   constructor(private storage: DurableObjectStorage, readonly binding: string, private ports: BindingOwnerPorts) {
@@ -80,6 +85,7 @@ export class SyntheticWork implements WorkHooks {
     }
     const hash = await digest({ binding: this.binding, spec });
     const ref = crypto.randomUUID();
+    if (spec.workflowDigest && this.get("retired")) throw Error("retired workflow");
     this.put("preview:" + ref, { hash, spec });
     return { ref, digest: hash, spec };
   }
@@ -111,18 +117,20 @@ export class SyntheticWork implements WorkHooks {
     });
   }
 
-  control(actor: Authority, binding: string, generation: number, op: "pause" | "stop", commit?: (receipt: Receipt) => boolean): Receipt | undefined {
+  control(actor: Authority, binding: string, generation: number, op: "pause" | "stop" | "delete", commit?: (receipt: Receipt) => boolean): Receipt | undefined {
     return this.storage.transactionSync(() => {
       const live = this.get<Live>("live");
-      if (!live || !!live.spec.workflowDigest !== !!commit || binding !== this.binding || actor.place !== live.spec.authority.place ||
+      if (!live || !!live.spec.workflowDigest !== !!commit || (op === "delete" && !commit) || binding !== this.binding || actor.place !== live.spec.authority.place ||
           !this.ports.canControl(actor, live.spec.authority)) return;
       const key = JSON.stringify(["control", actor.setter, generation, op]);
       const prior = this.get<Receipt>(key);
       if (prior) return prior;
-      if (generation !== live.generation || live.state === "stopped" || (op === "pause" && live.state === "paused")) return;
-      const receipt: Receipt = { generation: generation + 1, state: op === "stop" ? "stopped" : "paused" };
+      if (generation !== live.generation || (live.state === "stopped" && op !== "delete") || (op === "pause" && live.state === "paused")) return;
+      const receipt: Receipt = { generation: generation + Number(live.state !== "stopped"), state: op === "pause" ? "paused" : "stopped" };
       if (commit && !commit(receipt)) return;
-      this.put("live", { ...live, ...receipt });
+      if (op === "delete") {
+        retireBindingPayloads(this.storage.sql,this.binding,receipt);
+      } else this.put("live", { ...live, ...receipt });
       this.put(key, receipt);
       return receipt;
     });
@@ -190,7 +198,7 @@ type HandoffChecks = {
 };
 
 export interface WorkflowBindingPort extends EventBindingPort {
-  controlWorkflow(actor: Authority, generation: number, op: "pause" | "stop", commit: (receipt: Receipt) => boolean): Promise<Receipt | undefined>;
+  controlWorkflow(actor: Authority, generation: number, op: "pause" | "stop" | "delete", commit: (receipt: Receipt) => boolean): Promise<Receipt | undefined>;
   prepareWorkflow(authority: Authority, proposals: TriggerProposal[], destination: ChannelDestination, generation: number | null,
     workflow: { digest: string; expiresAt: number }): Promise<{ ref: string; digest: string; triggers: BoundTrigger[] } | undefined>;
   confirmWorkflow(actor: Authority, ref: string, hash: string, event: string, workflowDigest: string,

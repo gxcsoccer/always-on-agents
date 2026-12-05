@@ -1,3 +1,4 @@
+import { githubWorkflowPlaybooks, playbookPaths } from "./workflow-playbooks";
 import type { Bundle, Decl, GrantIdentity, Need, Schema, Text, Tool, Trigger, Via } from "../declarations";
 
 const text = (en: string, zh: string): Text => ({ en, "zh-CN": zh });
@@ -95,6 +96,10 @@ export function githubBundle(requirements: Need[], sources: EventSource[]): Bund
     { ...header("repository-work", text("Working with a repository", "使用仓库")), kind: "skill",
       description: text("Read repository evidence and follow a change.", "查阅仓库资料并跟进变更。"),
       files: text("skills/repository.md", "skills/repository.zh-CN.md"), suggestedTools: ["github_read","github_api","github_comment"], load: "onDemand" },
+    ...githubWorkflowPlaybooks.map(({key,label}) => ({
+      ...header(key, label), kind: "skill" as const, description: label,
+      files: playbookPaths(key), suggestedTools: ["github_read"], load: "onDemand" as const,
+    })),
     ...triggers,
     ...(["once", "recurring"] as const).map((cadence): Trigger => ({
       ...header("schedule." + cadence, cadence === "once" ? text("One-time repository check", "单次检查仓库") : text("Recurring repository check", "定期检查仓库")),

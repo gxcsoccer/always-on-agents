@@ -58,7 +58,7 @@ describe("workflow definitions", () => {
     for (const flag of ["", "on"]) expect(await f.open(flag).publish(setter, team, f.pin("explain"), "en")).toBeUndefined();
     expect(f.storage.sql.exec("SELECT name FROM sqlite_master WHERE name IN ('team_workflows','synthetic_work')").toArray()).toEqual([]);
     const configured = teamWorkflowOwner(env, f.storage, setter.tenant, f.host);
-    expect(!!await configured.publish(setter, team, f.pin("explain"), "en")).toBe(env.TEAM_WORKFLOWS === "shadow");
+    expect(!!await configured.publish(setter, team, f.pin("explain"), "en")).toBe(["shadow","dispatch"].includes(env.TEAM_WORKFLOWS ?? ""));
   }));
   it("confirms the exact bundled text and both pinned triggers once across concurrent replay and reopening", () => within(async f => {
     const pin = await f.publish();
@@ -205,8 +205,22 @@ describe("workflow definitions", () => {
     expect(await owner.control(setter, pin.id, 3, "stop")).toEqual({ generation: 4, state: "stopped" });
     expect(await owner.preview(setter, pin, 4, f.plan)).toBeUndefined();
     expect(await owner.fork(setter, pin, group)).toBeDefined();
-    expect(await owner.control(setter, pin.id, 4, "delete")).toBeDefined();
+    const deleted=await owner.control(setter, pin.id, 4, "delete");
+    expect(deleted).toEqual({generation:4,state:"stopped"});
+    expect(await owner.control(setter,pin.id,4,"delete")).toEqual(deleted);
+    expect(f.storage.sql.exec("SELECT value FROM team_workflows WHERE kind='revision' AND json_extract(value,'$.pin.id')=?",pin.id).toArray()).toEqual([]);
+    expect(f.storage.sql.exec("SELECT value FROM team_workflows WHERE kind='preview' AND json_extract(value,'$.spec.revision.pin.id')=?",pin.id).toArray()).toEqual([]);
+    expect(f.storage.sql.exec("SELECT key FROM synthetic_work WHERE value LIKE '%local-ref%'").toArray()).toEqual([]);
     expect(await owner.read(setter, pin)).toBeUndefined();
     expect(await owner.fork(setter, pin, group)).toBeUndefined();
+  }));
+  it("prunes definitions logically deleted by earlier shadow builds when the tenant reopens", () => within(async f => {
+    const owner=f.open(), pin=await f.publish(), preview=(await owner.preview(setter,pin,null,f.plan))!;
+    await owner.confirm(preview.ref,preview.digest,f.deliver(preview));
+    f.storage.sql.exec("UPDATE team_workflows SET value=json_set(value,'$.deleted',json('true')) WHERE kind='definition' AND id=?",pin.id);
+    expect(await f.open().read(setter,pin)).toBeUndefined();
+    expect(f.storage.sql.exec("SELECT kind FROM team_workflows WHERE kind IN ('definition','revision','preview')").toArray()).toEqual([]);
+    expect(f.storage.sql.exec("SELECT value FROM synthetic_work WHERE value LIKE '%local-ref%'").toArray()).toEqual([]);
+    expect(f.storage.sql.exec("SELECT kind FROM team_workflows WHERE kind IN ('confirmation','retired') ORDER BY kind").toArray()).toEqual([{kind:"confirmation"},{kind:"retired"}]);
   }));
 });

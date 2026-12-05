@@ -5,13 +5,16 @@ import { digest, snapshot } from "../connectors/declarations/content";
 import { shadow } from "../connector-shadow";
 import { readTiedDecision } from "./approval";
 import { recordDurableDecision, type OperationRow } from "./durable-operations";
-import { shadowEventBindings } from "./synthetic-work";
+import { retireBindingPayloads, shadowEventBindings } from "./synthetic-work";
+import { WorkflowDispatcher, type DispatchHost } from "./workflow-dispatch";
+import { retireWorkflowDispatch } from "./workflow-queue";
 import { bindingAuthority, bundleText, defaultLimits, sameValue, toolEffects, type Revision,
   type SkillPin, type WorkLimits, type WorkPlan, type WorkScope, type WorkSpec, type WorkflowActor, type WorkflowHost } from "./workflow-definition";
 
-type Displayed = WorkSpec & { bindings: BoundTrigger[] };
+export type DisplayedWorkflow = WorkSpec & { bindings: BoundTrigger[] };
+type Displayed = DisplayedWorkflow;
 type Active = BindingReceipt & { spec: Displayed; confirmation: string };
-type Definition = { scope: WorkScope; candidate: SkillPin; active?: Active; preview?: string; deleted?: boolean };
+type Definition = { scope: WorkScope; candidate: SkillPin; active?: Active; preview?: string; deleted?: boolean; pauseReason?: string };
 type PreviewRecord = OperationRow & { spec: Displayed; binding: { digest: string; workflowDigest: string }; issued: number };
 type Store = DurableObjectStorage;
 
@@ -20,7 +23,7 @@ type Store = DurableObjectStorage;
 export function teamWorkflowOwner(env: Pick<Env, "TEAM_WORKFLOWS">, storage: Store, tenant: string, host: WorkflowHost) {
   let owner: Definitions | undefined;
   async function observe<T>(operation: (owner: Definitions) => Promise<T>) {
-    if (env.TEAM_WORKFLOWS !== "shadow") return;
+    if (env.TEAM_WORKFLOWS !== "shadow" && env.TEAM_WORKFLOWS !== "dispatch") return;
     let value: T | undefined;
     await shadow(async () => { owner ??= new Definitions(storage, tenant, host); value = await operation(owner); });
     return value;
@@ -40,9 +43,33 @@ export function teamWorkflowOwner(env: Pick<Env, "TEAM_WORKFLOWS">, storage: Sto
   };
 }
 
+// Connector owners bind verified events and receipts here. No public route or tool accepts these ports.
+export function teamWorkflowDispatcher(env: Env, storage: Store, tenant: string, host: DispatchHost) {
+  if (env.TEAM_WORKFLOWS !== "dispatch") return;
+  const owner = new Definitions(storage, tenant, host);
+  return new WorkflowDispatcher(env, storage, tenant, host, {
+    active: id => owner.active(id), suspend: (id,generation,reason) => owner.suspend(id,generation,reason),
+  });
+}
+
 class Definitions {
   constructor(private storage: Store, private tenant: string, private host: WorkflowHost) {
     storage.sql.exec("CREATE TABLE IF NOT EXISTS team_workflows (tenant TEXT, kind TEXT, id TEXT, value TEXT NOT NULL, PRIMARY KEY(tenant,kind,id))");
+    // Early shadow builds retired a definition logically. Reopening that tenant finishes its deletion.
+    const legacy=storage.sql.exec<{id:string;value:string}>("SELECT id,value FROM team_workflows WHERE tenant=? AND kind='definition' AND json_extract(value,'$.deleted')=1",tenant).toArray();
+    for(const row of legacy) storage.transactionSync(()=>{
+      const def:Definition=JSON.parse(row.value);
+      if(!def.active) return;
+      this.retire(row.id,def.scope,def.active.generation);
+      retireBindingPayloads(storage.sql,JSON.stringify(["team-workflow",tenant,row.id]),{state:"stopped",generation:def.active.generation});
+    });
+  }
+
+  private retire(id:string,scope:WorkScope,generation:number) {
+    retireWorkflowDispatch(this.storage.sql,this.tenant,id);
+    this.storage.sql.exec(`DELETE FROM team_workflows WHERE tenant=? AND ((kind='definition' AND id=?)
+      OR (kind='revision' AND json_extract(value,'$.pin.id')=?) OR (kind='preview' AND json_extract(value,'$.spec.revision.pin.id')=?))`,this.tenant,id,id,id);
+    this.put("retired",id,{scope,generation});
   }
 
   private get<T>(kind: string, id: string): T | undefined {
@@ -61,6 +88,22 @@ class Definitions {
   private revision(pin: SkillPin) {
     const rev = this.get<Revision>("revision", JSON.stringify([pin.id, pin.revision]));
     return rev && sameValue(rev.pin, pin) ? rev : undefined;
+  }
+
+  active(id: string) {
+    const def=this.get<Definition>("definition",id);
+    return def && !def.deleted && def.active?.state==="active" ? def.active : undefined;
+  }
+
+  async suspend(id: string, generation: number, reason: string) {
+    const active=this.active(id);
+    if (!active || active.generation!==generation) return;
+    await this.bindings(active.spec).controlWorkflow(bindingAuthority(active.spec),generation,"pause", receipt=>{
+      const def=this.get<Definition>("definition",id);
+      if (!def?.active || def.active.state!=="active" || def.active.generation!==generation) return false;
+      this.put("definition",id,{...def,preview:undefined,pauseReason:reason,active:{...def.active,...receipt}});
+      return true;
+    });
   }
 
   private async append(id: string, content: Omit<Revision, "pin">, previous?: SkillPin) {
@@ -91,7 +134,7 @@ class Definitions {
     if (current && !current.deleted && revision) {
       const active = current.active;
       return { revision, candidate: current.candidate, active: active && { generation: active.generation,
-        state: active.state, skill: active.spec.revision.pin } };
+        state: active.state, skill: active.spec.revision.pin, ...(current.pauseReason && { reason:current.pauseReason }) } };
     }
   }
 
@@ -199,7 +242,7 @@ class Definitions {
       if (!def || def.deleted || def.preview !== ref || !sameValue(def.candidate, pin) ||
           (def.active?.generation ?? null) !== spec.expectedGeneration || this.get("confirmation", event)) return false;
       if (this.decision(ref, shown, "approve", event) !== "approved") return false;
-      this.put("definition", pin.id, { ...def, active: { ...receipt, spec, confirmation: event }, preview: undefined });
+      this.put("definition", pin.id, { ...def, active: { ...receipt, spec, confirmation: event }, preview: undefined, pauseReason: undefined });
       this.put("confirmation", event, { ref, receipt });
       return true;
     });
@@ -213,26 +256,28 @@ class Definitions {
   }
 
   async control(actor: WorkflowActor, id: string, generation: number, op: "pause" | "stop" | "delete") {
+    const command = JSON.stringify([id, generation, op, actor.entry.issuer, actor.entry.realm, actor.entry.subject, actor.place]);
     const def = this.get<Definition>("definition", id);
+    if (!def && op === "delete") {
+      const retired = this.get<{ scope: WorkScope }>("retired", id);
+      if (retired && await this.access(actor, retired.scope, "edit")) return this.get<BindingReceipt>("control", command);
+    }
     if (!def?.active || !await this.access(actor, def.scope, "edit")) return;
     const active = def.active;
     if (actor.place !== active.spec.setter.place || !await this.host.canControl(actor, active.spec)) return;
-    const command = JSON.stringify([id, generation, op, actor.entry.issuer, actor.entry.realm, actor.entry.subject, actor.place]);
     const prior = this.get<BindingReceipt>("control", command);
     if (prior) return prior;
     if (def.deleted || active.generation !== generation) return;
     const commit = (receipt: BindingReceipt) => {
       const current = this.get<Definition>("definition", id);
       if (!current?.active || current.deleted || current.active.generation !== generation) return false;
-      this.put("definition", id, { ...current, preview: undefined, active: { ...current.active, ...receipt }, ...(op === "delete" && { deleted: true }) });
+      if (op === "delete") {
+        this.retire(id,current.scope,receipt.generation);
+      } else this.put("definition", id, { ...current, preview: undefined, active: { ...current.active, ...receipt } });
       this.put("control", command, receipt);
       return true;
     };
-    if (op === "delete" && active.state === "stopped") {
-      const receipt = { generation, state: active.state } as const;
-      return this.storage.transactionSync(() => commit(receipt) ? receipt : undefined);
-    }
     return this.bindings(active.spec).controlWorkflow({ ...bindingAuthority(active.spec), setter: JSON.stringify(snapshot(actor.entry)) },
-      generation, op === "delete" ? "stop" : op, commit);
+      generation, op, commit);
   }
 }

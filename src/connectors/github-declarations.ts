@@ -23,6 +23,8 @@ import { githubAdapterDigest } from "./github-adapter-digest";
 import instructions from "./github/skills/repository.md";
 import instructionsZh from "./github/skills/repository.zh-CN.md";
 
+import { githubWorkflowFiles } from "./github/workflow-playbooks";
+
 const contracts = { read: "read", low: "lowWrite", high: "proposeHighWrite", subscribe: "trigger", app: "connection" } as const satisfies Record<Tier, string>;
 export const githubDeclarationTier = (tier: Tier) => contracts[tier];
 export function githubRequestDeclaration(method: string, path: string, body?: unknown) {
@@ -140,6 +142,8 @@ const send: Extract<Binding, {slot: "send"}> = {
 };
 export const githubRegistration: Registration = {
   bundle: githubBundle(githubRequirements, githubEventSources), adapterDigest: githubAdapterDigest,
-  files: { "skills/repository.md": instructions, "skills/repository.zh-CN.md": instructionsZh },
+  files: { "skills/repository.md": instructions, "skills/repository.zh-CN.md": instructionsZh,
+    ...githubWorkflowFiles,
+  },
   bindings: [...Object.values(githubPins).map(p => p.binding), send],
 };

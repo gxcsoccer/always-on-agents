@@ -72,23 +72,25 @@ jobs:
           key: ${{ steps.restore.outputs.cache-primary-key }}
 
   connector-declarations:
-    name: check (${{ matrix.declarations || 'team-workflows' }})
+    name: check (${{ matrix.job || matrix.declarations }})
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        declarations:
-          - github-read
-          - github-read-shadow
-          - github-write-shadow
-          - github-read,github-write
-          - github-triggers-shadow
-          - github-triggers
-          - github-read,github-write,github-triggers
         include:
-          - declarations: ''
+          - declarations: github-read
+          - declarations: github-read-shadow
+          - declarations: github-write-shadow
+          - declarations: github-read,github-write
+          - declarations: github-triggers-shadow
+          - declarations: github-triggers
+          - declarations: github-read,github-write,github-triggers
+          - job: team-workflows
             workflows: shadow
+          - job: team-workflows-dispatch
+            declarations: github-read,github-write,github-triggers
+            workflows: dispatch
     env:
       CONNECTOR_DECLARATIONS: ${{ matrix.declarations }}
       TEAM_WORKFLOWS: ${{ matrix.workflows }}
