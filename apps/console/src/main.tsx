@@ -9,7 +9,7 @@ import "./components/components.css";
 import { Button, PageHeader, Panel, PanelRow } from "./ui";
 import { Chat, type Message } from "./Chat";
 import { Members } from "./Members";
-import { canManageAgent, roleName, type Agent, type Viewer } from "./workspace";
+import { canManageAgent, roleName, webRooms, type Agent, type Viewer } from "./workspace";
 import { Login } from "./Login";
 import { api, ApiError } from "./api";
 
@@ -341,6 +341,8 @@ function App() {
       compact={compact}
       area={area}
       membersPage={membersPage}
+      path={path.replace(/\/$/, "")}
+      rooms={webRooms(agent)}
       workId={workId}
       works={feed.data?.works}
       navigate={navigate}

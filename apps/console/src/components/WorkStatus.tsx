@@ -1,4 +1,4 @@
-import type { WorkSummary } from "../work";
+import { attentionFor, type WorkSummary } from "../work";
 import { WorkbenchIcon, type WorkbenchIconName } from "./WorkbenchIcon";
 
 const stateIcons: Record<string, WorkbenchIconName> = {
@@ -30,12 +30,7 @@ export function WorkStatus({
   variant?: "inline" | "badge";
 }) {
   return (
-    <span
-      className="work-state"
-      data-state={work.state}
-      data-variant={variant}
-      data-attention={work.needsMe}
-    >
+    <span className="work-state" data-level={attentionFor(work)} data-variant={variant}>
       <WorkStatusIcon work={work} />
       {work.state}
     </span>

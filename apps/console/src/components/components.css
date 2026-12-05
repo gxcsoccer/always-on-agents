@@ -62,31 +62,10 @@ svg[data-icon] {
   gap: 4px;
   white-space: nowrap;
 }
-.work-state[data-attention="true"] {
-  color: var(--aoa-accent);
-}
-.work-state[data-variant="badge"] {
-  flex: none;
-  padding: 2px 8px;
-  border: 1px solid var(--aoa-line);
-  border-radius: var(--aoa-radius-pill);
-  font: var(--aoa-type-caption);
-}
-.work-state[data-variant="badge"][data-state="已完成"] {
-  color: var(--aoa-ok);
-  background: var(--aoa-ok-soft);
-  border-color: transparent;
-}
-.work-state[data-variant="badge"]:is([data-state="待确认"], [data-attention="true"]) {
-  color: var(--aoa-accent);
-  background: var(--aoa-accent-soft);
-  border-color: transparent;
-}
-.work-state[data-variant="badge"]:is([data-state="失败"], [data-state="失去联系"]) {
-  color: var(--aoa-warn);
-  background: var(--aoa-warn-soft);
-  border-color: transparent;
-}
+.work-state[data-level="wait"] { color: var(--aoa-accent); }
+.work-state[data-level="unsure"] { color: var(--aoa-warn); }
+.work-state[data-level="fail"] { color: var(--aoa-diff-del); }
+.work-state[data-variant="badge"] { flex: none; font: var(--aoa-type-caption); }
 
 .trace-view {
   margin: 0 auto;
@@ -102,7 +81,7 @@ svg[data-icon] {
 }
 .trace-heading h2,
 .empty-state h2 {
-  font: 600 16px/24px var(--aoa-ui);
+  font: var(--aoa-type-body-strong);
   margin: 0;
 }
 .trace-heading > span,

@@ -1,3 +1,4 @@
+import { webRooms } from "../workspace";
 import { MoonGallery } from "./MoonGallery";
 import { useState } from "react";
 import { createRoot } from "react-dom/client";
@@ -75,6 +76,8 @@ function ShellExample() {
       <aside className="aoa" id="preview-sidebar" data-compact={compact} aria-label="示例导航">
         <WorkspaceSidebar
           viewer={demoViewer}
+          rooms={webRooms(agent)}
+          path={path}
           agent={agent}
           area={area}
           compact={compact}
@@ -211,4 +214,10 @@ function Examples() {
     </main>
   );
 }
-createRoot(document.getElementById("root")!).render(new URLSearchParams(location.search).has("legacy") || location.hash === "#trace-example" ? <Examples /> : <MoonGallery />);
+createRoot(document.getElementById("root")!).render(
+  new URLSearchParams(location.search).has("legacy") || location.hash === "#trace-example" ? (
+    <Examples />
+  ) : (
+    <MoonGallery />
+  ),
+);

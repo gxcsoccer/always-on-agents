@@ -76,6 +76,7 @@ export function updatedLabel(at: number) {
   return day === "今天" ? timeOf(at) : day;
 }
 
+// Legacy work summaries supply display text. Turn outcomes have their own enum.
 export function attentionFor(work: Pick<WorkSummary, "state" | "needsMe">) {
   if (work.state === "失败") return "fail";
   if (work.state === "失去联系" || work.state === "等待启动回执") return "unsure";

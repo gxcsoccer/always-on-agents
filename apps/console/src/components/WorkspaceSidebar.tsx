@@ -1,10 +1,23 @@
 import { useState } from "react";
 import { DropdownMenu } from "radix-ui";
-import { IconChevronDown, IconChevronRight, IconFolder, IconWorld } from "@tabler/icons-react";
+import {
+  IconChevronDown,
+  IconChevronRight,
+  IconFolder,
+  IconMessages,
+  IconWorld,
+} from "@tabler/icons-react";
 import { Badge, Glyph, Sidebar, SidebarRow } from "../ui";
 import { WorkbenchIcon } from "./WorkbenchIcon";
 import avatar from "../../../../brand/avatars-blob/png/manbo.png";
-import { canManageAgent, roleName, type Agent, type Viewer } from "../workspace";
+import {
+  canManageAgent,
+  groupRooms,
+  roleName,
+  type WorkspaceRoom,
+  type Agent,
+  type Viewer,
+} from "../workspace";
 import { WORK_PAGE_SIZE, attentionFor, updatedLabel, type WorkSummary } from "../work";
 
 export function WorkspaceSidebar({
@@ -13,6 +26,8 @@ export function WorkspaceSidebar({
   compact,
   area,
   membersPage,
+  rooms,
+  path,
   workId,
   works,
   navigate,
@@ -22,6 +37,8 @@ export function WorkspaceSidebar({
   compact: boolean;
   area: "chat" | "works" | "settings" | "account";
   membersPage?: boolean;
+  rooms: WorkspaceRoom[];
+  path: string;
   workId?: string;
   works?: Pick<WorkSummary, "id" | "title" | "state" | "needsMe" | "updatedAt">[];
   navigate: (path: string) => void;
@@ -30,10 +47,7 @@ export function WorkspaceSidebar({
   const managing = area === "settings";
   const attention = works?.filter((work) => work.needsMe).length ?? 0;
   const [closed, setClosed] = useState<string[]>([]);
-  // Each workspace in the viewer's session has one accessible web conversation.
-  const channels = agent
-    ? [{ id: "web", name: "网页", icon: IconWorld, rooms: [{ name: "我的网页对话", path: base }] }]
-    : [];
+  const channels = groupRooms(rooms);
   const picker = viewer.agents.length > 0 && (
     <div className="side-top">
       <DropdownMenu.Root>
@@ -136,10 +150,10 @@ export function WorkspaceSidebar({
         <div className="workspace-channel" key={channel.id}>
           <SidebarRow
             label={channel.name}
-            icon={channel.icon}
+            icon={channel.id === "web" ? IconWorld : IconMessages}
             compact={compact}
             expanded={compact ? undefined : !closed.includes(channel.id)}
-            current={compact && area === "chat"}
+            current={compact && area === "chat" && channel.rooms.some((room) => room.path === path)}
             end={
               !compact && (
                 <Glyph
@@ -165,7 +179,7 @@ export function WorkspaceSidebar({
                 sub
                 compact={compact}
                 label={room.name}
-                current={area === "chat" && room.path === base}
+                current={area === "chat" && room.path === path}
                 onClick={() => navigate(room.path)}
               />
             ))}

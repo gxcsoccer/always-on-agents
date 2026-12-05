@@ -1,4 +1,4 @@
-import type { ButtonHTMLAttributes, ReactNode } from "react";
+import type { ComponentPropsWithRef, ReactNode } from "react";
 import type { TablerIcon } from "@tabler/icons-react";
 
 export type Attention = "wait" | "unsure" | "fail";
@@ -6,7 +6,7 @@ export function Glyph({ icon: Icon, inline = false }: { icon: TablerIcon; inline
   return <Icon className="aoa-icon" aria-hidden="true" size={inline ? 14 : 16} stroke={1.3} />;
 }
 
-type ButtonProps = ButtonHTMLAttributes<HTMLButtonElement>;
+type ButtonProps = ComponentPropsWithRef<"button">;
 export function Button({
   variant = "secondary",
   className = "",

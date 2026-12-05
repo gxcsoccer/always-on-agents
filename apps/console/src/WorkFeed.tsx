@@ -4,7 +4,7 @@ import { WorkbenchIcon } from "./components/WorkbenchIcon";
 import { WorkspaceToolbar } from "./components/WorkspaceToolbar";
 import { WorkStatus } from "./components/WorkStatus";
 import { api, ApiError } from "./api";
-import { Composer } from "./components/Composer";
+import { Composer } from "./ui";
 import { WorkPage } from "./WorkPage";
 import type { WorkDetail } from "./work";
 

@@ -78,6 +78,7 @@ small,
   background: var(--aoa-canvas);
 }
 .signin section {
+  z-index: var(--aoa-z-raised);
   position: relative;
   margin-top: -5vh;
 }
@@ -106,7 +107,7 @@ small,
   pointer-events: none;
   position: absolute;
   inset: 0;
-  z-index: -1;
+  z-index: var(--aoa-z-base);
   background: radial-gradient(ellipse at 80% 56%, var(--aoa-home-blue), transparent 45%);
 }
 .horizon:before {
@@ -579,27 +580,6 @@ blockquote {
     font: var(--aoa-type-caption);
   }
 }
-
-.member-dialog {
-  position: fixed;
-  z-index: var(--aoa-z-overlay);
-  top: 50%;
-  left: 50%;
-  transform: translate(-50%, -50%);
-  width: min(420px, calc(100vw - 32px));
-  max-height: 90dvh;
-  overflow: auto;
-  padding: 24px;
-  background: var(--aoa-panel);
-  color: var(--aoa-ink);
-  border: 1px solid var(--aoa-line);
-  border-radius: var(--aoa-radius-panel);
-  box-shadow: var(--aoa-shadow-raise);
-}
-.member-dialog footer {
-  justify-content: flex-end;
-  margin-top: 24px;
-}
 .settings-group {
   color: var(--aoa-secondary);
   font: var(--aoa-type-caption);
@@ -636,7 +616,7 @@ blockquote {
 .member-section {
   gap: 12px;
 }
-.member-tabs > .section-tabs {
+.member-tabs > .aoa-tabs {
   border-bottom: 1px solid var(--aoa-line);
 }
 .member-heading,
@@ -798,11 +778,6 @@ blockquote {
 }
 .member-link {
   margin-left: auto;
-}
-.member-dialog footer {
-  display: flex;
-  align-items: center;
-  gap: 12px;
 }
 @media (max-width: 900px) {
   .member-page {
@@ -1308,70 +1283,6 @@ blockquote {
 .invite-controls input[aria-invalid="true"] {
   border-color: var(--aoa-diff-del);
 }
-.work-list .table-wrap {
-  position: relative;
-  overflow: hidden;
-  border: 1px solid var(--aoa-line);
-  border-radius: var(--aoa-radius-panel);
-}
-.work-list table {
-  width: 100%;
-  border-collapse: collapse;
-  font: var(--aoa-type-body);
-}
-.work-list :is(th, td) {
-  text-align: left;
-  border-bottom: 1px solid var(--aoa-line);
-  padding: 12px;
-}
-.work-list tr:last-child td {
-  border: 0;
-}
-.work-list th {
-  font: var(--aoa-type-label);
-  color: var(--aoa-secondary);
-  white-space: nowrap;
-}
-.work-list td {
-  color: var(--aoa-secondary);
-  white-space: nowrap;
-}
-.work-list :is(td, th):first-child {
-  padding-left: 16px;
-}
-.work-list :is(td, th):last-child {
-  text-align: right;
-  padding-right: 16px;
-}
-.work-list tbody tr {
-  position: relative;
-}
-.work-list tbody tr:is(:hover, :focus-within) {
-  background: var(--aoa-hover);
-}
-.work-name {
-  width: 100%;
-}
-.work-worker {
-  display: block;
-  margin-top: 2px;
-}
-.work-name a {
-  color: var(--aoa-ink);
-  text-decoration: none;
-  white-space: normal;
-  overflow-wrap: anywhere;
-  font: var(--aoa-type-body-strong);
-}
-.work-name a::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-}
-.work-name a:focus-visible {
-  outline: 2px solid var(--aoa-focus);
-  outline-offset: 2px;
-}
 .list-pager {
   display: flex;
   align-items: center;
@@ -1411,7 +1322,7 @@ blockquote {
   .meta-row {
     min-height: 38px;
   }
-  .meta-row .section-tabs {
+  .meta-row .aoa-tabs {
     gap: 16px;
   }
   .timeline .request {
@@ -1430,16 +1341,10 @@ blockquote {
   .work-list {
     padding: 20px 20px 40px;
   }
-  .work-list h1 {
-    padding-left: 32px;
-  }
-  .work-list table,
-  .work-list tbody,
   .member-table,
   .member-table tbody {
     display: block;
   }
-  .work-list thead,
   .member-table thead {
     position: absolute;
     clip-path: inset(50%);
@@ -1447,7 +1352,6 @@ blockquote {
     height: 1px;
     overflow: hidden;
   }
-  .work-list tbody tr,
   .member-table tbody tr {
     display: grid;
     padding: 12px 14px;
@@ -1455,37 +1359,13 @@ blockquote {
     align-items: baseline;
     border-bottom: 1px solid var(--aoa-line);
   }
-  .work-list tbody tr:last-child,
   .member-table tbody tr:last-child {
     border-bottom: 0;
   }
-  .work-list tbody tr {
-    grid-template-columns: 1fr auto;
-    grid-template-areas: "name name" "status time";
-  }
-  .work-list tbody tr > td,
-  .work-list tbody tr > td:first-child,
-  .work-list tbody tr > td:last-child,
   .member-table tbody td {
     padding: 0;
     border: 0;
   }
-  .work-list tbody .work-name {
-    grid-area: name;
-    line-height: 22px;
-  }
-  .work-status {
-    grid-area: status;
-  }
-  .work-updated {
-    grid-area: time;
-  }
-  .work-status,
-  .work-updated {
-    font: var(--aoa-type-caption);
-  }
-  .work-list .work-worker,
-  .work-list :is(.work-author, .work-place),
   .member-table .join-source {
     display: none;
   }
@@ -1572,3 +1452,18 @@ blockquote {
 .chat .aoa-msg { min-width: 0; }
 .chat .aoa-statusline { flex-wrap: wrap; }
 .chat .preserve { white-space: pre-wrap; }
+
+.work-list .list-scope {
+  display: flex;
+  align-items: baseline;
+  gap: var(--aoa-space-2);
+  margin-bottom: var(--aoa-space-5);
+}
+.work-list a.aoa-row { color: inherit; text-decoration: none; }
+.aoa.work-head .aoa-tabs { flex: none; border-bottom: 0; }
+.process > .aoa-composer-wrap { padding: var(--aoa-space-3) var(--aoa-space-4); }
+.member-page .member-heading h2 { margin-bottom: var(--aoa-space-1); }
+.aoa.signin .aoa-pagehead { text-align: center; }
+.aoa.signin .aoa-pagehead p { margin-top: var(--aoa-space-2); }
+.aoa.signin [role="alert"] { margin-top: var(--aoa-space-5); }
+.aoa.signin [role="alert"] button { margin-top: var(--aoa-space-3); }

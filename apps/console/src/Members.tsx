@@ -1,4 +1,4 @@
-import { SectionTabs } from "./components/SectionTabs";
+import { Button, TabList } from "./ui";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Dialog, Tabs } from "radix-ui";
 import type {
@@ -138,7 +138,7 @@ export function Members({
   }
 
   return (
-    <section className="member-page" aria-labelledby="workspace-title">
+    <section className="aoa member-page" aria-labelledby="workspace-title">
       <Tabs.Root
         defaultValue="members"
         className="member-tabs"
@@ -148,7 +148,7 @@ export function Members({
           setError("");
         }}
       >
-        <SectionTabs
+        <TabList
           label="成员"
           disabled={busy}
           items={[
@@ -167,9 +167,9 @@ export function Members({
                   管理员能邀请和管理成员。一般成员可以和 agent 私聊，只能看到自己的网页对话。
                 </p>
               </div>
-              <button
+              <Button
                 ref={addButton}
-                className="secondary"
+                variant="secondary"
                 aria-controls="member-invitation"
                 aria-expanded={inviting}
                 disabled={busy || !directory}
@@ -185,7 +185,7 @@ export function Members({
                 }}
               >
                 邀请…
-              </button>
+              </Button>
             </header>
             {inviting && (
               <form
@@ -232,12 +232,12 @@ export function Members({
                       </label>
                     ))}
                   </div>
-                  <button className="primary" disabled={busy}>
+                  <Button type="submit" variant="primary" disabled={busy}>
                     {busy ? "正在保存…" : "保存邀请"}
-                  </button>
-                  <button type="button" disabled={busy} onClick={closeInvite}>
+                  </Button>
+                  <Button type="button" disabled={busy} onClick={closeInvite}>
                     取消
-                  </button>
+                  </Button>
                 </div>
                 {emailError && (
                   <p className="field-error" id="invite-email-error" role="alert">
@@ -255,14 +255,14 @@ export function Members({
             {error && !form && (
               <p role="alert">
                 {error}{" "}
-                <button
+                <Button
                   onClick={() => {
                     setError("");
                     void load();
                   }}
                 >
                   刷新列表
-                </button>
+                </Button>
               </p>
             )}
             {notice && (
@@ -323,17 +323,19 @@ export function Members({
                             </td>
                             <td className="row-actions">
                               {pending ? (
-                                <button
+                                <Button
+                                  variant="quiet"
                                   onClick={() =>
                                     confirm(row, { action: "cancel", id: row.id }, "撤回邀请")
                                   }
                                 >
                                   撤回邀请
-                                </button>
+                                </Button>
                               ) : (
                                 canManage && (
                                   <>
-                                    <button
+                                    <Button
+                                      variant="quiet"
                                       onClick={() =>
                                         confirm(
                                           row,
@@ -347,14 +349,15 @@ export function Members({
                                       }
                                     >
                                       {row.role === "member" ? "设为管理员" : "设为一般成员"}
-                                    </button>
-                                    <button
+                                    </Button>
+                                    <Button
+                                      variant="quiet"
                                       onClick={() =>
                                         confirm(row, { action: "remove", id: row.id }, "移除成员")
                                       }
                                     >
                                       移除
-                                    </button>
+                                    </Button>
                                   </>
                                 )
                               )}
@@ -369,9 +372,9 @@ export function Members({
                   {pendingInvites > 0 && (
                     <span className="member-note">{pendingInvites} 个邀请待接受</span>
                   )}
-                  <button className="member-link" onClick={copyLink}>
+                  <Button variant="quiet" className="member-link" onClick={copyLink}>
                     复制工作台链接
-                  </button>
+                  </Button>
                 </div>
               </>
             )}
@@ -389,37 +392,39 @@ export function Members({
       >
         {form?.kind === "confirm" && (
           <Dialog.Portal>
-            <Dialog.Overlay className="overlay" />
-            <Dialog.Content
-              className="member-dialog"
-              onCloseAutoFocus={(e) => {
-                e.preventDefault();
-                (trigger.current?.isConnected ? trigger.current : addButton.current)?.focus();
-              }}
-            >
-              <Dialog.Title>{form.label}</Dialog.Title>
-              <Dialog.Description>{form.row.email}</Dialog.Description>
-              <form onSubmit={submit}>
-                <p>
-                  {form.change.action === "cancel"
-                    ? "撤回后，这个邀请将失效。"
-                    : form.change.action === "remove"
-                      ? "移除后，对方将失去这个工作台的访问权限。"
-                      : "角色调整后，新的管理权限立即生效。"}
-                </p>
-                {error && <p role="alert">{error}</p>}
-                <footer>
-                  <Dialog.Close asChild>
-                    <button className="secondary" type="button" disabled={busy}>
-                      取消
-                    </button>
-                  </Dialog.Close>
-                  <button className="primary" disabled={busy}>
-                    {busy ? "正在保存…" : form.label}
-                  </button>
-                </footer>
-              </form>
-            </Dialog.Content>
+            <div className="aoa">
+              <Dialog.Overlay className="aoa-scrim" />
+              <Dialog.Content
+                className="aoa-dialog"
+                onCloseAutoFocus={(e) => {
+                  e.preventDefault();
+                  (trigger.current?.isConnected ? trigger.current : addButton.current)?.focus();
+                }}
+              >
+                <Dialog.Title>{form.label}</Dialog.Title>
+                <Dialog.Description>{form.row.email}</Dialog.Description>
+                <form onSubmit={submit}>
+                  <p>
+                    {form.change.action === "cancel"
+                      ? "撤回后，这个邀请将失效。"
+                      : form.change.action === "remove"
+                        ? "移除后，对方将失去这个工作台的访问权限。"
+                        : "角色调整后，新的管理权限立即生效。"}
+                  </p>
+                  {error && <p role="alert">{error}</p>}
+                  <footer className="aoa-dialog__foot">
+                    <Dialog.Close asChild>
+                      <Button variant="secondary" type="button" disabled={busy}>
+                        取消
+                      </Button>
+                    </Dialog.Close>
+                    <Button type="submit" variant="primary" disabled={busy}>
+                      {busy ? "正在保存…" : form.label}
+                    </Button>
+                  </footer>
+                </form>
+              </Dialog.Content>
+            </div>
           </Dialog.Portal>
         )}
       </Dialog.Root>
