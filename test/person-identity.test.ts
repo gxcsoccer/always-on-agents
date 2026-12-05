@@ -2,12 +2,27 @@ import { env } from "cloudflare:workers";
 import { expect, it, vi } from "vitest";
 import { connectorViewer } from "../src/connector-viewer";
 import type { Env } from "../src/env";
-import { resolveViewerEntries } from "../src/person-identity";
+import { actingFor, ownedBy, resolveViewerEntries } from "../src/person-identity";
 import { invite, member, origin, reg, request } from "./web-session";
 
 it("keeps the signed-in entry as the only viewer before link storage is enabled", async () => {
   const web = { issuer: "web", realm: "example", subject: "web/member" };
   expect(await resolveViewerEntries("example", web)).toEqual([web]);
+});
+
+it("attributes linked actions to both entries and rejects a visible but unowned record", () => {
+  const actor = { issuer: "web", realm: "example", subject: "web/member" };
+  const owner = { issuer: "feishu", realm: "fixture-org", subject: "member" };
+  const viewer = { entry: actor, linked: { entry: owner, generation: 1 } };
+  expect(ownedBy(viewer, actor)).toBe(true);
+  expect(actingFor(viewer, actor)).toEqual({ actor });
+  expect(ownedBy(viewer, { ...owner })).toBe(true);
+  expect(actingFor(viewer, { ...owner })).toEqual({ actor, on_behalf_of: owner });
+  const other = { ...owner, realm: "another-org" };
+  expect(ownedBy(viewer, other)).toBe(false);
+  expect(() => actingFor(viewer, other)).toThrow();
+  expect(ownedBy({ entry: actor }, owner)).toBe(false);
+  expect(ownedBy({ entry: null }, null)).toBe(false);
 });
 
 it("retains the authenticated web actor and inherits admin only through a live link", async () => {

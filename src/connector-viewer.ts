@@ -1,11 +1,11 @@
 import type { Entry } from "./connectors/declarations";
 import type { Env } from "./env";
 import { registry } from "./registry";
-import { resolveViewerEntries, type LookupViewerLink, type ViewerLink } from "./person-identity";
+import { resolveViewerEntries, type LookupViewerLink, type ViewerIdentity } from "./person-identity";
 import { isOn } from "./connectors/off";
 import { SESSION_COOKIE, validWebMutation, webCookie, webOriginConfigured } from "./web/session";
 
-export type ConnectorViewer = { tenant: string; entry: Entry | null; linked?: ViewerLink; role: "member" | "agentAdmin" | "operator" };
+export type ConnectorViewer = ViewerIdentity & { tenant: string; role: "member" | "agentAdmin" | "operator" };
 export const viewerHeader = "X-Aoa-Viewer";
 
 export function apiJson(data: unknown, status = 200): Response {
