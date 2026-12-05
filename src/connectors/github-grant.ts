@@ -469,11 +469,22 @@ interface Stored {
   grant?: { access: string; refresh?: string; version: string; expires_at: number; refresh_expires_at?: number; since: number; account: number; login: string; mark?: string };
   /** The GitHub account that is this person's in the tenant, by number: from when they first authorised as it until they give it up, whatever becomes of the tokens meanwhile. */
   bound?: number;
+  linkedAt?: number;
   /** Which binding of that account to this person it is, as the registry's note of it says (see Registry.claimGithubPerson). */
   binding?: string;
   /** Word owed of a change, to each conversation that waits on this person's authorisation, until each has heard. */
   owed?: { event: string; attempts: number; to: string[] };
 }
+
+type ConsoleUse = { generation: number; stamp: string | number; at: number };
+type ConsoleBinding = { account: string; binding: string };
+type RevokeRequest = { id: string; key: string; version: string; who: Who; link?: ConsoleBinding };
+type FormerGrant = Pick<Stored, "who" | "bound" | "binding" | "generation">;
+type RevokeReceipt = { id: string; version: string; former: FormerGrant };
+type RevokeOutcome = "revoked" | "missing" | "changed" | "key_conflict";
+const matchesBinding = (s: Stored | undefined, link: ConsoleBinding | undefined): s is Stored =>
+  !!s && !!link && s.bound !== undefined && String(s.bound) === link.account && (s.binding ?? "") === link.binding;
+const consoleVersion = (id: string, s: Stored) => hex(JSON.stringify([id, s.generation, s.binding, s.grant?.mark ?? s.grant?.version ?? null]));
 
 /** What GitHub gave for an invitation someone came back through, kept until that someone has said the account is to be used: `confirm` is known to their browser alone. */
 type Held = Pick<NonNullable<Stored["grant"]>, "access" | "refresh" | "version" | "expires_at" | "refresh_expires_at" | "account" | "login"> & { confirm: string; until: number };
@@ -605,6 +616,8 @@ export class GithubGrant extends DurableObject<Env> {
       through.at = now;
       stored.grant = { ...grant, since: now, mark: random(16) };
       stored.bound = grant.account;
+      stored.linkedAt = now;
+      void this.ctx.storage.delete("console-use");
       stored.binding = claimed.binding;
       stored.owed = this.#owed(stored, grant.version);
       void this.ctx.storage.put("grant", stored);
@@ -652,29 +665,60 @@ export class GithubGrant extends DurableObject<Env> {
   /** Which generation this is, and whether there is a token to act with now (renewed, if it had run out): "later" where that cannot be told just now. */
   async standing(): Promise<{ generation: number; authorised: boolean | "later" }> {
     const stored = await this.#load();
-    const held = await this.#token();
+    const held = await this.#currentToken();
     return { generation: stored?.generation ?? 1, authorised: held === "later" ? "later" : held !== undefined };
   }
 
-  /** Forgets the tokens and closes every open invitation, and the account is no longer this person's here. Only here: GitHub's own record of the authorisation is the person's to remove. */
-  /** `only`: where the reason is about one GitHub account (it was revoked there), and the person may hold another by now. */
-  async drop(only?: number): Promise<void> {
-    let was: { who: Who; bound?: number; binding?: string; generation: number } | undefined;
-    await this.#withdraw((stored) => {
-      if (!stored || (only !== undefined && stored.bound !== only)) return false;
-      was = { who: stored.who, bound: stored.bound, binding: stored.binding, generation: stored.generation };
+  /** A tenant admin sees only the summary. An exact verified owner may see their login
+   * and the version for a conditional revoke. This never unseals or refreshes tokens. */
+  async authorizationView(tenant: string, id: string, link: ConsoleBinding, viewer?: Who) {
+    const [stored, use] = await Promise.all([this.#load(), this.ctx.storage.get<ConsoleUse>("console-use")]);
+    if (!matchesBinding(stored, link) || stored.who.tenant !== tenant || (viewer && !same(stored.who, viewer))) return null;
+    const grant = stored.grant;
+    const lastUsedAt = use && use.generation === stored.generation && (!grant || use.stamp === (grant.mark ?? grant.since)) ? use.at : null;
+    const summary = { kind: "personalOAuth" as const, state: grant && this.#usable(grant) ? "active" as const : "reauthorization_required" as const,
+      entryType: "feishu" as const, linkedAt: stored.linkedAt ?? grant?.since ?? null, lastUsedAt };
+    if (!viewer) return summary;
+    return { ...summary, providerLogin: grant?.login ?? null, version: await consoleVersion(id, stored) };
+  }
+
+  /** Both the console and the existing chat/provider revocation end the same local grant. */
+  async drop(only?: number): Promise<void> { await this.#drop(only); }
+
+  async revokeAuthorization(request: RevokeRequest): Promise<RevokeOutcome> { return this.#drop(undefined, request); }
+
+  async #drop(only?: number, request?: RevokeRequest): Promise<RevokeOutcome> {
+    const outcome = await this.ctx.storage.transaction(async tx => {
+      const key = request && "console-revoke:" + request.key;
+      if (request && key) {
+        const previous = await tx.get<RevokeReceipt>(key);
+        if (previous && same(previous.former.who, request.who)) {
+          if (previous.id === request.id && previous.version === request.version) return { state: "revoked" as const, former: previous.former };
+          return { state: request.link || previous.id === request.id ? "key_conflict" as const : "missing" as const };
+        }
+      }
+      const stored = await tx.get<Stored>("grant");
+      if (!stored || (only !== undefined && stored.bound !== only)) return { state: "missing" as const };
+      if (request) {
+        if (!same(stored.who, request.who) || !matchesBinding(stored, request.link)) return { state: "missing" as const };
+        if (await consoleVersion(request.id, stored) !== request.version) return { state: "changed" as const };
+      }
+      const former: FormerGrant = { who: stored.who, bound: stored.bound, binding: stored.binding, generation: stored.generation };
       const owed = this.#owed(stored, `dropped:${stored.generation + 1}`);
-      void this.ctx.storage.put("grant", { ...stored, generation: stored.generation + 1, pending: [], grant: undefined, bound: undefined, binding: undefined, owed });
-      return true;
+      await tx.put("grant", { ...stored, generation: stored.generation + 1, pending: [], grant: undefined, bound: undefined, binding: undefined, linkedAt: undefined, owed });
+      await tx.delete("console-use");
+      this.#queueStops(tx, await tx.list<number>({ prefix: "lent:" }));
+      if (request && key) await tx.put(key, { id: request.id, version: request.version, former } satisfies RevokeReceipt);
+      await tx.setAlarm(Date.now());
+      return { state: "revoked" as const, former };
     });
-    if (!was) return;
-    void this.ctx.storage.setAlarm(Date.now());
-    // That account, and no other they may have come to hold since.
-    // (Given up outright, whatever is noted as theirs goes: also what a binding that was interrupted half-way left behind.)
-    // (By that account where there was one, so that a note made anew meanwhile, of their authorising again, is not taken away with the old one.
-    // Where none was bound, whatever is noted as theirs goes: what a binding interrupted half-way left behind.)
-    // And by which binding it was: a note of the same account made since, of their binding it again, is another, and stays.
-    if (only === undefined || was.bound !== undefined) await registry(this.env).releaseGithubPerson(await grantName(was.who), was.bound === undefined ? undefined : String(was.bound), was.bound === undefined ? undefined : was.binding, was.generation);
+    if (outcome.former) {
+      // A retry after an interrupted Registry call repeats only this conditional cleanup.
+      const was = outcome.former;
+      await registry(this.env).releaseGithubPerson(await grantName(was.who), was.bound === undefined ? undefined : String(was.bound),
+        was.bound === undefined ? undefined : was.binding, was.generation);
+    }
+    return outcome.state;
   }
 
   /**
@@ -2818,7 +2862,7 @@ export class GithubGrant extends DurableObject<Env> {
    * one renewal at a time, since GitHub takes what renews a token once only. "later": it could not
    * be renewed just now, and what is held is kept.
    */
-  async #token(): Promise<Acting | "later" | undefined> {
+  async #currentToken(): Promise<Acting | "later" | undefined> {
     const grant = (await this.#load())?.grant;
     if (!grant) return undefined;
     try {
@@ -2831,6 +2875,21 @@ export class GithubGrant extends DurableObject<Env> {
     if (!grant.refresh || (grant.refresh_expires_at ?? 0) <= Date.now()) return await this.#withdraw((now) => now?.grant?.version === grant.version), undefined;
     this.#renewing ??= this.#renew(grant.version).finally(() => (this.#renewing = undefined));
     return this.#renewing;
+  }
+
+  /** Time the current credential was handed to an operation, including access checks.
+   * Merely inspecting a grant or checking its standing does not count as use. */
+  async #token(): Promise<Acting | "later" | undefined> {
+    const held = await this.#currentToken();
+    if (!held || held === "later") return held;
+    const current = await this.ctx.storage.transaction(async tx => {
+      const stored = await tx.get<Stored>("grant");
+      if (stored?.grant?.version !== held.version) return false;
+      // A read of a repository updates a small timestamp, never rewrites the sealed OAuth record.
+      await tx.put("console-use", { generation: stored.generation, stamp: stored.grant.mark ?? stored.grant.since, at: Date.now() } satisfies ConsoleUse);
+      return true;
+    });
+    return current ? held : undefined;
   }
 
   async #renew(version: string): Promise<Acting | "later" | undefined> {
@@ -3053,12 +3112,16 @@ export class GithubGrant extends DurableObject<Env> {
   async #withdraw(write: (stored: Stored | undefined) => boolean): Promise<boolean> {
     const [stored, lent] = await Promise.all([this.#load(), this.ctx.storage.list<number>({ prefix: "lent:" })]);
     if (!write(stored)) return false;
-    for (const [key, at] of lent) {
-      void this.ctx.storage.put(`stop:${key.slice("lent:".length)}`, at);
-      void this.ctx.storage.delete(key);
-    }
-    if (lent.size > 0) void this.ctx.storage.setAlarm(Date.now());
+    this.#queueStops(this.ctx.storage, lent);
     return true;
+  }
+
+  #queueStops(store: Pick<DurableObjectTransaction, "put" | "delete" | "setAlarm">, lent: Map<string, number>) {
+    for (const [key, at] of lent) {
+      void store.put(`stop:${key.slice("lent:".length)}`, at);
+      void store.delete(key);
+    }
+    if (lent.size > 0) void store.setAlarm(Date.now());
   }
 
   /** Stops each piece of work that is to be stopped. Says whether any could not be told. */

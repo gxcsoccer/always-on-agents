@@ -326,6 +326,10 @@ export class Registry extends DurableObject<Env> {
     this.#addColumn("github_people", "binding TEXT");
     // And under which giving of the person's authorisation, by their grant's own count of them, it was made.
     this.#addColumn("github_people", "generation INTEGER");
+    this.#addColumn("github_people", "console_ref TEXT");
+    this.ctx.storage.sql.exec("CREATE UNIQUE INDEX IF NOT EXISTS github_people_ref ON github_people(tenant, console_ref)");
+    // An existing binding needs the same opaque reference on every subsequent read.
+    this.ctx.storage.sql.exec("UPDATE github_people SET console_ref=lower(hex(randomblob(16))) WHERE console_ref IS NULL");
     this.#addColumn("task_slots", "until INTEGER");
     this.#addColumn("task_slots", "lease TEXT");
     // Takings that were given back, by their lease: so that an asking for one of them that arrives late takes nothing.
@@ -2181,13 +2185,13 @@ export class Registry extends DurableObject<Env> {
       if (held.grant_name !== grant) return false;
       // (One noted before bindings had names, or under an earlier count, gets this one's.)
       if (held.binding === null || (held.generation ?? 0) < generation) {
-        sql.exec("UPDATE github_people SET binding = ?, generation = ? WHERE tenant = ? AND account = ?", binding, generation, tenant, account);
+        sql.exec("UPDATE github_people SET binding = ?, generation = ?, console_ref = lower(hex(randomblob(16))) WHERE tenant = ? AND account = ?", binding, generation, tenant, account);
         return { how: held.binding === null ? "same" : "new", binding };
       }
       return { how: "same", binding: held.binding };
     }
     if (sql.exec("SELECT 1 FROM github_people WHERE grant_name = ?", grant).toArray().length > 0) return false;
-    sql.exec("INSERT INTO github_people (tenant, account, grant_name, binding, generation) VALUES (?, ?, ?, ?, ?)", tenant, account, grant, binding, generation);
+    sql.exec("INSERT INTO github_people (tenant, account, grant_name, binding, generation, console_ref) VALUES (?, ?, ?, ?, ?, lower(hex(randomblob(16))))", tenant, account, grant, binding, generation);
     return { how: "new", binding };
   }
 
@@ -2210,6 +2214,17 @@ export class Registry extends DurableObject<Env> {
   async githubPersonGrant(tenant: string, account: string): Promise<{ grant: string; binding: string } | null> {
     const noted = this.ctx.storage.sql.exec<{ grant_name: string; binding: string | null }>("SELECT grant_name, binding FROM github_people WHERE tenant = ? AND account = ?", tenant, account).toArray()[0];
     return noted ? { grant: noted.grant_name, binding: noted.binding ?? "" } : null;
+  }
+
+  /** Apply the tenant and optional owner filter before sorting and paging. */
+  async githubAuthorizationBindings(tenant: string, query: { id?: string; owner?: string; offset?: number }) {
+    const where = ["tenant = ?"];
+    const params = [tenant];
+    if (query.id !== undefined) { where.push("console_ref = ?"); params.push(query.id); }
+    if (query.owner !== undefined) { where.push("grant_name = ?"); params.push(query.owner); }
+    return this.ctx.storage.sql.exec<{ id: string; name: string; account: string; binding: string }>(
+      `SELECT console_ref AS id, grant_name AS name, account, COALESCE(binding, '') AS binding FROM github_people
+       WHERE ${where.join(" AND ")} ORDER BY console_ref LIMIT 21 OFFSET ?`, ...params, query.offset ?? 0).toArray();
   }
 
   /** Every grant given as one GitHub account, in whichever tenant. */
