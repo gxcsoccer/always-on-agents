@@ -36,7 +36,7 @@ node e2e/upgrade-drill.mjs origin/main origin/github-integration
 - 新的行为有对应的测试。凡是决定“某个动作是否被允许”的逻辑，除了测批准，也要测各种拒绝。
 - 文档描述的是代码现在的行为。中英文文档并排维护（`*.md` 和 `*.zh-CN.md`），请两份都更新；做不到的话，在 PR 里说明哪一份没有改。
 
-修改 GitHub 适配器或负责批准发送的模块后，运行 `node .github/ci/github-adapter-digest.mjs --write` 更新源码摘要，并将摘要一起提交。处理涉及这些文件的合并冲突后也要重新生成。运行 `pnpm typecheck` 可验证摘要。
+修改连接器包对应的宿主适配器或负责批准发送的模块后，运行 `node .github/ci/github-adapter-digest.mjs --write` 更新源码摘要，并将摘要一起提交。处理涉及这些文件的合并冲突后也要重新生成。运行 `pnpm typecheck` 可验证摘要。
 
 ## 代码的写法
 
