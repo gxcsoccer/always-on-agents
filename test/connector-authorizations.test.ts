@@ -1,0 +1,167 @@
+import { runInDurableObject } from "cloudflare:test";
+import { env, exports } from "cloudflare:workers";
+import { beforeEach, describe, expect, it } from "vitest";
+import type { Env } from "../src/env";
+import type { Entry } from "../src/connectors/declarations";
+import { grantName } from "../src/connectors/github-grant";
+import { registry } from "../src/registry";
+import { authorised, someone, setupGithubWorld, TENANT, APP } from "./github-world";
+
+const deployment = env as unknown as Env;
+const db = () => registry(deployment);
+let tenant: string;
+const endpoint = () => `https://console.test/v1/agents/${tenant}/connectors/github/authorizations`;
+const operator = { authorization: "Bearer test-admin" };
+type Row = { id: string; authorization: { kind: string; state: string; entryType: string; linkedAt: number | null; lastUsedAt: number | null; version?: string; providerLogin?: string } };
+function get(headers: Record<string,string>, path = "") {
+  return exports.default.fetch(new Request(endpoint() + path, { headers }));
+}
+async function list(headers: Record<string,string>, path = "") {
+  const res = await get(headers, path);
+  expect(res.status).toBe(200);
+  expect(res.headers.get("cache-control")).toContain("no-store");
+  return await res.json() as { authorizations: Row[]; nextPage: number | null };
+}
+function revoke(headers: Record<string,string>, id: string, version: string, key = "test-revoke") {
+  return exports.default.fetch(new Request(endpoint() + "/" + id, { method: "DELETE",
+    headers: { ...headers, "If-Match": '"' + version + '"', "Idempotency-Key": key } }));
+}
+type Person = ReturnType<typeof someone>;
+let fixtureApp: Parameters<typeof someone>[1];
+const newPerson = () => someone(tenant, fixtureApp);
+function entry(person: Person): Entry {
+  return { issuer: "feishu", realm: JSON.stringify([person.who.chat_app_id, person.who.tenant_key]), subject: person.openId };
+}
+let bearer: string;
+function backend(who: Entry, role = "member") {
+  return { authorization: "Bearer " + bearer, "X-Aoa-Viewer": JSON.stringify({ entry: who, viewerRole: role }) };
+}
+async function seed(person: Person, gen = 1) {
+  const name = await grantName(person.who);
+  const account = String(person.account);
+  const binding = "bound-" + gen;
+  await db().claimGithubPerson(person.who.tenant, account, name, binding, gen);
+  const grant = deployment.GITHUB_GRANTS.getByName(name);
+  await runInDurableObject(grant, (_instance, state) => state.storage.put("grant", { who: person.who, generation: gen,
+    pending: [], bound: person.account, binding, grant: { since: 1200, expires_at: Date.now() + 3600_000, account: person.account,
+      version: "synthetic-version", login: "holder-" + account, mark: "synthetic-grant-" + gen } }));
+  return grant;
+}
+
+beforeEach(async () => {
+  tenant = "test-" + crypto.randomUUID().slice(0, 8);
+  bearer = (await db().createTenant(tenant, "Fixture tenant")).api_key;
+  fixtureApp = { ...APP, app_id: "app_" + tenant.slice(5).replaceAll("-", "") };
+  await db().setFeishuApp(tenant, { app_id: fixtureApp.app_id, app_secret: "fixture-secret", transport: "long_connection" });
+});
+
+describe("workbench personal authorizations", () => {
+  it("filters list and detail before returning a private login; an admin can only revoke their own", async () => {
+    const first = newPerson(), other = newPerson();
+    await seed(first); await seed(other);
+    const member = backend(entry(first));
+    const admin = backend(entry(first), "agentAdmin");
+    expect((await get(admin)).status).toBe(403);
+    await db().setConnectorAdmins(tenant, [entry(first)]);
+    const [mine] = (await list(member)).authorizations;
+    expect(mine.id).toMatch(/^[0-9a-f]{32}$/);
+    expect(mine.id).not.toBe(await grantName(first.who));
+    expect(mine.authorization).toMatchObject({ providerLogin: "holder-" + first.account, version: expect.stringMatching(/^[0-9a-f]{64}$/), linkedAt: 1200, lastUsedAt: null });
+    const peer = (await list(admin)).authorizations.find(r => r.id !== mine.id)!;
+    expect(peer.authorization).toEqual({ kind: "personalOAuth", entryType: "feishu", state: "active", linkedAt: 1200, lastUsedAt: null });
+    expect(await (await get(admin, "/" + peer.id)).json()).toEqual(peer);
+    expect(await (await get(operator, "/" + mine.id)).json()).toEqual({ id: mine.id, authorization: peer.authorization });
+    expect((await get(member, "/" + peer.id)).status).toBe(404);
+    expect((await get(member, "/" + await grantName(first.who))).status).toBe(404);
+    expect((await revoke(admin, peer.id, mine.authorization.version!)).status).toBe(404);
+    expect((await revoke(operator, mine.id, mine.authorization.version!)).status).toBe(404);
+    const wrongRealm = { ...entry(first), realm: '["another","realm"]' };
+    expect((await list(backend(wrongRealm))).authorizations).toEqual([]);
+    const outsiderKey = (await db().createTenant("outside", "Outside")).api_key;
+    expect((await get({ ...member, authorization: "Bearer " + outsiderKey }, "/" + mine.id)).status).toBe(404);
+    await db().setConnectorAdmins(tenant, []);
+    expect((await get(admin, "/" + peer.id)).status).toBe(403);
+  });
+
+  it("checks the version, commits only once under concurrent replay, and leaves a replacement grant untouched", async () => {
+    const first = newPerson(), other = newPerson();
+    const stub = await seed(first);
+    await seed(other);
+    const member = backend(entry(first));
+    const [mine] = (await list(member)).authorizations;
+    const version = mine.authorization.version!;
+    expect((await exports.default.fetch(new Request(endpoint() + "/" + mine.id, { headers: member, method: "DELETE" }))).status).toBe(428);
+    expect((await revoke(member, mine.id, "*")).status).toBe(400);
+    expect((await revoke(member, mine.id, "0".repeat(64))).status).toBe(412);
+    const oldAuthority = { generation: 1, mark: "synthetic-grant-1", account: first.account };
+    expect(await stub.holds(oldAuthority)).toBe(true);
+    await runInDurableObject(stub, (_instance, state) => state.storage.put("lent:test-work", Date.now()));
+    const results = await Promise.all([revoke(member, mine.id, version), revoke(member, mine.id, version)]);
+    for (const res of results) {
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ id: mine.id, state: "revoked" });
+    }
+    expect((await first.stored()).generation).toBe(2);
+    expect((await stub.standing()).authorised).toBe(false);
+    expect(await runInDurableObject(stub, async (_instance, state) => (await state.storage.list({prefix:"lent:"})).size)).toBe(0);
+    expect((await list(member)).authorizations).toEqual([]);
+    expect((await get(member, "/" + mine.id)).status).toBe(404);
+    expect((await list(backend(entry(other)))).authorizations).toHaveLength(1);
+    await seed(first, 2);
+    const [replacement] = (await list(member)).authorizations;
+    expect(replacement.id).not.toBe(mine.id);
+    expect(await stub.holds(oldAuthority)).toBe(false);
+    expect((await revoke(member, mine.id, version)).status).toBe(200);
+    expect((await revoke(member, replacement.id, replacement.authorization.version!)).status).toBe(409);
+    expect((await revoke(member, replacement.id, version, "new-key")).status).toBe(412);
+    expect((await list(member)).authorizations).toEqual([replacement]);
+  });
+
+  it("refuses an obsolete version when a new OAuth grant reuses the account and the same registry binding", async () => {
+    const first = newPerson();
+    const stub = await seed(first);
+    const member = backend(entry(first));
+    const [previous] = (await list(member)).authorizations;
+    await runInDurableObject(stub, async (_instance, state) => {
+      const held = (await state.storage.get<any>("grant"))!;
+      await state.storage.put("grant", { ...held, grant: { ...held.grant, mark: "renewed-by-consent" } });
+    });
+    const [current] = (await list(member)).authorizations;
+    expect(current.id).toBe(previous.id);
+    expect(current.authorization.version).not.toBe(previous.authorization.version);
+    expect((await revoke(member, current.id, previous.authorization.version!)).status).toBe(412);
+    expect((await list(member)).authorizations).toEqual([current]);
+  });
+
+  it("records successful credential handoff, while reading the projection and checking standing preserve the timestamp", async () => {
+    await setupGithubWorld();
+    tenant = TENANT;
+    bearer = (await db().createTenant(tenant, "Fixture tenant")).api_key;
+    const first = someone();
+    await authorised(first);
+    const member = backend(entry(first));
+    const [before] = (await list(member)).authorizations;
+    expect(before.authorization.linkedAt).toEqual(expect.any(Number));
+    expect(before.authorization.lastUsedAt).toEqual(expect.any(Number));
+    await (await first.grant()).standing();
+    expect(await (await get(member, "/" + before.id)).json()).toEqual(before);
+    expect((await revoke(member, before.id, before.authorization.version!)).status).toBe(200);
+    expect((await (await first.grant()).status()).authorised).toBe(false);
+  });
+
+  it("pages only the tenant's rows and keeps query, missing and method errors stable", async () => {
+    for (let i = 0; i < 21; ++i) await seed(newPerson());
+    const first = await list(operator);
+    const second = await list(operator, "?page=2");
+    expect(first.authorizations).toHaveLength(20);
+    expect(first.nextPage).toBe(2);
+    expect(second.authorizations).toHaveLength(1);
+    expect(second.nextPage).toBeNull();
+    expect(first.authorizations.map(row => row.id)).not.toContain(second.authorizations[0].id);
+    expect((await get(operator, "?owner=another")).status).toBe(400);
+    expect((await get(operator, "?page=0")).status).toBe(400);
+    expect((await get(operator, "/" + first.authorizations[0].id + "?page=1")).status).toBe(400);
+    expect((await get({}, "")).status).toBe(401);
+    expect((await exports.default.fetch(new Request(endpoint(), { headers: operator, method: "DELETE" }))).status).toBe(405);
+  });
+});

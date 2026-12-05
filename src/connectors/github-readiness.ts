@@ -4,10 +4,11 @@ import type { Env } from "../env";
 import { registry } from "../registry";
 import { appSetup, installationState, type InstallationState, type AppSetup } from "./github-app";
 import { githubRegistration } from "./github-declarations";
+import { verifiedGithubEntry } from "./github-viewer";
 import { grantName, repositoryOf } from "./github-grant";
 import { guidanceEnabled, missing, readiness, watchRequirements, WATCH_EVENTS, type AppEvent, type Readiness } from "./github-capabilities";
 import { hookFor, hookTakes } from "./github-watch";
-import type { CapabilityFacts, Connection, Entry, Tool, Trigger } from "./declarations";
+import type { CapabilityFacts, Connection, Tool, Trigger } from "./declarations";
 
 type Action = Tool | Trigger;
 type Evidence = { installed: InstallationState; app?: AppSetup; private: boolean; hook: Awaited<ReturnType<typeof hookFor>>;
@@ -75,16 +76,6 @@ export async function githubReadinessRows(seen?: Evidence, unavailable = "select
   }));
 }
 
-// The Feishu realm is the JSON tuple [chat app, organization]. Both participate in
-// the legacy grant key. An open id has meaning only inside that exact entry realm.
-export function githubEntry(tenant: string, entry: Entry | null) {
-  if (entry?.issuer !== "feishu") return;
-  try {
-    const realm = JSON.parse(entry.realm) as unknown;
-    if (Array.isArray(realm) && entry.realm === JSON.stringify(realm) && realm.length === 2 && realm.every(x => typeof x === "string" && x.trim().length > 0))
-      return { tenant, chat_app_id: realm[0] as string, tenant_key: realm[1] as string, open_id: entry.subject };
-  } catch { /* Other realm codecs have no current GitHub grant. */ }
-}
 export async function githubReadiness(url: URL, viewer: ConnectorViewer, env: Env) {
   const repos = url.searchParams.getAll("repository");
   if ([...url.searchParams.keys()].some(k => k !== "repository") || repos.length > 1 ||
@@ -97,8 +88,7 @@ export async function githubReadiness(url: URL, viewer: ConnectorViewer, env: En
   const repo = await repositoryOf(env, viewer.tenant, repos[0].toLowerCase(), "viewer");
   if (repo === "unknown") return apiError(503, "temporarily_unavailable", "Repository visibility could not be verified.");
   if (repo === "not_connected") return invisible();
-  const who = githubEntry(viewer.tenant, viewer.entry);
-  const verified = who && (await db.feishuApp(who.chat_app_id))?.tenant === viewer.tenant ? who : undefined;
+  const verified = await verifiedGithubEntry(env, viewer.tenant, viewer.entry);
   const name = verified && await grantName(verified);
   const grant = name ? env.GITHUB_GRANTS.getByName(name) : undefined;
   if (repo.private && viewer.role === "member") {

@@ -3,7 +3,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Env } from "../src/env";
 import type { Entry } from "../src/connectors/declarations";
 import { registry } from "../src/registry";
-import { githubEntry, githubReadiness, githubReadinessRows } from "../src/connectors/github-readiness";
+import { githubEntry } from "../src/connectors/github-viewer";
+import { githubReadiness, githubReadinessRows } from "../src/connectors/github-readiness";
 import * as grants from "../src/connectors/github-grant";
 import * as app from "../src/connectors/github-app";
 

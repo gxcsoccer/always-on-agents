@@ -5,6 +5,7 @@
  */
 import { connector, connectors, isOn } from "./connectors";
 import { apiError, apiJson, connectorViewer, invisible, isViewerEntry } from "./connector-viewer";
+import { githubAuthorizations } from "./connectors/github-authorizations";
 import { githubReadiness } from "./connectors/github-readiness";
 import type { Env } from "./env";
 import { registry } from "./registry";
@@ -33,12 +34,17 @@ export default {
         return await admin(request, env, path.slice(2), url);
       }
       if (path[1] === "agents" && path[3] === "connectors") {
-        if (path.length !== 6 || path[4] !== "github" || path[5] !== "readiness" || !isOn(env, "github")) return invisible();
-        if (request.method !== "GET") return apiError(405, "method_not_allowed", "Use GET.");
+        const readiness = path[5] === "readiness" && path.length === 6;
+        const authorizations = path[5] === "authorizations" && (path.length === 6 || path.length === 7);
+        if ((!readiness && !authorizations) || path[4] !== "github" || !isOn(env, "github")) return invisible();
+        const detail = authorizations && path.length === 7;
+        if (request.method !== "GET" && !(detail && request.method === "DELETE"))
+          return apiError(405, "method_not_allowed", detail ? "Use GET or DELETE." : "Use GET.");
         try {
           const operator = /^Bearer /i.test(request.headers.get("authorization") ?? "") && !!env.ADMIN_KEY && await sameSecret(bearer(request), env.ADMIN_KEY);
           const viewer = await connectorViewer(request, env, path[2], operator);
-          return viewer instanceof Response ? viewer : await githubReadiness(url, viewer, env);
+          if (viewer instanceof Response) return viewer;
+          return readiness ? await githubReadiness(url, viewer, env) : await githubAuthorizations(request, url, viewer, env, path[6]);
         } catch {
           return apiError(503, "temporarily_unavailable", "Connector information is temporarily unavailable.");
         }

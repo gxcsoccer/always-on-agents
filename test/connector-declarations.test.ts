@@ -77,7 +77,7 @@ describe("v1 connector declaration catalogue", () => {
     expect((await compileCatalog([f.registration])).digest).not.toBe(before.digest);
   });
 
-  it.each(["admin", "worker", "timer", "system", "Upper", "with_underscore", "a".repeat(33)])(
+  it.each(["admin", "agents", "worker", "timer", "system", "Upper", "with_underscore", "a".repeat(33)])(
     "rejects an invalid live connector name %s", async name => {
       await expect(compileCatalog([fixture(name).registration])).rejects.toThrow(/connector name/);
     });
