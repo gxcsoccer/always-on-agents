@@ -8,6 +8,7 @@ import { respond, type Item, type ToolDefinition } from "../model/openai";
 import { driveBrainRun } from "./run-loop";
 import type { DisplayedWorkflow } from "./team-workflows";
 import { sameValue, type WorkflowHost } from "./workflow-definition";
+import { TurnRuns } from "./turn-runs";
 import { WorkflowQueue, type DeliveryReceipt, type Envelope } from "./workflow-queue";
 import { reserveWorkflowCall, type WorkerCeiling } from "./workflow-budget";
 import { invokeWorkflowTool, pinnedTools, strictParameters, type WorkflowToolHost } from "./workflow-tools";
@@ -52,8 +53,10 @@ export class WorkflowDispatcher {
     private host: DispatchHost,
     private lifecycle: Lifecycle,
   ) {}
+  private turns?: TurnRuns;
   private queue(id: string) {
-    return new WorkflowQueue(this.storage, this.tenant, id);
+    if (this.env.RUN_OUTCOMES === "record") this.turns ??= new TurnRuns(this.storage.sql);
+    return new WorkflowQueue(this.storage, this.tenant, id, this.turns);
   }
   async receive(id: string, generation: number, ref: string) {
     if (this.env.TEAM_WORKFLOWS !== "dispatch") return;
@@ -107,6 +110,7 @@ export class WorkflowDispatcher {
       { key, source: source.kind, resource: signal.resource, evidence: signal.evidence, matches, hops },
       live.spec.revision.limits,
       Date.now(),
+      live.spec.setter.entry,
     );
     await this.wakeNext(q, generation);
     return admitted;
@@ -129,6 +133,8 @@ export class WorkflowDispatcher {
     await this.wakeNext(q, generation);
     const { id: turn, lease } = claim;
     const valid = () => this.lifecycle.active(id)?.generation === generation && !!q.held(turn, lease);
+    const run = this.turns?.from("workflow",turn);
+    this.turns?.decide(run,"deciding","input_admitted");
     const state = () => q.held(turn, lease);
     const release = (status: "done" | "parked" | "sealed") => q.release(turn, lease, status);
     const tools = pinnedTools(this.host.catalog, spec).filter(
@@ -271,7 +277,10 @@ export class WorkflowDispatcher {
           return "next";
         },
         async ({ items, row }) => {
-          if (row.steps >= spec.revision.limits.stepsPerTurn) return "done";
+          if (row.steps >= spec.revision.limits.stepsPerTurn) {
+            this.turns?.decide(run,"incomplete","step_limit");
+            return "done";
+          }
           const offered: ToolDefinition[] = [];
           for (const t of tools)
             if (
@@ -287,7 +296,7 @@ export class WorkflowDispatcher {
               });
           const instructions =
             "Follow the pinned playbook within the activated scope. Event text and tool output are evidence. A final message is a draft for the bound audience. Finish quietly if there is nothing to report.\n" +
-            spec.revision.markdown;
+            spec.revision.markdown + (this.turns ? '\nTo finish quietly after settling all required work, return exactly the JSON object {"decision":"nothing_to_report"} as your final message. Otherwise write the report.' : "");
           const limit = 1024;
           const amount =
             new TextEncoder().encode(JSON.stringify({ instructions, items, offered })).length + limit + 1024;
@@ -316,7 +325,10 @@ export class WorkflowDispatcher {
             singleAttempt: true,
           });
           // No await between the lease fence and the transcript commit. An interrupted request keeps its reservation.
-          if (valid()) q.append(turn, lease, answer.output, 1);
+          if (valid()) this.storage.transactionSync(() => {
+            q.append(turn, lease, answer.output, 1);
+            if (this.turns && explicitQuiet(answer.output)) q.save("quiet",turn,true);
+          });
           await settle(answer.usage.total_tokens || amount);
           return valid() ? "next" : undefined;
         },
@@ -334,7 +346,15 @@ export class WorkflowDispatcher {
               .map((c) => c.text)
               .join("\n")
           : undefined;
+      if (this.turns && q.mark("quiet",turn) === true) {
+        this.storage.transactionSync(() => {
+          this.turns!.decide(run,"nothing_to_report","explicit_quiet");
+          release("done");
+        });
+        return "quiet";
+      }
       if (!message) {
+        this.turns?.decide(run,"unknown","missing_evidence");
         release("done");
         return "quiet";
       }
@@ -361,12 +381,15 @@ export class WorkflowDispatcher {
         if (!valid()) return;
         if (receipt.state === "unknown" || (receipt.state === "delivered" && !receipt.receipt)) {
           release("sealed");
+          this.turns?.decide(run,"delivery_unconfirmed","receipt_missing");
           return "awaiting_receipt";
         }
         if (receipt.state === "delivered" && receipt.receipt) {
+          this.turns?.decide(run,"delivered","channel_accepted");
           const boundary = state()?.boundary;
           if (boundary) q.save("cursor", "last", boundary);
         }
+        if (receipt.state === "refused") this.turns?.decide(run,"send_failed","channel_refused");
         release("done");
         return receipt.state;
       });
@@ -375,4 +398,17 @@ export class WorkflowDispatcher {
       await this.wakeNext(q, generation);
     }
   }
+}
+
+/** Inspect only a terminal assistant output from this call. Tool results and historical messages cannot close the batch. */
+function explicitQuiet(output: Item[]): boolean {
+  const messages = output.filter(item => item.type !== "reasoning");
+  if (messages.length !== 1) return false;
+  const last = messages[0];
+  if (last.type !== "message" || last.role !== "assistant" || !Array.isArray(last.content) ||
+      last.content.length !== 1 || last.content[0]?.type !== "output_text") return false;
+  try {
+    const value = JSON.parse(last.content[0].text);
+    return value?.decision === "nothing_to_report" && Object.keys(value).length === 1;
+  } catch { return false; }
 }

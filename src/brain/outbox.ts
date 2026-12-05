@@ -582,12 +582,17 @@ export class Outbox implements Wakes {
       // The time it was written goes along, so a retry looks for an earlier attempt in the same place every time.
       if (target.connector === "github" && target.address.subject && standingOfMark(this.#s, { subject: target.address.subject, holder: target.address.holder, revision: Number(target.address.revision) }) !== "stands") throw new DeliveryVoid("the request was edited or deleted");
       review = row.review ? JSON.parse(row.review) as CodeReview : undefined;
+      this.#s.turns?.delivery(row,"started",Date.now());
       const receipt = await this.#b.deliver(target, { ...(target.connector === "github" ? { claimGithubDelivery } : {}), id: row.id, idem: row.idem, text: row.text, authored: row.authored === 1, ...this.#reminds(String(row.idem)), encoding: wire, created_at: row.created_at, ...(row.ask ? { ask: JSON.parse(row.ask) as ApprovalQuestion } : {}), ...(review ? { review } : {}), ...(row.interaction ? { interaction: row.interaction as string } : {}) });
       // If an earlier attempt had in fact been posted, that is when people could first answer it.
       const sentAt = receipt?.posted_at ?? Date.now();
       this.#s.transaction(() => {
         const sent = this.#s.rows<{ private: number; guard: string | null; reads: string | null }>("UPDATE outbox SET status = 'sent', sent_at = ?, error = NULL, receipt = ? WHERE id = ? AND status = ? RETURNING private, guard, reads", sentAt, receipt ? JSON.stringify(receipt) : null, row.id, status)[0];
         // (The system's words of a watched repository: what they told is kept with the very step that keeps them sent.)
+        if (sent && this.#s.turns) {
+          if (row.ask && !row.closed) this.#s.turns.decide(this.#s.turns.from("outbox",row.idem),"waiting_confirmation","question_shown");
+          this.#s.turns.delivery(row,"accepted",sentAt);
+        }
         if (sent && isWatchWords(row.idem)) this.#b.watchSent(row, receipt ?? undefined);
         // (A notice waiting to be answered: answerable from now, by the message as it was delivered.)
         if (sent && (String(row.idem).startsWith("reminder_confirm:") || String(row.idem).startsWith("workflow:"))) this.#b.noticeSent(String(row.idem), receipt?.subject, sentAt);
@@ -633,6 +638,7 @@ export class Outbox implements Wakes {
       if (err instanceof DeliveryVoid) {
         const how = row.uncertain ? "unverified" : "void";
         this.#s.sql.exec("UPDATE outbox SET status = ?, text = '', error = NULL, uncertain = ? WHERE id = ? AND status = ?", how, row.uncertain ? 1 : 0, row.id, status);
+        if (how === "unverified") this.#s.turns?.delivery(row,"unconfirmed",Date.now());
         if (row.continuation) this.#b.requests.endRequest(row.continuation, how, how === "void" ? "there was nothing left to send" : "its answer may have been delivered; that could not be verified");
         return false;
       }
@@ -671,6 +677,7 @@ export class Outbox implements Wakes {
       if (dead) this.#s.log("message_undeliverable", { outbox_id: row.id, error: isPrivate ? DELIVERY_WITHHELD : String(err).slice(0, 300) });
       if (dead && row.continuation) this.#b.requests.endRequest(row.continuation, gaveUp === "dead" ? "failed" : "unverified", "its answer could not be delivered");
       // A way in given up on: where it was put somewhere else than the request was made, that place is told it did not get there.
+      if (dead) this.#s.turns?.delivery(row,gaveUp === "dead" ? "refused" : "unconfirmed",Date.now());
       if (dead && row.interaction) this.#b.requests.shown(row, gaveUp === "dead" ? "failed" : "unknown");
       if (gone) {
         // (Kept, with nothing of the answer: whoever may ask how the thing stands is told that an answer to it was lost.)

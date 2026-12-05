@@ -47,6 +47,7 @@ export class WorkflowQueue {
     readonly storage: DurableObjectStorage,
     readonly tenant: string,
     readonly binding: string,
+    readonly turns?: import("./turn-runs").TurnRuns,
   ) {
     for (const statement of schema) storage.sql.exec(statement);
   }
@@ -77,7 +78,7 @@ export class WorkflowQueue {
       JSON.stringify(value),
     );
   }
-  enqueue(generation: number, envelope: Envelope, limits: WorkLimits, now: number) {
+  enqueue(generation: number, envelope: Envelope, limits: WorkLimits, now: number, actor?: import("../connectors/declarations").Entry) {
     return this.storage.transactionSync(() => {
       const fields = [this.tenant, this.binding] as const;
       if (
@@ -136,6 +137,13 @@ export class WorkflowQueue {
         batch,
         JSON.stringify(envelope),
       );
+      if (this.turns && actor) {
+        const owner = {kind:"workflow",entry:actor} as const;
+        const member = this.turns.admit("workflow_input",JSON.stringify([this.binding,envelope.key]),owner,now);
+        const parent = this.turns.from("workflow",batch);
+        if (parent) this.turns.merge(member,parent);
+        else this.turns.link("workflow",batch,member);
+      }
       if (
         this.db.exec<{ n: number }>("SELECT count(*) AS n FROM workflow_envelopes WHERE batch=?", batch).one().n >=
         limits.batch

@@ -605,8 +605,8 @@ export class Requests implements Wakes {
       const evidence = JSON.parse(waiting.events);
       const turn = this.#s.turns.from("request",waiting.id);
       if (evidence.githubLowApproval || evidence.githubOperation || evidence.on === "approval")
-        this.#s.turns.decide(turn,"waiting_confirmation","question_shown");
-      else if (evidence.on === "authorisation") this.#s.turns.decide(turn,"waiting_grant","grant_requested");
+        this.#s.turns.decide(turn,"waiting_confirmation","question_shown",null,waiting.until);
+      else if (evidence.on === "authorisation") this.#s.turns.decide(turn,"waiting_grant","grant_requested",null,waiting.until);
     }
     // A way in that arrived where this request is shown, to its person in its place (as it was placed: see wait): that
     // conversation has told them of it, and stays having told them, whatever it comes to wait on next (see told).

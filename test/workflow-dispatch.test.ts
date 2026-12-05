@@ -291,6 +291,24 @@ describe("opt-in workflow dispatch", () => {
       expect((await f.owner.read(f.actor, third))?.active?.state).toBe("paused");
       expect(f.requests).toHaveLength(0);
     }));
+  it("captures a deliberate quiet decision separately from missing output and coalescing", () =>
+    within(async f => {
+      f.config.RUN_OUTCOMES = "record";
+      const {id} = await f.activate("pr-review");
+      const port = f.open();
+      await port.receive(id,1,f.event("first"));
+      await port.receive(id,1,f.event("second"));
+      f.outputs.push([{type:"message",role:"assistant",content:[{type:"output_text",text:JSON.stringify({decision:"nothing_to_report"})}]}]);
+      f.due(id);
+      expect(await port.dispatch(id,1)).toBe("quiet");
+      expect(f.storage.sql.exec("SELECT outcome FROM turn_runs ORDER BY outcome").toArray()).toEqual([{outcome:"merged"},{outcome:"nothing_to_report"}]);
+      await port.receive(id,1,f.event("third"));
+      f.outputs.push([{type:"message",role:"assistant",content:[]}]);
+      f.due(id);
+      await port.dispatch(id,1);
+      expect(f.storage.sql.exec("SELECT reason FROM turn_runs WHERE outcome='unknown'").one().reason).toBe("missing_evidence");
+      expect(f.sent).toHaveLength(0);
+    }));
   it("updates the release cursor only on evidenced delivery and suppresses only a receipted echo", () =>
     within(async (f) => {
       const { id } = await f.activate("release-notes"),

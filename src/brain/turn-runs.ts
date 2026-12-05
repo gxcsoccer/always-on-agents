@@ -1,21 +1,22 @@
 import type { Entry } from "../connectors/declarations";
 import type { InboundEvent } from "../events";
-import { canTransition, type AttemptReceipt, type PanelStep, type RunOutcome, type RunPanel, type Stage, type TurnAuthority } from "../run-panel";
+import { canTransition, openOutcome, outcomeReasons, type ReasonCode, type AttemptReceipt, type PanelStep, type RunOutcome, type RunPanel, type Stage, type TurnAuthority } from "../run-panel";
 
 type Turn = {
-  id: string; outcome: RunOutcome; reason: string; revision: number; started: number; decided: number;
-  authority: string; subject: string | null; root_trace: string | null; merged_into: string | null;
+  id: string; outcome: RunOutcome; reason: ReasonCode; revision: number; started: number; decided: number;
+  authority: string; subject: string | null; root_trace: string | null; merged_into: string | null; checkpoint: RunOutcome | null;
+  deadline: number | null; ended: number | null; input_ref: number | null;
 };
 type Span = {
   trace_id: string; span_id: string; stage: Stage; operation: string; started_at: number;
   duration_ms: number | null; status: "active" | "done" | "problem"; outbound_id: string | null;
-  receipt: AttemptReceipt["state"] | null;
+  receipt: AttemptReceipt["state"] | null; channel: string | null;
 };
 const schema = [
   `CREATE TABLE IF NOT EXISTS turn_runs (
     id TEXT PRIMARY KEY, outcome TEXT NOT NULL, reason TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1,
     started INTEGER NOT NULL, decided INTEGER NOT NULL, authority TEXT NOT NULL, subject TEXT,
-    root_trace TEXT, merged_into TEXT)`,
+    root_trace TEXT, merged_into TEXT, checkpoint TEXT, deadline INTEGER, ended INTEGER, input_ref INTEGER)`,
   `CREATE TABLE IF NOT EXISTS turn_origins (
     kind TEXT NOT NULL, source TEXT NOT NULL, turn TEXT NOT NULL REFERENCES turn_runs(id) ON DELETE CASCADE,
     PRIMARY KEY(kind,source))`,
@@ -26,7 +27,7 @@ const schema = [
     conversation_ref TEXT, work_ref TEXT, inbound_ref TEXT, outbound_id TEXT, stage TEXT NOT NULL,
     name TEXT NOT NULL, kind TEXT NOT NULL, operation TEXT NOT NULL, started_at INTEGER NOT NULL,
     duration_ms INTEGER, status TEXT NOT NULL, error_type TEXT, attributes TEXT NOT NULL DEFAULT '{}',
-    object_refs TEXT NOT NULL DEFAULT '[]', receipt TEXT,
+    object_refs TEXT NOT NULL DEFAULT '[]', receipt TEXT, channel TEXT,
     PRIMARY KEY(trace_id,span_id), UNIQUE(turn_id,attempt_key))`,
   `CREATE INDEX IF NOT EXISTS spans_turn ON spans(turn_id,started_at)`,
 ];
@@ -66,12 +67,12 @@ export class TurnRuns {
     this.link(kind,source,id);
     return id;
   }
-  decide(id: string | undefined, to: RunOutcome, reason: string, subject: Entry | null = null) {
+  decide(id: string | undefined, to: RunOutcome, reason: ReasonCode, subject: Entry | null = null, deadline: number | null = null) {
     if (!id) return false;
     const row = this.get(id);
-    if (!row || !canTransition(row.outcome,to)) return false;
-    this.db.exec("UPDATE turn_runs SET outcome=?,reason=?,subject=?,revision=revision+1,decided=? WHERE id=? AND revision=?",
-      to,reason,subject ? JSON.stringify(subject) : null,Date.now(),id,row.revision);
+    if (!row || !(outcomeReasons[to] as readonly string[]).includes(reason) || !canTransition(row.outcome,to,row.checkpoint ?? undefined)) return false;
+    this.db.exec("UPDATE turn_runs SET outcome=?,reason=?,subject=?,revision=revision+1,decided=?,checkpoint=?,deadline=?,ended=? WHERE id=? AND revision=?",
+      to,reason,subject ? JSON.stringify(subject) : null,Date.now(),to === "paused" || to === "unknown" ? row.outcome : null,deadline,openOutcome(to) ? null : Date.now(),id,row.revision);
     return true;
   }
   merge(member: string, canonical: string) {
@@ -103,10 +104,11 @@ export class TurnRuns {
     const parent = e.source === "worker" ? this.from("task",e.principal.id) : undefined;
     if (parent) this.link("inbound",String(sqlId),parent);
     const id = parent ?? this.admit("inbound",String(sqlId),inputAuthority(e),now);
+    if (!parent) this.db.exec("UPDATE turn_runs SET input_ref=? WHERE id=?",sqlId,id);
     this.start(id,"input:"+sqlId,"inbound","receive",now);
     this.end(id,"input:"+sqlId,now);
   }
-  task(taskId: string, state: "executing" | "unknown" | "waiting_confirmation" | "deciding", reason: string) {
+  task(taskId: string, state: "executing" | "unknown" | "waiting_confirmation" | "deciding", reason: ReasonCode) {
     const id = this.from("task",taskId);
     if (!id) return;
     const now = Date.now();
@@ -129,13 +131,17 @@ export class TurnRuns {
     else if (replies.some(r=>["unverified","reconciling"].includes(r.status))) this.decide(turn,"delivery_unconfirmed","receipt_missing");
     else if (replies.every(r=>r.status === "dead")) this.decide(turn,"send_failed","channel_refused");
   }
-  delivery(row: {id?:unknown; idem?:unknown; run_id?:unknown; authored?:unknown; attempts?:unknown}, state: AttemptReceipt["state"] | "started", at: number) {
+  delivery(row: {id?:unknown; idem?:unknown; run_id?:unknown; authored?:unknown; attempts?:unknown; target?:unknown}, state: AttemptReceipt["state"] | "started", at: number) {
     const key = String(row.idem);
     const turn = typeof row.run_id === "string" ? this.from("run",row.run_id) :
       this.from("outbox",key);
     if (!turn) return;
     const attempt = "send:"+row.id+":"+String(row.attempts ?? 0);
-    if (state === "started") this.start(turn,attempt,"receipt","send",at,String(row.id));
+    if (state === "started") {
+      this.start(turn,attempt,"receipt","send",at,String(row.id));
+      const target = typeof row.target === "string" ? JSON.parse(row.target) : null;
+      this.db.exec("UPDATE spans SET channel=? WHERE turn_id=? AND attempt_key=?",target?.connector ?? null,turn,attempt);
+    }
     else {
       this.end(turn,attempt,at,state !== "accepted",state);
       if (typeof row.run_id === "string") this.settleChat(row.run_id);
@@ -145,13 +151,16 @@ export class TurnRuns {
     this.db.exec("DELETE FROM spans WHERE started_at<?",before);
     this.db.exec("DELETE FROM turn_runs WHERE decided<? AND id NOT IN (SELECT a.turn FROM turn_origins a JOIN runs r ON a.source=r.id WHERE a.kind='run' AND r.status='running')",before);
   }
-  panel(turn: Turn, detailed: boolean, canStop: boolean, viewer: Entry | null): RunPanel {
+  panel(turn: Turn, detailed: boolean, canStop: boolean, viewer: Entry | null, repository: string | null = null): RunPanel {
     const spans = this.db.exec<Span>("SELECT * FROM spans WHERE turn_id=? ORDER BY started_at,rowid",turn.id).toArray();
     const deliveries = new Map<string,RunPanel["deliveries"][number]>();
     const steps: PanelStep[] = [];
     for (const s of spans) {
       if (s.outbound_id && detailed) {
-        const receipt = s.receipt ? {state:s.receipt,at:s.started_at+(s.duration_ms ?? 0)} : null;
+        const channel = s.channel ?? "unknown";
+        const at = s.started_at+(s.duration_ms ?? 0);
+        const receipt: AttemptReceipt | null = !s.receipt ? null : s.receipt === "refused"
+          ? {state:"refused",reason_code:"channel_refused",channel,at} : {state:s.receipt,channel,at};
         const delivery = deliveries.get(s.outbound_id) ?? {outbound_ref:s.outbound_id,receipt:null,attempts:[]};
         delivery.attempts.push({attempt_ref:s.span_id,receipt});
         if (receipt) delivery.receipt = receipt;
@@ -164,7 +173,16 @@ export class TurnRuns {
     }
     const who: Entry | null = turn.subject ? JSON.parse(turn.subject) : null;
     const self = who && viewer && who.issuer === viewer.issuer && who.realm === viewer.realm && who.subject === viewer.subject;
+    const authority: TurnAuthority = JSON.parse(turn.authority);
+    const input = detailed && turn.input_ref ? this.db.exec<{text:string|null}>("SELECT text FROM inbox WHERE id=? AND kind='message'",turn.input_ref).toArray()[0] : null;
+    const subject = self ? {label:"Self", ref:"self"} : null;
     return {turn_id:turn.id,outcome:turn.outcome,reason_code:turn.reason,
+      title:input?.text?.split(/\r?\n/,1)[0]?.slice(0,160) || null,
+      origin:{kind:authority.kind,label:null},requested_by:detailed && authority.entry ? {label:"Self",ref:"self"} : null,
+      repository:detailed ? repository : null, ended_at:turn.ended,
+      wait:turn.deadline !== null && (turn.outcome === "waiting_grant" || turn.outcome === "waiting_confirmation") ? {deadline_at:turn.deadline,on:subject} : null,
+      stopped_by:turn.outcome === "stopped" ? subject : null,stopped_at:turn.outcome === "stopped" ? turn.decided : null,
+      merged_into:detailed ? turn.merged_into : null,
       subject:self ? {kind:"person",label:"Self"} : null,decided_at:turn.decided,revision:turn.revision,
       started_at:turn.started,root_trace_id:detailed ? turn.root_trace : null,
       not_reached:turn.outcome === "no_change" ? ["assistant","executor","receipt"] : [],can:{stop:canStop},
