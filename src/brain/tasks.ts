@@ -1534,6 +1534,11 @@ export class Tasks implements Wakes {
     if (!task) throw new Error(`no task ${taskId} in this conversation's scope`);
     if (task.session_key !== sessionKey) throw new Error("that task belongs to a different conversation and has to be answered there");
 
+    const requireOpenTurn = () => {
+      if (this.#s.stops.fenced("task", taskId)) throw new Error("This turn was stopped. Its approval is closed.");
+    };
+    requireOpenTurn();
+
     type Intent = { call_id: string; pending_id: string; decision: "allow" | "deny"; reason: string; decided_by: string; deciding_event: number; ask?: string; standing?: boolean; before?: { decision: "allow" | "deny"; decided_by: string } };
     let intent = task.answering ? (JSON.parse(task.answering) as Intent) : undefined;
     // An approval is about to be acted on: look again at where the replies it could rest on were
@@ -1764,6 +1769,7 @@ export class Tasks implements Wakes {
 
     // (One kept from before every push was asked about where several people talk reaches no further than this push either.)
     // (Never for the rest of the task, also one kept from before so: every push is asked about.)
+    requireOpenTurn();
     const answered = await asking.answer(this.#b.env, taskId, intent.decision, intent.reason, intent.pending_id, false);
     if (!answered.ok) throw new Error(answered.error);
     // The worker may already have acted on an earlier answer to this question; report what it holds.
@@ -2175,6 +2181,14 @@ export class Tasks implements Wakes {
     return { ok: outcome.known };
   }
 
+  /** Close local admission with the stop. An already-sent decision is settled against the worker receipt. */
+  withdrawStoppedQuestion(taskId: string): void {
+    const task = this.#s.rows<Row>("SELECT * FROM tasks WHERE id=? AND status='needs_input' AND pending IS NOT NULL",taskId)[0];
+    if (!task) return;
+    this.#setAside(task, "turn_stopped");
+    this.#s.sql.exec("UPDATE tasks SET pending=NULL WHERE id=?",taskId);
+  }
+
   /**
    * Whether this text quotes the code of an approval question that is open in this conversation.
    * The whole text is searched, so a reply cannot be missed for being long.
@@ -2195,12 +2209,12 @@ export class Tasks implements Wakes {
    * was sent, the worker may hold a decision the Brain never heard back about; how the question
    * ended is then not guessed but asked of the worker (see `settle`).
    */
-  #setAside(task: Row): void {
+  #setAside(task: Row, reason?: "turn_stopped"): void {
     if (task.status !== "needs_input" || !task.pending) return;
     const pending = JSON.parse(task.pending) as { id?: string; ask?: string };
     if (!pending.ask) return;
     const sent = task.answering ? (JSON.parse(task.answering) as { pending_id?: string }).pending_id === pending.id : false;
-    if (!sent || !pending.id) return this.#closeQuestion(pending.ask, { state: "withdrawn" });
+    if (!sent || !pending.id) return this.#closeQuestion(pending.ask, { state: "withdrawn", reason });
     this.#s.sql.exec("INSERT OR IGNORE INTO unsettled (ask, task_id, question_id, next_at) VALUES (?, ?, ?, ?)", pending.ask, task.id, pending.id, Date.now());
   }
 
@@ -2323,7 +2337,7 @@ export class Tasks implements Wakes {
         this.#closeQuestion(row.ask, { state: fate.decision === "allow" ? "approved" : "refused", ...(standing === undefined ? {} : { standing }) });
       } else if (fate.state === "undecided") {
         // The worker's records are whole and hold no answer: the one that was sent never took effect.
-        this.#closeQuestion(row.ask, { state: "withdrawn" });
+        this.#closeQuestion(row.ask, { state: "withdrawn", reason:this.#s.stops.fenced("task",row.task_id) ? "turn_stopped" : undefined });
       } else if (fate.state === "unknown" || row.attempts + 1 >= SETTLE_ATTEMPTS) {
         // Not to be found out any more. The question is closed as exactly that, never as a guess.
         this.#s.log("question_unsettled", { task: row.task_id, question: row.question_id, why: fate.state, ...("error" in fate ? { error: fate.error } : {}) });
@@ -2425,7 +2439,13 @@ export class Tasks implements Wakes {
     if (!ask) return;
     // A question ends once: this record is written once and never replaced. Showing it where the
     // question was put can be repeated or fail, but always shows this one ending.
-    this.#s.sql.exec("UPDATE outbox SET closed = ? WHERE idem = ? AND ask IS NOT NULL AND closed IS NULL", JSON.stringify(outcome), ask);
+    const closed = this.#s.sql.exec("UPDATE outbox SET closed = ? WHERE idem = ? AND ask IS NOT NULL AND closed IS NULL", JSON.stringify(outcome), ask).rowsWritten;
+    const turns = this.#s.turns;
+    if (closed && turns) {
+      const turn = turns.from("outbox",ask);
+      if (turn && turns.get(turn)?.outcome === "waiting_confirmation" && !turns.workerWait(turn))
+        turns.decide(turn,"deciding","wait_resumed");
+    }
     this.#s.sql.exec("DELETE FROM unsettled WHERE ask = ?", ask);
     this.showClosed(ask);
   }

@@ -1418,6 +1418,8 @@ export function approvalCard(ask: NonNullable<OutboundMessage["ask"]>, to: "chat
     { tag: "note", elements: [plain(ask.kind === "push" ? `完整内容：${ask.detail}` : `命令：${ask.detail}`)] },
   ];
   // Closed: it says how it ended, and there is nothing left to press.
+  if (outcome?.state === "withdrawn" && outcome.reason === "turn_stopped")
+    return { header: { template: "grey", title: plain("工作已停止") }, elements: [{tag:"div",text:plain("这轮工作已停止，审批已关闭。")}] };
   if (outcome) {
     const ended = { approved: ["green", "已批准"], refused: ["red", "已拒绝"], withdrawn: ["grey", "已失效"], unknown: ["grey", "结果无法核实"] }[outcome.state];
     const note = outcome.state === "withdrawn" ? "这个请求已经不再等待答复。" : outcome.state === "unknown" ? "已经有人作答，但无法确认这个答复是否生效。这个请求不再等待答复。" : outcome.state === "approved" && outcome.standing ? "已批准。这个任务之后推送同样的分支不会再问，包括改写该分支历史的推送。" : `${ended[1]}。`;

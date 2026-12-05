@@ -171,7 +171,7 @@ export async function handleWeb(request: Request, env: Env, path: string[]): Pro
       return receipt === "accepted"
         ? json({ accepted: true }, 202)
         : error(
-            receipt === "missing" ? "找不到这件工作。" : "这个问题已变化，请查看最新状态。",
+            receipt === "missing" ? "找不到这件工作。" : receipt === "stopped" ? "这轮工作已停止，审批已关闭。" : "这个问题已变化，请查看最新状态。",
             receipt === "missing" ? 404 : 409,
           );
     }
