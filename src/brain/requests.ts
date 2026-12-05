@@ -365,6 +365,7 @@ export class Requests implements Wakes {
         );
         this.#s.audit("(system)", "request.waiting", { request: id, on: waiting.on });
       }
+      this.#s.turns?.link("request",id,this.#s.turns.from("run",run.id));
       if (from) queueLowQuestion(this.#s, waiting.condition, from);
       // What a tool that hands work to a worker keeps waiting is a piece of work, under the request's own id.
       // Handed over where the tool says so, and wherever nothing is put before the person: what is waited for is then the worker's.
@@ -600,6 +601,13 @@ export class Requests implements Wakes {
   }
 
   #tell(waiting: Continuation, how: "reached" | "failed" | "unknown", target: string): void {
+    if (how === "reached" && this.#s.turns && waiting.status === "waiting") {
+      const evidence = JSON.parse(waiting.events);
+      const turn = this.#s.turns.from("request",waiting.id);
+      if (evidence.githubLowApproval || evidence.githubOperation || evidence.on === "approval")
+        this.#s.turns.decide(turn,"waiting_confirmation","question_shown");
+      else if (evidence.on === "authorisation") this.#s.turns.decide(turn,"waiting_grant","grant_requested");
+    }
     // A way in that arrived where this request is shown, to its person in its place (as it was placed: see wait): that
     // conversation has told them of it, and stays having told them, whatever it comes to wait on next (see told).
     if (how === "reached" && waiting.direct === 2 && (JSON.parse(waiting.events) as { here?: string }).here === target) {
@@ -807,6 +815,11 @@ export class Requests implements Wakes {
       }
       this.#s.sql.exec("UPDATE inbox SET status = 'claimed', run_id = ? WHERE id = ?", runId, event.id);
       this.#s.sql.exec("INSERT INTO runs (id, session_id, status, started_at) VALUES (?, ?, 'running', ?)", runId, now.session_id, Date.now());
+      if (this.#s.turns) {
+        const turn = this.#s.turns.from("request",id);
+        this.#s.turns.link("run",runId,turn);
+        this.#s.turns.decide(turn,"deciding","wait_resumed");
+      }
       // (The run's place is the request's: where it came from, as it was then.)
       if (now.target) this.#s.sql.exec("INSERT OR REPLACE INTO run_place (run_id, target) VALUES (?, ?)", runId, now.target);
       const asked = basis.map((each) => each.text ?? "").join("\n");
@@ -892,6 +905,7 @@ export class Requests implements Wakes {
   endRequest(id: string, status: "done" | "failed" | "cancelled" | "expired" | "void" | "unverified", why: string): void {
     const shown = this.#s.rows<{ interaction: string }>("SELECT interaction FROM continuations WHERE id = ?", id)[0]?.interaction;
     const ended = this.#s.rows("UPDATE continuations SET status = ?, ended_at = ?, why = ? WHERE id = ? AND status IN ('waiting', 'resuming', 'answering') RETURNING id", status, Date.now(), why, id);
+    if (ended.length && status === "expired") this.#s.turns?.decide(this.#s.turns.from("request",id),"expired","wait_deadline");
     if (ended.length > 0) this.#s.audit("(system)", "request.ended", { request: id, as: status, why });
     // If whoever carried the work out has not said how it ended, the request's end says it only
     // where that is about the work itself: called off, out of time, no longer standing. That its

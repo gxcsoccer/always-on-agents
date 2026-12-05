@@ -6,6 +6,7 @@
 import { connector, connectors, isOn } from "./connectors";
 import { apiError, apiJson, connectorViewer, invisible, isViewerEntry } from "./connector-viewer";
 import { githubAuthorizations } from "./connectors/github-authorizations";
+import { runPanelRoute } from "./run-panel-route";
 import { githubReadiness } from "./connectors/github-readiness";
 import type { Env } from "./env";
 import { registry } from "./registry";
@@ -43,6 +44,9 @@ export default {
         if (!env.ADMIN_KEY || !(await sameSecret(bearer(request), env.ADMIN_KEY))) return json({ error: "missing or wrong admin key" }, 401);
         // Awaited here, so that something going wrong in it is answered as that below, not left to the platform.
         return await admin(request, env, path.slice(2), url);
+      }
+      if (path[1] === "agents" && path[3] === "runs" && path.length === 5) {
+        return await runPanelRoute(request,env,path[2],path[4]);
       }
       if (path[1] === "agents" && path[3] === "connectors") {
         const readiness = path[5] === "readiness" && path.length === 6;

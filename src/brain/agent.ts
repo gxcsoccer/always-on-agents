@@ -1,3 +1,6 @@
+import type { ConnectorViewer } from "../connector-viewer";
+import { sameEntry, type TurnAuthority } from "../run-panel";
+import { verifiedGithubEntry } from "../connectors/github-viewer";
 import { lowReply, lowHolds } from "./github-low-approvals";
 import { githubWriteMode } from "../connectors/github-dispatch";
 import { shadow } from "../connector-shadow";
@@ -126,7 +129,7 @@ export class BrainAgent extends DurableObject<Env> {
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
-    this.#store = new BrainStore(ctx);
+    this.#store = new BrainStore(ctx,env.RUN_OUTCOMES);
     this.#operations = new GitHubOperations(this.#store, env);
     this.#operationRunner = new OperationRunner(this.#store,env,this.#operations);
     this.#operationChat = new OperationChat(this.#store, env);
@@ -889,6 +892,26 @@ export class BrainAgent extends DurableObject<Env> {
 
   // ------------------------------------------------------------------ the wake cycle
 
+  async readTurnPanel(id: string, viewer: ConnectorViewer) {
+    const scope = this.#store.scope();
+    const turns = this.#store.turns;
+    const record = turns?.get(id);
+    if (!turns || !record || viewer.tenant !== scope.tenant || !viewer.entry) return null;
+    const authority: TurnAuthority = JSON.parse(record.authority);
+    const registeredAdmin = viewer.role === "agentAdmin" && await registry(this.env).isConnectorAdmin(scope.tenant,viewer.entry);
+    const owner = sameEntry(authority.entry,viewer.entry);
+    let member = false;
+    if (authority.entry?.issuer === "feishu" && authority.entry.realm === viewer.entry.realm) {
+      const who = await verifiedGithubEntry(this.env,scope.tenant,viewer.entry);
+      if (who) member = scope.kind === "user" ? owner && scope.id === who.open_id :
+        scope.kind === "chat" && await standsInChat(this.env,who.chat_app_id,scope.id,who.open_id,who.tenant_key) === "yes";
+    }
+    if (!registeredAdmin && !member) return null;
+    const current = turns.get(id);
+    if (!current) return null;
+    return turns.panel(current,member && owner,false,viewer.entry);
+  }
+
   async workflowEventReady(repository:string) {
     if (this.#workflows.runtime.eventReady(repository)) await this.#wakeBy(Date.now());
   }
@@ -1002,6 +1025,7 @@ export class BrainAgent extends DurableObject<Env> {
     if (Number(this.#store.meta("housekeeping_at") ?? 0) > now) return;
     this.#store.setMeta("housekeeping_at", String(now + 86_400_000));
     const old = now - RETAIN_RECORDS_MS;
+    this.#store.turns?.purge(old);
     this.#store.transaction(() => {
       this.#store.sql.exec("DELETE FROM github_low_questions WHERE expires<?",old);
       this.#store.sql.exec("DELETE FROM github_operation_origins WHERE expires<?",old);

@@ -274,6 +274,7 @@ export class Runner {
       if (target) this.#s.sql.exec("UPDATE sessions SET target = ? WHERE id = ?", target, session.id);
 
       this.#s.sql.exec("INSERT INTO runs (id, session_id, status, started_at) VALUES (?, ?, 'running', ?)", runId, session.id, now);
+      this.#s.turns?.claim(runId,events);
       // The run's own place, fixed here for all it sends: where what it takes up came from (an event that says
       // where to answer it), or, of what work or a timer brought, where that was asked for. One with neither (a
       // timer set before places were kept, an event of automation with nowhere to answer) has none, and what it
@@ -633,6 +634,7 @@ export class Runner {
       this.#s.transaction(() => {
         this.#s.sql.exec("DELETE FROM items WHERE run_id=?", runId);
         this.#s.sql.exec("UPDATE timer_probes SET skips=skips+1 WHERE timer=?", observation.timer);
+        this.#s.turns?.decide(this.#s.turns.from("run",runId),"no_change","fingerprint_unchanged");
         this.#finish(runId, "done");
       });
       return;
@@ -1067,6 +1069,7 @@ export class Runner {
       this.#s.sql.exec("UPDATE runs SET status = ?, ended_at = ?, retry_at = NULL, error = ? WHERE id = ?", as, now, as === "failed" ? reason.slice(0, 1_000) : null, runId);
       this.#s.sql.exec("DELETE FROM meta WHERE key = ?", `parked:${runId}`);
       if (this.#s.meta("active_run") === runId) this.#s.sql.exec("DELETE FROM meta WHERE key = 'active_run'");
+      if (as === "failed") this.#s.turns?.decide(this.#s.turns.from("run",runId),"execution_error","runtime_failed");
       this.#s.setMeta(`${SET_ASIDE}${runId}`, String(now));
       // (Work it left half handed over is owed a look too, until that has been done in one piece below. Which work
       // that is, is kept from when each piece was written (task_run): nothing has to be read now to know it later.)
@@ -1236,6 +1239,10 @@ export class Runner {
       if (this.#s.meta("active_run") === runId) this.#s.sql.exec("DELETE FROM meta WHERE key = 'active_run'");
       // The pictures it was shown are let go with it.
       if (this.#shown?.run === runId) this.#shown = undefined;
+      if (this.#s.turns) {
+        if (status === "failed") this.#s.turns.decide(this.#s.turns.from("run",runId),"execution_error","runtime_failed");
+        else this.#s.turns.settleChat(runId);
+      }
     });
   }
 
