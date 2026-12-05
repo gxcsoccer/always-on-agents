@@ -1246,14 +1246,37 @@ describe("how much is said in an hour", () => {
 });
 
 describe("handed to every chat that watches, page by page", () => {
+  const twoPagesOfChats = () => Array.from({ length: WATCH_PAGE + 3 }, () => newChat()).sort();
+
+  it("registers watches from enough distinct chats to span two pages", async () => {
+    for (const chat of twoPagesOfChats()) {
+      expect(await watch(chat, "acme/site")).toMatchObject({ ok: true });
+      const watches = await registry().repoWatches(TENANT, chat);
+      expect(watches.map((watch: { kind: string; status: string }) => [watch.kind, watch.status]).sort()).toEqual([
+        ["issue", "active"], ["pr", "active"],
+      ]);
+    }
+  });
+
   it("reaches each chat once, also where one stops watching between two pages", async () => {
-    const many = Array.from({ length: WATCH_PAGE + 3 }, () => newChat());
-    for (const chat of many) await watch(chat, "acme/site");
+    const many = twoPagesOfChats();
+    // Start at the delivery boundary. The case above exercises registration through the chat tool.
+    const repo = world.repos.get("acme/site")!;
+    const dest = { connector: "feishu", app_id: APP, tenant_key: ORG };
+    const reg = registry();
+    for (const chat of many) {
+      await reg.setRepoWatch(TENANT, chat, dest, { id: repo.id, name: repo.full_name }, ["issue", "pr"], "ou_amy");
+    }
     const { item, event, payload } = opened("acme/site", "issue");
     await signed(event, payload);
     // One page, then one of the chats on that first page stops watching, then the rest: none after it is skipped.
     await runDurableObjectAlarm(registry());
-    const first = [...many].sort()[0];
+    const routed = await runInDurableObject(reg, (_instance, state) => {
+      const rows = state.storage.sql.exec<{ chat: string }>("SELECT chat FROM watch_routes ORDER BY chat");
+      return rows.toArray().map(row => row.chat);
+    });
+    expect(routed).toEqual(many.slice(0, WATCH_PAGE));
+    const first = many[0];
     await githubWatchRepo.run(context(first, "@bot 不再关注 acme/site"), { action: "unwatch", repository: "acme/site", kinds: null });
     await settle(...many);
     for (const chat of many) expect(textsTo(chat)).toEqual(chat === first ? [] : [expect.stringContaining(item.title)]);
