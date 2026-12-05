@@ -337,8 +337,17 @@ export function GitHubSettings({
             navigate(
               "/a/" +
                 agent +
+                (/^[a-f0-9]{64}$/.test(params.get("workflow") ?? "")
+                  ? "/workflows/" + params.get("workflow")
+                  : "") +
                 "?" +
-                new URLSearchParams({ turn: params.get("turn")!, scope: params.get("scope")! }),
+                new URLSearchParams({
+                  turn: params.get("turn")!,
+                  scope: params.get("scope")!,
+                  ...(params.has("workflow") && params.has("cursor")
+                    ? { cursor: params.get("cursor")! }
+                    : {}),
+                }),
             )
           }
         >

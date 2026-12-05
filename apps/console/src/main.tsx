@@ -11,6 +11,8 @@ import { Chat, type Message } from "./Chat";
 import { RunDetails } from "./RunDetails";
 import { sameRun, type RunTarget, type RunPanel } from "./run-status";
 import { GitHubSettings, MyAuthorizations } from "./ChannelAccess";
+import { Workflows } from "./Workflows";
+import { workflowPageTitle } from "./workflow-display";
 import { Members } from "./Members";
 import { canManageAgent, roleName, webRooms, type Agent, type Viewer } from "./workspace";
 import { Login } from "./Login";
@@ -330,7 +332,7 @@ function App() {
     void load();
   }, [load]);
   const route =
-    /^\/a\/([a-z0-9-]+)(\/settings(?:\/(?:github|account|authorizations(?:\/[a-f0-9]{32})?))?|\/(?:settings\/)?members|\/works(?:\/([a-f0-9-]{36}))?)?\/?$/.exec(
+    /^\/a\/([a-z0-9-]+)(\/settings(?:\/(?:github|account|authorizations(?:\/[a-f0-9]{32})?))?|\/(?:settings\/)?members|\/workflows(?:\/[a-f0-9]{64})?|\/works(?:\/([a-f0-9-]{36}))?)?\/?$/.exec(
       path,
     );
   const agent = viewer?.agents.find((a) => a.id === route?.[1]);
@@ -346,6 +348,7 @@ function App() {
     authorizations ||
     accountSettings
   );
+  const workflowsPage = route?.[2]?.startsWith("/workflows") ?? false;
   const worksPage = route?.[2]?.startsWith("/works") ?? false;
   const workId = route?.[3];
   const feed = useWorkFeed<{ works: WorkSummary[] }>(
@@ -476,8 +479,9 @@ function App() {
       </Dialog.Trigger>
     </>
   );
-  const pageTitle =
-    area === "chat"
+  const pageTitle = workflowsPage
+    ? workflowPageTitle
+    : area === "chat"
       ? "对话"
       : area === "works"
         ? "全部工作"
@@ -525,7 +529,8 @@ function App() {
               title={pageTitle}
               context={agent?.name}
               action={
-                area === "chat" && (
+                area === "chat" &&
+                !workflowsPage && (
                   <button className="chat-all" onClick={allWorks}>
                     全部工作{feed.data && " " + works.length}
                   </button>
@@ -538,7 +543,17 @@ function App() {
               {error}
             </p>
           )}
-          {agent && githubSettings ? (
+          {agent && workflowsPage ? (
+            <Workflows
+              key={viewer.email + "/" + agent.id}
+              agent={agent.id}
+              id={route?.[2]?.split("/")[2]}
+              params={params}
+              navigate={navigate}
+              onExpired={refreshIdentity}
+              works={works}
+            />
+          ) : agent && githubSettings ? (
             <GitHubSettings
               name={agent.name}
               key={viewer.email + "/" + agent.id}
@@ -686,11 +701,11 @@ function App() {
             </section>
           )}
           {agent && (
-            <div className="conversation-pane" hidden={inSettings || worksPage}>
+            <div className="conversation-pane" hidden={inSettings || worksPage || workflowsPage}>
               <Conversation
                 key={viewer.email + "/" + agent.id}
                 agent={agent}
-                active={!inSettings && !worksPage}
+                active={!inSettings && !worksPage && !workflowsPage}
                 target={
                   params.get("turn") && params.get("scope")
                     ? { turn_id: params.get("turn")!, scope: params.get("scope")! }
