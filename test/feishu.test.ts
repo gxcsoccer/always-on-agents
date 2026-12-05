@@ -166,8 +166,9 @@ describe("turning a Feishu message into an event", () => {
       { aoa: "answer", decision: "approve", code: "K7PW", q: Q, to: "chat" },
       { aoa: "answer", decision: "deny", code: "K7PW", q: Q, to: "chat" },
     ]);
-    // The typed alternative always carries the code, and in a group says to mention the bot.
-    expect(JSON.stringify(card.elements.at(-1))).toContain("也可以先 @我，再输入「批准 K7PW」或「拒绝 K7PW」");
+    // The person can answer in plain words; the callback keeps its existing wire format.
+    expect(JSON.stringify(card.elements.at(-1))).toContain("@我 并直接回复这张卡片，说同意或拒绝");
+    expect(JSON.stringify([card.header, card.elements.at(-1)])).not.toContain("K7PW");
     // A push says in a sentence what would move, keeps the full detail, and offers "for this task".
     const push = approvalCard(
       { id: Q, code: "K7PW", title: "ship", kind: "push", detail: "push to acme/demo: move branch feature from aaaa to bbbb", can_approve: true, resource: "acme/demo", refs: [{ ref: "refs/heads/feature", old: "a".repeat(40), new: "b".repeat(40) }], standing_offered: true },
