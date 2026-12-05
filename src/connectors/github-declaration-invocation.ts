@@ -1,0 +1,29 @@
+import type { AdapterPorts, Binding, Slot } from "./declarations";
+
+type Run<S extends Slot> = Extract<Binding, { slot: S }>["run"];
+type Args<S extends Slot> = Parameters<Run<S>> extends [AdapterPorts, ...infer A] ? A : never;
+type Output<S extends Slot> = Awaited<ReturnType<Run<S>>>;
+type Native = (...args: never[]) => unknown;
+
+/** Native calls still require their original trusted arguments. A future owner supplies
+ * that context for exactly one binding. Plain adapter ports, JSON, or a different slot
+ * cannot look up a native function or run it. Send is owned separately by the claim winner.
+ */
+export function pinGithubSlot<S extends Exclude<Slot, "send">, F extends Native>(
+  name: string, slot: S, resolve: () => F,
+) {
+  type Invoke = (native: F, ...args: Args<S>) => Promise<Output<S>>;
+  const calls = new WeakMap<AdapterPorts, Invoke>();
+  const binding = { name, slot, async run(ports: AdapterPorts, ...args: Args<S>): Promise<Output<S>> {
+    const call = calls.get(ports);
+    if (!call) throw new Error("GitHub binding requires its owner's invocation: " + name);
+    calls.delete(ports);
+    return await call(resolve(), ...args);
+  } };
+  function forOwner(call: Invoke): AdapterPorts {
+    const ports: AdapterPorts = { async provider() { throw new Error("this invocation has no generic provider access"); } };
+    calls.set(ports, call);
+    return ports;
+  }
+  return { binding, forOwner };
+}

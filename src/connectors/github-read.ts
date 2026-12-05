@@ -845,7 +845,7 @@ export const githubApi: ConnectorTool = {
 const INVALID = Symbol("invalid body");
 
 /** A write's body as the model gives it: a JSON-encoded string (null for none), or an object kept from before. */
-function bodyOf(given: unknown): unknown {
+export function bodyOf(given: unknown): unknown {
   if (given === undefined || given === null) return null;
   if (typeof given !== "string") return given;
   if (given.trim() === "") return null;
