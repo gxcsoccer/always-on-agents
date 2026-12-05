@@ -52,7 +52,8 @@ export class DirectoryQuota {
 }
 
 export class PageCallBudget {
-  used = 0;
+  private readCalls = 0;
+  private tokenReserved = false;
   exhausted = false;
   constructor(
     private quota: DirectoryQuota,
@@ -74,12 +75,14 @@ export class PageCallBudget {
       throttled: () => {
         this.exhausted = true;
       },
-      reserve: async () => {
-        if (this.used >= 6 || this.exhausted) {
+      reserve: async (kind: "read" | "token") => {
+        if (this.exhausted || this.readCalls >= 6 || (kind === "token" && this.tokenReserved)) {
           this.exhausted = true;
           throw Error("Directory call budget");
         }
-        this.used++;
+        // Reserve before awaiting the shared limiter so parallel calls see the same page balance.
+        if (kind === "token") this.tokenReserved = true;
+        else this.readCalls++;
         for (;;) {
           const wait = this.quota.physical(this.tenant, this.seat, Date.now(), this.caps);
           if (wait === "deny" || this.exhausted) {

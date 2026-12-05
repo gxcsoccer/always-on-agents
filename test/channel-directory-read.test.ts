@@ -1,5 +1,7 @@
 import { env, exports } from "cloudflare:workers";
-import { runInDurableObject } from "cloudflare:test";
+import { createExecutionContext, runInDurableObject, waitOnExecutionContext } from "cloudflare:test";
+import worker from "../src/index";
+import type { Env } from "../src/env";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { privateSessionKey } from "../src/events";
 import { PersonLinks } from "../src/person-links/store";
@@ -110,6 +112,127 @@ beforeEach(async () => {
 });
 afterEach(() => vi.unstubAllGlobals());
 
+async function linkedWebSession() {
+  const hash = await digest(token);
+  await runInDurableObject(reg, (_i, s) => {
+    s.storage.sql.exec(
+      "INSERT OR REPLACE INTO web_accounts VALUES('sub',?,'pilot@example.test')",
+      web.subject,
+    );
+    s.storage.sql.exec("INSERT INTO web_members(tenant,sub,role) VALUES(?,'sub','member')", tenant);
+    s.storage.sql.exec("INSERT OR REPLACE INTO web_sessions VALUES(?,'sub',?)", hash, Date.now() + 60_000);
+    new PersonLinks(s.storage);
+    s.storage.sql.exec(
+      "INSERT INTO person_links(tenant,web,chat,generation,person_key,created) VALUES(?,?,?,1,'fixture-person',0)",
+      tenant,
+      web.subject,
+      JSON.stringify([app, org, member.subject]),
+    );
+  });
+  return { Cookie: "__Host-aoa-session=" + token };
+}
+
+it("returns 503 without a partial directory when the signed-in viewer's identity lookup is unavailable", async () => {
+  await dm(web);
+  const cookie = await linkedWebSession();
+  const paths: string[] = [];
+  vi.stubGlobal("fetch", async (input: string | URL | Request) => {
+    paths.push(new URL(input instanceof Request ? input.url : input).pathname);
+    return new Response(null, { status: 503 });
+  });
+  for (const route of ["places", "bindings"]) {
+    const response = await get(route, cookie, true);
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual({ error: "temporarily_unavailable" });
+    expect(response.headers.get("Cache-Control")).toBe("private, no-store");
+  }
+  expect(paths).toEqual(Array(2).fill("/open-apis/contact/v3/users/" + member.subject));
+});
+
+it("returns the native 404 and performs no registry writes after the read switch is turned off", async () => {
+  await dm();
+  const cookie = await linkedWebSession();
+  const enabled = await (await get("places")).json<{ items: { id: string }[] }>();
+  expect(enabled.items).toHaveLength(1);
+  const writes = () =>
+    runInDurableObject(
+      reg,
+      (_i, s) => s.storage.sql.exec<{ n: number }>("SELECT total_changes() AS n").one().n,
+    );
+  const before = await writes();
+  const off = { ...env, CONSOLE_CHANNEL_DIRECTORY: "off" } as Env;
+  for (const [prefix, headers] of [
+    ["", backend()],
+    ["web/", cookie],
+  ] as const) {
+    for (const route of ["places", "bindings?place=" + enabled.items[0].id]) {
+      const ctx = createExecutionContext();
+      const response = await worker.fetch(
+        new Request("https://agent.test/v1/" + prefix + "agents/" + tenant + "/" + route, { headers }),
+        off,
+        ctx,
+      );
+      expect(response.status).toBe(404);
+      await waitOnExecutionContext(ctx);
+    }
+  }
+  expect(await writes()).toBe(before);
+});
+
+it("serves two verified groups when the cached app token expires, charging all seven physical calls", async () => {
+  await seen("oc_first");
+  await seen("oc_second");
+  await reg.saveFeishuToken(app, "expired", Date.now() - 1);
+  const log: string[] = [];
+  provider(() => members(2), log);
+  const response = await get("places");
+  expect(response.status).toBe(200);
+  expect((await response.json<{ items: { channel: string }[] }>()).items.map((p) => p.channel)).toEqual([
+    "feishu_group",
+    "feishu_group",
+  ]);
+  expect(log.filter((path) => path.includes("tenant_access_token"))).toHaveLength(1);
+  expect(log).toHaveLength(7);
+  const charged = await runInDurableObject(
+    reg,
+    (_i, s) =>
+      s.storage.sql
+        .exec<{
+          n: number;
+        }>("SELECT count(*) AS n FROM directory_quota WHERE tenant=? AND seat=? AND kind='call'", tenant, entryKey(member))
+        .one().n,
+  );
+  expect(charged).toBe(7);
+}, 10000);
+
+it("continues past an empty cursor page and keeps the first visible place on refresh", async () => {
+  for (let i = 0; i < 5; i++) await seen("oc_window_" + i);
+  const ordered = await runInDurableObject(reg, (_i, s) =>
+    s.storage.sql
+      .exec<{ owner: string }>("SELECT owner FROM directory_places WHERE tenant=? ORDER BY place", tenant)
+      .toArray()
+      .map((p) => p.owner.split(":")[2]),
+  );
+  provider((url) => members([ordered[0], ordered[4]].some((id) => url.pathname.includes(id)) ? 2 : 0));
+  type PlacePage = { items: { id: string }[]; nextCursor?: string };
+  const page = async (cursor?: string) => {
+    const res = await get("places" + (cursor ? "?cursor=" + cursor : ""));
+    expect(res.status).toBe(200);
+    return res.json<PlacePage>();
+  };
+  const first = await page();
+  expect(first.items).toHaveLength(1);
+  expect(first.nextCursor).toBeTruthy();
+  const empty = await page(first.nextCursor);
+  expect(empty.items).toEqual([]);
+  expect(empty.nextCursor).toBeTruthy();
+  const last = await page(empty.nextCursor);
+  expect(last.items).toHaveLength(1);
+  expect(last.items[0].id).not.toBe(first.items[0].id);
+  expect(last.nextCursor).toBeUndefined();
+  expect((await page()).items).toEqual(first.items);
+}, 15000);
+
 it("issues scoped opaque handles, admits 100 and silently omits a group of 101 and its source", async () => {
   const calls: string[] = [];
   await seen("oc_small");
@@ -169,21 +292,8 @@ it("uses an opaque server cursor, hides counterpart-private IDs and invalidates 
   await dm(web);
   await dm();
   await seen("oc_linked");
-  const hash = await digest(token);
-  await runInDurableObject(reg, (_i, s) => {
-    s.storage.sql.exec("INSERT INTO web_accounts VALUES('sub',?,'pilot@example.test')", web.subject);
-    s.storage.sql.exec("INSERT INTO web_members(tenant,sub,role) VALUES(?,'sub','member')", tenant);
-    s.storage.sql.exec("INSERT INTO web_sessions VALUES(?,'sub',?)", hash, Date.now() + 60_000);
-    new PersonLinks(s.storage);
-    s.storage.sql.exec(
-      "INSERT INTO person_links(tenant,web,chat,generation,person_key,created) VALUES(?,?,?,1,'fixture-person',0)",
-      tenant,
-      web.subject,
-      JSON.stringify([app, org, member.subject]),
-    );
-  });
+  const cookie = await linkedWebSession();
   provider(() => members(100));
-  const cookie = { Cookie: "__Host-aoa-session=" + token };
   const first = await (await get("places?limit=1", cookie, true)).json<any>();
   expect(first.items).toHaveLength(1);
   expect(first.nextCursor).toMatch(/^[0-9a-f-]{36}$/);
@@ -276,7 +386,7 @@ it("counts physical token refresh on the last permitted call and keeps the old m
     const proof = budget.group();
     expect(await personInChat(env, app, "oc_page", member.subject, true, proof)).toBe("unknown");
     expect(proof.cutoff).toBe(true);
-    budget.used = 4;
+    for (let i = 0; i < 3; i++) await proof.reserve("read");
     const n = log.length;
     provider(
       () => members(2),

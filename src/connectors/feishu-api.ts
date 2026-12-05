@@ -25,7 +25,7 @@ export async function forgetTenantAccessToken(env: Env, appId: string, token: st
 
 /** Shared by all membership calls in one pilot read, including token refresh. */
 export interface MembershipBudget {
-  reserve(): Promise<void>;
+  reserve(kind: "read" | "token"): Promise<void>;
   throttled(): void;
   largeGroup(): void;
   botAbsent(): void;
@@ -36,7 +36,7 @@ export async function tenantAccessToken(env: Env, appId: string, signal?: AbortS
   const app = await registry(env).feishuApp(appId);
   if (!app) throw new Error("unknown Feishu app");
   if (app.token && app.token_expires_at && app.token_expires_at - Date.now() > 5 * 60_000) return app.token;
-  if (budget) await budget.reserve();
+  if (budget) await budget.reserve("token");
   const response = await fetch(`${API}/auth/v3/tenant_access_token/internal`, {
     method: "POST",
     headers: { "content-type": "application/json; charset=utf-8" },
@@ -118,7 +118,7 @@ export interface ChatFacts {
 export async function chatFacts(bearer: string, chatId: string, signal?: AbortSignal, named?: { name?: string }, budget?: MembershipBudget): Promise<ChatFacts> {
   const ask = async (path: string): Promise<{ status: number; code?: number; data: Record<string, unknown> }> => {
     try {
-      if (budget) await budget.reserve();
+      if (budget) await budget.reserve("read");
       const response = await fetch(`${API}/im/v1/chats/${encodeURIComponent(chatId)}${path}`, { headers: { authorization: `Bearer ${bearer}` }, ...(signal ? { signal } : {}) });
       if (response.status === 429) budget?.throttled();
       const body = ((await response.json().catch(() => null)) ?? {}) as { code?: unknown; data?: unknown };
@@ -163,7 +163,7 @@ export async function personInChat(env: Env, appId: string, chatId: string, open
     const token = await tenantAccessToken(env, appId, undefined, budget);
     let page = "";
     for (let pages = 0; pages < (budget ? 1 : 50); pages++) {
-      if (budget) await budget.reserve();
+      if (budget) await budget.reserve("read");
       const response = await fetch(`${API}/im/v1/chats/${encodeURIComponent(chatId)}/members?${new URLSearchParams({ member_id_type: "open_id", page_size: "100", ...(page ? { page_token: page } : {}) })}`, { headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(10_000) });
       const body = (await response.json().catch(() => null)) as { code?: unknown; data?: { items?: { member_id?: unknown }[]; has_more?: unknown; page_token?: unknown } } | null;
       if (response.status === 429) budget?.throttled();

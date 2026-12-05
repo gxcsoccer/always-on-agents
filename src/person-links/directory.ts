@@ -37,7 +37,7 @@ export async function liveChatName(env: Env, who: ChatPerson, budget?: Membershi
     const signal = AbortSignal.timeout(5000),
       token = await tenantAccessToken(env, who.app, signal, budget);
     const url = API + "/contact/v3/users/" + encodeURIComponent(who.subject) + "?user_id_type=open_id";
-    if (budget) await budget.reserve();
+    if (budget) await budget.reserve("read");
     const response = await fetch(url, { headers: { authorization: "Bearer " + token }, signal });
     if (response.status === 429) budget?.throttled();
     if (response.status === 403) throw new LinkLookupUnavailable("permission");

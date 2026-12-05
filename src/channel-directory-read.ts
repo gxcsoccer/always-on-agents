@@ -345,7 +345,7 @@ export class DirectoryReads {
     }
     if (!segments.length || (!output.length && !moreWindow && !segments.some((s) => s.more))) next = null;
     if (Object.keys(snapshot.guards).length > 4096) return miss();
-    if (q.place === null) {
+    if (q.place === null && q.cursor === null) {
       this.pages.refresh(tenant, person, gen, q, output.length ? null : next);
       if (!output.length) next = null;
     }
