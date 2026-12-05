@@ -1,4 +1,4 @@
-import { env, exports } from "cloudflare:workers";
+import { env, exports } from "./worker-bindings";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Env } from "../src/env";
 import type { Entry } from "../src/connectors/declarations";

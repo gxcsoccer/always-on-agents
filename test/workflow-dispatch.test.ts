@@ -1,5 +1,5 @@
 import { runInDurableObject } from "cloudflare:test";
-import { env } from "cloudflare:workers";
+import { env } from "./worker-bindings";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { teamWorkflowDispatcher, teamWorkflowOwner } from "../src/brain/team-workflows";
 import type { DispatchHost, WorkflowSignal } from "../src/brain/workflow-dispatch";

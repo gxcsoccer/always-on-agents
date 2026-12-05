@@ -1,4 +1,4 @@
-import { env } from "cloudflare:workers";
+import { env } from "./worker-bindings";
 import { feishuConnector } from "../src/connectors/feishu";
 
 export const registry = () => (env as any).REGISTRY.getByName("global");

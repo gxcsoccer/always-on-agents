@@ -1,4 +1,4 @@
-import { env } from "cloudflare:workers";
+import { env } from "./worker-bindings";
 import { describe, expect, it } from "vitest";
 
 import { appJwt, lendsTo, pemToPkcs8 } from "../src/connectors/github-app";

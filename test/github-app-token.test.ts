@@ -1,4 +1,4 @@
-import { env } from "cloudflare:workers";
+import { env } from "./worker-bindings";
 import { describe, expect, it, vi } from "vitest";
 import { githubTokenFor } from "../src/connectors/github-app";
 import { pem, keyPair } from "./github-app-keys";
