@@ -1,5 +1,5 @@
 import type { ConnectorViewer } from "../connector-viewer";
-import { canonicalTurnIdSql } from "./turn-runs";
+import { canonicalTurnIdSql, hasTurnRecords, purgeTurnRecords } from "./turn-runs";
 import { mayStopTurn } from "./turn-stops";
 import { sameEntry } from "../run-panel";
 import { verifiedGithubEntry } from "../connectors/github-viewer";
@@ -1065,8 +1065,11 @@ export class BrainAgent extends DurableObject<Env> {
     const strands = strandedWake(this.#store, now);
     if (strands !== null) candidates.push(strands);
     // Housekeeping is work too: a scope that has gone quiet still has old records to remove.
+    const turnPurgeAt = Number(this.#store.meta("turn_purge_at") ?? 0);
+    if (turnPurgeAt > 0) candidates.push(turnPurgeAt);
     const housekeeping = Number(this.#store.meta("housekeeping_at") ?? 0);
-    if (housekeeping > 0 && this.#store.rows("SELECT 1 FROM inbox LIMIT 1").length > 0) candidates.push(housekeeping);
+    if (housekeeping > 0 && (this.#store.rows("SELECT 1 FROM inbox LIMIT 1").length ||
+      (hasTurnRecords(this.#store.sql) && this.#store.rows("SELECT 1 FROM turn_runs LIMIT 1").length))) candidates.push(housekeeping);
     // (What is owed the registry of the messages this conversation holds something made from: soon.)
     if (this.#store.meta("holders_sync") !== undefined || this.#store.meta("holders_owed") !== undefined || this.#store.meta("holders_gone") !== undefined) candidates.push(Date.now() + 1_000);
     if (candidates.length === 0) return;
@@ -1099,11 +1102,18 @@ export class BrainAgent extends DurableObject<Env> {
 
   /** Once a day, removes what is finished and old. Nothing pending, running or recent is touched. */
   #housekeeping(now: number): void {
-    if (Number(this.#store.meta("housekeeping_at") ?? 0) > now) return;
-    this.#store.setMeta("housekeeping_at", String(now + 86_400_000));
+    const daily = Number(this.#store.meta("housekeeping_at") ?? 0) <= now;
+    const turnPurgeAt = Number(this.#store.meta("turn_purge_at") ?? 0);
+    if (!daily && !(turnPurgeAt > 0 && turnPurgeAt <= now)) return;
     const old = now - RETAIN_RECORDS_MS;
-    this.#store.turns?.purge(old);
     this.#store.transaction(() => {
+      if (purgeTurnRecords(this.#store.sql, old, now)) {
+        this.#store.setMeta("turn_purge_at", String(now + 2 * 60_000));
+      } else if (turnPurgeAt) {
+        this.#store.sql.exec("DELETE FROM meta WHERE key='turn_purge_at'");
+      }
+      if (!daily) return;
+      this.#store.setMeta("housekeeping_at", String(now + 86_400_000));
       this.#store.sql.exec("DELETE FROM github_low_questions WHERE expires<?",old);
       this.#store.sql.exec("DELETE FROM github_operation_origins WHERE expires<?",old);
       this.#store.sql.exec("DELETE FROM github_operation_locks WHERE expires<=?",now);

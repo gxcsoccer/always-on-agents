@@ -3,8 +3,9 @@ import { registry } from "../src/registry";
 import type { Env } from "../src/env";
 import { runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
+import { WorkflowQueue } from "../src/brain/workflow-queue";
 import { BrainStore } from "../src/brain/store";
-import { TurnRuns } from "../src/brain/turn-runs";
+import { TurnRuns, purgeTurnRecords } from "../src/brain/turn-runs";
 import { canTransition, outcomeReasons, runOutcomes, type RunOutcome } from "../src/run-panel";
 import { runPanelRoute } from "../src/run-panel-route";
 
@@ -53,6 +54,118 @@ describe("persisted turn outcomes", () => {
     const panel = persisted.panel(persisted.get(a)!,true,false,null);
     expect(panel).toMatchObject({outcome:"delivered",reason_code:"channel_accepted",steps:[],deliveries:[],subject:null,root_trace_id:null,can:{stop:false}});
   }));
+
+  it("removes expired outcomes and spans using the native owners of live work", () => withStorage(state => {
+    const db = state.storage.sql, turns = new TurnRuns(db);
+    const now = Date.now(), old = now - 31 * 86_400_000, cutoff = now - 30 * 86_400_000;
+    const stale = ["executing","waiting_confirmation","waiting_grant","paused"] as const;
+    for (const outcome of stale) {
+      const id = turns.admit("fixture",outcome,workflow,old);
+      db.exec("UPDATE turn_runs SET outcome=? WHERE id=?",outcome,id);
+      turns.start(id,"old","executor","work",old);
+      turns.start(id,"late","receipt","send",now);
+    }
+    const live = turns.admit("run","active",workflow,old);
+    const orphan = turns.admit("run","orphan",workflow,old);
+    for (const key of ["active","orphan"])
+      db.exec("INSERT INTO runs(id,session_id,status,started_at) VALUES(?,'s','running',?)",key,old);
+    db.exec("INSERT OR REPLACE INTO meta(key,value) VALUES('active_run','active')");
+    const task = turns.admit("task","child",workflow,old);
+    db.exec(`INSERT INTO tasks(id,op_id,worker,title,brief,session_key,status,created_at,updated_at)
+      VALUES('child','op','worker','task','brief','s','running',?,?)`,old,old);
+    turns.start(live,"old","executor","work",old);
+    turns.start(live,"recent","executor","work",now);
+    const fresh = turns.admit("fixture","recent",workflow,now);
+    turns.start(fresh,"retained","receipt","send",old);
+    purgeTurnRecords(db,cutoff,now);
+    for (const outcome of stale) expect(turns.from("fixture",outcome)).toBeUndefined();
+    expect(turns.get(orphan)).toBeUndefined();
+    for (const id of [live,task,fresh]) expect(turns.get(id)).toBeDefined();
+    expect(db.exec("SELECT attempt_key FROM spans ORDER BY attempt_key").toArray()).toEqual([
+      {attempt_key:"old"},{attempt_key:"recent"},{attempt_key:"retained"},
+    ]);
+    db.exec("UPDATE runs SET status='done' WHERE id='active'");
+    db.exec("UPDATE tasks SET status='succeeded' WHERE id='child'");
+    purgeTurnRecords(db,cutoff,now);
+    expect(turns.get(live)).toBeUndefined();
+    expect(turns.get(task)).toBeUndefined();
+    expect(db.exec("SELECT attempt_key FROM spans").toArray()).toEqual([{attempt_key:"retained"}]);
+  }));
+
+  it("keeps unfinished deliveries, grant questions and merged inputs with an active batch", () => withStorage(state => {
+    const db = state.storage.sql, turns = new TurnRuns(db);
+    const now = Date.now(), old = now - 31 * 86_400_000, cutoff = now - 30 * 86_400_000;
+    const noticeKey = JSON.stringify(["binding",1,"paused",""]);
+    const questionKey = JSON.stringify(["binding",1,"confirm","attempt"]);
+    const notice = turns.admit("workflow_lifecycle",noticeKey,workflow,old);
+    const question = turns.admit("workflow_lifecycle",questionKey,workflow,old);
+    const draft = turns.admit("outbox","draft",workflow,old);
+    for (const idem of ["workflow-grant:"+noticeKey,"draft"])
+      db.exec("INSERT INTO outbox(idem,target,text,status,next_at,created_at) VALUES(?,'{}','','draft',?,?)",idem,old,old);
+    db.exec("INSERT INTO meta(key,value) VALUES('workflow-grant-prompt:binding',?)",
+      JSON.stringify({idem:"workflow-grant:"+questionKey,expires:now+1000}));
+    new WorkflowQueue(state.storage,"fixture","binding");
+    db.exec("CREATE TABLE IF NOT EXISTS workflow_jobs(id TEXT PRIMARY KEY,generation INTEGER,source TEXT,config TEXT,started INTEGER)");
+    db.exec("INSERT INTO workflow_jobs(id,generation,source,config,started) VALUES('binding',1,'{}','{}',?)",old);
+    db.exec("INSERT INTO workflow_batches(id,binding,generation,state) VALUES('batch','binding',1,'sealed')");
+    const parent = turns.admit("workflow","batch",workflow,old);
+    const input = turns.admit("workflow_input",JSON.stringify(["binding","input"]),workflow,old);
+    turns.merge(input,parent);
+    db.exec("UPDATE turn_runs SET decided=? WHERE id=?",old,input);
+    purgeTurnRecords(db,cutoff,now);
+    for (const id of [draft,notice,question,parent,input]) expect(turns.get(id)).toBeDefined();
+    db.exec("UPDATE workflow_batches SET state='done'");
+    db.exec("UPDATE outbox SET status='sent'");
+    purgeTurnRecords(db,cutoff,now+1001);
+    for (const id of [draft,notice,question,parent,input]) expect(turns.get(id)).toBeUndefined();
+  }));
+
+  it("schedules a full 500-turn batch again in two minutes and keeps daily housekeeping separate", async () => {
+    const stub = env.BRAIN.getByName("fixture:user:"+crypto.randomUUID());
+    await runInDurableObject(stub, async (brain,state) => {
+      const db = state.storage.sql;
+      new TurnRuns(db);
+      db.exec(`WITH RECURSIVE sequence(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM sequence WHERE i<502)
+        INSERT INTO turn_runs(id,outcome,reason,started,decided,authority)
+        SELECT 'old-'||i,'queued','input_queued',1,1,'{}' FROM sequence`);
+      const start = Date.now();
+      await brain.alarm();
+      const daily = db.exec("SELECT value FROM meta WHERE key='housekeeping_at'").one().value;
+      const followup = Number(db.exec("SELECT value FROM meta WHERE key='turn_purge_at'").one().value);
+      expect(db.exec("SELECT count(*) AS n FROM turn_runs").one().n).toBe(2);
+      expect(followup).toBeGreaterThanOrEqual(start + 120_000);
+      expect(followup).toBeLessThanOrEqual(Date.now() + 120_000);
+      expect(await state.storage.getAlarm()).toBe(followup);
+      db.exec("UPDATE meta SET value='1' WHERE key='turn_purge_at'");
+      await brain.alarm();
+      expect(db.exec("SELECT count(*) AS n FROM turn_runs").one().n).toBe(0);
+      expect(db.exec("SELECT value FROM meta WHERE key='turn_purge_at'").toArray()).toEqual([]);
+      expect(db.exec("SELECT value FROM meta WHERE key='housekeeping_at'").one().value).toBe(daily);
+    });
+  });
+
+  it.runIf(env.RUN_OUTCOMES !== "record")("purges existing records on a rollback alarm and leaves untouched scopes without capture tables", async () => {
+    for (const recorded of [false,true]) {
+      const stub = env.BRAIN.getByName("fixture:user:"+crypto.randomUUID());
+      const old = Date.now()-31*86_400_000;
+      await runInDurableObject(stub, async (brain,state) => {
+        const store = new BrainStore(state,"off");
+        expect(store.turns).toBeUndefined();
+        if (recorded) {
+          const turns = new TurnRuns(state.storage.sql);
+          const id = turns.admit("fixture","old",workflow,old);
+          turns.start(id,"old","executor","work",old);
+        }
+        await brain.alarm();
+        const names = store.rows("SELECT name FROM sqlite_master WHERE name IN ('turn_runs','spans')");
+        expect(names).toHaveLength(recorded ? 2 : 0);
+        if (recorded) {
+          expect(store.rows("SELECT id FROM turn_runs")).toEqual([]);
+          expect(store.rows("SELECT span_id FROM spans")).toEqual([]);
+        }
+      });
+    }
+  });
 
   it("keeps a shown wait, timeout and native receipt independent from the selected viewer", () => withStorage(state => {
     const turns = new TurnRuns(state.storage.sql), now = Date.now();
