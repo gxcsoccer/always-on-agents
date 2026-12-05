@@ -71,24 +71,27 @@ export async function workflowPage(
 ) {
   const scope = s.scope();
   const { viewer, who, admin, chat } = authority;
-  if (scope.tenant !== viewer.tenant || !viewer.entry) return [];
+  if (scope.tenant !== viewer.tenant || !viewer.entry) return {rows:[], incomplete:false};
   let rows = definitions(s, id, after);
-  if (!rows.length) return [];
+  if (!rows.length) return {rows:[], incomplete:false};
   // The web session has no consent to open chat DMs in stage A.
-  if (!await workflowPlaceVisible(env, scope, viewer, who, admin)) {
-    if (!id || !admin || scope.kind !== "user") return [];
+  const visible = await workflowPlaceVisible(env, scope, viewer, who, admin);
+  if (visible === "unknown") return {rows:[], incomplete:true};
+  if (!visible) {
+    if (!id || !admin || scope.kind !== "user") return {rows:[], incomplete:false};
     // A known definition can be stopped without disclosing its place or admitting a run listing.
     const def = JSON.parse(rows[0].value) as Confirmed;
     const { state, generation } = def.active;
     const parked = state === "active" && has(s, "workflow_batches") && parkedWorkflow(s, id, generation);
-    return [{
+    return {rows:[{
       view: "operational", id, status: parked ? "paused" : state, generation,
       etag: await version(s, id, def), can: { stop: state !== "stopped" },
-    } satisfies OperationalWorkflowDetail];
+    } satisfies OperationalWorkflowDetail], incomplete:false};
   }
   const repos = new Map<string, { fullName: string } | undefined>();
   const items: (WorkflowItem & Partial<Pick<WorkflowDetail, "etag" | "recentTurns">>)[] = [];
-  let standing: boolean | undefined = viewer.linked && !admin ? true : undefined;
+  let standing: Awaited<ReturnType<typeof standsInChat>> | undefined = viewer.linked && !admin ? "yes" : undefined;
+  let incomplete = false;
   const names = new Map<string, string>();
   const named: { name?: string } = {};
   for (;;) {
@@ -105,17 +108,10 @@ export async function workflowPage(
           chat.realm !== spec.setter.entry.realm
         )
           continue;
-        standing ??=
-          (await standsInChat(
-            env,
-            who.chat_app_id,
-            scope.id,
-            who.open_id,
-            who.tenant_key,
-            named,
-          )) === "yes";
-        if (standing && named.name) names.set(spec.setter.entry.realm, named.name);
-        if (!standing) continue;
+        standing ??= await standsInChat(env, who.chat_app_id, scope.id, who.open_id, who.tenant_key, named);
+        if (standing === "unknown") incomplete = true;
+        if (standing !== "yes") continue;
+        if (named.name) names.set(spec.setter.entry.realm, named.name);
       }
       if (scope.kind === "chat" && !names.has(spec.setter.entry.realm)) {
         const origin = githubEntry(viewer.tenant, spec.setter.entry);
@@ -228,13 +224,13 @@ export async function workflowPage(
         ...(last ? { lastTurn: { at: last.at, outcome: last.outcome, workId: last.workId, ...(last.run !== undefined && { run: last.run }) } } : {}),
         ...(id ? { recentTurns, etag: await version(s, id, def) } : {}),
       });
-      if (items.length >= limit) return items;
+      if (items.length >= limit) return {rows:items, incomplete};
     }
     if (id || rows.length < 100) break;
     after = rows[rows.length - 1].id;
     rows = definitions(s, id, after);
   }
-  return items;
+  return {rows:items, incomplete};
 }
 
 export async function stopWorkflow(
@@ -252,6 +248,7 @@ export async function stopWorkflow(
   const db = registry(env);
   const scope = s.scope();
   const sourceMember = await workflowPlaceVisible(env, scope, viewer, role.who, role.admin);
+  if (sourceMember === "unknown") return "unavailable";
   if (!sourceMember && !(role.admin && scope.kind === "user")) return "missing";
   const actor = JSON.stringify(snapshot(viewer.entry));
   const receiptKey = JSON.stringify([actor, key]);
@@ -275,8 +272,11 @@ export async function stopWorkflow(
     }
   }
   if (!def) return "missing";
-  if (!canControl(role, def.active.spec.setter.entry))
-    return (await workflowPage(env, s, role, id)).length ? "forbidden" : "missing";
+  if (!canControl(role, def.active.spec.setter.entry)) {
+    const page = await workflowPage(env, s, role, id);
+    if (page.incomplete) return "unavailable";
+    return page.rows.length ? "forbidden" : "missing";
+  }
   const target = JSON.stringify([s.scopeName(), id, expected]);
   const existing = await db.workflowStopKey(viewer.tenant, actor, key);
   if (existing && existing !== target) return "conflict";

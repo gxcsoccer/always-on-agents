@@ -1265,7 +1265,11 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
     lookup.mockRejectedValueOnce(new LinkLookupUnavailable("permission"));
     expect((await browser(path)).status).toBe(503);
     world.membersDown = true;
-    expect((await browser(path)).status).toBe(503);
+    const partial = await browser(path);
+    expect(partial.status).toBe(200);
+    expect(await partial.json()).toMatchObject({
+      affects: { timers: [], workflows: [], hasHiddenDependents: true },
+    });
     world.membersDown = false;
     const operator = await exports.default.fetch(
       new Request("https://console.test/v1/agents/" + TENANT + "/" + path, {
@@ -1297,6 +1301,66 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
     ).toEqual([groupFlow.id]);
     await rest(direct.stub);
     expect(await state(direct)).toMatchObject([{ state: "paused" }]);
+  }, 15_000);
+
+  it("keeps verified group results when another group's membership cannot be checked", async () => {
+    const fixture = await authorizeMember();
+    const missing = fixture.group + "_missing";
+    await admin("POST", "tenants/" + TENANT + "/chat-repos", { chat: missing, repo: PRIVATE });
+    await activate(fixture, PRIVATE);
+    await activate(fixture, PRIVATE, false, missing);
+    const { browser, connect } = await linkedBrowser(fixture.member);
+    connect();
+    const known = await (
+      await browser("workflows")
+    ).json<{ items: WorkflowItem[]; incomplete?: true }>();
+    expect(known.incomplete).toBeUndefined();
+    const good = known.items.find((item) => item.scope.id === fixture.group)!;
+    const unavailable = known.items.find((item) => item.scope.id === missing)!;
+    const path = "workflows/" + unavailable.id;
+    const version = (await browser(path)).headers.get("etag")!;
+    const grant = "connectors/github/authorizations/" + fixture.row.id;
+    const visible = await (
+      await browser(grant)
+    ).json<{ affects: { hasHiddenDependents?: true } }>();
+    expect(visible.affects.hasHiddenDependents).toBeUndefined();
+    world.left.add(missing); // Feishu says the bot is no longer in this specific chat.
+    const chatMember = await agentRequest(fixture.key, fixture.other, "workflows");
+    expect(await chatMember.json()).toMatchObject({
+      incomplete: true,
+      items: expect.arrayContaining([expect.objectContaining({ id: good.id })]),
+    });
+    expect((await agentRequest(fixture.key, fixture.other, path)).status).toBe(503);
+    const list = await browser("workflows");
+    expect(list.status).toBe(200);
+    const body = await list.json<{ items: WorkflowItem[]; incomplete?: true }>();
+    expect(body.incomplete).toBe(true);
+    expect(body.items.map((item) => item.id)).toContain(good.id);
+    expect(JSON.stringify(body)).not.toContain(missing);
+    expect((await browser(path)).status).toBe(503);
+    expect(
+      (
+        await browser(path + "/stop", "POST", {
+          "If-Match": version,
+          "Idempotency-Key": "unknown-place",
+        })
+      ).status,
+    ).toBe(503);
+    for (const response of [
+      await browser(grant),
+      await browser(grant, "DELETE", {
+        "If-Match": '"' + fixture.row.authorization.version + '"',
+        "Idempotency-Key": "partial-preview",
+      }),
+    ]) {
+      expect(response.status).toBe(200);
+      const { affects } = await response.json<{ affects: unknown }>();
+      expect(affects).toEqual({
+        workflows: [{ id: good.id, name: good.name }],
+        timers: [],
+        hasHiddenDependents: true,
+      });
+    }
   }, 15_000);
 
   it("keeps other people's private places and runs out of native and inherited admin lists", async () => {

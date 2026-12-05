@@ -3,7 +3,7 @@ import { adminAttribution, linkIsCurrent, liveViewerAdmin, viewerChatEntry, type
 import { canonicalTurnIdSql, hasTurnRecords, purgeTurnRecords } from "./turn-runs";
 import { mayStopTurn } from "./turn-stops";
 import { actingFor, ownedBy } from "../person-identity";
-import { linkedGroupVisible, verifiedGithubEntry } from "../connectors/github-viewer";
+import { verifiedGithubEntry } from "../connectors/github-viewer";
 import { lowReply, lowHolds } from "./github-low-approvals";
 import { githubWriteMode } from "../connectors/github-dispatch";
 import { shadow } from "../connector-shadow";
@@ -926,9 +926,12 @@ export class BrainAgent extends DurableObject<Env> {
     const chat = viewerChatEntry({...viewer, linked:groupLink});
     if (chat && authority.entry?.issuer === "feishu" && authority.entry.realm === chat.realm) {
       const who = await verifiedGithubEntry(this.env,scope.tenant,chat);
-      if (who) member = scope.kind === "user" ? owner && scope.id === who.open_id :
-        scope.kind === "chat" && (groupLink ? await linkedGroupVisible(this.env, scope, who) :
-          await standsInChat(this.env,who.chat_app_id,scope.id,who.open_id,who.tenant_key) === "yes");
+      if (who && scope.kind === "user") member = owner && scope.id === who.open_id;
+      if (who && scope.kind === "chat") {
+        const standing = await standsInChat(this.env,who.chat_app_id,scope.id,who.open_id,who.tenant_key);
+        if (standing === "unknown") throw new Error("Group membership is temporarily unavailable");
+        member = standing === "yes";
+      }
     }
     const admin = viewer.role === "agentAdmin";
     if (!member && !admin) return null;

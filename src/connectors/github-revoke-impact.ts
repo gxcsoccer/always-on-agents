@@ -1,3 +1,4 @@
+import type { PlaceVisibility } from "./github-viewer";
 import { appendImpact, type Affects, type GrantImpact, type RevokedGrant } from "../workflow-types";
 import type { Env } from "../env";
 import { backfillWorkflowIndex } from "../workflow-index";
@@ -69,7 +70,7 @@ export async function deliverRevocation(env: Env, storage: DurableObjectStorage,
 }
 
 export async function deliveredImpact(
-  storage: DurableObjectStorage, version: string, visible?: (scope: string) => boolean | Promise<boolean>,
+  storage: DurableObjectStorage, version: string, visible?: (scope: string) => Promise<PlaceVisibility>,
 ) {
   const results = "console-impact:" + version + ":";
   const affects: Affects = { timers: [], workflows: [] };
@@ -82,7 +83,7 @@ export async function deliveredImpact(
     });
     for (const [scope, found] of rows) {
       startAfter = scope;
-      appendImpact(affects, found, !visible || await visible(scope.slice(results.length)));
+      appendImpact(affects, found, !visible || (await visible(scope.slice(results.length))) === true);
     }
     if (rows.size < 64) return affects;
   }

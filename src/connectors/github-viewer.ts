@@ -20,24 +20,21 @@ export async function verifiedGithubEntry(env: Env, tenant: string, entry: Entry
   return who && (await registry(env).feishuApp(who.chat_app_id))?.tenant === tenant ? who : undefined;
 }
 
-/** Stage A uses only group places where the linked chat member still has access. */
-export async function linkedGroupVisible(env: Env, scope: Scope, who: ReturnType<typeof githubEntry>) {
-  if (!who || scope.tenant !== who.tenant || scope.kind !== "chat") return false;
-  const standing = await standsInChat(env, who.chat_app_id, scope.id, who.open_id, who.tenant_key);
-  if (standing === "unknown") throw new Error("Group membership is temporarily unavailable");
-  return standing === "yes";
-}
+export type PlaceVisibility = boolean | "unknown";
 
 /** Workflow and dependency lists expose a place's id, name and recent turns.
  * Knowing a specific run id confers no right to discover the containing private place. */
-export function workflowPlaceVisible(
+export async function workflowPlaceVisible(
   env: Env, scope: Scope, viewer: ViewerIdentity, who: ReturnType<typeof githubEntry>, admin: boolean,
-): boolean | Promise<boolean> {
+): Promise<PlaceVisibility> {
   if (!viewer.entry) return false;
   if (scope.kind === "user") {
     const actual = viewer.entry;
     if (actual?.issuer === "web") return actual.realm === scope.tenant && actual.subject === scope.id;
     return actual?.issuer === "feishu" && !!who && who.tenant === scope.tenant && who.open_id === scope.id;
   }
-  return !viewer.linked || admin || linkedGroupVisible(env, scope, who);
+  if (!viewer.linked || admin) return true;
+  if (!who || scope.tenant !== who.tenant || scope.kind !== "chat") return false;
+  const standing = await standsInChat(env, who.chat_app_id, scope.id, who.open_id, who.tenant_key);
+  return standing === "unknown" ? "unknown" : standing === "yes";
 }
