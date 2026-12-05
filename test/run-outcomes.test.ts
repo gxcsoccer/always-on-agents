@@ -86,6 +86,21 @@ describe("persisted turn outcomes", () => {
     expect(turns.get(id)?.revision).toBe(final.revision);
   }));
 
+  it("refreshes a verified wait without counting a replay or choosing between ambiguous identities", () => withStorage(state => {
+    const turns = new TurnRuns(state.storage.sql);
+    const actor = {issuer:"fixture",realm:"a",subject:"member"};
+    const turn = turns.admit("inbound","first",{kind:"chat",entry:actor},10);
+    const other = turns.admit("inbound","second",{kind:"chat",entry:{...actor,realm:"b"}},11);
+    turns.merge(other,turn);
+    turns.decide(turn,"deciding","input_admitted");
+    expect(turns.waitEntry(turn,actor.subject)).toBeNull();
+    turns.decide(turn,"waiting_confirmation","question_shown",null,null);
+    expect(turns.decide(turn,"waiting_confirmation","question_shown",actor,100)).toBe(true);
+    const revision = turns.get(turn)!.revision;
+    expect(turns.decide(turn,"waiting_confirmation","question_shown",actor,100)).toBe(false);
+    expect(turns.get(turn)!.revision).toBe(revision);
+  }));
+
   it("retires a superseded pending input without merging it into the replacement", () => withStorage(state => {
     const store = new BrainStore(state,"record"), turns = store.turns!;
     const input = {source:"feed",source_id:"first",kind:"message",session_key:"s",principal:{kind:"human",id:"member",explicit:true},text:"old",supersedes:{key:"item",at:1,void:false}} as const;

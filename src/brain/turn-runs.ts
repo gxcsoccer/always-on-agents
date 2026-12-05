@@ -95,9 +95,13 @@ export class TurnRuns {
   decide(id: string | undefined, to: RunOutcome, reason: ReasonCode, subject: Entry | null = null, deadline: number | null = null) {
     if (!id) return false;
     const row = this.get(id);
-    if (!row || !(outcomeReasons[to] as readonly string[]).includes(reason) || !canTransition(row.outcome,to,row.checkpoint ?? undefined)) return false;
+    if (!row || !(outcomeReasons[to] as readonly string[]).includes(reason)) return false;
+    const storedSubject = subject ? JSON.stringify(subject) : null;
+    const updatedWait = row.outcome === to && (to === "waiting_confirmation" || to === "waiting_grant")
+      && (row.subject !== storedSubject || row.deadline !== deadline);
+    if (!updatedWait && !canTransition(row.outcome,to,row.checkpoint ?? undefined)) return false;
     this.db.exec("UPDATE turn_runs SET outcome=?,reason=?,subject=?,revision=revision+1,decided=?,checkpoint=?,deadline=?,ended=? WHERE id=? AND revision=?",
-      to,reason,subject ? JSON.stringify(subject) : null,Date.now(),to === "paused" || to === "unknown" ? row.outcome : null,deadline,openOutcome(to) ? null : Date.now(),id,row.revision);
+      to,reason,storedSubject,Date.now(),to === "paused" || to === "unknown" ? row.outcome : null,deadline,openOutcome(to) ? null : Date.now(),id,row.revision);
     return true;
   }
   merge(member: string, canonical: string) {
@@ -152,11 +156,11 @@ export class TurnRuns {
   }
   // An already closed child cannot settle siblings that are still working on the same input.
   private hasOutstanding(turn: string) {
-    return !!this.db.exec(`SELECT 1 FROM turn_origins a WHERE a.turn=? AND (
+    return this.db.exec(`SELECT 1 FROM turn_origins a WHERE a.turn=? AND (
       (a.kind='task' AND EXISTS (SELECT 1 FROM tasks t WHERE t.id=a.source AND t.status NOT IN ('succeeded','failed','lost','cancelled'))) OR
       (a.kind='request' AND EXISTS (SELECT 1 FROM continuations c WHERE c.id=a.source AND c.status IN ('waiting','resuming','answering'))) OR
       (a.kind='run' AND EXISTS (SELECT 1 FROM runs r WHERE r.id=a.source AND r.status='running'))
-    ) LIMIT 1`,turn).toArray().length;
+    ) LIMIT 1`,turn).toArray().length > 0;
   }
 
   childClosed(kind: "request" | "task", source: string) {
