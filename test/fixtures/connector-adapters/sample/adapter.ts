@@ -5,7 +5,8 @@ const input: Schema = { type: "object", properties: { item: { type: "integer", m
   required: ["item"], additionalProperties: false };
 export const bundle: Bundle = { connector: "sample", schemaVersion: 1, declarations: [
   { kind: "connection", key: "access", revision: 1, label, identities: [], anonymousPublicRead: true,
-    requirements: [{ key: "visible", label, reason: label, events: [], permissions: {} }],
+    requirements: [{ key: "visible", label, reason: label, events: [], permissions: {} },
+      { key: "receive", label, reason: label, events: ["changed"], permissions: {} }],
     observe: "observed", fixLink: "repair" },
   { kind: "tool", key: "item.read", revision: 1, label, description: label,
     connection: "access", tier: "read", needs: ["visible"], identities: ["anonymous"],
@@ -15,7 +16,7 @@ export const bundle: Bundle = { connector: "sample", schemaVersion: 1, declarati
     suggestedTools: ["item.read"], files: { en: "skills/read.md", "zh-CN": "skills/read.zh.md" } },
   { kind: "channel", key: "updates", revision: 1, label, connection: "access", places: ["resourceThread"],
     verify: "verifyEvent", dedupe: "key", normalize: "events", routeReply: "destination", standing: "standing", deliver: "deliver" },
-  { kind: "trigger", key: "item.changed", revision: 1, label, connection: "access", needs: [],
+  { kind: "trigger", key: "item.changed", revision: 1, label, connection: "access", needs: ["receive"],
     input, source: "event", resource: "item", channel: "updates", event: "changed", match: "matches" },
   { kind: "trigger", key: "item.check", revision: 1, label, connection: "access", needs: ["visible"],
     input, source: "schedule", cadence: "recurring", resource: "item",

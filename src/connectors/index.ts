@@ -11,6 +11,7 @@ import type { Env } from "../env";
 import type { InboundEvent, Principal, Scope, Target } from "../events";
 import type { CurrentRevision, ApprovalQuestion, Connector, ConnectorTool, Holds, OutboundMessage, Outcome, Picture, PictureRef, Pressed, Presser, Quoted, Receipt, Shows, Standing } from "./types";
 import { isOn } from "./off";
+import { isConnectorName } from "./connector-name";
 import { DeliveryVoid } from "./types";
 
 export { isOn };
@@ -18,11 +19,10 @@ export { isOn };
 export type * from "./types";
 export { DeliveryDeferred, DeliveryGone, DeliveryRejected, DeliveryVoid, isSettled, isWaiting, markOf } from "./types";
 
-const RESERVED = new Set(["admin", "worker", "timer", "system"]);
 const byName = new Map<string, Connector>();
 const toolNames = new Set<string>();
 for (const connector of config.connectors) {
-  if (!/^[a-z][a-z0-9-]{0,31}$/.test(connector.name) || RESERVED.has(connector.name)) throw new Error(`"${connector.name}" cannot be a connector's name`);
+  if (!isConnectorName(connector.name)) throw new Error(`"${connector.name}" cannot be a connector's name`);
   if (byName.has(connector.name)) throw new Error(`two connectors are named "${connector.name}"`);
   for (const tool of connector.tools ?? []) {
     if (toolNames.has(tool.name) || TOOLS.some((own) => own.name === tool.name)) throw new Error(`two tools are named "${tool.name}"`);

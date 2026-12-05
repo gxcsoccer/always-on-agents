@@ -1,3 +1,4 @@
+import { isConnectorName } from "../connector-name";
 import type { Bundle } from "./types";
 
 type Check = (value: unknown, path: string) => void;
@@ -67,9 +68,16 @@ const refs = uniqueList(string);
 const grantKinds = ["installation", "personalOAuth", "localLogin"];
 const vias = choices("callerCard", "callerReply", "providerReply");
 const gate = shape({ mode: choices("never", "once", "always", "auto", "steered"), via: uniqueList(vias) });
-const header = { key: string, revision: minimum(1), label: text };
+const connectorName: Check = (value, path) => {
+  if (!isConnectorName(value)) fail(path, "invalid connector name");
+};
+const declarationKey: Check = (value, path) => {
+  if (typeof value !== "string" || !/^[a-z][a-zA-Z0-9._-]{0,63}$/.test(value)) fail(path, "invalid declaration key");
+};
+const header = { key: declarationKey, revision: minimum(1), label: text };
 const reserved = new Set([
   "caller", "callerid", "calleridentity", "principal", "entryidentity", "personid", "executor", "identity", "accountid",
+  "apikey", "bearer", "secret", "password",
   "credential", "credentials", "credentialid", "token", "accesstoken", "refreshtoken", "authorization",
   "grant", "grants", "grantid", "grantgeneration", "installation", "installationid", "destination", "destinationid", "destinationoverride",
   "approval", "approvals", "approvalmethod", "approver", "approverid", "claim", "claimticket",
@@ -101,6 +109,7 @@ function schema(modelInput: boolean): Check {
           if (!Object.hasOwn(properties, key)) fail(path, "undeclared required property " + key);
         }
         for (const key of Object.keys(properties)) {
+          if (modelInput && !/^[a-zA-Z][a-zA-Z0-9_]*$/.test(key)) fail(path, "invalid input property " + key);
           if (modelInput && reserved.has(key.replace(/[^a-z0-9]/gi, "").toLowerCase()))
             fail(path, "host-owned input " + key);
         }
@@ -146,5 +155,5 @@ const declarations: Check = (value, path) => {
 };
 
 export function validateBundle(data: unknown): asserts data is Bundle {
-  shape({ schemaVersion: choices(1), connector: string, declarations: list(declarations) })(data, "bundle");
+  shape({ schemaVersion: choices(1), connector: connectorName, declarations: list(declarations) })(data, "bundle");
 }

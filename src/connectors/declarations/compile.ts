@@ -1,4 +1,4 @@
-import type { Binding, Bundle, Decl, Slot } from "./index";
+import type { Binding, Bundle, Decl, Schema, Slot } from "./index";
 import { digest, freeze, snapshot, type Immutable } from "./content";
 import { validateBundle } from "./validate";
 
@@ -19,6 +19,39 @@ export type Catalog = Immutable<{ digest: string; bundles: (ManifestEntry & { di
 
 function compare(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
+}
+// These arrays describe membership, not preference. Approval routes are alternatives
+// identified by (via, as); the host checks the decision, never the position in this list.
+// Canonicalize only the validated snapshot; input property names may themselves be "enum" or "needs".
+function canonicalSchema(schema: Schema): void {
+  if (schema.type === "string") schema.enum?.sort(compare);
+  if (schema.type === "array") canonicalSchema(schema.items);
+  if (schema.type === "object") {
+    schema.required.sort(compare);
+    Object.values(schema.properties).forEach(canonicalSchema);
+  }
+}
+function canonicalDeclaration(d: Decl): void {
+  if ("input" in d) canonicalSchema(d.input);
+  if ("needs" in d) d.needs.sort(compare);
+  switch (d.kind) {
+    case "connection":
+      d.identities.sort((a, b) => compare(a.kind, b.kind));
+      d.requirements.sort((a, b) => compare(a.key, b.key));
+      for (const need of d.requirements) need.events.sort(compare);
+      break;
+    case "tool":
+      canonicalSchema(d.output);
+      d.identities.sort(compare);
+      d.approval.via.sort(compare);
+      if (d.tier === "proposeHighWrite") d.routes.sort((a, b) => compare(a.via,b.via) || compare(a.as,b.as));
+      break;
+    case "channel": d.places.sort(compare); break;
+    case "skill": d.suggestedTools.sort(compare); break;
+    case "trigger":
+      if (d.source === "schedule" && d.changeProbe) canonicalSchema(d.changeProbe.input);
+      break;
+  }
 }
 function unique<T>(items: readonly T[], key: (item: T) => string, label: string): Map<string, T> {
   const result = new Map<string, T>();
@@ -54,6 +87,7 @@ function checkedEntry(registration: Registration): ManifestEntry {
       throw new Error("unknown binding field: " + binding.name);
   }
   const used = new Set<string>();
+  const usedFiles = new Set<string>();
   function bind(name: string, slot: Slot): void {
     const found = handlers.get(name);
     if (!found || found.slot !== slot || typeof found.run !== "function")
@@ -86,6 +120,7 @@ function checkedEntry(registration: Registration): ManifestEntry {
         }
       }
     }
+    canonicalDeclaration(d);
     switch (d.kind) {
       case "connection":
         unique(d.identities, i => i.kind, "identity");
@@ -121,6 +156,7 @@ function checkedEntry(registration: Registration): ManifestEntry {
         bind(d.readback, "readback");
         break;
       case "channel":
+        if (!d.places.length) throw new Error("channel has no places: " + d.key);
         bind(d.verify, "channel.verify");
         for (const slot of ["dedupe", "normalize", "routeReply", "standing", "deliver"] as const) bind(d[slot], slot);
         break;
@@ -128,6 +164,7 @@ function checkedEntry(registration: Registration): ManifestEntry {
         for (const path of Object.values(d.files)) {
           filePath(path);
           if (!path.endsWith(".md") || !Object.hasOwn(files, path)) throw new Error("missing bundle Markdown: " + path);
+          usedFiles.add(path);
         }
         for (const tool of d.suggestedTools) ref("tool", tool);
         break;
@@ -135,6 +172,9 @@ function checkedEntry(registration: Registration): ManifestEntry {
         bind(d.resource, "resource");
         if (d.source === "event") {
           if (ref("channel", d.channel).connection !== d.connection) throw new Error("event channel connection mismatch");
+          const requirements = ref("connection", d.connection).requirements;
+          if (!requirements.some(r => d.needs.includes(r.key) && r.events.includes(d.event)))
+            throw new Error("trigger event missing from its requirements: " + d.event);
           bind(d.match, "match");
         } else if (d.changeProbe) {
           const reader = ref("tool", d.changeProbe.readTool);
@@ -144,6 +184,9 @@ function checkedEntry(registration: Registration): ManifestEntry {
         }
         break;
     }
+  }
+  for (const path of Object.keys(files)) {
+    if (!usedFiles.has(path)) throw new Error("unreferenced bundle file: " + path);
   }
   for (const name of handlers.keys()) {
     if (!used.has(name)) throw new Error("unreferenced handler: " + name);
