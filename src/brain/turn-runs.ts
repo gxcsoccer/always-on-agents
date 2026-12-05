@@ -67,24 +67,34 @@ export function hasTurnRecords(db: SqlStorage) {
 
 export function purgeTurnRecords(db: SqlStorage, before: number, now: number) {
   if (!hasTurnRecords(db)) return;
-  db.exec("DELETE FROM spans WHERE started_at<?", before);
   const hasBatchOwners = db.exec(`SELECT name FROM sqlite_master WHERE type='table'
     AND name IN ('workflow_jobs','workflow_batches')`).toArray().length === 2;
   // Each owner supplies its native state. A historical panel outcome cannot keep its own record alive.
-  const workflow = hasBatchOwners ? `OR (o.kind='workflow' AND EXISTS (
-    SELECT 1 FROM workflow_batches b JOIN workflow_jobs j ON j.id=b.binding AND j.generation=b.generation
-    WHERE b.id=o.source AND (b.state IN ('open','sealed') OR (b.state='running' AND b.until_at>?2))))` : "";
-  db.exec(`DELETE FROM turn_runs WHERE decided<?1 AND NOT EXISTS (
-    SELECT 1 FROM turn_origins o WHERE o.turn=turn_runs.id AND (
+  // A merged workflow_input is still owned by its canonical batch until that batch settles.
+  const workflow = hasBatchOwners ? `AND NOT EXISTS (
+    SELECT 1 FROM turn_origins parent
+    JOIN workflow_batches b ON b.id=parent.source
+    JOIN workflow_jobs j ON j.id=b.binding AND j.generation=b.generation
+    WHERE parent.kind='workflow' AND parent.turn=coalesce(candidate.merged_into,candidate.id)
+      AND (b.state IN ('open','sealed') OR (b.state='running' AND b.until_at>?2)))` : "";
+  // Delete whole turns. ON DELETE CASCADE removes only their origins and spans.
+  db.exec(`DELETE FROM turn_runs WHERE id IN (
+    SELECT candidate.id FROM turn_runs candidate WHERE candidate.decided<?1 AND NOT EXISTS (
+    SELECT 1 FROM turn_origins o WHERE o.turn=candidate.id AND (
       (o.kind='run' AND o.source=(SELECT value FROM meta WHERE key='active_run')
         AND EXISTS (SELECT 1 FROM runs WHERE id=o.source AND status='running')) OR
       (o.kind='task' AND EXISTS (SELECT 1 FROM tasks WHERE id=o.source AND status IN ('dispatching','running','needs_input','unconfirmed'))) OR
       (o.kind='request' AND EXISTS (SELECT 1 FROM continuations WHERE id=o.source AND ended_at IS NULL
         AND until>?2 AND status IN ('waiting','resuming','answering'))) OR
       (o.kind='inbound' AND EXISTS (SELECT 1 FROM inbox WHERE id=o.source AND status='pending')) OR
-      (o.kind='outbox' AND EXISTS (SELECT 1 FROM outbox WHERE idem=o.source AND status='pending'))
-      ${workflow}
-    ))`, before, now);
+      (o.kind IN ('workflow_lifecycle','outbox') AND EXISTS (
+        SELECT 1 FROM outbox WHERE idem=CASE o.kind WHEN 'workflow_lifecycle' THEN 'workflow-grant:'||o.source ELSE o.source END
+        AND status IN ('pending','draft'))) OR
+      (o.kind='workflow_lifecycle' AND EXISTS (
+        SELECT 1 FROM meta WHERE key='workflow-grant-prompt:'||json_extract(o.source,'$[0]')
+          AND json_extract(value,'$.idem')='workflow-grant:'||o.source
+          AND json_extract(value,'$.expires')>?2 AND coalesce(json_extract(value,'$.declined'),0)=0))
+    )) ${workflow} ORDER BY candidate.rowid LIMIT 500)`, before, now);
 }
 
 /** A scope's own decision record. Sources are stable native keys, never audience credentials. */

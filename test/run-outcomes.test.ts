@@ -3,6 +3,7 @@ import { registry } from "../src/registry";
 import type { Env } from "../src/env";
 import { runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
+import { WorkflowQueue } from "../src/brain/workflow-queue";
 import { BrainStore } from "../src/brain/store";
 import { TurnRuns, purgeTurnRecords } from "../src/brain/turn-runs";
 import { canTransition, outcomeReasons, runOutcomes, type RunOutcome } from "../src/run-panel";
@@ -75,17 +76,60 @@ describe("persisted turn outcomes", () => {
     turns.start(live,"old","executor","work",old);
     turns.start(live,"recent","executor","work",now);
     const fresh = turns.admit("fixture","recent",workflow,now);
+    turns.start(fresh,"retained","receipt","send",old);
     purgeTurnRecords(db,cutoff,now);
     for (const outcome of stale) expect(turns.from("fixture",outcome)).toBeUndefined();
     expect(turns.get(orphan)).toBeUndefined();
     for (const id of [live,task,fresh]) expect(turns.get(id)).toBeDefined();
-    expect(db.exec("SELECT attempt_key FROM spans").toArray()).toEqual([{attempt_key:"recent"}]);
+    expect(db.exec("SELECT attempt_key FROM spans ORDER BY attempt_key").toArray()).toEqual([
+      {attempt_key:"old"},{attempt_key:"recent"},{attempt_key:"retained"},
+    ]);
     db.exec("UPDATE runs SET status='done' WHERE id='active'");
     db.exec("UPDATE tasks SET status='succeeded' WHERE id='child'");
     purgeTurnRecords(db,cutoff,now);
     expect(turns.get(live)).toBeUndefined();
     expect(turns.get(task)).toBeUndefined();
-    expect(db.exec("SELECT * FROM spans").toArray()).toEqual([]);
+    expect(db.exec("SELECT attempt_key FROM spans").toArray()).toEqual([{attempt_key:"retained"}]);
+  }));
+
+  it("keeps unfinished deliveries, grant questions and merged inputs with an active batch", () => withStorage(state => {
+    const db = state.storage.sql, turns = new TurnRuns(db);
+    const now = Date.now(), old = now - 31 * 86_400_000, cutoff = now - 30 * 86_400_000;
+    const noticeKey = JSON.stringify(["binding",1,"paused",""]);
+    const questionKey = JSON.stringify(["binding",1,"confirm","attempt"]);
+    const notice = turns.admit("workflow_lifecycle",noticeKey,workflow,old);
+    const question = turns.admit("workflow_lifecycle",questionKey,workflow,old);
+    const draft = turns.admit("outbox","draft",workflow,old);
+    for (const idem of ["workflow-grant:"+noticeKey,"draft"])
+      db.exec("INSERT INTO outbox(idem,target,text,status,next_at,created_at) VALUES(?,'{}','','draft',?,?)",idem,old,old);
+    db.exec("INSERT INTO meta(key,value) VALUES('workflow-grant-prompt:binding',?)",
+      JSON.stringify({idem:"workflow-grant:"+questionKey,expires:now+1000}));
+    new WorkflowQueue(state.storage,"fixture","binding");
+    db.exec("CREATE TABLE IF NOT EXISTS workflow_jobs(id TEXT PRIMARY KEY,generation INTEGER)");
+    db.exec("INSERT INTO workflow_jobs(id,generation) VALUES('binding',1)");
+    db.exec("INSERT INTO workflow_batches(id,binding,generation,state) VALUES('batch','binding',1,'sealed')");
+    const parent = turns.admit("workflow","batch",workflow,old);
+    const input = turns.admit("workflow_input",JSON.stringify(["binding","input"]),workflow,old);
+    turns.merge(input,parent);
+    db.exec("UPDATE turn_runs SET decided=? WHERE id=?",old,input);
+    purgeTurnRecords(db,cutoff,now);
+    for (const id of [draft,notice,question,parent,input]) expect(turns.get(id)).toBeDefined();
+    db.exec("UPDATE workflow_batches SET state='done'");
+    db.exec("UPDATE outbox SET status='sent'");
+    purgeTurnRecords(db,cutoff,now+1001);
+    for (const id of [draft,notice,question,parent,input]) expect(turns.get(id)).toBeUndefined();
+  }));
+
+  it("limits each housekeeping pass to 500 turns", () => withStorage(state => {
+    const db = state.storage.sql;
+    new TurnRuns(db);
+    db.exec(`WITH RECURSIVE sequence(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM sequence WHERE i<502)
+      INSERT INTO turn_runs(id,outcome,reason,started,decided,authority)
+      SELECT 'old-'||i,'queued','input_queued',1,1,'{}' FROM sequence`);
+    purgeTurnRecords(db,2,3);
+    expect(db.exec("SELECT count(*) AS n FROM turn_runs").one().n).toBe(2);
+    purgeTurnRecords(db,2,3);
+    expect(db.exec("SELECT count(*) AS n FROM turn_runs").one().n).toBe(0);
   }));
 
   it.runIf(env.RUN_OUTCOMES !== "record")("purges existing records on a rollback alarm and leaves untouched scopes without capture tables", async () => {
