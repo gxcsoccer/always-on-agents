@@ -169,6 +169,7 @@ export class OperationChat {
       input.session ?? null,
     );
     const matches = rows.filter((row) => {
+      if (s.stops.fenced("outbox", row.id)) return false;
       const address = (JSON.parse(row.target) as Target).address;
       if (address.chat_id && address.chat_id !== input.chat) return false;
       if (input.parent)

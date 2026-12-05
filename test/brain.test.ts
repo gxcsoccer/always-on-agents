@@ -5,6 +5,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { readDecision, readTiedDecision, wantsStanding } from "../src/brain/agent";
 import { BUDGET_RECHECK_MS } from "../src/brain/runner";
+import { registry } from "../src/registry";
+import type { Env } from "../src/env";
 import { MIGRATIONS, migrate } from "../src/brain/schema";
 import { MAX_RESULT_TEXT, clipResult } from "../src/workers/sandbox/result";
 import { brain, call, installFakeModel, message, model, modelCalls, say, task, toolOutputs, wake } from "./helpers";
@@ -1075,13 +1077,13 @@ describe("tasks and approvals", () => {
   });
 
   /** Bob asks for work in a group chat; the task starts and then asks for approval. */
-  async function taskAwaitingApproval(kind: "chat" | "user" = "chat") {
+  async function taskAwaitingApproval(kind: "chat" | "user" = "chat", questionReport = ask) {
     const scope = brain(kind);
     model.replies([call("dispatch_task", { title: "cleanup", brief: "remove the build directory", repository: null })], [say("")]);
     await scope.stub.ingest(message("@agent clean up", { user: "bob", session_key: "chat" }));
     await wake(scope.stub);
     const id: string = (await scope.stub.inspect()).tasks[0].id;
-    await scope.stub.taskEvent(id, 1, "needs_input", ask);
+    await scope.stub.taskEvent(id, 1, "needs_input", questionReport);
     // The Brain wakes for the report; the model has nothing to add to the question the system sent.
     model.replies([say("")]);
     await wake(scope.stub);
@@ -1991,6 +1993,48 @@ describe("tasks and approvals", () => {
     expect((await stub.inspect()).tasks[0].status).toBe("cancelled");
     expect(await closures(stub)).toEqual([{ state: "withdrawn" }]);
   });
+
+  it.runIf(env.RUN_OUTCOMES === "record").each(["stop first", "worker accepted first"] as const)(
+    "settles a worker approval racing a turn stop from the executor receipt: %s", async (order) => {
+      const {stub, name, id, code} = await taskAwaitingApproval("chat", { ...ask, command:"pwd" });
+      const [tenant] = name.split(":");
+      const db = registry(env as unknown as Env);
+      const entry = {issuer:"fixture", realm:tenant, subject:"operator"};
+      await db.createTenant(tenant,"Test");
+      await db.setConnectorAdmins(tenant,[entry]);
+      const turn = await runInDurableObject(stub, (_brain, state) =>
+        state.storage.sql.exec<{turn:string}>("SELECT turn FROM turn_origins WHERE kind='task' AND source=?",id).one().turn);
+      const viewer = {tenant,entry,role:"agentAdmin"};
+      const stop = async () => {
+        const panel = await stub.readTurnPanel(turn,viewer);
+        expect(panel.outcome).toBe("waiting_confirmation");
+        expect((await stub.stopTurn(turn,viewer,panel.revision)).panel.outcome).toBe("stopped");
+      };
+      const worker = task(id);
+      if (order === "stop first") {
+        await stop();
+        const output = await reply(stub,id,"bob",`approve ${code}`);
+        expect(output.error).toMatch(/turn was stopped/i);
+        expect(await answersSent(id)).toHaveLength(0);
+        expect(await worker.decisionOn(ask.id)).toEqual({state:"undecided"});
+        expect(await closures(stub)).toEqual([{state:"withdrawn",reason:"turn_stopped"}]);
+      } else {
+        await worker.holdAnswer();
+        const answering = reply(stub,id,"bob",`approve ${code}`);
+        try {
+          await vi.waitFor(async () => expect(await worker.decisionOn(ask.id)).toMatchObject({state:"decided",decision:"allow"}));
+          await stop();
+        } finally {
+          await worker.releaseAnswer();
+          await answering;
+        }
+        expect(await answersSent(id)).toHaveLength(1);
+        expect(await worker.decisionOn(ask.id)).toMatchObject({state:"decided",decision:"allow"});
+        expect(await closures(stub)).toMatchObject([{state:"approved"}]);
+      }
+      expect((await stub.readTurnPanel(turn,viewer)).outcome).toBe("stopped");
+    },
+  );
 
   it("shows what was decided on a question that a newer one replaced before the answer was confirmed", async () => {
     const { stub, id, code } = await taskAwaitingApproval();

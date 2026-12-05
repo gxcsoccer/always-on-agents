@@ -31,7 +31,7 @@ export class TurnStops {
       "SELECT 1 FROM turn_origins o JOIN turn_stops s ON o.turn=s.turn WHERE o.kind=? AND o.source=?", kind, source).length > 0;
   }
 
-  stop(id: string, revision: number, actor: Entry, closeRequest: (id: string) => void): "stopped" | "stale" | "closed" {
+  stop(id: string, revision: number, actor: Entry, closeRequest: (id: string) => void, closeTaskQuestion: (task: string) => void): "stopped" | "stale" | "closed" {
     const store = this.store;
     const result = store.transaction(() => {
       const turns = store.turns!;
@@ -60,11 +60,12 @@ export class TurnStops {
         turns.link("outbox","workflow:"+batch,id);
       }
       for (const task of sources("task")) {
-        store.sql.exec("INSERT OR IGNORE INTO turn_stop_tasks SELECT id,session_key,? FROM tasks WHERE id=? AND status NOT IN ('cancelled','succeeded','failed','lost')",now,task);
+        closeTaskQuestion(task);
+        store.sql.exec("INSERT OR IGNORE INTO turn_stop_tasks SELECT id,session_key,? FROM tasks WHERE id=?",now,task);
         store.sql.exec("UPDATE task_then SET withdrawn=1 WHERE task_id=?",task);
       }
       const owned = `(run_id IN (SELECT source FROM turn_origins WHERE turn=? AND kind='run') OR idem IN (SELECT source FROM turn_origins WHERE turn=? AND kind='outbox') OR continuation IN (SELECT source FROM turn_origins WHERE turn=? AND kind='request'))`;
-      store.sql.exec(`UPDATE outbox SET status=CASE WHEN uncertain=1 THEN 'unverified' ELSE 'withdrawn' END,text='',ask=NULL,error=CASE WHEN uncertain=1 THEN 'turn_stopped_after_claim' ELSE NULL END
+      store.sql.exec(`UPDATE outbox SET status=CASE WHEN uncertain=1 THEN 'unverified' ELSE 'withdrawn' END,text='',ask=CASE WHEN uncertain=1 THEN ask END,error=CASE WHEN uncertain=1 THEN 'turn_stopped_after_claim' ELSE NULL END
         WHERE status IN ('pending','draft') AND ${owned}`,id,id,id);
       store.audit("(system)", "turn.stopped", {turn:id, revision});
       return "stopped";

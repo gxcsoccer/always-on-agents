@@ -157,7 +157,7 @@ async function openWorkerConfirmation() {
     expect(await response.json()).toMatchObject({ outcome: "stopped", can: { stop: false } });
   };
   const respond = () => request(workPath + "/decision", { question: decision.id, option: "allow" }, owner);
-  return { work, panel, brain, stop, respond, reload: () => request(run + query, undefined, owner) };
+  return { work, panel, brain, stop, respond, history:fixture.history, detail:() => request(workPath,undefined,owner), reload: () => request(run + query, undefined, owner) };
 }
 
 describe.runIf(env.RUN_OUTCOMES === "record")("stopping while the worker is waiting for a decision", () => {
@@ -165,31 +165,32 @@ describe.runIf(env.RUN_OUTCOMES === "record")("stopping while the worker is wait
   beforeEach(async () => { card = await openWorkerConfirmation(); });
 
   it("cancels the worker and leaves its question unanswered even if the old card is pressed", async () => {
+    const before = (await card.history()).filter(row => row.author === "agent").map(row => row.id);
     await card.stop();
     const late = await card.respond();
-    // Inspect the executor independently while the HTTP receipt defect below is open.
-    if (late.status === 202) {
-      model.replies([call("answer_task", {
-        task_id: card.work.id, decision: "allow", reason: "The requester responded to the displayed card.",
-      })], [say("")], [say("")]);
-    }
+    expect(late.status).toBe(409);
+    expect(await late.json()).toEqual({error:"这轮工作已停止，审批已关闭。"});
+    const detail = await (await card.detail()).json();
+    expect(detail).toMatchObject({needsMe:false});
+    expect(detail).not.toHaveProperty("decision");
     await wake(card.brain);
     const worker = task(card.work.id);
     const calls = (await worker.calls() as { method: string }[]).map(entry => entry.method);
-    expect(calls).toContain("cancel");
-    expect(calls).not.toContain("answer");
+    expect(calls).toEqual(["start","cancel"]);
+    expect((await card.history()).filter(row => row.author === "agent").map(row => row.id)).toEqual(before);
     expect(await worker.decisionOn("read-example")).toEqual({ state: "undecided" });
     expect(await (await card.reload()).json()).toMatchObject({ outcome: "stopped" });
   });
 
-  it.fails("shows who is being waited on when a worker approval has no deadline", () => {
+  it("shows who is being waited on when a worker approval has no deadline", () => {
     expect(card.panel).toMatchObject({
       outcome: "waiting_confirmation", wait: { on: { ref: "self" }, deadline_at: null },
       can: { stop: true },
     });
   });
 
-  it.fails("reports a closed approval card when the same person responds after stopping", async () => {
+  it("rejects replay of a previously accepted click after the person stops the turn", async () => {
+    expect((await card.respond()).status).toBe(202);
     await card.stop();
     expect((await card.respond()).status).toBe(409);
   });

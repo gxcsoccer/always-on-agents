@@ -41,9 +41,9 @@ it("atomically fences only this turn and resumes outstanding cancellations acros
     turns.link("task","worker",id);
     for (const [key,run,started] of [["not sent","owned",0],["on wire","owned",1],["outside","independent",0]] as const)
       db.exec("INSERT INTO outbox(idem,run_id,target,text,next_at,created_at,started,uncertain) VALUES(?,?,'{}','message',0,0,?,?)",key,run,started,started);
-    expect(store.stops.stop(id,3,asker,()=>{})).toBe("stale");
-    expect(store.stops.stop(id,1,asker,()=>{})).toBe("stopped");
-    expect(store.stops.stop(id,1,other,()=>{})).toBe("stopped");
+    expect(store.stops.stop(id,3,asker,()=>{},()=>{})).toBe("stale");
+    expect(store.stops.stop(id,1,asker,()=>{},()=>{})).toBe("stopped");
+    expect(store.stops.stop(id,1,other,()=>{},()=>{})).toBe("stopped");
     expect(turns.get(id)).toMatchObject({revision:2,outcome:"stopped",subject:JSON.stringify(asker)});
     expect(store.meta("active_run")).toBeUndefined();
     expect(store.rows("SELECT id,status FROM runs ORDER BY id")).toEqual([{id:"independent",status:"running"},{id:"owned",status:"done"}]);
@@ -105,4 +105,41 @@ it.runIf(env.RUN_OUTCOMES === "record")("revalidates the actual allowlisted acto
   expect((await request(other,1,true)).status).toBe(200);
   await db.setConnectorAdmins(tenant,[]);
   expect((await request(other,1,true)).status).toBe(403);
+});
+
+it.runIf(env.RUN_OUTCOMES === "record")("withdraws the worker operation in its repository before taking a late card or text decision", async () => {
+  const tenant = "op-stop-" + crypto.randomUUID().slice(0,8);
+  const db = registry(env as unknown as Env);
+  await db.createTenant(tenant,"Fixture");
+  await db.setConnectorAdmins(tenant,[asker]);
+  const scope = tenant+":user:asker";
+  const home = env.BRAIN.getByName(scope);
+  const repoName = "fixture/project";
+  const repo = env.BRAIN.getByName(tenant+":repo:"+repoName);
+  const operation = crypto.randomUUID();
+  const work = crypto.randomUUID();
+  const proposal = JSON.stringify({repo:repoName,origin:{brain:scope,task:work,run:"fixture-run"}});
+  const expires = Date.now()+60_000;
+  const turn = await runInDurableObject(home, (_brain,state) => {
+    const store = new BrainStore(state,"record");
+    const turns = store.turns!;
+    const turn = turns.admit("run","fixture-run",chat,Date.now(),"executing");
+    turns.link("task",work,turn);
+    store.sql.exec("INSERT INTO tasks(id,op_id,worker,title,brief,session_key,status,created_at,updated_at) VALUES(?,'fixture','sandbox','test','test','here','running',0,0)",work);
+    store.sql.exec("INSERT INTO github_operation_origins VALUES(?,?,?)",operation,proposal,expires);
+    return turn;
+  });
+  await runInDurableObject(repo,(_brain,state) => {
+    state.storage.sql.exec("INSERT INTO github_operations(id,repo_id,number,proposal,phase,created,expires) VALUES(?,1,1,?,'pending',0,?)",operation,proposal,expires);
+  });
+  expect(await repo.githubOperationPhase(operation)).toBe("pending");
+  const stopped = await home.stopTurn(turn,{tenant,entry:asker,role:"agentAdmin"},1);
+  expect(stopped?.panel.outcome).toBe("stopped");
+  const input = {id:operation,brain:scope,session:"here",org:"fixture",app:"app",person:"asker",event:"card"};
+  expect(await repo.githubOperationDecision({...input,button:"approve"})).toBe("closed");
+  expect(await repo.githubOperationDecision({...input,event:"words",words:"同意"})).toBe("closed");
+  expect(await repo.githubOperationPhase(operation)).toBe("withdrawn");
+  await runInDurableObject(repo,(_brain,state) => {
+    expect(state.storage.sql.exec("SELECT * FROM github_operation_inputs").toArray()).toEqual([]);
+  });
 });
