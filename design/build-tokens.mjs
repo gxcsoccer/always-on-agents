@@ -79,27 +79,36 @@ for (const [k, t] of entries(T.type)) {
 
 const reduced = ['warm-in', 'warm-out', 'motion-hover', 'motion-state', 'motion-reorder'].map((n) => `--aoa-${n}: 0ms;`).join(' ');
 const side = T.color.sidebar;
+const themeScopes = ':root, [data-aoa-theme]';
 const css = `/* aoa · 月光 v1 — 网页用的令牌。由 design/build-tokens.mjs 从 design/tokens.json 生成，不要手改。 */
-:root {
+${themeScopes} {
   color-scheme: light dark;
 ${light.join('\n')}
 }
+[data-aoa-theme="light"] { color-scheme: light; }
+[data-aoa-theme="dark"] {
+  color-scheme: dark;
+${dark.join('\n')}
+}
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-aoa-theme]) {
 ${dark.join('\n')}
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  :root { ${reduced} --aoa-marquee-speed: 0; }
+  ${themeScopes} { ${reduced} --aoa-marquee-speed: 0; }
 }
 @media (prefers-reduced-transparency: reduce) {
-  :root { --aoa-sidebar: ${hex(side.$value)}; }
+  ${themeScopes} { --aoa-sidebar: ${hex(side.$value)}; }
 }
 @media (prefers-reduced-transparency: reduce) and (prefers-color-scheme: dark) {
-  :root { --aoa-sidebar: ${hex(side.$extensions[DARK])}; }
+  :root:not([data-aoa-theme]) { --aoa-sidebar: ${hex(side.$extensions[DARK])}; }
+}
+@media (prefers-reduced-transparency: reduce) {
+  [data-aoa-theme="dark"] { --aoa-sidebar: ${hex(side.$extensions[DARK])}; }
 }
 @media (forced-colors: active) {
-  :root { --aoa-focus: Highlight; --aoa-dot: Highlight; }
+  ${themeScopes} { --aoa-focus: Highlight; --aoa-dot: Highlight; }
 }
 `;
 

@@ -1,0 +1,10 @@
+[
+  "components/components.css | .trace-heading h2, .empty-state h2 | font: 600 16px/24px var(--aoa-ui)",
+  "components/components.css | .workspace-toolbar h1 | font: 600 15px/22px var(--aoa-ui)",
+  "components/components.css | .workspace-toolbar h1 | font-size: 14px",
+  "style.css | .horizon | z-index: -1",
+  "style.css | .workspace-picker strong | font-weight: 600",
+  "style.css | .greeting::before | z-index: -1",
+  "style.css | .report-prose :is(h1, h2, h3, h4, h5, h6) | font: 600 1.05em/1.5 var(--aoa-ui)",
+  "style.css | .report-prose :not(pre) > code | font: 0.88em/1.5 var(--aoa-mono)"
+]

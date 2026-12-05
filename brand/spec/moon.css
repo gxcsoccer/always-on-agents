@@ -1,5 +1,5 @@
 /* aoa · 月光 v1 — 网页用的令牌。由 design/build-tokens.mjs 从 design/tokens.json 生成，不要手改。 */
-:root {
+:root, [data-aoa-theme] {
   color-scheme: light dark;
   --aoa-canvas: #F3F3F1;
   --aoa-panel: #FCFCFB;
@@ -65,6 +65,8 @@
   --aoa-bp-medium: 900px;
   --aoa-bp-compact: 600px;
   --aoa-layout-trace-min: 320px;
+  --aoa-layout-toolbar: 48px;
+  --aoa-layout-dialog: 440px;
   --aoa-table-cell-x: 12px;
   --aoa-table-cell-y: 12px;
   --aoa-table-cell-y-compact: 8px;
@@ -105,9 +107,44 @@
   --aoa-type-code: 400 12px/18px var(--aoa-mono);
   --aoa-type-title: 600 28px/34px var(--aoa-ui);
   --aoa-type-code-display: 500 28px/36px var(--aoa-mono);
+  --aoa-type-body-strong: 500 13px/20px var(--aoa-ui);
+  --aoa-type-count: 500 11px/16px var(--aoa-ui);
+}
+[data-aoa-theme="light"] { color-scheme: light; }
+[data-aoa-theme="dark"] {
+  color-scheme: dark;
+    --aoa-canvas: #131519;
+    --aoa-panel: #18191B;
+    --aoa-sidebar: rgb(22 23 26 / 88%);
+    --aoa-hover: #212225;
+    --aoa-selected: #272A2D;
+    --aoa-line: #2E3135;
+    --aoa-control: #43484E;
+    --aoa-ink: #EDEEF0;
+    --aoa-secondary: #B0B4BA;
+    --aoa-accent: #B1A9FF;
+    --aoa-accent-dot: #6E6ADE;
+    --aoa-accent-soft: #262A65;
+    --aoa-ok: #3DD68C;
+    --aoa-ok-soft: #132D21;
+    --aoa-diff-add: #3DD68C;
+    --aoa-diff-add-bg: #132D21;
+    --aoa-diff-del: #FF9592;
+    --aoa-diff-del-bg: #3B1219;
+    --aoa-warn: #FFCA16;
+    --aoa-warn-soft: #302008;
+    --aoa-on-ink: #111113;
+    --aoa-track: #212225;
+    --aoa-warm-core: #854D36;
+    --aoa-warm-edge: #584039;
+    --aoa-home-grey: #25282D;
+    --aoa-home-blue: #233B50;
+    --aoa-warm-core-peak: 0.62;
+    --aoa-shadow-raise: 0px 1px 2px 0px rgb(0 0 0 / 20%), 0px 12px 32px -22px rgb(0 0 0 / 50%);
+    --aoa-shadow-pop: 0px 8px 24px 0px rgb(0 0 0 / 40%);
 }
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-aoa-theme]) {
     --aoa-canvas: #131519;
     --aoa-panel: #18191B;
     --aoa-sidebar: rgb(22 23 26 / 88%);
@@ -140,14 +177,17 @@
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  :root { --aoa-warm-in: 0ms; --aoa-warm-out: 0ms; --aoa-motion-hover: 0ms; --aoa-motion-state: 0ms; --aoa-motion-reorder: 0ms; --aoa-marquee-speed: 0; }
+  :root, [data-aoa-theme] { --aoa-warm-in: 0ms; --aoa-warm-out: 0ms; --aoa-motion-hover: 0ms; --aoa-motion-state: 0ms; --aoa-motion-reorder: 0ms; --aoa-marquee-speed: 0; }
 }
 @media (prefers-reduced-transparency: reduce) {
-  :root { --aoa-sidebar: #F7F7F5; }
+  :root, [data-aoa-theme] { --aoa-sidebar: #F7F7F5; }
 }
 @media (prefers-reduced-transparency: reduce) and (prefers-color-scheme: dark) {
-  :root { --aoa-sidebar: #16171A; }
+  :root:not([data-aoa-theme]) { --aoa-sidebar: #16171A; }
+}
+@media (prefers-reduced-transparency: reduce) {
+  [data-aoa-theme="dark"] { --aoa-sidebar: #16171A; }
 }
 @media (forced-colors: active) {
-  :root { --aoa-focus: Highlight; --aoa-dot: Highlight; }
+  :root, [data-aoa-theme] { --aoa-focus: Highlight; --aoa-dot: Highlight; }
 }

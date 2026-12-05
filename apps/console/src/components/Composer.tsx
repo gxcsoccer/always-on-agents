@@ -10,6 +10,7 @@ export function Composer({
   send,
   initial,
   small = false,
+  appearance,
 }: {
   name: string;
   quote?: string;
@@ -18,7 +19,9 @@ export function Composer({
   send: (text: string, id: string) => Promise<void>;
   initial?: { text: string };
   small?: boolean;
+  appearance?: "moon";
 }) {
+  const moon = appearance === "moon";
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -64,16 +67,16 @@ export function Composer({
   }
   return (
     <form
-      className={"composer-wrap" + (small ? " small" : "")}
+      className={moon ? "aoa-composer-wrap" : "composer-wrap" + (small ? " small" : "")}
       onSubmit={(e) => {
         e.preventDefault();
         void post();
       }}
     >
       {error && <p role="alert">{error}</p>}
-      <div className="composer">
+      <div className={moon ? "aoa-composer" : "composer"}>
         {quote && (
-          <div className="quote">
+          <div className={moon ? "aoa-composer__quote" : "quote"}>
             <span>{quote}</span>
             <IconButton label="取消引用" disabled={busy} onClick={clearQuote}>
               <WorkbenchIcon name="close" size={14} />
@@ -101,14 +104,14 @@ export function Composer({
             }
           }}
         />
-        <div className="send-row">
+        <div className={moon ? "aoa-composer__foot" : "send-row"}>
           <small>{small ? "补充到这件工作" : `发给 ${name}`}</small>
-          <button className="primary send" disabled={!draft.trim() || busy} aria-label="发送">
+          <button type="submit" title="发送" className={moon ? "aoa-send" : "primary send"} disabled={!draft.trim() || busy} aria-label="发送">
             <WorkbenchIcon name="send" />
           </button>
         </div>
       </div>
-      {!small && (
+      {!small && !moon && (
         <small className="hint">
           <kbd>Enter</kbd> 发送 · <kbd>Shift + Enter</kbd> 换行
         </small>

@@ -1,3 +1,4 @@
+import { MoonGallery } from "./MoonGallery";
 import { useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Tabs } from "radix-ui";
@@ -22,7 +23,7 @@ import type { Viewer } from "../workspace";
 const longWorkTitle = "检查公开仓库最新提交对命令行参数解析和回归测试覆盖率的影响";
 
 const demoViewer: Viewer = {
-  email: "design.team@gmail.com",
+  email: "preview@example.invalid",
   agents: [
     { id: "acme", name: "Acme", role: "owner" },
     { id: "studio", name: "Studio", role: "member" },
@@ -218,4 +219,4 @@ function Examples() {
     </main>
   );
 }
-createRoot(document.getElementById("root")!).render(<Examples />);
+createRoot(document.getElementById("root")!).render(new URLSearchParams(location.search).has("legacy") || location.hash === "#trace-example" ? <Examples /> : <MoonGallery />);
