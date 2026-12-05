@@ -41,10 +41,8 @@ const world = {
   installEvents: [] as string[],
   /** Run while the model is deciding updates (a call named "decision"), before it answers. */
   onModel: undefined as undefined | (() => Promise<void> | void),
-  /** Comments being read at this moment, and the most at once; and how long each read takes. */
-  reading: 0,
-  mostReading: 0,
-  readMs: 0,
+  /** Let a test hold comment responses until the whole batch has started reading. */
+  holdComment: undefined as undefined | ((id: number) => Promise<void>),
   /** Run as a comment is read, before it is answered: once. */
   onRead: undefined as undefined | (() => Promise<void>),
 };
@@ -68,9 +66,7 @@ function install() {
   world.asked.length = 0;
   world.busy = false;
   world.onModel = undefined;
-  world.reading = 0;
-  world.mostReading = 0;
-  world.readMs = 0;
+  world.holdComment = undefined;
   world.onRead = undefined;
   siteName = "acme/site";
   world.appEvents = [...ALL_EVENTS];
@@ -139,9 +135,7 @@ function install() {
       const hook = world.onRead;
       world.onRead = undefined;
       await hook?.();
-      world.mostReading = Math.max(world.mostReading, ++world.reading);
-      if (world.readMs > 0) await new Promise((done) => setTimeout(done, world.readMs));
-      world.reading--;
+      await world.holdComment?.(Number(comment[2]));
       const found = world.comments.get(Number(comment[2]));
       return !found || found.deleted ? Response.json({ message: "Not Found" }, { status: 404 }) : Response.json({ id: Number(comment[2]), body: found.body });
     }
@@ -1302,21 +1296,26 @@ describe("second outside review of #232 (against de3d979)", () => {
     }
   });
 
-  it("reads a batch's comments at once, not one after another", async () => {
+  it("reads a batch's comments at once, not one after another", async ({ onTestFinished }) => {
     const chat = newChat();
     await watch(chat);
-    const { made, opened } = thing("pr");
-    await signed(opened.event, opened.payload);
-    await settle(chat);
-    world.readMs = 30;
+    const { made } = thing("pr");
+    const comments = Array.from({ length: 4 }, (_, i) => commented(made, `comment ${i}`));
+    const waiting = new Set(comments.map(comment => comment.id));
+    const gate = Promise.withResolvers<void>();
+    onTestFinished(() => gate.resolve());
+    world.holdComment = id => {
+      waiting.delete(id);
+      if (waiting.size === 0) gate.resolve();
+      return gate.promise;
+    };
     world.decisions.push({ send: false, text: "", remind: [], covers: [] });
-    // (Handed to the chat's Brain as one batch, so that only how they are read is in question: none is ripe until all
-    // four are in, so a wake-up of its own in between judges nothing; then the batch's minute is made to have passed.)
-    for (let i = 0; i < 4; i++) await brainOf(chat).watchUpdate({ connector: "feishu", app_id: APP, chat }, { ...updateOf("issue_comment", commented(made, `comment ${i}`, sender("bob", 12), Date.now() + i).payload)!, received_at: Date.now() });
+    // Queue one batch directly. No read can finish until all four distinct comments are requested.
+    for (const comment of comments) await brainOf(chat).watchUpdate({ connector: "feishu", app_id: APP, chat }, { ...updateOf("issue_comment", comment.payload)!, received_at: Date.now() });
     await runInDurableObject(brainOf(chat), async (_o, state) => state.storage.sql.exec("UPDATE watch_events SET received_at = received_at - 61000 WHERE status = 'pending'"));
     await runDurableObjectAlarm(brainOf(chat));
+    expect(waiting.size).toBe(0);
     expect(decisions()).toHaveLength(1);
-    expect(world.mostReading).toBeGreaterThan(1);
   });
 
   it("is not robbed of its decision by another conversation's model call made meanwhile (the stand-in hands decisions to judging alone)", async () => {

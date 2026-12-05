@@ -1,28 +1,41 @@
 import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { feishuConnector } from "../src/connectors/feishu";
 import { CONTROL, DATA, type Frame, decodeFrame, encodeFrame, headerOf } from "../src/connectors/feishu-frame";
 
 const registry = () => (env as any).REGISTRY.getByName("global");
 let counter = 0;
 
-/** A stand-in for Feishu: answers endpoint discovery here, and holds the other end of the connection in an object of its own. */
-function fakeFeishu(options: { discovery?: unknown; address?: string } = {}) {
-  const peerName = `peer-${++counter}`;
-  const peer = (env as any).FAKE_FEISHU.getByName(peerName) as any;
-  const state = { discoveries: 0, secrets: [] as string[] };
+type Endpoint = { discovery?: unknown; address?: string };
+const endpoints = new Map<string, { options: Endpoint; state: { discoveries: number; secrets: string[] } }>();
+
+beforeEach(() => {
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
-    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-    if (url === "https://open.feishu.cn/callback/ws/endpoint") {
-      state.discoveries += 1;
-      state.secrets.push(JSON.parse(String(init?.body)).AppSecret);
-      return Response.json(options.discovery ?? { code: 0, data: { URL: options.address ?? "wss://msg-frontier.feishu.cn/ws/v2?device_id=1&service_id=7", ClientConfig: { PingInterval: 120 } } });
+    const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+    if (url.href === "https://open.feishu.cn/callback/ws/endpoint") {
+      const { AppID, AppSecret } = JSON.parse(String(init?.body));
+      const endpoint = endpoints.get(AppID);
+      // A watchdog left by an earlier case can reconnect while this case is running.
+      if (!endpoint) return Response.json({ code: 1000040345 });
+      const { options, state } = endpoint;
+      state.discoveries++;
+      state.secrets.push(AppSecret);
+      const address = options.address ?? `wss://msg-frontier.feishu.cn/ws/v2?device_id=${encodeURIComponent(AppID)}&service_id=7`;
+      return Response.json(options.discovery ?? { code: 0, data: { URL: address, ClientConfig: { PingInterval: 120 } } });
     }
-    // The handle is made where it is used: this runs inside the connection object, not the test.
-    if (url.startsWith("https://msg-frontier.feishu.cn/")) return (env as any).FAKE_FEISHU.getByName(peerName).fetch(new Request(url, { headers: { Upgrade: "websocket" } }));
+    const device = url.searchParams.get("device_id");
+    if (url.origin === "https://msg-frontier.feishu.cn" && device && endpoints.has(device)) {
+      return (env as any).FAKE_FEISHU.getByName(device).fetch(new Request(url, { headers: { Upgrade: "websocket" } }));
+    }
     throw new Error(`unexpected fetch to ${url}`);
   });
+});
+
+function fakeFeishu(appId: string, options: Endpoint) {
+  const state = { discoveries: 0, secrets: [] as string[] };
+  endpoints.set(appId, { state, options });
+  const peer = (env as any).FAKE_FEISHU.getByName(appId);
   const received = async (): Promise<Frame[]> => ((await peer.received()) as number[][]).map((bytes) => decodeFrame(Uint8Array.from(bytes)));
   const waitFor = async (count: number): Promise<Frame[]> => {
     for (let i = 0; i < 150; i++) {
@@ -38,13 +51,13 @@ function fakeFeishu(options: { discovery?: unknown; address?: string } = {}) {
   return { state, peer, waitFor, send, data };
 }
 
-async function linkedApp(transport: "long_connection" | "webhook" = "long_connection") {
+async function linkedApp(transport: "long_connection" | "webhook" = "long_connection", options: Endpoint = {}) {
   const tenant = `link${++counter}`;
   await registry().createTenant(tenant, tenant);
   const appId = `cli_${tenant}`;
   await registry().setFeishuApp(tenant, { app_id: appId, app_secret: "the-secret", encrypt_key: "k", bot_open_id: "ou_bot", transport });
   const link = (env as any).FEISHU_LINKS.getByName(appId) as any;
-  return { tenant, appId, link };
+  return { tenant, appId, link, feishu: fakeFeishu(appId, options) };
 }
 
 const message = (appId: string, id: string, text: string) => ({
@@ -59,12 +72,28 @@ const cardPress = (appId: string, eventId: string) => ({
   event: { operator: { open_id: "ou_frank", tenant_key: "org" }, action: { value: { aoa: "answer", decision: "deny", code: "K7PW", q: "ask:11111111-2222-3333-4444-555555555555:1", to: "user" } }, context: { open_chat_id: "oc_dm" } },
 });
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  endpoints.clear();
+  vi.unstubAllGlobals();
+});
 
 describe("the Feishu long connection", () => {
+  it("keeps frames on their own socket when another app's watchdog connects", async () => {
+    const previous = await linkedApp();
+    const current = await linkedApp();
+    for (const app of [current, previous]) {
+      await app.link.ensure(app.appId, true);
+      await runDurableObjectAlarm(app.link);
+      await app.feishu.waitFor(1);
+    }
+    for (const app of [current, previous]) {
+      expect((await app.feishu.waitFor(1)).map(frame => headerOf(frame, "type"))).toEqual(["ping"]);
+      expect(app.feishu.state.discoveries).toBe(1);
+    }
+  });
+
   it("connects with the app's secret, pings, takes an event in and acknowledges it", async () => {
-    const feishu = fakeFeishu();
-    const { tenant, appId, link } = await linkedApp();
+    const { tenant, appId, link, feishu } = await linkedApp();
     await link.ensure(appId, true);
     await runDurableObjectAlarm(link);
     const [ping] = await feishu.waitFor(1);
@@ -88,8 +117,7 @@ describe("the Feishu long connection", () => {
   });
 
   it.each(["previous", "new"])("recycles once for a newer Worker and reconnects on the %s code", async version => {
-    const feishu = fakeFeishu();
-    const { appId, link } = await linkedApp();
+    const { appId, link, feishu } = await linkedApp();
     const current = { id: "v2", timestamp: "2026-01-02T00:00:00Z" };
     const newer = { id: "v3", timestamp: "2026-01-03T00:00:00Z" };
     const previous = (env as any).VERSION;
@@ -135,8 +163,7 @@ describe("the Feishu long connection", () => {
   });
 
   it("does nothing on its watch while the deployment has the connector turned off, and connects again once it is on", async () => {
-    const feishu = fakeFeishu();
-    const { appId, link } = await linkedApp();
+    const { appId, link, feishu } = await linkedApp();
     await link.ensure(appId, true);
     (env as any).CONNECTORS_OFF = "feishu";
     try {
@@ -155,8 +182,7 @@ describe("the Feishu long connection", () => {
   });
 
   it("lets a group message that is for nobody here go before it is handled, and acknowledges it (#165)", async () => {
-    const feishu = fakeFeishu();
-    const { tenant, appId, link } = await linkedApp();
+    const { tenant, appId, link, feishu } = await linkedApp();
     await link.ensure(appId, true);
     await runDurableObjectAlarm(link);
     await feishu.waitFor(1);
@@ -170,8 +196,7 @@ describe("the Feishu long connection", () => {
   });
 
   it("hears a chat turned on at once once told to forget what it knew, though it let that chat's messages go just before (#172 review 1)", async () => {
-    const feishu = fakeFeishu();
-    const { tenant, appId, link } = await linkedApp();
+    const { tenant, appId, link, feishu } = await linkedApp();
     await link.ensure(appId, true);
     await runDurableObjectAlarm(link);
     await feishu.waitFor(1);
@@ -192,8 +217,7 @@ describe("the Feishu long connection", () => {
   });
 
   it("answers a card press with what Feishu should show, and only after the press is filed", async () => {
-    const feishu = fakeFeishu();
-    const { tenant, appId, link } = await linkedApp();
+    const { tenant, appId, link, feishu } = await linkedApp();
     await link.ensure(appId, true);
     await runDurableObjectAlarm(link);
     await feishu.waitFor(1);
@@ -210,8 +234,7 @@ describe("the Feishu long connection", () => {
   });
 
   it("returns failure for an unfiled card press and accepts a retry", async () => {
-    const feishu = fakeFeishu();
-    const { tenant, appId, link } = await linkedApp();
+    const { tenant, appId, link, feishu } = await linkedApp();
     await link.ensure(appId, true);
     await runDurableObjectAlarm(link);
     await feishu.waitFor(1);
@@ -233,8 +256,7 @@ describe("the Feishu long connection", () => {
   });
 
   it.each(["settles", "still pending"])("gives a pending toast and drains card filing before a recycle: %s", async outcome => {
-    const feishu = fakeFeishu();
-    const { tenant, appId, link } = await linkedApp();
+    const { tenant, appId, link, feishu } = await linkedApp();
     const previous = (env as any).VERSION;
     const newer = { id: "new", timestamp: "2026-02-02" };
     Object.assign(env, { VERSION: { id: "old", timestamp: "2026-02-01" } });
@@ -295,8 +317,7 @@ describe("the Feishu long connection", () => {
   });
 
   it("waits for both pieces of an ordinary message before recycling", async () => {
-    const feishu = fakeFeishu();
-    const { tenant, appId, link } = await linkedApp();
+    const { tenant, appId, link, feishu } = await linkedApp();
     const previous = (env as any).VERSION;
     Object.assign(env, { VERSION: { id: "old", timestamp: "2026-02-01" } });
     try {
@@ -328,8 +349,7 @@ describe("the Feishu long connection", () => {
   });
 
   it("puts a message that came in pieces back together, and tells Feishu to redeliver what it cannot handle", async () => {
-    const feishu = fakeFeishu();
-    const { tenant, appId, link } = await linkedApp();
+    const { tenant, appId, link, feishu } = await linkedApp();
     await link.ensure(appId, true);
     await runDurableObjectAlarm(link);
     await feishu.waitFor(1);
@@ -352,8 +372,7 @@ describe("the Feishu long connection", () => {
   });
 
   it("answers a message it will not hold with a failure, so that Feishu sends it again, and shows nothing an earlier version stored", async () => {
-    const feishu = fakeFeishu();
-    const { appId, link } = await linkedApp();
+    const { appId, link, feishu } = await linkedApp();
     // Something a previous version left in storage.
     await runInDurableObject(link, (_instance: unknown, state: DurableObjectState) => {
       state.storage.kv.put("stats", { connects: 3, last_error: "Error: parse failed near {\"secret\":\"the-secret\"}" });
@@ -371,30 +390,27 @@ describe("the Feishu long connection", () => {
     const refused = (await feishu.waitFor(2))[1];
     expect(JSON.parse(new TextDecoder().decode(refused.payload))).toEqual({ code: 500 });
     expect((await link.status()).trouble).toBe("too_busy");
-    // Nonsense about its own pieces: refused too, not taken as a whole message.
-    // The body is a perfectly good event, so the refusal can only be for the piece count.
-    await feishu.send(encodeFrame({ seqId: 9n, logId: 9n, service: 7, method: DATA, headers: [{ key: "type", value: "event" }, { key: "message_id", value: "odd" }, { key: "sum", value: "0" }, { key: "seq", value: "3" }], payload: new TextEncoder().encode(JSON.stringify(message(appId, "om_odd", "valid body"))) }));
-    expect(JSON.parse(new TextDecoder().decode((await feishu.waitFor(3))[2].payload))).toEqual({ code: 500 });
     // The first piece of an ordinary two-part message gets no answer yet: it is only incomplete.
     await feishu.send(encodeFrame({ seqId: 9n, logId: 9n, service: 7, method: DATA, headers: [{ key: "type", value: "event" }, { key: "message_id", value: "pending" }, { key: "sum", value: "2" }, { key: "seq", value: "0" }], payload: new Uint8Array(10) }));
-    await new Promise((resolve) => setTimeout(resolve, 200));
-    expect(await feishu.waitFor(3)).toHaveLength(3);
+    // This frame has a valid event body but an invalid piece count. Its refusal marks delivery
+    // of the preceding piece on the same socket, so we can check the exact sequence of replies.
+    await feishu.send(encodeFrame({ seqId: 10n, logId: 9n, service: 7, method: DATA, headers: [{ key: "type", value: "event" }, { key: "message_id", value: "odd" }, { key: "sum", value: "0" }, { key: "seq", value: "3" }], payload: new TextEncoder().encode(JSON.stringify(message(appId, "om_odd", "valid body"))) }));
+    const frames = await feishu.waitFor(3);
+    expect(frames.map(f => [f.method, f.seqId])).toEqual([[CONTROL, 0n], [DATA, 9n], [DATA, 10n]]);
+    expect(JSON.parse(new TextDecoder().decode(frames[2].payload))).toEqual({ code: 500 });
   });
 
   it("only follows an encrypted address on a Feishu host, and backs off when refused", async () => {
     for (const address of ["wss://evil.example/ws?service_id=1", "ws://msg-frontier.feishu.cn/ws?service_id=1", "wss://feishu.cn.evil.example/ws"]) {
-      const feishu = fakeFeishu({ address });
-      const { appId, link } = await linkedApp();
+      const { appId, link, feishu } = await linkedApp("long_connection", { address });
       await link.ensure(appId, true);
       await runDurableObjectAlarm(link);
       const status = await link.status();
       expect(status).toMatchObject({ connected: false, trouble: "address_not_feishu" });
       expect(await feishu.peer.connected()).toBe(false);
-      vi.unstubAllGlobals();
     }
     // Rejected credentials: not asked again every few seconds.
-    const feishu = fakeFeishu({ discovery: { code: 1000040345, msg: "secret=the-secret is wrong" } });
-    const { appId, link } = await linkedApp();
+    const { appId, link, feishu } = await linkedApp("long_connection", { discovery: { code: 1000040345, msg: "secret=the-secret is wrong" } });
     await link.ensure(appId, true);
     await runDurableObjectAlarm(link);
     await runDurableObjectAlarm(link);
@@ -407,7 +423,6 @@ describe("the Feishu long connection", () => {
   });
 
   it("serves an app through one way in only", async () => {
-    const feishu = fakeFeishu();
     // Set to the long connection: the webhook address refuses it.
     const linked = await linkedApp("long_connection");
     const refused = await (env as any).REGISTRY.getByName("global").feishuApp(linked.appId);
@@ -420,6 +435,7 @@ describe("the Feishu long connection", () => {
     await hooked.link.ensure(hooked.appId, true);
     await runDurableObjectAlarm(hooked.link);
     expect(await hooked.link.status()).toMatchObject({ connected: false, app_id: null });
-    expect(feishu.state.discoveries).toBe(0);
+    expect(linked.feishu.state.discoveries).toBe(0);
+    expect(hooked.feishu.state.discoveries).toBe(0);
   });
 });
