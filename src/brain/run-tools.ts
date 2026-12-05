@@ -20,6 +20,7 @@ import { type Anchor, type ProposalItem, bindWrites, judgeWrites } from "./repo-
 import { reposIn } from "../connectors/repos-in";
 import { repositoryOf } from "../connectors/github-grant";
 import { reposOf } from "../connectors/github-lend";
+import { observeReminder } from "../connectors/github-reminder-authority";
 import { personalProof, readDiscussion, readingIdentity, reminderGrant } from "../connectors/github-read";
 import { standsInChat } from "../connectors/feishu-docs";
 import { firingItemOf, noteFiringItem } from "./basis";
@@ -269,6 +270,7 @@ export class RunTools {
       const made = await reminderGrant(this.#b.env, this.#s.scope(), acting.origin, acting.person, place, repo, identity).catch(() => "later" as const);
       if (made === "later") return (later = true), false;
       if (made === "no") return unconfirmed.push(repo), false;
+      await observeReminder(this.#s.scope(),acting.origin,acting.person,place,run.id,made,identity).catch(() => {});
       grants.push(made);
       return true;
     };

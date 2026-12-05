@@ -73,6 +73,10 @@ const tools: Tool[] = [
   }, "branch", "expectedHeadOid", "message", "fileChanges"), ["token.signed"]),
 ];
 
+export function githubTool(key: string) {
+  return tools.find(tool => tool.key === key);
+}
+
 export type EventSource = { key: string; label: Text; event: string; needs: string[]; match: string };
 export function githubBundle(requirements: Need[], sources: EventSource[]): Bundle {
   const triggers: Trigger[] = sources.map(s => ({

@@ -405,7 +405,7 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
   const connected = await connectedRepository(env, scope.tenant, repo);
   const mayBePublic = connected === "not_connected" || (typeof connected === "object" && !connected.private);
   const reader = publicContent && mayBePublic
-    ? await publicReader(env, scope, repo, connected, context, !(asked.what === "api" && inlineReviewComments(asked.path)))
+    ? await publicReader(env, scope, repo, connected, context, !(asked.what === "api" && inlineReviewComments(asked.path)), asked.what === "api" ? "github_api" : "github_read")
     : undefined;
   if (reader && "problem" in reader) {
     switch (reader.problem) {

@@ -1,3 +1,4 @@
+import { assertConnectorParity } from "./assert-connector-parity";
 import { env } from "cloudflare:workers";
 import { runInDurableObject } from "cloudflare:test";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -59,6 +60,8 @@ function model() {
     });
   });
 }
+
+assertConnectorParity();
 
 describe("one decision for a frozen GitHub operation", () => {
   for (const mode of [
