@@ -350,8 +350,9 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
       const detail = await (await agentRequest(key, member, "workflows/"+workflow.id)).json<WorkflowDetail>();
       for (const [outcome,reason] of [["resumed","grant_restored"],["paused","grant_revoked"]]) {
         const turn = detail.recentTurns.find(t => t.trigger === "authorization" && t.outcome === outcome);
-        expect(turn?.turnId).toBeTruthy();
-        const panel = await agentRequest(key, member, "runs/"+turn!.turnId+"?scope="+encodeURIComponent(TENANT+":chat:"+fixture.group));
+        expect(turn?.run).toMatchObject({turn_id:expect.any(String),scope:TENANT+":chat:"+fixture.group});
+        const run = turn!.run!;
+        const panel = await agentRequest(key, member, "runs/"+run.turn_id+"?scope="+encodeURIComponent(run.scope));
         expect(await panel.json()).toMatchObject({outcome,reason_code:reason});
       }
     }
@@ -387,8 +388,9 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
     if (env.RUN_OUTCOMES === "record") {
       const row = await visibleWorkflow(fixture);
       expect(row.lastTurn?.outcome).toBe("waiting_confirmation");
-      expect(row.lastTurn?.turnId).toBeTruthy();
-      promptPanel = "runs/"+row.lastTurn!.turnId+"?scope="+encodeURIComponent(TENANT+":chat:"+group);
+      expect(row.lastTurn?.run).toMatchObject({turn_id:expect.any(String),scope:TENANT+":chat:"+group});
+      const run = row.lastTurn!.run!;
+      promptPanel = "runs/"+run.turn_id+"?scope="+encodeURIComponent(run.scope);
     }
     await replyToPreview(other.at(group),parent,"同意");
     expect(await state(chat)).toMatchObject([{state:"paused"}]);
@@ -427,6 +429,7 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
     await owner.drop(member.account);
     await member.at().settle();
     await rest(chat.stub);
+    expect((await visibleWorkflow(fixture)).pauseReason).toEqual({code:"grant_revoked"});
     expect(chat.heard().filter(text => text.includes("GitHub 授权已撤销"))).toHaveLength(1);
     world.repos.get(PRIVATE)!.members.push(other.account);
     await grantFromChat(member,other.account);

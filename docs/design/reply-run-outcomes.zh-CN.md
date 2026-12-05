@@ -34,7 +34,7 @@
 | `incomplete` | 没有完成 | — | 定时触发或工作流批次结束时仍有必需工作未完成，如 `step_limit`。定时器自身的 `done` 只证明已触发。 |
 | `ineligible` | 按规则没有交办 | — | 准入规则拒绝已核实发起人的**具体交办请求**。仅因工具未提供，或用户只问了读操作，均无法得出此结论。 |
 | `no_change` | 没有变化 | — | 探针在增加跳过计数的同一事务中，为未唤醒模型的本次触发写 `fingerprint_unchanged`。 |
-| `resumed` | 已恢复 | v1 | 工作流持有方核实成员资格、仓库权限与预算后，在同一事务中恢复授权绑定并记录 `grant_restored`。 |
+| `resumed` | 已恢复 | v1 | 仅授权变更触发的轮次可写此终态。工作流所属对象核实成员资格、仓库权限与预算后，在同一事务中恢复授权绑定。`grant_restored` 显示「GitHub 授权已恢复，工作流已继续运行。」，无需用户处理。 |
 | `nothing_to_report` | 无需汇报 | — | 调度器在释放当前批次租约前，提交模型明确的结构化静默决定（`explicit_quiet`）。 |
 | `stopped` | 已停止 | — | 运行所属对象接受合资格者的停止请求，阻止后续执行（§3）。 |
 | `merged` | 已合并 | — | 封批时保存每个被并入轮次与主轮次的关联。提供方重送同一输入沿用原记录。 |
@@ -49,6 +49,7 @@
 | --- | --- |
 | `queued` | 认领后到 `deciding`，并入主轮次后到 `merged`，有暂停记录到 `paused`。 |
 | `deciding`、`executing` | 按实际交办或回报在两者间转换。已展示提问可以转 `waiting_confirmation` 或 `waiting_grant`。预算或授权断点可以转 `paused`。依据上表各自的事实可以结算为 `delivered`、`delivery_unconfirmed`、`send_failed`、`partial`、`execution_error`、`incomplete`、`no_reply`、`ineligible`、`no_change`、`nothing_to_report` 或 `resumed`。 |
+| 授权恢复确认 | 设置人的有效答复使 `waiting_confirmation` 转为 `deciding`。提交已恢复的绑定代次时，同一轮次结算为 `resumed / grant_restored`。 |
 | 两种 `waiting_*` | 同代次收到有效答复或取得授权后到 `deciding`，超时先提交到 `expired`，确认挂起到 `paused`。 |
 | `paused` | 重新核验额度、授权、代次后只恢复原来记录的开放断点。 |
 | 任一开放状态 | 有权停止且先提交则到 `stopped`，核对证据明确失败可到 `unknown`。 |

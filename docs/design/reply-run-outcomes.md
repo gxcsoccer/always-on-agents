@@ -34,7 +34,7 @@ The table defines the one enum stored on a run. A selected reply also exposes it
 | `incomplete` | 没有完成 | — | Timer occurrence or workflow batch owner closes unmet required work, e.g. `step_limit`. A timer marked `done` only supplies the firing event. |
 | `ineligible` | 按规则没有交办 | — | Admission policy rejects a **concrete delegation request** for the verified initiating principal. A tool missing from the offered set or an ordinary read supplies no such evidence. |
 | `no_change` | 没有变化 | — | Probe owner commits `fingerprint_unchanged` for the skipped occurrence with the skip counter, before any model call. |
-| `resumed` | 已恢复 | v1 | The workflow owner atomically restores the grant-bound generation after checking membership, repository access and budget (`grant_restored`). |
+| `resumed` | 已恢复 | v1 | Only an authorization-triggered turn can finish here. The workflow owner commits the restored binding generation after checking membership, repository access and budget. `grant_restored` displays “GitHub 授权已恢复，工作流已继续运行。” with no attention indicator. |
 | `nothing_to_report` | 无需汇报 | — | Dispatcher commits the explicit structured quiet decision (`explicit_quiet`) before releasing the current batch lease. |
 | `stopped` | 已停止 | — | The run owner accepts an authorized stop and fences further work (§3). |
 | `merged` | 已合并 | — | Queue owner seals distinct input turns into one canonical turn. Each absorbed turn references that target. Provider redelivery deduplicates to the original input. |
@@ -49,6 +49,7 @@ At creation the deciding owner supplies an applicable row from the table above a
 | --- | --- |
 | `queued` | `deciding` when claimed, `merged` when sealed into another turn, `paused` when parked. |
 | `deciding`, `executing` | Move between them on a verified handoff or return. A shown question enables `waiting_confirmation` or `waiting_grant`. A budget/grant checkpoint enables `paused`. A proven final outcome may be `delivered`, `delivery_unconfirmed`, `send_failed`, `partial`, `execution_error`, `incomplete`, `no_reply`, `ineligible`, `no_change`, `nothing_to_report` or `resumed`, only under the respective evidence above. |
+| Authorization confirmation | The setter’s accepted answer moves `waiting_confirmation` to `deciding`. Committing the restored generation settles that same turn as `resumed / grant_restored`. |
 | Either `waiting_*` | `deciding` on an authorized answer or grant of the same generation, `expired` on a winning deadline, `paused` on a verified suspension. |
 | `paused` | Return to its recorded open checkpoint only after revalidating the budget, grant and generation. |
 | Any open state | `stopped` on an authorized stop that wins the fence. `unknown` on an explicit reconciliation failure. |

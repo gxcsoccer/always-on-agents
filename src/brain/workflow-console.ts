@@ -223,7 +223,7 @@ export async function workflowPage(
             }
           : {}),
         usageToday,
-        ...(last ? { lastTurn: { at: last.at, outcome: last.outcome, workId: last.workId, ...(last.turnId && {turnId:last.turnId}) } } : {}),
+        ...(last ? { lastTurn: { at: last.at, outcome: last.outcome, workId: last.workId, ...(last.run !== undefined && { run: last.run }) } } : {}),
         ...(id ? { recentTurns, etag: await version(s, id, def) } : {}),
       });
       if (items.length >= limit) return items;
