@@ -22,7 +22,11 @@ describe("the steps a Brain's database is brought up to date by", () => {
     await within((store, state) => {
       const live = ["pending", "draft", "reconciling"];
       const statuses = [...live, "sent", "dead", "unverified", "void", "withdrawn"];
-      for (const prefix of ["ask", "which", "unrelated"]) {
+      const prefixes = ["ask", "which", "asked_which", "ask-again", "which-other", "ASK", "unrelated"];
+      // Running the appended migration directly also covers a completely empty outbox.
+      const migration = MIGRATIONS.find(step => step.includes("idem GLOB 'which:*'"))!;
+      store.sql.exec(migration);
+      for (const prefix of prefixes) {
         for (const status of statuses) {
           store.sql.exec("INSERT INTO outbox (idem,target,text,status,next_at,created_at,error,ask,closed) VALUES (?, '{}','private example',?,0,0,'sensitive error',?,?)",
             prefix + ":" + status, status, prefix === "ask" ? '{"code":"A1"}' : null, prefix === "ask" ? '{"how":"answered"}' : null);
@@ -30,14 +34,16 @@ describe("the steps a Brain's database is brought up to date by", () => {
       }
       store.setMeta("schema_version", String(MIGRATIONS.length - 1));
       migrate(state.storage);
-      for (const prefix of ["ask", "which", "unrelated"]) {
+      store.sql.exec(migration); // Explicit replay, including rows already scrubbed.
+      for (const prefix of prefixes) {
+        const matches = prefix === "ask" || prefix === "which";
         for (const status of statuses) {
           const key = prefix + ":" + status;
           const [row] = store.rows("SELECT private,text,error,ask,closed FROM outbox WHERE idem=?", key);
           expect(row, key).toEqual({
-            private: prefix === "unrelated" ? 0 : 1,
-            text: prefix === "unrelated" || live.includes(status) ? "private example" : "",
-            error: prefix === "unrelated" ? "sensitive error" : "delivery failed; the details are not kept",
+            private: matches ? 1 : 0,
+            text: !matches || live.includes(status) ? "private example" : "",
+            error: matches ? "delivery failed; the details are not kept" : "sensitive error",
             ask: prefix === "ask" ? '{"code":"A1"}' : null,
             closed: prefix === "ask" ? '{"how":"answered"}' : null,
           });
