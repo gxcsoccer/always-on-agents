@@ -917,6 +917,7 @@ export class BrainAgent extends DurableObject<Env> {
     const authority = turns.authority(record,scope);
     // A web link extends its source-visible group view only. A registered admin, including one recognized through a live link,
     // retains the usual redacted panel for any turn, including private turns.
+    const admin = viewer.role === "agentAdmin";
     const groupLink = scope.kind === "chat" ? viewer.linked : undefined;
     const audience = {entry:viewer.entry, linked:groupLink};
     const owner = ownedBy(audience,authority.entry);
@@ -929,11 +930,10 @@ export class BrainAgent extends DurableObject<Env> {
       if (who && scope.kind === "user") member = owner && scope.id === who.open_id;
       if (who && scope.kind === "chat") {
         const standing = await standsInChat(this.env,who.chat_app_id,scope.id,who.open_id,who.tenant_key);
-        if (standing === "unknown") throw new Error("Group membership is temporarily unavailable");
+        if (standing === "unknown" && !admin) throw new Error("Group membership is temporarily unavailable");
         member = standing === "yes";
       }
     }
-    const admin = viewer.role === "agentAdmin";
     if (!member && !admin) return null;
     const inputs = this.#store.stops.inputs(id);
     const batch = authority.kind === "workflow" && this.#store.rows<{source:string}>("SELECT source FROM turn_origins WHERE kind='workflow' AND turn=?",id)[0]?.source;
@@ -947,7 +947,7 @@ export class BrainAgent extends DurableObject<Env> {
     const linkedInput = ownStop && represented && inputs.some(input => ownedBy({entry:represented},input.entry));
     const attribution = linkedInput ? actingFor(audience,represented) :
       ownStop ? {actor:viewer.entry} : adminAttribution(viewer,viewer.entry);
-    return { audience, detailed:member && owner, canControl:ownStop || (admin && inputs.length>0), ownStop, attribution, inputs };
+    return { audience:member ? audience : {entry:viewer.entry}, detailed:member && owner, canControl:ownStop || (admin && inputs.length>0), ownStop, attribution, inputs };
   }
 
   async readTurnPanel(id: string, viewer: ConnectorViewer) {

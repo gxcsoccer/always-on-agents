@@ -899,7 +899,7 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
   it.todo("a registered agent admin can stop another setter's workflow from chat");
 
   it.runIf(env.RUN_OUTCOMES === "record").each([
-    "originator", "other member", "admin in group", "admin outside group", "nonmember",
+    "originator", "other member", "admin in group", "admin outside group", "admin when bot left", "nonmember",
   ] as const)("agrees on panel and stop permissions for every turn kind for %s", async (role) => {
     const fixture = await authorizeMember();
     const { key, member, adminMember, other, group } = fixture;
@@ -916,10 +916,11 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
         { kind, entry: kind === "event" ? null : entry(member) },Date.now());
       return { chat: admit("chat"), timer: admit("timer"), event: admit("event"), workflow: firing.turn as string };
     });
-    const admin = role === "admin in group" || role === "admin outside group";
+    const admin = role === "admin in group" || role === "admin outside group" || role === "admin when bot left";
     const caller = admin ? adminMember : role === "originator" ? member : other;
-    const inGroup = role !== "admin outside group" && role !== "nonmember";
-    if (!inGroup) world.gone.add(group + ":" + caller.openId);
+    const inGroup = role !== "admin outside group" && role !== "admin when bot left" && role !== "nonmember";
+    if (role === "admin when bot left") world.left.add(group);
+    else if (!inGroup) world.gone.add(group + ":" + caller.openId);
     const query = "?scope=" + encodeURIComponent(scope);
     for (const [kind, id] of Object.entries(ids)) {
       const path = "runs/" + id;
@@ -1580,6 +1581,9 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
         "SELECT detail FROM audit WHERE action='turn.stopped'",
       );
       expect(JSON.parse(audit.detail)).toMatchObject({ actor: web, on_behalf_of: entry(member) });
+      world.left.add(group);
+      expect((await browser(uri(another))).status).toBe(503);
+      expect((await stop(another)).status).toBe(503);
       await db.setConnectorAdmins(TENANT, [entry(member)]);
       expect(await (await browser(uri(another))).json()).toMatchObject({
         can: { stop: true },
@@ -1589,6 +1593,7 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
       expect((await stop(another)).status).toBe(404);
       connect();
       expect((await stop(another)).status).toBe(200);
+      world.left.delete(group);
 
       const otherDM = TENANT + ":user:" + other.openId;
       const privateOther = await origin(otherDM, other);
