@@ -3,8 +3,9 @@ import type { WorkflowDetail, WorkflowItem } from "../src/workflow-types";
 import { env, exports } from "cloudflare:workers";
 import { runInDurableObject } from "cloudflare:test";
 import { BrainStore } from "../src/brain/store";
-import type { RunPanel } from "../src/run-panel";
-import { registry } from "../src/registry";
+import { TurnRuns } from "../src/brain/turn-runs";
+import { sameEntry, type RunPanel } from "../src/run-panel";
+import { Registry, registry } from "../src/registry";
 import type { Env } from "../src/env";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
@@ -1113,6 +1114,364 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
     expect((await browser(flow + "/stop", "POST", stop)).status).toBe(404);
   }, 15_000);
 
-  it.todo("a linked web member can see and revoke their own chat authorization with a session cookie");
+  async function linkedBrowser(member: Member) {
+    const db = registry(env as unknown as Env);
+    const sub = crypto.randomUUID(),
+      email = sub + "@gmail.com";
+    const ownerEmail = "reader-fixture-owner@gmail.com";
+    const initial = await db.inviteWebOwner(TENANT, ownerEmail);
+    if (initial) {
+      const owner = await db.openWebSession({
+        sub: "reader-fixture-owner",
+        email: ownerEmail,
+        nonce: crypto.randomUUID(),
+        expires: Date.now() + 60_000,
+      });
+      if (!owner || !("token" in owner)) throw new Error("expected fixture owner");
+      expect(await db.acceptWebOwner(owner.token, initial)).toBe(TENANT);
+    }
+    const invitation = await db.adminWebMembers(TENANT, {
+      action: "invite",
+      role: "member",
+      email,
+    });
+    expect(invitation).not.toHaveProperty("error");
+    const session = await db.openWebSession({
+      sub,
+      email,
+      nonce: crypto.randomUUID(),
+      expires: Date.now() + 60_000,
+    });
+    if (!session || !("token" in session)) throw new Error("expected an invited member");
+    const account = (await db.webViewer(session.token))!;
+    const web = { issuer: "web", realm: TENANT, subject: account.person };
+    const chat = entry(member);
+    let generation = 1,
+      connected = false;
+    // Only the Registry lookup is supplied by the fixture; the signed-in reader and
+    // the three action owners resolve it independently through the production hook.
+    const lookup = vi
+      .spyOn(Registry.prototype, "lookupViewerLink")
+      .mockImplementation(async (tenant, actor) =>
+        tenant === TENANT && sameEntry(actor, web) && connected
+          ? { entry: chat, generation }
+          : null,
+      );
+    onTestFinished(() => lookup.mockRestore());
+    function connect() {
+      generation++;
+      connected = true;
+    }
+    function unlink() {
+      generation++;
+      connected = false;
+    }
+    const browser = (
+      path: string,
+      method = "GET",
+      headers: Record<string, string> = {},
+      body?: object,
+    ) =>
+      exports.default.fetch(
+        new Request(env.PUBLIC_ORIGIN + "/v1/web/agents/" + TENANT + "/" + path, {
+          method,
+          headers: {
+            Cookie: "__Host-aoa-session=" + session.token,
+            Origin: env.PUBLIC_ORIGIN!,
+            "X-AOA-Web": "1",
+            "Content-Type": "application/json",
+            ...headers,
+          },
+          body: body && JSON.stringify(body),
+        }),
+      );
+    return { web, chat, browser, connect, unlink, lookup };
+  }
+
+  it("reads and revokes only the linked member's authorization and refuses the click after unlink", async () => {
+    const { member, other, row, key } = await authorizeMember();
+    const { web, browser, connect, unlink, lookup } = await linkedBrowser(member);
+    const root = "connectors/github/authorizations",
+      path = root + "/" + row.id;
+    const remove = () =>
+      browser(path, "DELETE", {
+        "If-Match": '"' + row.authorization.version + '"',
+        "Idempotency-Key": "linked-revoke",
+      });
+    expect((await browser(path)).status).toBe(404);
+    connect();
+    expect((await browser("connectors/github/readiness?repository=" + encodeURIComponent(PRIVATE))).status).toBe(404);
+    expect(
+      (await (await browser(root)).json<{ authorizations: Row[] }>()).authorizations.map(
+        (r) => r.id,
+      ),
+    ).toEqual([row.id]);
+    expect((await (await browser(path)).json<Row>()).authorization.version).toBe(
+      row.authorization.version,
+    );
+    await grantFromChat(other);
+    const [otherRow] = await authRows(key, other);
+    expect((await browser(root + "/" + otherRow.id)).status).toBe(404);
+    expect(
+      (
+        await browser(root + "/" + otherRow.id, "DELETE", {
+          "If-Match": '"' + otherRow.authorization.version + '"',
+          "Idempotency-Key": "other-grant",
+        })
+      ).status,
+    ).toBe(404);
+    unlink();
+    expect((await remove()).status).toBe(404);
+    connect();
+    lookup.mockResolvedValueOnce({ entry: entry(member), generation: 1 }); // stale action snapshot
+    expect((await remove()).status).toBe(404);
+    expect((await remove()).status).toBe(200);
+    const receipt = await runInDurableObject(await member.grant(), (_, state) =>
+      state.storage.get<{ attribution: unknown }>("console-revoke:linked-revoke"),
+    );
+    expect(receipt?.attribution).toEqual({ actor: web, on_behalf_of: entry(member) });
+    expect(await authRows(key, member)).toEqual([]);
+    expect(await authRows(key, other)).toHaveLength(1);
+  }, 15_000);
+
+  it("shows only current group dependencies in the linked grant preview and revoke receipt", async () => {
+    const fixture = await authorizeMember();
+    const { member, key, row, group } = fixture;
+    const direct = await activate(fixture, PRIVATE, false, "");
+    await activate(fixture, PRIVATE);
+    const groupFlow = await visibleWorkflow(fixture);
+    const path = "connectors/github/authorizations/" + row.id;
+    const chatPreview = await agentRequest(key, member, path);
+    expect(
+      (await chatPreview.json<{ affects: { workflows: unknown[] } }>()).affects.workflows,
+    ).toHaveLength(2);
+    const { browser, connect } = await linkedBrowser(member);
+    connect();
+    const affected = async (response: Response) => {
+      expect(response.status).toBe(200);
+      return (
+        await response.json<{ affects: { workflows: { id: string }[] } }>()
+      ).affects.workflows.map((w) => w.id);
+    };
+    expect(await affected(await browser(path))).toEqual([groupFlow.id]);
+    world.gone.add(group + ":" + member.openId);
+    expect(await affected(await browser(path))).toEqual([]);
+    world.gone.delete(group + ":" + member.openId);
+    expect(
+      await affected(
+        await browser(path, "DELETE", {
+          "If-Match": '"' + row.authorization.version + '"',
+          "Idempotency-Key": "linked-affects",
+        }),
+      ),
+    ).toEqual([groupFlow.id]);
+    await rest(direct.stub);
+    expect(await state(direct)).toMatchObject([{ state: "paused" }]);
+  }, 15_000);
+
+  it("stops a linked setter's group workflow, rechecking membership and generation before the click", async () => {
+    const fixture = await authorizeMember();
+    const chat = await activate(fixture, PRIVATE);
+    const flow = await visibleWorkflow(fixture),
+      path = "workflows/" + flow.id;
+    const { browser, connect, unlink, web, lookup } = await linkedBrowser(fixture.member);
+    expect((await browser(path)).status).toBe(404);
+    connect();
+    expect((await listWorkflows((p) => browser(p))).some((item) => item.id === flow.id)).toBe(true);
+    if (env.RUN_OUTCOMES === "record") {
+      await receiveSummary(chat, summary, async () => {
+        await review(38401);
+      });
+      const fresh = await (await browser(path)).json<WorkflowDetail>();
+      const ref = fresh.recentTurns[0].run!;
+      const runPath = "runs/" + ref.turn_id + "?" + new URLSearchParams({ scope: ref.scope });
+      expect(await (await browser(runPath)).json()).toMatchObject({
+        turn_id: ref.turn_id,
+        origin: { kind: "workflow" },
+      });
+      unlink();
+      expect((await browser(runPath)).status).toBe(404);
+      connect();
+    }
+    const detail = await browser(path);
+    expect(await detail.clone().json()).toMatchObject({ id: flow.id, can: { stop: true } });
+    const stop = () =>
+      browser(path + "/stop", "POST", {
+        "If-Match": detail.headers.get("etag")!,
+        "Idempotency-Key": "own-flow",
+      });
+    unlink();
+    expect((await stop()).status).toBe(404);
+    connect();
+    const other = entry(fixture.other);
+    lookup.mockResolvedValue({ entry: other, generation: 5 });
+    expect(await (await browser(path)).json()).toMatchObject({ can: { stop: false } });
+    expect((await stop()).status).toBe(403);
+    lookup.mockResolvedValue({ entry: entry(fixture.member), generation: 7 });
+    world.gone.add(fixture.group + ":" + fixture.member.openId);
+    expect((await browser(path)).status).toBe(404);
+    expect((await stop()).status).toBe(404);
+    world.gone.delete(fixture.group + ":" + fixture.member.openId);
+    lookup.mockResolvedValueOnce({ entry: entry(fixture.member), generation: 6 });
+    expect((await stop()).status).toBe(404);
+    expect((await stop()).status).toBe(200);
+    const [receipt] = await rowsOf(
+      chat.stub,
+      "SELECT value FROM team_workflows WHERE kind='console-stop'",
+    );
+    expect(JSON.parse(receipt.value).attribution).toEqual({
+      actor: web,
+      on_behalf_of: entry(fixture.member),
+    });
+    lookup.mockResolvedValue(null);
+    expect((await stop()).status).toBe(404);
+  }, 15_000);
+
+  it.runIf(env.RUN_OUTCOMES === "record")(
+    "reads source-visible turns, stops one's own, and drops linked admin standing on unlink",
+    async () => {
+      const { member, other, group } = await authorizeMember();
+      const { browser, connect, unlink, web, lookup } = await linkedBrowser(member);
+      const db = registry(env as unknown as Env);
+      const scope = TENANT + ":chat:" + group,
+        dm = TENANT + ":user:" + member.openId;
+      async function origin(scope: string, person: Member) {
+        return runInDurableObject(env.BRAIN.getByName(scope), (_, state) =>
+          new TurnRuns(state.storage.sql).admit(
+            "fixture",
+            crypto.randomUUID(),
+            { kind: "chat", entry: entry(person) },
+            Date.now(),
+            "deciding",
+          ),
+        );
+      }
+      const own = await origin(scope, member),
+        another = await origin(scope, other),
+        personal = await origin(dm, member);
+      const uri = (id: string, target = scope, stop = false) =>
+        "runs/" + id + (stop ? "/stop" : "") + "?" + new URLSearchParams({ scope: target });
+      const stop = (id: string) =>
+        browser(uri(id, scope, true), "POST", {}, { expected_revision: 1 });
+      expect((await browser(uri(own))).status).toBe(404);
+      connect();
+      expect((await browser(uri(own, "other-tenant:chat:" + group))).status).toBe(404);
+      const firstPage = await browser(uri(own));
+      expect(await firstPage.json()).toMatchObject({
+        requested_by: { ref: "self" },
+        can: { stop: true },
+      });
+      const cached = { "If-None-Match": firstPage.headers.get("etag")! };
+      expect((await browser(uri(own), "GET", cached)).status).toBe(304);
+      expect(await (await browser(uri(another))).json()).toMatchObject({
+        title: null,
+        requested_by: null,
+        can: { stop: false },
+      });
+      expect((await stop(another)).status).toBe(404);
+      expect((await browser(uri(personal, dm))).status).toBe(404);
+      const dmStop = (id: string, target: string) =>
+        browser(uri(id, target, true), "POST", {}, { expected_revision: 1 });
+      expect((await dmStop(personal, dm)).status).toBe(404);
+      unlink();
+      expect((await browser(uri(own), "GET", cached)).status).toBe(404);
+      expect((await stop(own)).status).toBe(404);
+      connect();
+      lookup.mockResolvedValueOnce({ entry: entry(member), generation: 1 });
+      expect((await stop(own)).status).toBe(404);
+      expect((await stop(own)).status).toBe(200);
+      const [audit] = await rowsOf(
+        env.BRAIN.getByName(scope),
+        "SELECT detail FROM audit WHERE action='turn.stopped'",
+      );
+      expect(JSON.parse(audit.detail)).toMatchObject({ actor: web, on_behalf_of: entry(member) });
+      await db.setConnectorAdmins(TENANT, [entry(member)]);
+      expect(await (await browser(uri(another))).json()).toMatchObject({
+        can: { stop: true },
+        title: null,
+      });
+      unlink();
+      expect((await stop(another)).status).toBe(404);
+      connect();
+      expect((await stop(another)).status).toBe(200);
+
+      const otherDM = TENANT + ":user:" + other.openId;
+      const privateOther = await origin(otherDM, other);
+      for (const [id, target] of [
+        [personal, dm],
+        [privateOther, otherDM],
+      ]) {
+        await db.setConnectorAdmins(TENANT, [entry(member)]);
+        connect();
+        const inherited = await browser(uri(id, target));
+        expect(inherited.status).toBe(200);
+        const redacted = await inherited.json();
+        expect(redacted).toMatchObject({ title: null, requested_by: null, can: { stop: true } });
+        unlink();
+        expect((await browser(uri(id, target))).status).toBe(404);
+        expect((await dmStop(id, target)).status).toBe(404);
+        await db.setConnectorAdmins(TENANT, [web]);
+        const native = await browser(uri(id, target));
+        expect(native.status).toBe(200);
+        expect(await native.json()).toEqual(redacted);
+      }
+      await db.setConnectorAdmins(TENANT, [entry(member)]);
+      connect();
+      expect((await dmStop(privateOther, otherDM)).status).toBe(200);
+    },
+    15_000,
+  );
+
+  it("keeps chat DM work, notes and approvals out of web Works before and after linking", async () => {
+    const { member } = await authorizeMember();
+    const { browser, connect } = await linkedBrowser(member);
+    const id = crypto.randomUUID(),
+      target = TENANT + ":user:" + member.openId;
+    await runInDurableObject(env.BRAIN.getByName(target), (_, state) => {
+      const address = JSON.stringify({ connector: "feishu", address: { open_id: member.openId } });
+      const question = "ask:" + id + ":1";
+      state.storage.sql.exec(
+        "INSERT INTO tasks(id,op_id,worker,title,brief,session_key,requested_by,status,pending,created_at,updated_at) VALUES(?,?,'sandbox','Private work','Private details','dm',?,'needs_input',?,0,0)",
+        id,
+        id,
+        member.openId,
+        JSON.stringify({ ask: question }),
+      );
+      state.storage.sql.exec("INSERT INTO task_where(task_id,target) VALUES(?,?)", id, address);
+      state.storage.sql.exec(
+        "INSERT INTO outbox(idem,target,text,ask,status,private,next_at,created_at) VALUES(?,?,?,?,'sent',1,0,0)",
+        question,
+        address,
+        "",
+        JSON.stringify({ id: question, code: "AB12", detail: "Private approval" }),
+      );
+    });
+    for (const linked of [false, true]) {
+      if (linked) connect();
+      expect((await (await browser("works")).json<{ works: unknown[] }>()).works).toEqual([]);
+      expect((await browser("works/" + id)).status).toBe(404);
+      expect(
+        (
+          await browser(
+            "works/" + id + "/notes",
+            "POST",
+            {},
+            { id: crypto.randomUUID(), text: "private note" },
+          )
+        ).status,
+      ).toBe(404);
+      expect(
+        (
+          await browser(
+            "works/" + id + "/decision",
+            "POST",
+            {},
+            { question: "ask:" + id + ":1", option: "allow" },
+          )
+        ).status,
+      ).toBe(404);
+    }
+  }, 15_000);
+
   it.todo("GET /v1/web/agents/{agent}/identity reports the web member's linked chat identity");
 });

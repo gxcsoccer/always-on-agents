@@ -1,4 +1,4 @@
-import { apiError, apiJson, invisible, type ConnectorViewer } from "./connector-viewer";
+import { apiError, apiJson, invisible, linkIsCurrent, type ConnectorViewer } from "./connector-viewer";
 import type { Affects, GrantImpact } from "./workflow-types";
 import type { Env } from "./env";
 import { workflowPlaces } from "./workflow-index";
@@ -8,10 +8,12 @@ export async function authorizationImpact(
   env: Env,
   tenant: string,
   grant?: GrantImpact,
+  visible?: (scope: string) => Promise<boolean>,
 ): Promise<Affects> {
   const affects: Affects = { timers: [], workflows: [] };
   if (grant)
     for await (const scope of workflowPlaces(env, tenant, { grant: grant.name })) {
+      if (visible && !await visible(scope)) continue;
       const found = await env.BRAIN.getByName(scope).authorizationImpact(tenant, grant);
       affects.timers.push(...found.timers);
       affects.workflows.push(...found.workflows);
@@ -62,6 +64,11 @@ export async function workflowsApi(
     (cursors.length && (id || !pos))
   )
     return apiError(400, "invalid_query", "Supply a valid list cursor.");
+  // Recheck once before handing a page (or its cursor) to a linked browser.
+  const visiblePage = async (body: unknown) => {
+    if (viewer.linked && !await linkIsCurrent(env, viewer)) return invisible();
+    return apiJson(body);
+  };
   const items = [];
   let last: Position | undefined;
   for await (const scope of workflowPlaces(env, viewer.tenant, {
@@ -103,15 +110,16 @@ export async function workflowsApi(
     );
     if (id) {
       if (!rows[0]) return invisible();
-      const response = apiJson(rows[0]);
+      const response = await visiblePage(rows[0]);
+      if (!response.ok) return response;
       response.headers.set("ETag", '"' + rows[0].etag + '"');
       return response;
     }
     for (const row of rows) {
-      if (items.length === 20) return apiJson({ items, nextCursor: encodeCursor(last!) });
+      if (items.length === 20) return visiblePage({ items, nextCursor: encodeCursor(last!) });
       items.push(row);
       last = { scope, id: row.id };
     }
   }
-  return id ? invisible() : apiJson({ items });
+  return id ? invisible() : visiblePage({ items });
 }

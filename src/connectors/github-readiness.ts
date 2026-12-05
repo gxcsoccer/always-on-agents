@@ -1,7 +1,7 @@
 import { bindAuthority } from "../connector-authority";
 import type { Ctx } from "./declarations";
 import type { ConnectorViewer } from "../connector-viewer";
-import { apiError, apiJson, invisible } from "../connector-viewer";
+import { apiError, apiJson, invisible, liveViewerAdmin } from "../connector-viewer";
 import type { Env } from "../env";
 import { registry } from "../registry";
 import { appSetup, installationState, type InstallationState, type AppSetup } from "./github-app";
@@ -114,7 +114,7 @@ export async function githubReadiness(url: URL, viewer: ConnectorViewer, env: En
   const { installation, name: repoName } = repo;
   const resource = { repository: repoName, id: repo.id };
   async function stillVisible() {
-    if (viewer.role === "agentAdmin" && (!viewer.entry || !await db.isConnectorAdmin(viewer.tenant, viewer.entry))) return false;
+    if (viewer.role === "agentAdmin" && !await liveViewerAdmin(env,viewer)) return false;
     if (installation) return await db.tenantForGithubInstallation(installation) === viewer.tenant;
     return (await db.githubRepo(repoName))?.tenant === viewer.tenant;
   }

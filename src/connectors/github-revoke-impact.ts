@@ -68,7 +68,9 @@ export async function deliverRevocation(env: Env, storage: DurableObjectStorage,
   }
 }
 
-export async function deliveredImpact(storage: DurableObjectStorage, version: string) {
+export async function deliveredImpact(
+  storage: DurableObjectStorage, version: string, visible?: (scope: string) => Promise<boolean>,
+) {
   const results = "console-impact:" + version + ":";
   const affects: Affects = { timers: [], workflows: [] };
   let startAfter: string | undefined;
@@ -80,6 +82,7 @@ export async function deliveredImpact(storage: DurableObjectStorage, version: st
     });
     for (const [scope, found] of rows) {
       startAfter = scope;
+      if (visible && !await visible(scope.slice(results.length))) continue;
       affects.workflows.push(...found.workflows);
       affects.timers.push(...found.timers);
     }

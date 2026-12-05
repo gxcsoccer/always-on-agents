@@ -1,3 +1,6 @@
+import { linkedGroupVisible } from "./github-viewer";
+import { liveLinkGeneration } from "../person-links/lookup";
+import type { ViewerAttribution } from "../person-identity";
 import { teamWorkflowsEnabled } from "../env";
 import { queueRevocation, deliverRevocation, retryRevocations, deliveredImpact, queueGrantResume, resumeGrantDependents } from "./github-revoke-impact";
 import type { Affects, GrantImpact } from "../workflow-types";
@@ -487,9 +490,9 @@ interface Stored {
 const CONSOLE_USE_INTERVAL_MS = 5 * 60_000;
 type ConsoleUse = { generation: number; stamp: string | number; at: number };
 type ConsoleBinding = { account: string; binding: string };
-type RevokeRequest = { id: string; key: string; version: string; who: Who; link?: ConsoleBinding };
+type RevokeRequest = { id: string; key: string; version: string; who: Who; link?: ConsoleBinding; attribution: ViewerAttribution; linkGeneration?: number };
 type FormerGrant = Pick<Stored, "who" | "bound" | "binding" | "generation">;
-type RevokeReceipt = { id: string; version: string; former: FormerGrant };
+type RevokeReceipt = { id: string; version: string; former: FormerGrant; attribution?: ViewerAttribution };
 type RevokeOutcome = { affects: Affects; pending?: true } | "missing" | "changed" | "key_conflict";
 const matchesBinding = (s: Stored | undefined, link: ConsoleBinding | undefined): s is Stored =>
   !!s && !!link && s.bound !== undefined && String(s.bound) === link.account && (s.binding ?? "") === link.binding;
@@ -715,7 +718,11 @@ export class GithubGrant extends DurableObject<Env> {
   /** Both the console and the existing chat/provider revocation end the same local grant. */
   async drop(only?: number): Promise<void> { await this.#drop(only); }
 
-  async revokeAuthorization(request: RevokeRequest): Promise<RevokeOutcome> { return this.#drop(undefined, request); }
+  async revokeAuthorization(request: RevokeRequest): Promise<RevokeOutcome> {
+    if (request.attribution.on_behalf_of && (request.linkGeneration === undefined ||
+        await liveLinkGeneration(this.env, request.who.tenant, request.attribution.actor) !== request.linkGeneration)) return "missing";
+    return this.#drop(undefined, request);
+  }
 
   async #drop(only?: number, request?: RevokeRequest): Promise<RevokeOutcome> {
     const outcome = await this.ctx.storage.transaction(async tx => {
@@ -739,7 +746,7 @@ export class GithubGrant extends DurableObject<Env> {
       await tx.delete("console-use");
       this.#queueStops(tx, await tx.list<number>({ prefix: "lent:" }));
       if (request && key) {
-        await tx.put(key, { id:request.id, version:request.version, former } satisfies RevokeReceipt);
+        await tx.put(key, { id:request.id, version:request.version, former, attribution:request.attribution } satisfies RevokeReceipt);
       }
       if (teamWorkflowsEnabled(this.env) && stored.bound !== undefined && stored.grant) {
         const revoked = request ? {id:request.id,version:request.version,at:Date.now()} :
@@ -761,7 +768,10 @@ export class GithubGrant extends DurableObject<Env> {
       try {
         finished = await Promise.race([complete, new Promise<boolean>(resolve => {timeout = setTimeout(()=>resolve(false),1000);})]);
       } finally { clearTimeout(timeout); }
-      const affects = await deliveredImpact(this.ctx.storage, request.version);
+      const visible = request.attribution.on_behalf_of
+        ? (scope: string) => linkedGroupVisible(this.env, parseScope(scope), request.who)
+        : undefined;
+      const affects = await deliveredImpact(this.ctx.storage, request.version, visible);
       return finished ? { affects } : {affects,pending:true};
     }
     const was = outcome.former;

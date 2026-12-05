@@ -1,7 +1,7 @@
-import type { ConnectorViewer } from "../connector-viewer";
+import { linkIsCurrent, liveViewerAdmin, viewerChatEntry, type ConnectorViewer } from "../connector-viewer";
 import { canonicalTurnIdSql } from "./turn-runs";
 import { mayStopTurn } from "./turn-stops";
-import { sameEntry } from "../run-panel";
+import { actingFor, ownedBy } from "../person-identity";
 import { verifiedGithubEntry } from "../connectors/github-viewer";
 import { lowReply, lowHolds } from "./github-low-approvals";
 import { githubWriteMode } from "../connectors/github-dispatch";
@@ -914,21 +914,30 @@ export class BrainAgent extends DurableObject<Env> {
     const record = turns?.get(id);
     if (!turns || !record || viewer.tenant !== scope.tenant || !viewer.entry) return null;
     const authority = turns.authority(record,scope);
-    const owner = sameEntry(authority.entry,viewer.entry);
+    // A web link extends its source-visible group view only. A registered admin, including one recognized through a live link,
+    // retains the usual redacted panel for any turn, including private turns.
+    const groupLink = scope.kind === "chat" ? viewer.linked : undefined;
+    const audience = {entry:viewer.entry, linked:groupLink};
+    const owner = ownedBy(audience,authority.entry);
     let member = owner && viewer.entry.issuer === "web" && scope.kind === "user" &&
       viewer.entry.realm === scope.tenant && viewer.entry.subject === scope.id &&
       await registry(this.env).hasWebMember(scope.tenant,scope.id);
-    if (viewer.entry.issuer === "feishu" && authority.entry?.issuer === "feishu" && authority.entry.realm === viewer.entry.realm) {
-      const who = await verifiedGithubEntry(this.env,scope.tenant,viewer.entry);
+    const chat = viewerChatEntry({...viewer, linked:groupLink});
+    if (chat && authority.entry?.issuer === "feishu" && authority.entry.realm === chat.realm) {
+      const who = await verifiedGithubEntry(this.env,scope.tenant,chat);
       if (who) member = scope.kind === "user" ? owner && scope.id === who.open_id :
         scope.kind === "chat" && await standsInChat(this.env,who.chat_app_id,scope.id,who.open_id,who.tenant_key) === "yes";
     }
-    const admin = viewer.role === "agentAdmin" && await registry(this.env).isConnectorAdmin(scope.tenant,viewer.entry);
+    const admin = await liveViewerAdmin(this.env,viewer);
     if (!member && !admin) return null;
     const inputs = this.#store.stops.inputs(id);
-    const batch = !admin && authority.kind === "workflow" && this.#store.rows<{source:string}>("SELECT source FROM turn_origins WHERE kind='workflow' AND turn=?",id)[0]?.source;
-    const controller = !!batch && member && await this.#workflows.mayStopBatch(batch,viewer.entry);
-    return { detailed:member && owner, canControl:mayStopTurn(viewer.entry,inputs,member,admin,controller), inputs };
+    const batch = authority.kind === "workflow" && this.#store.rows<{source:string}>("SELECT source FROM turn_origins WHERE kind='workflow' AND turn=?",id)[0]?.source;
+    const controllerEntry = groupLink?.entry ?? viewer.entry;
+    const controller = !!batch && member && (!groupLink || owner) &&
+      await this.#workflows.mayStopBatch(batch,controllerEntry);
+    const ownStop = mayStopTurn(audience,inputs,member,false,controller);
+    const attribution = ownStop && owner && authority.entry ? actingFor(audience,authority.entry) : {actor:viewer.entry};
+    return { detailed:member && owner, canControl:ownStop || (admin && inputs.length>0), ownStop, attribution, inputs };
   }
 
   async readTurnPanel(id: string, viewer: ConnectorViewer) {
@@ -942,9 +951,11 @@ export class BrainAgent extends DurableObject<Env> {
   async stopTurn(id: string, viewer: ConnectorViewer, revision: number) {
     const access = await this.#turnAccess(id,viewer);
     if (!access?.canControl || !viewer.entry || !this.#store.turns?.get(id)) return null;
+    if (access.attribution.on_behalf_of && !await linkIsCurrent(this.env,viewer)) return null;
+    if (!access.ownStop && !await liveViewerAdmin(this.env,viewer)) return null;
     // New members of a coalesced batch need their own authorization.
     if (JSON.stringify(access.inputs) !== JSON.stringify(this.#store.stops.inputs(id))) return null;
-    const result = this.#store.stops.stop(id,revision,viewer.entry,request=>this.#requests.endRequest(request,"cancelled","the turn was stopped"));
+    const result = this.#store.stops.stop(id,revision,access.attribution,request=>this.#requests.endRequest(request,"cancelled","the turn was stopped"));
     const record = this.#store.turns.get(id)!;
     if (result === "stopped") await this.#wakeBy(Date.now());
     return {result, panel:this.#store.turns.panel(record,access.detailed,false,viewer.entry)};
