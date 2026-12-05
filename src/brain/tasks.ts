@@ -2105,7 +2105,7 @@ export class Tasks implements Wakes {
             this.#owePushRefusal(taskId, refusing.question, String(ask), session.id, asked);
           }
           if (where) this.#s.turns?.link("outbox",ask,this.#s.turns.from("task",taskId));
-          if (where) this.#b.enqueue(ask, session.id, null, `Task "${task.title}" is paused and needs approval to ${what}\n\n${how}`, question, undefined, { target: where });
+          if (where) this.#b.enqueue(ask, session.id, null, `Task "${task.title}" is paused and needs approval to ${what}\n\n${how}`, question, undefined, { target: where, private: true });
           else {
             // (And so it is kept as not asked: nobody is told, and it cannot be approved.)
             this.#s.log("task_question_has_no_place", { task: taskId });

@@ -355,7 +355,7 @@ export class Outbox implements Wakes {
         // has seen it and it is simply not sent. If one was begun, it may have reached people
         // although we never heard so: it is set aside to be found and shown as closed (below).
         if (row.ask && row.closed) {
-          this.#s.sql.exec("UPDATE outbox SET status = ?, error = NULL WHERE id = ? AND status = 'pending'", row.started ? "reconciling" : "withdrawn", row.id);
+          this.#s.sql.exec("UPDATE outbox SET status = ?, text = CASE WHEN private = 1 AND started = 0 THEN '' ELSE text END, error = NULL WHERE id = ? AND status = 'pending'", row.started ? "reconciling" : "withdrawn", row.id);
           continue;
         }
         // The system's words of a watched repository: looked at afresh and written just before each attempt, and never

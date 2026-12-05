@@ -4,13 +4,13 @@ import { queueLowQuestion, sameLowScope } from "./github-low-approvals";
  * same transactions, through the shared store and what else the Brain hands it (RequestsHost). Nothing here is reachable
  * from outside the Brain.
  */
-import { type ApprovalQuestion, type CodeReview, type Holds, type Outcome, type Receipt, type Waiting, holds, markOf } from "../connectors";
+import { type Holds, type Outcome, type Receipt, type Waiting, holds, markOf } from "../connectors";
 import type { ReminderGrant } from "../connectors/types";
 import type { Env } from "../env";
 import { type Target, isPrivateSession } from "../events";
 import type { Item } from "../model/openai";
 import type { Said } from "./runner";
-import type { NoticeKey } from "./outbox";
+import type { NoticeKey, Outbox } from "./outbox";
 import { type WorkEnd, workIs } from "./work";
 import { anchorsStand, delegationOf, delegationStands, firingOf, writesStand } from "./delegation";
 import { firingLive } from "./reminder-confirm";
@@ -115,7 +115,7 @@ export interface RequestsHost {
   append(sessionId: string, runId: string, item: Item, outside?: boolean): void;
   actingFor(runId: string): Acting | undefined;
   actingOn(events: InboxRow[], kept?: number[], anchors?: Acting["anchors"]): Acting | undefined;
-  enqueueMessage(idem: string, sessionId: string, runId: string | null, text: string, ask?: ApprovalQuestion, review?: CodeReview, bound?: { continuation?: Continuation; interaction?: string; target?: string; authored?: boolean; run?: string | null }): { ok: true };
+  enqueueMessage: Outbox["enqueue"];
   notice(which: NoticeKey, sessionId: string): string;
   /** Whether a text is that fixed notice, in any of the languages it is said in. */
   noticeIs(which: NoticeKey, text: unknown): boolean;
@@ -1153,7 +1153,7 @@ export class Requests implements Wakes {
     // which message asked, about which requests, and when it reached the person. Its opening
     // words are the model's, so that it is in the person's language; the list is their own words.
     const key = `which:${by}`;
-    this.#b.enqueueMessage(key, run.session_id, null, `${ask.trim() || this.#b.notice("which", run.session_id)}\n${this.#labels(candidates).map((label, index) => `${index + 1}. "${label}"`).join("\n")}`, undefined, undefined, { run: run.id });
+    this.#b.enqueueMessage(key, run.session_id, null, `${ask.trim() || this.#b.notice("which", run.session_id)}\n${this.#labels(candidates).map((label, index) => `${index + 1}. "${label}"`).join("\n")}`, undefined, undefined, { run: run.id, private: true });
     this.#s.setMeta(which, JSON.stringify({ ids: candidates.map((each) => each.id), question: key }));
     throw new Error(`more than one request could be meant, so none was cancelled. The person has been asked which one, by the system itself; do not ask again. They could mean: ${describe(candidates)}`);
   }
