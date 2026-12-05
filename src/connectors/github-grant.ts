@@ -1,4 +1,6 @@
+import { shadow } from "../connector-shadow";
 import { signedPayload } from "./github-signed-commit";
+import { observeOrdinary } from "./github-authority-shadow";
 import { freezeWrite, operationReadback, sendApprovedWrite, targetStands, type OperationReceipt, type RequestedWrite, type WriteTicket } from "./github-approved-write";
 import type { OperationRequest, PersonalRoute } from "./github-operation";
 import { recheckAndClaim } from "./github-prewrite";
@@ -3666,6 +3668,10 @@ async function attempt(kind: Kind, context: ToolContext, args: Record<string, un
   const ended = kept !== undefined && (kept.stage === "posted" || kept.stage === "failed" || (kept.log !== undefined && kept.log !== "planned"));
   if (context.unsteered && !ended) {
     const own = await context.unsteered(true);
+    if (own !== "later") void shadow(() => {
+      const key = kind === "issue" ? "github_create_issue" : kind === "comment" ? "github_comment" : kind + "." + (kept?.edit ?? fresh?.edit)?.verb;
+      observeOrdinary(key, context.callId, own === true ? "personalOAuth" : undefined, own === true, own === true ? "allow" : "refuse");
+    });
     if (own === "no basis") return { error: `this request was kept from before what it rests on was kept with it, so it is not gone on with in the person's name; ${none}. They can ask again` };
     if (own === "later") return notYet(context, none);
     if (!own) return { error: `the message this request rests on was taken back or changed since; ${none} in their name. If they still want it, they can ask again` };

@@ -1,3 +1,5 @@
+import { bindAuthority } from "../connector-authority";
+import type { Ctx } from "./declarations";
 import type { ConnectorViewer } from "../connector-viewer";
 import { apiError, apiJson, invisible } from "../connector-viewer";
 import type { Env } from "../env";
@@ -41,8 +43,7 @@ function required(action: Action, seen?: Evidence): CapabilityFacts {
   return facts;
 }
 
-export async function githubReadinessRows(seen?: Evidence, unavailable = "select_repository"): Promise<Row[]> {
-  return Promise.all(actions.map(async action => {
+async function actionReadiness(action: Action, seen?: Evidence, unavailable = "select_repository"): Promise<Row> {
     const req = required(action, seen);
     const row: Row = { action: action.key, kind: action.kind, label: action.label, required: req, granted: null,
       state: "unknown", reason: seen ? reasons.unknown : unavailable, observedAt: null, fixLink: null };
@@ -73,7 +74,21 @@ export async function githubReadinessRows(seen?: Evidence, unavailable = "select
     if (row.state === "operator" && seen.operator) row.fixLink = seen.app?.settings ?? null;
     if (row.state === "installation_owner" && seen.owner) row.fixLink = installed.html_url ?? null;
     return row;
-  }));
+}
+
+export async function githubReadinessRows(seen?: Evidence, unavailable = "select_repository"): Promise<Row[]> {
+  return Promise.all(actions.map(action => actionReadiness(action,seen,unavailable)));
+}
+
+/** A port belongs to one declared action and the evidence gathered for this viewer and repository. */
+export async function githubReadinessPort(ctx: Ctx, actionKey: string, seen?: Evidence) {
+  const action = actions.find(action => action.key === actionKey);
+  const row = action && await actionReadiness(action,seen);
+  return bindAuthority(ctx,"github",connection.key,{ readiness(keys) {
+    if (!row || !action || keys.length !== action.needs.length ||
+        new Set(keys).size !== keys.length || !keys.every(k => action.needs.includes(k))) return null;
+    return {state:row.state, required:row.required, granted:row.granted, observedAt:row.observedAt, fixLink:row.fixLink};
+  } });
 }
 
 export async function githubReadiness(url: URL, viewer: ConnectorViewer, env: Env) {

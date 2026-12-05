@@ -1,3 +1,4 @@
+import { assertConnectorParity } from "./assert-connector-parity";
 import { env } from "cloudflare:workers";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { approvedRoute, sendApprovedWrite } from "../src/connectors/github-approved-write";
@@ -50,6 +51,8 @@ function proposal(): OperationRequest {
     },
   };
 }
+
+assertConnectorParity();
 
 describe("formal review can only use the original person's grant", () => {
   it.each(["APPROVE", "REQUEST_CHANGES"])("routes %s only on the create endpoint", (verdict) => {

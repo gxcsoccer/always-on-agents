@@ -1,3 +1,5 @@
+import { shadow } from "../connector-shadow";
+import { observeOrdinary } from "./github-authority-shadow";
 import { type Scope, scopeName } from "../events";
 import type { Env } from "../env";
 import { registry } from "../registry";
@@ -7,7 +9,7 @@ import { grantName, type repositoryOf, setUp } from "./github-grant";
 import { credentialFor, type CallRecord, type Place } from "./github-policy";
 import type { ToolContext } from "./types";
 
-type Audience = Pick<ToolContext, "person" | "origin" | "unsteered">;
+type Audience = Pick<ToolContext, "person" | "origin" | "unsteered"> & Partial<Pick<ToolContext,"callId">>;
 type Audit = NonNullable<CallRecord["context"]>;
 type Reader =
   | { use: "anonymous" | "installation"; audit: Audit }
@@ -16,7 +18,7 @@ type Reader =
   | { problem: "limited"; retryAt?: number };
 
 /** Public content may use a verified reader. A stale group link or a mixed audience cannot lend an identity. */
-export async function publicReader(env: Env, scope: Scope, repo: string, repository: Awaited<ReturnType<typeof repositoryOf>>, actor: Audience, allowPersonal: boolean): Promise<Reader> {
+export async function publicReader(env: Env, scope: Scope, repo: string, repository: Awaited<ReturnType<typeof repositoryOf>>, actor: Audience, allowPersonal: boolean, tool: "github_read" | "github_api" = "github_read"): Promise<Reader> {
   const installed = typeof repository === "object" && Boolean(repository.installation);
   const link = scope.kind === "chat" ? await linkedNow(env, scopeName(scope), repo).catch(() => "unknown" as const) : undefined;
   const bound = installed && typeof link === "object" && link.repo_id === repository.id && link.installation === repository.installation;
@@ -43,6 +45,12 @@ export async function publicReader(env: Env, scope: Scope, repo: string, reposit
   const facts = { visibility: "public" as const, covered: installed, publicContent: true, personal: !!person, unsteered: !!person, member: place.kind === "internal_group" };
   const audit = { repo, place, facts };
   const choice = credentialFor({ kind: "repo.read", tier: "read", repo, route: "/repos/{repo}/…" }, place, facts);
+  void shadow(() => {
+    const call = actor.callId;
+    if (!call) return;
+    const identity = "use" in choice ? choice.use === "personal" ? (person ? "personalOAuth" : undefined) : choice.use : undefined;
+    observeOrdinary(tool, call, identity, true, "use" in choice && (choice.use !== "personal" || !!person) ? "allow" : "refuse");
+  });
   if (!("use" in choice)) return { problem: "identity" };
   if (choice.use === "personal") return person ? { use: "personal", ...person, audit } : { problem: "identity" };
   return { use: choice.use, audit };

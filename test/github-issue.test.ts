@@ -1,3 +1,4 @@
+import { assertConnectorParity } from "./assert-connector-parity";
 /**
  * Opening an issue on GitHub as the person who asked, from the chat they write in: the whole way,
  * with the real Brain and stand-ins for GitHub and the chat service.
@@ -29,6 +30,8 @@ import {
 } from "./github-world";
 
 beforeEach(setupGithubWorld);
+
+assertConnectorParity();
 
 describe("opening an issue on GitHub as the person who asked", () => {
   it("asks them to authorise once, creates it once in their name with what was asked, and says so where they asked", async () => {
