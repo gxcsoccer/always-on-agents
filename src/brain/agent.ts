@@ -903,7 +903,6 @@ export class BrainAgent extends DurableObject<Env> {
     const record = turns?.get(id);
     if (!turns || !record || viewer.tenant !== scope.tenant || !viewer.entry) return null;
     const authority = turns.authority(record,scope);
-    const registeredAdmin = viewer.role === "agentAdmin" && await registry(this.env).isConnectorAdmin(scope.tenant,viewer.entry);
     const owner = sameEntry(authority.entry,viewer.entry);
     let member = owner && viewer.entry.issuer === "web" && scope.kind === "user" &&
       viewer.entry.realm === scope.tenant && viewer.entry.subject === scope.id &&
@@ -913,12 +912,11 @@ export class BrainAgent extends DurableObject<Env> {
       if (who) member = scope.kind === "user" ? owner && scope.id === who.open_id :
         scope.kind === "chat" && await standsInChat(this.env,who.chat_app_id,scope.id,who.open_id,who.tenant_key) === "yes";
     }
-    if (!registeredAdmin && !member) return null;
-    const inputs = this.#store.stops.inputs(id);
-    const batch = authority.kind === "workflow" && this.#store.rows<{source:string}>("SELECT source FROM turn_origins WHERE kind='workflow' AND turn=?",id)[0]?.source;
-    const controller = !!batch && member && await this.#workflows.mayStopBatch(batch,viewer.entry);
-    const admin = registeredAdmin && await registry(this.env).isConnectorAdmin(scope.tenant,viewer.entry);
+    const admin = viewer.role === "agentAdmin" && await registry(this.env).isConnectorAdmin(scope.tenant,viewer.entry);
     if (!member && !admin) return null;
+    const inputs = this.#store.stops.inputs(id);
+    const batch = !admin && authority.kind === "workflow" && this.#store.rows<{source:string}>("SELECT source FROM turn_origins WHERE kind='workflow' AND turn=?",id)[0]?.source;
+    const controller = !!batch && member && await this.#workflows.mayStopBatch(batch,viewer.entry);
     return { detailed:member && owner, canControl:mayStopTurn(viewer.entry,inputs,member,admin,controller), inputs };
   }
 
