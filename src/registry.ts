@@ -10,6 +10,10 @@ import { scopeName } from "./events";
 
 import type { MemberChange } from "./web/member-types";
 import { applyInvitations, manageMembers } from "./web/members";
+import { liveChatName } from "./person-links/directory";
+import { lookupRecord } from "./person-links/lookup-record";
+import { linkingEnabled } from "./person-links/types";
+import type { ViewerLink } from "./person-identity";
 import { WEB_SCHEMA, SESSION_SECONDS, randomToken, digest, webViewer, claimOwner, pendingOwner } from "./web/accounts";
 import type { Env } from "./env";
 import type { Mentioned, Opened, SetterEvent, Update } from "./connectors/github-watch";
@@ -594,6 +598,15 @@ export class Registry extends DurableObject<Env> {
       sql.exec("INSERT INTO web_sessions VALUES (?, ?, ?)", hash, identity.sub, now + SESSION_SECONDS * 1000);
       return { token };
     });
+  }
+
+  async lookupViewerLink(tenant: string, authenticated: Entry): Promise<ViewerLink | null> {
+    if (!linkingEnabled(this.env, tenant)) return null;
+    const sql = this.ctx.storage.sql;
+    const before = lookupRecord(sql, tenant, authenticated);
+    if (!before || !await liveChatName(this.env, before.chat)) return null;
+    const current = lookupRecord(sql, tenant, authenticated);
+    return current?.counterpart.generation === before.counterpart.generation ? current.counterpart : null;
   }
 
   async hasWebMember(tenant: string, person: string): Promise<boolean> {
