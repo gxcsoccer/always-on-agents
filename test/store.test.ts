@@ -32,9 +32,13 @@ describe("the steps a Brain's database is brought up to date by", () => {
             prefix + ":" + status, status, prefix === "ask" ? '{"code":"A1"}' : null, prefix === "ask" ? '{"how":"answered"}' : null);
         }
       }
+      store.sql.exec("INSERT INTO outbox(idem,target,text,status,started,uncertain,error,next_at,created_at) VALUES ('ask:stopped:1','{}','private example','unverified',1,1,'turn_stopped_after_claim',0,0)");
       store.setMeta("schema_version", String(MIGRATIONS.length - 1));
       migrate(state.storage);
       store.sql.exec(migration); // Explicit replay, including rows already scrubbed.
+      expect(store.rows("SELECT private,text,error FROM outbox WHERE idem='ask:stopped:1'")).toEqual([
+        { private: 1, text: "", error: "turn_stopped_after_claim" },
+      ]);
       for (const prefix of prefixes) {
         const matches = prefix === "ask" || prefix === "which";
         for (const status of statuses) {

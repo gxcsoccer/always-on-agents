@@ -671,7 +671,8 @@ export const MIGRATIONS: string[] = [
   // Approval and disambiguation prompts contain a person's task or request words. Keep a live
   // prompt deliverable and its structured question available for the connector's closed card.
   `UPDATE outbox SET private = 1,
-       error = CASE WHEN error IS NOT NULL THEN 'delivery failed; the details are not kept' END,
+       error = CASE WHEN status='unverified' AND started=1 AND error='turn_stopped_after_claim' THEN error
+                    WHEN error IS NOT NULL THEN 'delivery failed; the details are not kept' END,
        text = CASE WHEN status IN ('sent','dead','unverified','void','withdrawn') THEN '' ELSE text END,
        review = CASE WHEN status IN ('sent','dead','unverified','void','withdrawn') THEN NULL ELSE review END
      WHERE idem GLOB 'ask:*' OR idem GLOB 'which:*';`,
