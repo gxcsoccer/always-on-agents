@@ -478,6 +478,8 @@ The GitHub adapter classifies the actual request once and maps the result as fol
 
 Run exactly the same conformance cases for missing grant, duplicate event, withdrawn setter, cross-place disclosure and stop concurrent with delivery. The only additions should be the declaration bundle, provider adapter and its static registration. If a GitLab identifier, permission, event or approval string is required in the host, the contract is incomplete. [GitLab webhook events](https://docs.gitlab.com/user/project/integrations/webhook_events/) · [Merge requests API](https://docs.gitlab.com/api/merge_requests/)
 
+The compile-only catalogue includes this slice. Both providers run the five cases above against the Brain's SQLite inbox and setter-delegation checks. A test owner drives admission and the final delivery check. GitLab responses, ingress verification receipts and grant state are simulated. The channel contract currently requires reply and delivery slots even for passive events, so this adapter declines both. Live event binding and isolated execution remain later milestones.
+
 ## 9. Step 5 console projection
 
 One fixed connector page. Chat owns self-service setup and provider confirmation. The console also manages team-authored playbooks through the same scoped controls and confirmations as chat. Proposed endpoints below share `/v1/agents/{agent}/connectors/{connector}`. Every row has a resource reference, `eventId`, `traceId`, observation time and authorised controls. Unknown historical links are nullable. Filter by tenant, agent, entry and audience before counts, pagination and deep links. Mutations require fresh authority, version preconditions and replay protection. The browser never receives the admin key.

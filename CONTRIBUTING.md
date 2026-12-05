@@ -36,7 +36,7 @@ The drill boots the old Worker, the candidate and the old Worker again over the 
 - New behaviour has a test. For anything that decides whether an action is allowed, test the refusals as well as the approvals.
 - The documentation says what the code now does. English and Chinese versions are kept side by side (`*.md` and `*.zh-CN.md`); please update both, or say in the pull request which one you could not.
 
-When a GitHub adapter or its approval owner changes, refresh its reviewed source digest with
+When a connector package's host-side adapter or its approval owner changes, refresh its reviewed source digest with
 `node .github/ci/github-adapter-digest.mjs --write`. Run it again after resolving a merge that touches these sources.
 Include the generated digest in the same change. `pnpm typecheck` verifies it.
 
