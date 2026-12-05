@@ -14,6 +14,7 @@ function fixture(connector = "sample") {
     read: data.declarations.find((d): d is Extract<Tool,{tier:"read"}> => d.kind === "tool" && d.tier === "read")!,
     skill: data.declarations.find((d): d is Skill => d.kind === "skill")!,
     channel: data.declarations.find((d): d is Channel => d.kind === "channel")!,
+    event: data.declarations.find((d): d is Extract<Trigger,{source:"event"}> => d.kind === "trigger" && d.source === "event")!,
     timer: data.declarations.find((d): d is Extract<Trigger,{source:"schedule"}> => d.kind === "trigger" && d.source === "schedule")!,
   };
 }
@@ -40,6 +41,51 @@ describe("v1 connector declaration catalogue", () => {
     b.read.label = { "zh-CN": b.read.label["zh-CN"], en: b.read.label.en };
     expect(await compileCatalog([b.registration, a.registration])).toEqual(first);
     expect(first.bundles.map(b => b.bundle.connector)).toEqual(["one", "two"]);
+  });
+
+  it("pins the empty catalogue to the SHA-256 of the canonical empty array", async () => {
+    expect((await compileCatalog([])).digest).toBe("4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945");
+  });
+
+  it("canonicalizes capability and schema sets, including arrays inside a probe schema", async () => {
+    const f = fixture();
+    const need = f.connection.requirements[1];
+    need.events.push("opened");
+    need.permissions = { issues: "write", metadata: "read" };
+    f.read.needs.push(need.key);
+    f.event.needs.push("visible");
+    f.channel.places.push("group");
+    const another = { ...f.read, key: "item.inspect" };
+    f.data.declarations.push(another);
+    f.skill.suggestedTools.push(another.key);
+    const set: Schema = { type: "string", enum: ["closed", "open"] };
+    const nested: Schema = { type: "object", properties: { needs: set, enum: { type: "boolean" } },
+      required: ["needs", "enum"], additionalProperties: false };
+    f.timer.changeProbe!.input = { type: "array", maxItems: 3, items: nested };
+    const before = await compileCatalog([f.registration]);
+    f.connection.requirements.reverse();
+    need.events.reverse();
+    need.permissions = { metadata: "read", issues: "write" };
+    f.read.needs.reverse();
+    f.event.needs.reverse();
+    f.channel.places.reverse();
+    f.skill.suggestedTools.reverse();
+    nested.required.reverse();
+    set.enum!.reverse();
+    expect(await compileCatalog([f.registration])).toEqual(before);
+    need.permissions.issues = "read";
+    expect((await compileCatalog([f.registration])).digest).not.toBe(before.digest);
+  });
+
+  it.each(["admin", "worker", "timer", "system", "Upper", "with_underscore", "a".repeat(33)])(
+    "rejects an invalid live connector name %s", async name => {
+      await expect(compileCatalog([fixture(name).registration])).rejects.toThrow(/connector name/);
+    });
+
+  it.each(["Upper", "has space", "a/b", "a".repeat(65), "授权"])("rejects invalid declaration key %s", async key => {
+    const f = fixture();
+    f.channel.key = key;
+    await expect(compileCatalog([f.registration])).rejects.toThrow(/declaration key/);
   });
 
   it("pins the declaration, skill text, binding names and executable digest", async () => {
@@ -94,6 +140,19 @@ describe("v1 connector declaration catalogue", () => {
     ["reversed numeric bounds", f => { f.read.output = { type: "integer", minimum: 10, maximum: 1 }; }, /bounds/],
     ["missing maxItems", f => Object.assign(f.read, { output: { type: "array", items: { type:"boolean" } } }), /missing field/],
     ["missing package file", f => { f.skill.files.en = "missing.md"; }, /missing bundle Markdown/],
+    ["unused package file", f => { f.registration.files = { ...files, "extra.md": "Unused" }; }, /unreferenced bundle file/],
+    ["unused handler", f => { f.registration.bindings = [...bindings, { name: "unused", slot: "when", run: async () => false }]; }, /unreferenced handler/],
+    ["unknown registration field", f => Object.assign(f.registration, { extra: true }), /unknown registration field/],
+    ["unknown binding field", f => { f.registration.bindings = [{ ...bindings[0], ...{ extra: true } }, ...bindings.slice(1)]; }, /unknown binding field/],
+    ["wrong identity location", f => { f.connection.identities.push({ kind: "installation", location: "device", auth: "auth", scope: "scope", revoke: "revoke" }); }, /identity location/],
+    ["no eligible identity", f => { f.read.identities.length = 0; }, /no eligible identity/],
+    ["no channel places", f => { f.channel.places.length = 0; }, /no places/],
+    ["event belongs to a different connection", f => {
+      f.data.declarations.push({ ...f.connection, key: "other" });
+      f.channel.connection = "other";
+    }, /channel connection mismatch/],
+    ["event absent from selected requirements", f => { f.event.needs = ["visible"]; }, /event missing/],
+    ["event without requirements", f => { f.event.needs = []; }, /event missing/],
     ["invalid executable digest", f => { f.registration.adapterDigest = "latest"; }, /adapter digest/],
   ];
   it.each(invalid)("rejects %s", async (_name, change, reason) => {
@@ -110,7 +169,7 @@ describe("v1 connector declaration catalogue", () => {
       await expect(compileCatalog([f.registration])).rejects.toThrow(/file path/);
     });
 
-  it.each(["caller", "access_token", "grantId", "destinationOverride", "approval", "installation_id"])(
+  it.each(["caller", "access_token", "grantId", "destinationOverride", "approval", "installation_id", "api_key", "bearer", "secret", "Password"])(
     "rejects nested host-owned input %s but permits it in outputs", async key => {
       const f = fixture();
       const nested: Schema = { type: "array", maxItems: 2, items: { type: "object", additionalProperties: false,
@@ -119,6 +178,16 @@ describe("v1 connector declaration catalogue", () => {
       await compileCatalog([f.registration]);
       f.timer.changeProbe!.input = nested;
       await expect(compileCatalog([f.registration])).rejects.toThrow(/host-owned input/);
+    });
+
+  it.each(["cаller", "api-key", "_private", "1st", "two words", "字段"])(
+    "rejects non-ASCII or non-identifier input property %s", async key => {
+      const f = fixture();
+      const schema: Schema = { type: "object", properties: { [key]: { type: "string" } }, required: [], additionalProperties: false };
+      f.read.output = schema;
+      await compileCatalog([f.registration]);
+      f.read.input = schema;
+      await expect(compileCatalog([f.registration])).rejects.toThrow(/invalid input property/);
     });
 
   it("checks credentialled write slots and approval routes independently from read handlers", async () => {
@@ -139,6 +208,21 @@ describe("v1 connector declaration catalogue", () => {
       { name: "comment", slot: "lowWrite.execute", run: refused },
     ];
     await compileCatalog([f.registration]);
+    const installation = f.connection.identities[0];
+    f.connection.identities.push({ ...installation, kind: "personalOAuth" });
+    write.identities.push("personalOAuth");
+    write.approval.via.push("callerCard");
+    write.routes.push({ via: "callerCard", as: "personalOAuth", verify: "writer" });
+    const withRoutes = await compileCatalog([f.registration]);
+    f.connection.identities.reverse();
+    write.identities.reverse();
+    write.approval.via.reverse();
+    write.routes.reverse();
+    expect(await compileCatalog([f.registration])).toEqual(withRoutes);
+    const routes = write.routes;
+    write.routes = [];
+    await expect(compileCatalog([f.registration])).rejects.toThrow(/no eligible approval route/);
+    write.routes = routes.reverse();
     write.routes[0].via = "callerReply";
     await expect(compileCatalog([f.registration])).rejects.toThrow(/ineligible proposal route/);
     write.routes[0].via = "providerReply";
