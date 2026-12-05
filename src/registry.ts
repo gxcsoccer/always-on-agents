@@ -1,3 +1,4 @@
+import type { Entry } from "./connectors/declarations";
 /**
  * The tenant registry: who the tenants are, which API key belongs to which tenant, and how external
  * identities (a GitHub App installation, a GitHub login) map onto them. One instance, named
@@ -191,6 +192,8 @@ export class Registry extends DurableObject<Env> {
     super(ctx, env);
     ctx.storage.sql.exec(`
       CREATE TABLE IF NOT EXISTS tenants (id TEXT PRIMARY KEY, name TEXT NOT NULL, created_at INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS connector_admins (tenant TEXT NOT NULL, issuer TEXT NOT NULL, realm TEXT NOT NULL, subject TEXT NOT NULL,
+        PRIMARY KEY (tenant, issuer, realm, subject));
       CREATE TABLE IF NOT EXISTS api_keys (hash TEXT PRIMARY KEY, tenant TEXT NOT NULL, created_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS budget_waiters (tenant TEXT NOT NULL, scope TEXT NOT NULL, stamp TEXT NOT NULL, day TEXT NOT NULL, PRIMARY KEY(tenant,scope));
       CREATE TABLE IF NOT EXISTS tenant_limits (tenant TEXT PRIMARY KEY, limits TEXT NOT NULL, updated_at INTEGER NOT NULL);
@@ -488,6 +491,25 @@ export class Registry extends DurableObject<Env> {
     if (!apiKey.startsWith("aoa_")) return null;
     const rows = this.ctx.storage.sql.exec<{ tenant: string }>("SELECT tenant FROM api_keys WHERE hash = ?", await sha256(apiKey)).toArray();
     return rows[0]?.tenant ?? null;
+  }
+
+  async hasConnectorAgent(tenant: string): Promise<boolean> {
+    return this.ctx.storage.sql.exec("SELECT 1 FROM tenants WHERE id=?", tenant).toArray().length > 0;
+  }
+
+  async isConnectorAdmin(tenant: string, entry: Entry): Promise<boolean> {
+    return this.ctx.storage.sql.exec("SELECT 1 FROM connector_admins WHERE tenant=? AND issuer=? AND realm=? AND subject=?",
+      tenant, entry.issuer, entry.realm, entry.subject).toArray().length > 0;
+  }
+
+  /** Replace the allowlist atomically, including an empty list to remove every entry. */
+  async setConnectorAdmins(tenant: string, entries: Entry[]): Promise<void> {
+    this.#requireTenant(tenant);
+    this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      sql.exec("DELETE FROM connector_admins WHERE tenant=?", tenant);
+      for (const e of entries) sql.exec("INSERT OR IGNORE INTO connector_admins VALUES(?,?,?,?)", tenant,e.issuer,e.realm,e.subject);
+    });
   }
 
   async linkGithubInstallation(installationId: string, tenant: string): Promise<void> {
