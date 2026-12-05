@@ -1030,7 +1030,10 @@ describe("The third review: a removed watch, the attempted cover set, the window
 describe("an update in a private repository counts only from when the chat's link to it began (updateStandsHere, §10.1)", () => {
   const SECRET = { id: 703, full_name: "acme/secret", private: true };
   const link = (chat: string) => registry().linkChatRepo(TENANT, chat, "acme/secret", { repo_id: 703, installation: INSTALLATION, app_id: APP, tenant_key: ORG });
-  const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  // Webhook dates have second precision. Keep all three sides of the relink in the same budget hour.
+  beforeEach(() => { vi.useFakeTimers({ now: Math.floor(Date.now() / HOUR) * HOUR + HOUR / 2, toFake: ["Date"] }); });
+  afterEach(() => { vi.useRealTimers(); });
+  const nextSecond = () => vi.setSystemTime(Date.now() + 1000);
   const comment = (made: Thing, at: number, body = "一条评论") => {
     const id = ++commentIds;
     world.comments.set(id, { body });
@@ -1047,18 +1050,17 @@ describe("an update in a private repository counts only from when the chat's lin
     world.things.set(number, made);
     await signed("issues", { action: "opened", repository: SECRET, sender: sender(), installation: { id: Number(INSTALLATION) }, issue: { id: made.id, number, title: made.title, user: { id: 11, login: "alice" }, created_at: made.created_at, updated_at: made.created_at } });
     await settle(chat);
-    await pause(1100);
+    nextSecond();
     const between = Date.now();
-    await pause(1100);
+    nextSecond();
     await registry().unlinkChatRepo(TENANT, chat, "acme/secret");
     await link(chat);
     const T = Date.now();
-    await pause(1100);
+    nextSecond();
     return { chat, made, between, T };
   }
 
-  // (Slow by nature: many model turns and stubbed services in one test. On CI's shared runners it took 2.7–7s against the 5s default, while every file ran ~1.4x slower than on main's run; this test gets room, the default stays.)
-  it("in judging: one from before T is not even judged; one from after T is", { timeout: 20_000 }, async () => {
+  it("in judging: one from before T is not even judged; one from after T is", async () => {
     const { chat, made, between } = await linkedAnew();
     await signed("issue_comment", comment(made, between));
     await settle(chat);
@@ -1080,13 +1082,13 @@ describe("an update in a private repository counts only from when the chat's lin
     world.things.set(number, made);
     await signed("issues", { action: "opened", repository: SECRET, sender: sender(), installation: { id: Number(INSTALLATION) }, issue: { id: made.id, number, title: made.title, user: { id: 11, login: "alice" }, created_at: made.created_at, updated_at: made.created_at } });
     await settle(chat);
-    await pause(1100);
+    nextSecond();
     world.decisions.push({ send: true, text: "新评论", remind: [], covers: ["e1"] });
     world.busy = true;
     await signed("issue_comment", comment(made, Date.now()));
     await settle(chat);
     expect(decisions()).toHaveLength(1);
-    await pause(1100);
+    nextSecond();
     await registry().unlinkChatRepo(TENANT, chat, "acme/secret");
     await link(chat);
     world.busy = false;
@@ -1106,15 +1108,15 @@ describe("an update in a private repository counts only from when the chat's lin
       await o.inspect();
       for (let i = 0; i < WATCH_UPDATE_SINGLES; i++) state.storage.sql.exec("INSERT INTO watch_sent (idem, hour, repo_id, kind) VALUES (?, ?, 703, 'update')", `before${i}`, Math.floor(Date.now() / HOUR));
     });
-    await pause(1100);
+    nextSecond();
     const before = Date.now();
     world.decisions.push({ send: true, text: "一条", remind: [], covers: ["e1"] });
     await signed("issue_comment", comment(made, before));
     await settle(chat);
-    await pause(1100);
+    nextSecond();
     await registry().unlinkChatRepo(TENANT, chat, "acme/secret");
     await link(chat);
-    await pause(1100);
+    nextSecond();
     world.decisions.push({ send: true, text: "两条", remind: [], covers: ["e1"] });
     await signed("issue_comment", comment(made, Date.now()));
     await settle(chat);
