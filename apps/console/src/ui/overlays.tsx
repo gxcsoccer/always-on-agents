@@ -9,12 +9,14 @@ export function Dialog({
   title,
   description,
   confirm,
+  irreversible = false,
   onConfirm,
 }: {
   trigger: ReactElement;
   title: string;
   description: string;
   confirm: string;
+  irreversible?: boolean;
   onConfirm: () => void;
 }) {
   return (
@@ -31,7 +33,7 @@ export function Dialog({
                 <Button>取消</Button>
               </RadixDialog.Cancel>
               <RadixDialog.Action asChild>
-                <Button variant="danger" onClick={onConfirm}>
+                <Button variant={irreversible ? "danger" : "primary"} onClick={onConfirm}>
                   {confirm}
                 </Button>
               </RadixDialog.Action>

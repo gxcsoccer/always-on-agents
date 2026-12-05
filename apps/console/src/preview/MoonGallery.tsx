@@ -376,19 +376,20 @@ function FeedbackExample() {
   );
 }
 function DialogExample() {
-  const [paused, setPaused] = useState(false);
-  return paused ? (
+  const [deleted, setDeleted] = useState(false);
+  return deleted ? (
     <div className="gallery-stack">
-      <p>每日巡检已暂停。</p>
-      <Button onClick={() => setPaused(false)}>恢复巡检</Button>
+      <p>巡检草稿已删除。</p>
+      <Button onClick={() => setDeleted(false)}>新建巡检草稿</Button>
     </div>
   ) : (
     <Dialog
-      title="暂停每日巡检？"
-      description="明早的发布巡检会跳过一次。已生成的巡检记录仍可查看。"
-      trigger={<Button>暂停巡检</Button>}
-      confirm="暂停巡检"
-      onConfirm={() => setPaused(true)}
+      irreversible
+      title="删除巡检草稿？"
+      description="这份尚未发送的巡检摘要会被永久删除。"
+      trigger={<Button>删除草稿</Button>}
+      confirm="删除草稿"
+      onConfirm={() => setDeleted(true)}
     />
   );
 }

@@ -889,7 +889,8 @@
   outline: none;
 }
 .aoa .aoa-btn--danger {
-  border-color: var(--aoa-secondary);
+  color: var(--aoa-diff-del);
+  border-color: var(--aoa-control);
 }
 .aoa-scrim {
   position: fixed;
