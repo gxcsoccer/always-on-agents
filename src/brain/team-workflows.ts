@@ -1,0 +1,238 @@
+import type { BoundTrigger } from "../connector-triggers";
+import type { Env } from "../env";
+import type { BindingReceipt, DeclarationRef } from "../connectors/declarations";
+import { digest, snapshot } from "../connectors/declarations/content";
+import { shadow } from "../connector-shadow";
+import { readTiedDecision } from "./approval";
+import { recordDurableDecision, type OperationRow } from "./durable-operations";
+import { shadowEventBindings } from "./synthetic-work";
+import { bindingAuthority, bundleText, defaultLimits, sameValue, toolEffects, type Revision,
+  type SkillPin, type WorkLimits, type WorkPlan, type WorkScope, type WorkSpec, type WorkflowActor, type WorkflowHost } from "./workflow-definition";
+
+type Displayed = WorkSpec & { bindings: BoundTrigger[] };
+type Active = BindingReceipt & { spec: Displayed; confirmation: string };
+type Definition = { scope: WorkScope; candidate: SkillPin; active?: Active; preview?: string; deleted?: boolean };
+type PreviewRecord = OperationRow & { spec: Displayed; binding: { digest: string; workflowDigest: string }; issued: number };
+type Store = DurableObjectStorage;
+
+// The caller binds one tenant's storage and verified host evidence before exposing any operation.
+// Returning a disabled port also avoids creating tables or resolving declarations on the default path.
+export function teamWorkflowOwner(env: Pick<Env, "TEAM_WORKFLOWS">, storage: Store, tenant: string, host: WorkflowHost) {
+  let owner: Definitions | undefined;
+  async function observe<T>(operation: (owner: Definitions) => Promise<T>) {
+    if (env.TEAM_WORKFLOWS !== "shadow") return;
+    let value: T | undefined;
+    await shadow(async () => { owner ??= new Definitions(storage, tenant, host); value = await operation(owner); });
+    return value;
+  }
+  function command<A extends unknown[], T>(run: (owner: Definitions, ...args: A) => Promise<T>) {
+    return (...args: A) => observe(w => run(w, ...structuredClone(args)));
+  }
+  return {
+    publish: command((w, ...args: Parameters<Definitions["publish"]>) => w.publish(...args)),
+    fork: command((w, ...args: Parameters<Definitions["fork"]>) => w.fork(...args)),
+    edit: command((w, actor: WorkflowActor, pin: SkillPin, markdown: string) => w.edit(actor, pin, { markdown })),
+    setLimits: command((w, actor: WorkflowActor, pin: SkillPin, limits: Partial<WorkLimits>) => w.edit(actor, pin, { limits })),
+    read: command((w, ...args: Parameters<Definitions["read"]>) => w.read(...args)),
+    preview: command((w, ...args: Parameters<Definitions["preview"]>) => w.preview(...args)),
+    confirm: command((w, ...args: Parameters<Definitions["confirm"]>) => w.confirm(...args)),
+    control: command((w, ...args: Parameters<Definitions["control"]>) => w.control(...args)),
+  };
+}
+
+class Definitions {
+  constructor(private storage: Store, private tenant: string, private host: WorkflowHost) {
+    storage.sql.exec("CREATE TABLE IF NOT EXISTS team_workflows (tenant TEXT, kind TEXT, id TEXT, value TEXT NOT NULL, PRIMARY KEY(tenant,kind,id))");
+  }
+
+  private get<T>(kind: string, id: string): T | undefined {
+    const row = this.storage.sql.exec<{ value: string }>("SELECT value FROM team_workflows WHERE tenant=? AND kind=? AND id=?", this.tenant, kind, id).toArray()[0];
+    return row && JSON.parse(row.value);
+  }
+
+  private put(kind: string, id: string, value: unknown) {
+    this.storage.sql.exec("INSERT OR REPLACE INTO team_workflows VALUES (?,?,?,?)", this.tenant, kind, id, JSON.stringify(value));
+  }
+
+  private access(actor: WorkflowActor, scope: WorkScope, intent: "read" | "edit" | "quota") {
+    return actor.tenant === this.tenant && !!actor.place && !!scope.ref && ["team","group","repo"].includes(scope.kind) && this.host.access(actor, scope, intent);
+  }
+
+  private revision(pin: SkillPin) {
+    const rev = this.get<Revision>("revision", JSON.stringify([pin.id, pin.revision]));
+    return rev && sameValue(rev.pin, pin) ? rev : undefined;
+  }
+
+  private async append(id: string, content: Omit<Revision, "pin">, previous?: SkillPin) {
+    const revision = (previous?.revision ?? 0) + 1;
+    const pin = { id, revision, digest: await digest({ tenant: this.tenant, id, revision, content }) };
+    return this.storage.transactionSync(() => {
+      const def = this.get<Definition>("definition", id);
+      if (previous ? !def || def.deleted || !sameValue(def.candidate, previous) : !!def) return;
+      this.put("revision", JSON.stringify([id, revision]), { ...content, pin });
+      this.put("definition", id, { ...def, scope: content.scope, candidate: pin, preview: undefined });
+      return pin;
+    });
+  }
+
+  async publish(actor: WorkflowActor, scope: WorkScope, bundle: DeclarationRef, language: "en" | "zh-CN") {
+    if (!await this.access(actor, scope, "edit")) return;
+    const playbook = this.host.bundledClass(bundle);
+    if (!playbook) return;
+    return this.append(crypto.randomUUID(), { scope, playbook, author: actor.entry, limits: defaultLimits(playbook),
+      source: { bundle, language }, markdown: bundleText(this.host.catalog, bundle, language) });
+  }
+
+  async read(actor: WorkflowActor, pin: SkillPin) {
+    const def = this.get<Definition>("definition", pin.id);
+    if (!def || !await this.access(actor, def.scope, "read")) return;
+    const current = this.get<Definition>("definition", pin.id);
+    const revision = this.revision(pin);
+    if (current && !current.deleted && revision) {
+      const active = current.active;
+      return { revision, candidate: current.candidate, active: active && { generation: active.generation,
+        state: active.state, skill: active.spec.revision.pin } };
+    }
+  }
+
+  async fork(actor: WorkflowActor, from: SkillPin, scope: WorkScope) {
+    const source = await this.read(actor, from);
+    if (!source || !await this.access(actor, scope, "edit")) return;
+    // Grants, limits set by another admin, triggers and history do not travel with shared text.
+    const { markdown, playbook } = source.revision;
+    return this.append(crypto.randomUUID(), { scope, author: actor.entry, playbook, markdown, limits: defaultLimits(playbook), source: { fork: from } });
+  }
+
+  async edit(actor: WorkflowActor, pin: SkillPin, change: { markdown: string } | { limits: Partial<WorkLimits> }) {
+    const rev = this.revision(pin);
+    if (!rev || !await this.access(actor, rev.scope, "limits" in change ? "quota" : "edit")) return;
+    const def = this.get<Definition>("definition", pin.id);
+    if (!def || def.deleted || ("markdown" in change && def.active && !await this.host.canControl(actor, def.active.spec))) return;
+    const { pin: _, ...content } = rev;
+    if ("limits" in change) {
+      if (Object.entries(change.limits).some(([key, value]) => !Object.hasOwn(content.limits, key) || !Number.isSafeInteger(value) ||
+          value < (["dailyTokens", "repairsPerFailure", "hops"].includes(key) ? 0 : 1))) return;
+      content.limits = { ...content.limits, ...change.limits };
+      if (content.limits.activeTurns !== 1 || content.limits.batch > content.limits.queue) return;
+    } else {
+      if (!("fork" in content.source) || !change.markdown.trim() || change.markdown.length > 64_000) return;
+      content.markdown = change.markdown;
+    }
+    return this.append(pin.id, { ...content, author: actor.entry }, pin);
+  }
+
+  private bindings(spec: WorkSpec) {
+    const actor = bindingAuthority(spec);
+    // Event and schedule registration intents share one owner and one generation. No dispatch port is exposed here.
+    return shadowEventBindings(this.storage, JSON.stringify(["team-workflow", this.tenant, spec.revision.pin.id]), {
+      catalog: this.host.catalog, validProbe: this.host.validProbe,
+      resource: (definition, input, held) => {
+        const resource = this.host.resource(definition, input, held);
+        return spec.grants.some(g => g.connector === definition.connector && g.resource === resource) ? resource : undefined;
+      },
+      stands: (held, resource) => sameValue(held, actor) && (!resource || spec.grants.some(g => g.resource === resource)),
+      canControl: (caller, held) => caller.place === held.place,
+      grantStands: (_held, resource) => this.host.stands(spec, resource), mayShow: async () => false,
+    });
+  }
+
+  async preview(actor: WorkflowActor, pin: SkillPin, expectedGeneration: number | null, plan: WorkPlan) {
+    const def = this.get<Definition>("definition", pin.id);
+    const revision = this.revision(pin);
+    if (!revision || !def || def.deleted || def.active?.state === "stopped" || !sameValue(def.candidate, pin) ||
+        (def.active?.generation ?? null) !== expectedGeneration || !await this.access(actor, def.scope, "edit") ||
+        !plan.destination.place || !plan.stopWhen.trim()) return;
+    if (def.active && !await this.host.canControl(actor, def.active.spec)) return;
+    const evidence = await this.host.evidence(actor, revision, plan);
+    if (!evidence?.grants.length || evidence.grants.some(g => !sameValue(g.entry, actor.entry) || g.place !== actor.place || !g.resource)) return;
+    const issued = Date.now();
+    const spec: WorkSpec = structuredClone({ revision, plan, setter: actor, grants: evidence.grants, effects: toolEffects(this.host.catalog, plan.allowedTools),
+      estimate: evidence.estimate, expectedGeneration, expiresAt: issued + revision.limits.previewMs });
+    if (!await this.host.stands(spec)) return;
+    const workflowDigest = await digest(spec);
+    const binding = await this.bindings(spec).prepareWorkflow(bindingAuthority(spec), plan.triggers, plan.destination.channel, expectedGeneration,
+      { digest: workflowDigest, expiresAt: spec.expiresAt });
+    if (!binding) return;
+    const displayed = { ...spec, bindings: binding.triggers };
+    const proposal = await digest(displayed);
+    const ref = binding.ref;
+    return this.storage.transactionSync(() => {
+      const current = this.get<Definition>("definition", pin.id);
+      if (!current || current.deleted || !sameValue(current.candidate, pin) || (current.active?.generation ?? null) !== expectedGeneration) return;
+      this.put("preview", ref, { spec: displayed, binding: { digest: binding.digest, workflowDigest }, proposal, phase: "pending", revision: pin.revision,
+        expires: spec.expiresAt, issued, winner: null } satisfies PreviewRecord);
+      this.put("definition", pin.id, { ...current, preview: ref });
+      return { ref, digest: proposal, spec: displayed };
+    });
+  }
+
+  async confirm(ref: string, hash: string, event: string) {
+    const shown = this.get<PreviewRecord>("preview", ref);
+    if (!shown || !event || shown.proposal !== hash) return;
+    const { spec } = shown;
+    const reply = await this.host.reply(event);
+    if (!reply || !sameValue(reply.actor, spec.setter) ||
+        !await this.access(reply.actor, spec.revision.scope, "edit")) return;
+    const delivered = await this.host.shown(ref, hash);
+    if (!delivered?.message || delivered.place !== reply.actor.place || reply.parent !== delivered.message ||
+        !Number.isFinite(reply.at) || !Number.isFinite(delivered.at) || delivered.at < shown.issued ||
+        reply.at < delivered.at || reply.at >= shown.expires || reply.at > Date.now()) return;
+    const decision = readTiedDecision(reply.text, ref);
+    if (decision === "deny") {
+      this.storage.transactionSync(() => {
+        const def = this.get<Definition>("definition", spec.revision.pin.id);
+        if (!def || def.preview !== ref) return;
+        this.decision(ref, shown, "veto", event);
+        this.put("definition", spec.revision.pin.id, { ...def, preview: undefined });
+      });
+      return;
+    }
+    if (decision !== "allow") return;
+    const prior = this.get<{ ref: string; receipt: BindingReceipt }>("confirmation", event);
+    if (prior) return prior.ref === ref ? prior.receipt : undefined;
+    const current = this.get<Definition>("definition", spec.revision.pin.id);
+    if (!current || current.deleted || current.preview !== ref || (current.active && !await this.host.canControl(reply.actor, current.active.spec)) ||
+        !await this.host.stands(spec)) return;
+    return this.bindings(spec).confirmWorkflow(bindingAuthority(spec), ref, shown.binding.digest, event, shown.binding.workflowDigest, receipt => {
+      const pin = spec.revision.pin;
+      const def = this.get<Definition>("definition", pin.id);
+      if (!def || def.deleted || def.preview !== ref || !sameValue(def.candidate, pin) ||
+          (def.active?.generation ?? null) !== spec.expectedGeneration || this.get("confirmation", event)) return false;
+      if (this.decision(ref, shown, "approve", event) !== "approved") return false;
+      this.put("definition", pin.id, { ...def, active: { ...receipt, spec, confirmation: event }, preview: undefined });
+      this.put("confirmation", event, { ref, receipt });
+      return true;
+    });
+  }
+
+  private decision(ref: string, shown: PreviewRecord, verdict: "approve" | "veto", event: string) {
+    return recordDurableDecision({
+      row: id => this.get<PreviewRecord>("preview", id),
+      transition: (id, phase, winner) => this.put("preview", id, { ...shown, phase, winner }),
+    }, ref, verdict, event, () => {}, () => true);
+  }
+
+  async control(actor: WorkflowActor, id: string, generation: number, op: "pause" | "stop" | "delete") {
+    const def = this.get<Definition>("definition", id);
+    if (!def?.active || !await this.access(actor, def.scope, "edit")) return;
+    const active = def.active;
+    if (actor.place !== active.spec.setter.place || !await this.host.canControl(actor, active.spec)) return;
+    const command = JSON.stringify([id, generation, op, actor.entry.issuer, actor.entry.realm, actor.entry.subject, actor.place]);
+    const prior = this.get<BindingReceipt>("control", command);
+    if (prior) return prior;
+    if (def.deleted || active.generation !== generation) return;
+    const commit = (receipt: BindingReceipt) => {
+      const current = this.get<Definition>("definition", id);
+      if (!current?.active || current.deleted || current.active.generation !== generation) return false;
+      this.put("definition", id, { ...current, preview: undefined, active: { ...current.active, ...receipt }, ...(op === "delete" && { deleted: true }) });
+      this.put("control", command, receipt);
+      return true;
+    };
+    if (op === "delete" && active.state === "stopped") {
+      const receipt = { generation, state: active.state } as const;
+      return this.storage.transactionSync(() => commit(receipt) ? receipt : undefined);
+    }
+    return this.bindings(active.spec).controlWorkflow({ ...bindingAuthority(active.spec), setter: JSON.stringify(snapshot(actor.entry)) },
+      generation, op === "delete" ? "stop" : op, commit);
+  }
+}

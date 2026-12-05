@@ -8,7 +8,7 @@ export default defineConfig({
   define: { __TEST_GITHUB_DISPATCH__: JSON.stringify(githubDispatchBinding), __RYSTIC_REVIEW__: JSON.stringify(process.env.RYSTIC_REVIEW_FIXTURE ? JSON.parse(process.env.RYSTIC_REVIEW_FIXTURE) : null) },
   plugins: [cloudflareTest({
     wrangler: { configPath: "./test/wrangler.jsonc" },
-    miniflare: { bindings: { CONNECTOR_DECLARATIONS: githubDispatchBinding } },
+    miniflare: { bindings: { CONNECTOR_DECLARATIONS: githubDispatchBinding, TEAM_WORKFLOWS: process.env.TEAM_WORKFLOWS ?? "" } },
   })],
   test: {
     setupFiles: ["./test/setup.ts"],
