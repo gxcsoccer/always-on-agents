@@ -60,5 +60,5 @@
   },
   // The backstop for Feishu long connections; see `scheduled` in src/index.ts.
   "triggers": { "crons": ["* * * * *"] },
-  "observability": { "enabled": true }
+  "observability": { "enabled": true, "traces": { "enabled": true } }
 }
