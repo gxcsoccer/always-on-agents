@@ -672,17 +672,23 @@ export class GithubGrant extends DurableObject<Env> {
     return { generation: stored?.generation ?? 1, authorised: held === "later" ? "later" : held !== undefined };
   }
 
-  /** A tenant admin sees only the summary. An exact verified owner may see their login
-   * and the version for a conditional revoke. This never unseals or refreshes tokens. */
-  async authorizationView(tenant: string, id: string, link: ConsoleBinding, viewer?: Who) {
+  /** Only a verified owner gets the version used for conditional revocation.
+   * The workbench checks tenant admin membership before reading and again before returning the response. */
+  async authorizationView(tenant: string, id: string, link: ConsoleBinding, viewer?: Who, tenantAdmin = false) {
     const [stored, use] = await Promise.all([this.#load(), this.ctx.storage.get<ConsoleUse>("console-use")]);
     if (!matchesBinding(stored, link) || stored.who.tenant !== tenant || (viewer && !same(stored.who, viewer))) return null;
     const grant = stored.grant;
     const lastUsedAt = use && use.generation === stored.generation && (!grant || use.stamp === (grant.mark ?? grant.since)) ? use.at : null;
     const summary = { kind: "personalOAuth" as const, state: grant && this.#usable(grant) ? "active" as const : "reauthorization_required" as const,
       entryType: "feishu" as const, linkedAt: stored.linkedAt ?? grant?.since ?? null, lastUsedAt };
-    if (!viewer) return summary;
-    return { ...summary, providerLogin: grant?.login ?? null, version: await consoleVersion(id, stored) };
+    if (!viewer && !tenantAdmin) return summary;
+    const { chat_app_id, tenant_key, open_id } = stored.who;
+    return {
+      ...summary,
+      ...(tenantAdmin ? { member: { issuer: "feishu", realm: JSON.stringify([chat_app_id, tenant_key]), subject: open_id } } : {}),
+      providerLogin: grant?.login ?? null,
+      ...(viewer ? { version: await consoleVersion(id, stored) } : {}),
+    };
   }
 
   /** Both the console and the existing chat/provider revocation end the same local grant. */

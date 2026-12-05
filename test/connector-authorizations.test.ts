@@ -12,7 +12,7 @@ const db = () => registry(deployment);
 let tenant: string;
 const endpoint = () => `https://console.test/v1/agents/${tenant}/connectors/github/authorizations`;
 const operator = { authorization: "Bearer test-admin" };
-type Row = { id: string; authorization: { kind: string; state: string; entryType: string; linkedAt: number | null; lastUsedAt: number | null; version?: string; providerLogin?: string } };
+type Row = { id: string; authorization: { kind: string; state: string; entryType: string; linkedAt: number | null; lastUsedAt: number | null; version?: string; providerLogin?: string | null; member?: Entry } };
 function get(headers: Record<string,string>, path = "") {
   return exports.default.fetch(new Request(endpoint() + path, { headers }));
 }
@@ -56,24 +56,35 @@ beforeEach(async () => {
 });
 
 describe("workbench personal authorizations", () => {
-  it("filters list and detail before returning a private login; an admin can only revoke their own", async () => {
+  it("shows the member and login only in the tenant admin view and keeps revoke versions owner-only", async () => {
     const first = newPerson(), other = newPerson();
     await seed(first); await seed(other);
     const member = backend(entry(first));
     const admin = backend(entry(first), "agentAdmin");
     expect((await get(admin)).status).toBe(403);
     await db().setConnectorAdmins(tenant, [entry(first)]);
-    const [mine] = (await list(member)).authorizations;
+    const memberRows = (await list(member)).authorizations;
+    expect(memberRows).toHaveLength(1);
+    const [mine] = memberRows;
     expect(mine.id).toMatch(/^[0-9a-f]{32}$/);
     expect(mine.id).not.toBe(await grantName(first.who));
     expect(mine.authorization).toMatchObject({ providerLogin: "holder-" + first.account, version: expect.stringMatching(/^[0-9a-f]{64}$/), linkedAt: 1200, lastUsedAt: null });
-    const peer = (await list(admin)).authorizations.find(r => r.id !== mine.id)!;
-    expect(peer.authorization).toEqual({ kind: "personalOAuth", entryType: "feishu", state: "active", linkedAt: 1200, lastUsedAt: null });
+    expect(mine.authorization).not.toHaveProperty("member");
+    const summary = { kind: "personalOAuth", entryType: "feishu", state: "active", linkedAt: 1200, lastUsedAt: null };
+    const adminRows = (await list(admin)).authorizations;
+    expect(adminRows).toHaveLength(2);
+    expect(adminRows.find(r => r.id === mine.id)?.authorization).toEqual({ ...mine.authorization, member: entry(first) });
+    const peer = adminRows.find(r => r.id !== mine.id)!;
+    expect(peer.authorization).toEqual({ ...summary, member: entry(other), providerLogin: "holder-" + other.account });
     expect(await (await get(admin, "/" + peer.id)).json()).toEqual(peer);
-    expect(await (await get(operator, "/" + mine.id)).json()).toEqual({ id: mine.id, authorization: peer.authorization });
+    const operatorAssertingAdmin = { ...admin, ...operator };
+    expect((await list(operatorAssertingAdmin)).authorizations).toEqual(adminRows.map(r => ({ id: r.id, authorization: summary })));
+    expect(await (await get(operator, "/" + peer.id)).json()).toEqual({ id: peer.id, authorization: summary });
     expect((await get(member, "/" + peer.id)).status).toBe(404);
     expect((await get(member, "/" + await grantName(first.who))).status).toBe(404);
-    expect((await revoke(admin, peer.id, mine.authorization.version!)).status).toBe(404);
+    const [peerAsOwner] = (await list(backend(entry(other)))).authorizations;
+    expect((await revoke(admin, peer.id, peerAsOwner.authorization.version!)).status).toBe(404);
+    expect((await list(backend(entry(other)))).authorizations).toEqual([peerAsOwner]);
     expect((await revoke(operator, mine.id, mine.authorization.version!)).status).toBe(404);
     const wrongRealm = { ...entry(first), realm: '["another","realm"]' };
     expect((await list(backend(wrongRealm))).authorizations).toEqual([]);
@@ -81,6 +92,23 @@ describe("workbench personal authorizations", () => {
     expect((await get({ ...member, authorization: "Bearer " + outsiderKey }, "/" + mine.id)).status).toBe(404);
     await db().setConnectorAdmins(tenant, []);
     expect((await get(admin, "/" + peer.id)).status).toBe(403);
+  });
+
+  it("keeps another tenant's member and login out of admin lists and direct references", async () => {
+    const admin = newPerson();
+    await seed(admin);
+    await db().setConnectorAdmins(tenant, [entry(admin)]);
+    const foreign = tenant + "-other";
+    await db().createTenant(foreign, "Other fixture tenant");
+    const foreignApp = { ...fixtureApp, app_id: fixtureApp.app_id + "_other" };
+    await db().setFeishuApp(foreign, { app_id: foreignApp.app_id, app_secret: "fixture-secret", transport: "long_connection" });
+    const peer = someone(foreign, foreignApp);
+    await seed(peer);
+    const [foreignLink] = await db().githubAuthorizationBindings(foreign, { owner: await grantName(peer.who) });
+    const headers = backend(entry(admin), "agentAdmin");
+    const rows = (await list(headers)).authorizations;
+    expect(rows.map(row => row.authorization.member)).toEqual([entry(admin)]);
+    expect((await get(headers, "/" + foreignLink.id)).status).toBe(404);
   });
 
   it("checks the version, commits only once under concurrent replay, and leaves a replacement grant untouched", async () => {
@@ -152,6 +180,11 @@ describe("workbench personal authorizations", () => {
     const [row] = (await list(backend(entry(first)))).authorizations;
     expect(row.id).toMatch(/^[0-9a-f]{32}$/);
     expect(row.authorization).toMatchObject({ state: "reauthorization_required", linkedAt: null, lastUsedAt: null, providerLogin: null });
+    const admin = newPerson();
+    await db().setConnectorAdmins(tenant, [entry(admin)]);
+    const [readOnly] = (await list(backend(entry(admin), "agentAdmin"))).authorizations;
+    expect(readOnly.authorization).toMatchObject({ member: entry(first), providerLogin: null });
+    expect(readOnly.authorization).not.toHaveProperty("version");
     expect((await revoke(backend(entry(first)), row.id, row.authorization.version!)).status).toBe(200);
   });
 
