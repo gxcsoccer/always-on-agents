@@ -20,6 +20,9 @@ CREATE TABLE IF NOT EXISTS inbox (
 );
 CREATE INDEX IF NOT EXISTS inbox_status ON inbox (status, id);
 
+CREATE TABLE IF NOT EXISTS connector_once_approvals (
+  scope TEXT NOT NULL, gate TEXT NOT NULL, approval_call TEXT NOT NULL, evidence TEXT NOT NULL, PRIMARY KEY(scope,gate)
+);
 -- The repository owns the immutable proposal and the single execution claim.
 CREATE TABLE IF NOT EXISTS github_operations (
   id TEXT PRIMARY KEY, repo_id INTEGER NOT NULL, number INTEGER NOT NULL, proposal TEXT NOT NULL,

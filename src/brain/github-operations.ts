@@ -11,7 +11,8 @@ import {
   pullComments,
   type CiComment,
 } from "../connectors/github-ci-approval";
-import { recheckAndClaim, type WriteDecision } from "../connectors/github-prewrite";
+import { active, DurableOperations, type Checked } from "./durable-operations";
+import { githubOperationJournal, type StoredOperation } from "./github-operation-journal";
 import {
   DAY,
   operationQuestion,
@@ -22,19 +23,6 @@ import {
 } from "../connectors/github-operation";
 import { BrainStore } from "./store";
 
-type Phase = "pending" | "approved" | "refused" | "expired" | "claimed" | "withdrawn";
-interface RecordRow {
-  id: string;
-  proposal: string;
-  phase: Phase;
-  revision: number;
-  expires: number;
-  winner: string | null;
-  github_question: string | null;
-  question_started: number;
-}
-const active = (row?: RecordRow) =>
-  !!row && (row.phase === "pending" || row.phase === "approved") && row.expires > Date.now();
 export interface OperationAnswer {
   id: string;
   event: string;
@@ -50,12 +38,14 @@ export interface OperationAnswer {
 
 /** One instance in the repository Brain. Its transaction is the only way to acquire a send ticket. */
 export class GitHubOperations {
+  readonly lifecycle: DurableOperations<StoredOperation>;
+
   constructor(
     readonly store: BrainStore,
     readonly env: Env,
-  ) {}
+  ) { this.lifecycle = new DurableOperations(githubOperationJournal(store)); }
   row(id: string) {
-    return this.store.rows<RecordRow>("SELECT * FROM github_operations WHERE id=?", id)[0];
+    return this.lifecycle.journal.row(id)!;
   }
   async open(request: OperationRequest) {
     const scope = this.store.scope();
@@ -87,18 +77,15 @@ export class GitHubOperations {
     if (operationQuestion(request, "feishu").length > 12000) return false;
     const frozen = JSON.stringify(request);
     const now = Date.now();
-    this.store.sql.exec(
-      "INSERT OR IGNORE INTO github_operations(id,repo_id,number,proposal,phase,created,expires) VALUES (?,?,?,?,'pending',?,?)",
-      request.id,
-      request.repoId,
-      request.number,
-      frozen,
-      now,
-      now + DAY,
-    );
-    const stored = this.row(request.id);
-    const accepted = stored?.proposal === frozen && active(stored);
-    if (accepted && stored.phase === "pending") void shadow(() => observeOperation(request, undefined, "wait"));
+    const accepted = this.lifecycle.offer(request.id, frozen, () => {
+      this.store.sql.exec(
+        "INSERT OR IGNORE INTO github_operations(id,repo_id,number,proposal,phase,created,expires) VALUES (?,?,?,?,'pending',?,?)",
+        request.id, request.repoId, request.number, frozen, now, now + DAY,
+      );
+    });
+    if (accepted) void shadow(() => {
+      if (this.row(request.id).phase === "pending") observeOperation(request, undefined, "wait");
+    });
     return accepted;
   }
   async askGithub(id: string) {
@@ -149,35 +136,10 @@ export class GitHubOperations {
     decision: "approve" | "veto" | "uncertain",
     winner?: OperationDecision,
   ) {
-    return this.store.transaction(() => {
-      const row = this.row(id);
-      if (!active(row)) return row?.phase === "claimed" ? "late" : "closed";
-      this.store.sql.exec(
-        "UPDATE github_operation_inputs SET state=? WHERE request=? AND event=?",
-        decision,
-        id,
-        event,
-      );
-      if (decision === "veto")
-        this.store.sql.exec(
-          "UPDATE github_operations SET phase='refused', revision=revision+1 WHERE id=?",
-          id,
-        );
-      else if (decision === "approve" && winner && row.phase === "pending")
-        this.store.sql.exec(
-          "UPDATE github_operations SET phase='approved', winner=?, revision=revision+1 WHERE id=?",
-          JSON.stringify(winner),
-          id,
-        );
-      const result = decision === "uncertain" ? "uncertain" : this.row(id).phase;
+    return this.lifecycle.decide(id, decision, winner && JSON.stringify(winner), result => {
+      this.store.sql.exec("UPDATE github_operation_inputs SET state=? WHERE request=? AND event=?", decision, id, event);
       if (event.startsWith("feishu:"))
-        this.store.sql.exec(
-          "UPDATE github_operation_word_work SET result=? WHERE request=? AND event=?",
-          result,
-          id,
-          event,
-        );
-      return result;
+        this.store.sql.exec("UPDATE github_operation_word_work SET result=? WHERE request=? AND event=?", result, id, event);
     });
   }
   private eligible(r: OperationRequest, input: OperationAnswer) {
@@ -370,7 +332,7 @@ export class GitHubOperations {
     c: CiComment,
     signedAuthor: boolean,
   ) {
-    const rows = this.store.rows<RecordRow>(
+    const rows = this.store.rows<StoredOperation>(
       "SELECT * FROM github_operations WHERE repo_id=? AND number=? AND phase IN ('pending','approved') AND expires>?",
       repo,
       number,
@@ -381,10 +343,7 @@ export class GitHubOperations {
       if (!r.installation || r.installation !== installation || !row.github_question) continue;
       const q = JSON.parse(row.github_question) as CiComment;
       if (q.id === c.id && action !== "created") {
-        this.store.sql.exec(
-          "UPDATE github_operations SET phase='withdrawn', revision=revision+1 WHERE id=?",
-          r.id,
-        );
+        this.lifecycle.journal.withdraw(r.id, true);
         continue;
       }
       if (c.bot || c.id <= q.id) continue;
@@ -398,7 +357,7 @@ export class GitHubOperations {
         );
         this.store.sql.exec("UPDATE github_operations SET revision=revision+1 WHERE id=?", r.id);
         if (winner?.via === "github" && winner.reply.id === c.id)
-          this.store.sql.exec("UPDATE github_operations SET phase='withdrawn' WHERE id=?", r.id);
+          this.lifecycle.journal.withdraw(r.id, false);
         continue;
       }
       if (!signedAuthor) continue;
@@ -421,10 +380,7 @@ export class GitHubOperations {
       const proof = await this.discussion(r, q);
       if (proof.state === "unknown") throw new Error("GitHub decision not verified");
       if (proof.state === "invalid") {
-        this.store.sql.exec(
-          "UPDATE github_operations SET phase='withdrawn' WHERE id=? AND phase IN ('pending','approved')",
-          r.id,
-        );
+        this.lifecycle.journal.withdraw(r.id, false);
       } else if (proof.state === "veto") this.#record(r.id, event, "veto");
       else {
         const accepted = proof.approvals.find((reply) => reply.id === c.id);
@@ -465,63 +421,35 @@ export class GitHubOperations {
   }
   async claim<T>(
     id: string,
-    fresh: (r: OperationRequest, decision: OperationDecision) => Promise<WriteDecision<T, string>>,
+    fresh: (r: OperationRequest, decision: OperationDecision) => Promise<Checked<T>>,
     book?: (ticket:T) => boolean,
-  ): Promise<WriteDecision<T, string>> {
-    return recheckAndClaim<{ ticket: T; revision: number }, T, string>({
-      recheck: async (): Promise<WriteDecision<{ ticket: T; revision: number }, string>> => {
-        const row = this.row(id);
-        if (!active(row) || row.phase !== "approved" || !row.winner)
-          return { not: "no current approval" };
+  ): Promise<Checked<T>> {
+    return this.lifecycle.claim(id, async (row, encodedWinner) => {
+      const r = JSON.parse(row.proposal) as OperationRequest;
+      const winner = JSON.parse(encodedWinner) as OperationDecision;
+      if (r.origin.run && await this.env.BRAIN.getByName(r.origin.brain).githubWordsPending(id)) return {not:"a received decision is still being checked"};
+      if (!(await this.env.BRAIN.getByName(r.origin.brain).githubBasisStands(r, winner)))
+        return { not: "request or reply changed" };
+      if (r.installation && (row.question_started!==2 || winner.via==="github")) {
+        if (!row.github_question) return { not: "question unverified" };
+        const current = await this.discussion(r, JSON.parse(row.github_question));
+        if (current.state === "veto" || current.state === "invalid")
+          this.#record(id, "sync", "veto");
+        if(current.state==="unknown")return {not:"GitHub discussion temporarily unavailable"};
         if (
-          this.store.rows(
-            "SELECT 1 FROM github_operation_inputs WHERE request=? AND state IN ('checking','clarify') LIMIT 1",
-            id,
-          ).length
+          current.state !== "clear" ||
+          (winner.via === "github" &&
+            !current.approvals.some(
+              (c) => c.id === winner.reply.id && c.account === winner.account,
+            ))
         )
-          return { not: "a received decision is still being checked" };
-        const r = JSON.parse(row.proposal) as OperationRequest;
-        const winner = JSON.parse(row.winner) as OperationDecision;
-        if (r.origin.run && await this.env.BRAIN.getByName(r.origin.brain).githubWordsPending(id)) return {not:"a received decision is still being checked"};
-        if (!(await this.env.BRAIN.getByName(r.origin.brain).githubBasisStands(r, winner)))
-          return { not: "request or reply changed" };
-        if (r.installation && (row.question_started!==2 || winner.via==="github")) {
-          if (!row.github_question) return { not: "question unverified" };
-          const current = await this.discussion(r, JSON.parse(row.github_question));
-          if (current.state === "veto" || current.state === "invalid")
-            this.#record(id, "sync", "veto");
-          if(current.state==="unknown")return {not:"GitHub discussion temporarily unavailable"};
-          if (
-            current.state !== "clear" ||
-            (winner.via === "github" &&
-              !current.approvals.some(
-                (c) => c.id === winner.reply.id && c.account === winner.account,
-              ))
-          )
-            return { not: "discussion changed" };
-        }
-        if (winner.via === "feishu" && !(await this.personalStands(r)))
-          return { not: "personal grant changed" };
-        const result = await fresh(r, winner);
-        void shadow(() => observeOperation(r, winner, "not" in result ? "refuse" : "allow", "not" in result));
-        return "not" in result ? result : { ok: { ticket: result.ok, revision: row.revision } };
-      },
-      claim: ({ ticket, revision }) =>
-        this.store.transaction(() => {
-          const changed = this.store.rows(
-            "UPDATE github_operations SET phase='claimed' WHERE id=? AND revision=? AND phase='approved' AND expires>? AND NOT EXISTS(SELECT 1 FROM github_operation_inputs WHERE request=? AND state IN ('checking','clarify')) RETURNING id",
-            id,
-            revision,
-            Date.now(),
-            id,
-          );
-          if (!changed.length) return {not:"decision changed or already claimed"};
-          if (book && !book(ticket)) {
-            this.store.sql.exec("UPDATE github_operations SET phase='approved' WHERE id=?",id);
-            return {not:"another approved operation holds this target"};
-          }
-          return {ok:ticket};
-        }),
-    });
+          return { not: "discussion changed" };
+      }
+      if (winner.via === "feishu" && !(await this.personalStands(r)))
+        return { not: "personal grant changed" };
+      const result = await fresh(r, winner);
+      void shadow(() => observeOperation(r, winner, "not" in result ? "refuse" : "allow", "not" in result));
+      return result;
+    }, book);
   }
 }

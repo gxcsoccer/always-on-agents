@@ -83,21 +83,7 @@ export class OperationRunner {
     }
   }
   private finish(r: OperationRequest, result: OperationReceipt) {
-    this.store.transaction(() => {
-      this.store.sql.exec(
-        "UPDATE github_operation_jobs SET result=?,due=? WHERE id=? AND result IS NULL",
-        JSON.stringify(result),
-        Date.now(),
-        r.id,
-      );
-      if (result.state === "refused")
-        this.store.sql.exec(
-          "UPDATE github_operations SET phase='withdrawn' WHERE id=? AND phase IN ('approved','pending')",
-          r.id,
-        );
-      if (result.state !== "unknown")
-        this.store.sql.exec("DELETE FROM github_operation_locks WHERE request=?", r.id);
-    });
+    this.approvals.lifecycle.settle(() => ({ id: r.id, outcome: result.state, encoded: JSON.stringify(result) }));
   }
   private async step(j: Job) {
     const r = JSON.parse(j.proposal) as OperationRequest;
@@ -225,32 +211,10 @@ export class OperationRunner {
           },
         };
       },
-      (ticket) => {
-        const key =
-          r.op.kind === "signed" ? r.repoId + ":ref:" + r.op.ref : r.repoId + ":" + r.number;
-        this.store.sql.exec(
-          "DELETE FROM github_operation_locks WHERE target=? AND expires<=?",
-          key,
-          Date.now(),
-        );
-        if (
-          !this.store.rows(
-            "INSERT OR IGNORE INTO github_operation_locks(target,request,expires) VALUES (?,?,?) RETURNING target",
-            key,
-            r.id,
-            j.expires,
-          ).length
-        )
-          return false;
-        this.store.sql.exec(
-          "UPDATE github_operation_jobs SET nonce=?,ticket=?,due=? WHERE id=?",
-          nonce,
-          JSON.stringify(ticket),
-          ticket.until,
-          r.id,
-        );
-        return true;
-      },
+      ticket => this.approvals.lifecycle.journal.book(r.id, nonce, {
+        target: r.op.kind === "signed" ? r.repoId + ":ref:" + r.op.ref : r.repoId + ":" + r.number,
+        expires: j.expires, due: ticket.until, encodedTicket: JSON.stringify(ticket),
+      }),
     );
     if ("not" in claimed) {
       if (

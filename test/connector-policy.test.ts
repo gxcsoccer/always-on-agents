@@ -1,3 +1,7 @@
+import { env } from "cloudflare:workers";
+import { runInDurableObject } from "cloudflare:test";
+import { bindOnceApproval, type ApprovalScope } from "../src/brain/once-approvals";
+import { BrainStore } from "../src/brain/store";
 import { describe, expect, it, vi } from "vitest";
 import {
   comparePolicy,
@@ -140,5 +144,59 @@ describe("policy composition on a frozen call", () => {
     } finally {
       log.mockRestore();
     }
+  });
+});
+
+describe("durable once approvals", () => {
+  const entry = { issuer: "local", realm: "realm", subject: "member" };
+  const base: ApprovalScope = {
+    ctx: { tenant: "tenant", agent: "agent", entry, person: null, event: "first", trace: "trace", place: "place", resource: "resource", definitionDigest: "definition" },
+    conversation: "conversation", tool: "item.read", revision: 1,
+    executor: { kind: "personalOAuth", entry, connector: "sample", account: "account", grant: "grant", generation: "1",
+      place: "place", resource: "resource", basisRevision: "basis" },
+  };
+  const approved = { ...caller, call: "first", evidence: "human-decision" };
+  it("reuses only the verified optional gate across calls and object restarts", async () => {
+    await runInDurableObject(env.BRAIN.getByName("test:user:" + crypto.randomUUID()), async (_, state) => {
+      const run = (scope: ApprovalScope, fields: Partial<PolicyInput> = {}) =>
+        evaluatePolicy({ ...input("read", "once"), call: scope.ctx.event, ...fields, once: bindOnceApproval(new BrainStore(state), scope) });
+      const next = { ...base, ctx: { ...base.ctx, event: "next" } };
+      expect(run(base).decision).toBe("wait");
+      for (const receipt of [{ ...approved, call: "other" }, { ...approved, evidence: "" }]) {
+        run(base, { receipt });
+        expect(run(next).decision).toBe("wait");
+      }
+      run(base, { owner: "refused", receipt: approved });
+      run(base, { tier: "proposeHighWrite", receipt: approved });
+      expect(run(next).decision).toBe("wait");
+      expect(run(base, { receipt: approved }).decision).toBe("allow");
+      run(base, { receipt: approved });
+      expect(new BrainStore(state).rows<{n:number}>("SELECT COUNT(*) AS n FROM connector_once_approvals")[0].n).toBe(1);
+      expect(run(next).decision).toBe("allow");
+      expect(run(next, { owner: "refused" }).decision).toBe("refuse");
+      expect(run(next, { tier: "proposeHighWrite" }).decision).toBe("wait");
+      expect(run(next, { routes: [provider] }).decision).toBe("wait");
+      expect(run(next, { rules: { tool: { ...rule("once"), revision: "v2" } } }).decision).toBe("wait");
+      expect(run(next, { rules: { tool: rule("once"), workflow: rule("always") } }).pending.map(h => h.origin)).toEqual(["workflow"]);
+      expect(run(next, { rules: { tool: rule("always") } }).decision).toBe("wait");
+      const changes = [
+        (s: ApprovalScope) => { s.ctx.tenant += "2"; }, (s: ApprovalScope) => { s.ctx.agent += "2"; },
+        (s: ApprovalScope) => { s.ctx.entry = s.executor.entry = { ...entry, subject: "another" }; },
+        (s: ApprovalScope) => { s.ctx.entry = s.executor.entry = { ...entry, issuer: "other" }; },
+        (s: ApprovalScope) => { s.ctx.entry = s.executor.entry = { ...entry, realm: "other" }; },
+        (s: ApprovalScope) => { s.conversation += "2"; }, (s: ApprovalScope) => { s.tool += "2"; },
+        (s: ApprovalScope) => { s.revision++; }, (s: ApprovalScope) => { s.ctx.definitionDigest += "2"; },
+        (s: ApprovalScope) => { s.ctx.place = s.executor.place = "other"; },
+        (s: ApprovalScope) => { s.ctx.resource = s.executor.resource = "other"; },
+        (s: ApprovalScope) => { if (s.executor.kind !== "anonymous") s.executor.generation = "2"; },
+        (s: ApprovalScope) => { if (s.executor.kind !== "anonymous") s.executor.grant = "another"; },
+        (s: ApprovalScope) => { s.executor.entry = { ...entry, subject: "mismatched" }; },
+      ];
+      for (const change of changes) {
+        const altered = structuredClone(next);
+        change(altered);
+        expect(run(altered).decision).toBe("wait");
+      }
+    });
   });
 });
