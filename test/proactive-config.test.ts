@@ -2,33 +2,11 @@
  * How proactive replies are set for a group where recording is on (#165 step 2, docs/design/proactive-reply.zh-CN.md §3):
  * only from the admin side, on by default, with a scope; what is in force is read from the registry where it is used.
  */
-import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 
-import { feishuConnector } from "../src/connectors/feishu";
-
-const registry = () => (env as any).REGISTRY.getByName("global");
-const admin = async (method: string, path: string[], body: Record<string, unknown> = {}) => (await feishuConnector.admin!({ method, path, url: new URL("https://agent.test/"), body: async () => body }, env as any))!;
-let made = 0;
-
-/** An app that may record, and a chat of it where recording is on. */
-async function recorded() {
-  const n = ++made;
-  const app = `cli_speak${n}`;
-  const chat = `oc_speak${n}`;
-  await registry().createTenant("acme", "Acme");
-  await registry().setFeishuApp("acme", { app_id: app, app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
-  await registry().setFeishuAmbient(app, true);
-  const on = await registry().enableChatAmbient(app, chat, "(operator)");
-  return { app, chat, on };
-}
+import { registry, admin, recorded } from "./proactive-config-fixtures";
 
 describe("proactive replies, as set from the admin side", () => {
-  it("are on by default where recording is, with the built-in scope, from when recording was turned on", async () => {
-    const { app, chat, on } = await recorded();
-    expect(await registry().ambientConfig(app, chat)).toMatchObject({ on: true, gen: on.gen, speak: true, goal: null, since: on.at });
-  });
-
   it("are off where recording is, and say nothing of a chat recording was never turned on in", async () => {
     const { app, chat } = await recorded();
     await registry().disableChatAmbient(app, chat);

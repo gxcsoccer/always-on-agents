@@ -10,6 +10,7 @@ import { grantName } from "../src/connectors/github-grant";
 import { GitHubOperations } from "../src/brain/github-operations";
 import { BrainStore } from "../src/brain/store";
 import type { OperationRequest } from "../src/connectors/github-operation";
+import { WorkflowEvents, type WorkflowFact } from "../src/workflow-events";
 import { WorkflowQueue } from "../src/brain/workflow-queue";
 import { reserveWorkflowCall } from "../src/brain/workflow-budget";
 import type { Env } from "../src/env";
@@ -100,6 +101,7 @@ async function fixture(storage: DurableObjectStorage) {
     validProbe: () => false,
     stands: async () => allowed,
     canControl: async () => true,
+    readReply: async () => "allow",
     shown: async (ref, hash) => {
       const r = replies.get(ref);
       return r?.hash === hash ? { message: r.message, place: actor.place, at: r.at } : undefined;
@@ -198,6 +200,26 @@ async function within(test: (f: Awaited<ReturnType<typeof fixture>>) => Promise<
   );
 }
 describe("opt-in workflow dispatch", () => {
+  it("attributes a CI commit only to its matching tenant, repository and installation", async () => {
+    await runInDurableObject(env.BRAIN.getByName("fixture:repo:" + crypto.randomUUID()), async (_brain, state) => {
+      const events = new WorkflowEvents(state.storage.sql);
+      const now = Date.now();
+      const ref = "commit:" + "a".repeat(40);
+      const fact: WorkflowFact = {
+        repository: "fixture/repo", repositoryId: 7, installation: "77", trigger: "ci.check_run",
+        event: "check_run", key: "check-1", occurred: now, providerRef: ref,
+      };
+      const cause = { origin: "workflow-a", receipt: "native-call", hops: 2 };
+      events.record("fixture", fact, now);
+      const read = () => events.read("fixture", 7, "77", "reader", [fact.trigger], now, 0)[0];
+      events.effect("other", 7, "77", ref, cause, now);
+      events.effect("fixture", 8, "77", ref, cause, now);
+      events.effect("fixture", 7, "88", ref, cause, now);
+      expect(read().cause).toBeUndefined();
+      events.effect("fixture", 7, "77", ref, cause, now);
+      expect(read().cause).toEqual({ ...cause, exactEcho: false });
+    });
+  });
   it("off and shadow introduce no dispatch schema or model turns", () =>
     within(async (f) => {
       for (const flag of ["", "shadow", "on"])

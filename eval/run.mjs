@@ -20,7 +20,7 @@ if (!process.env.OPENAI_API_KEY && !(calibrate && process.env.JUDGE === "off")) 
   console.error("OPENAI_API_KEY is not set (it is read from the environment; see eval/README.md)");
   process.exit(2);
 }
-const entry = calibrate ? "calibrate" : "cases";
+const entry = calibrate ? "calibrate" : process.argv[2] === "workflow-replies" ? "workflow-replies" : "cases";
 const out = join(here, "..", "node_modules", ".cache", "eval", `${entry}.mjs`);
 mkdirSync(dirname(out), { recursive: true });
 await esbuild.build({

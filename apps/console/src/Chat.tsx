@@ -1,5 +1,12 @@
 import { Fragment, useEffect, useRef, useState } from "react";
-import { elapsed, runStatus, sameRun, type RunTarget, type WebRunReference } from "./run-status";
+import {
+  type AcceptedInput,
+  elapsed,
+  runStatus,
+  sameRun,
+  type RunTarget,
+  type WebRunReference,
+} from "./run-status";
 import { Prose } from "./Prose";
 import { attentionFor, dayOf, type WorkSummary } from "./work";
 import { chatWorkLinks } from "./chat-work";
@@ -25,6 +32,7 @@ export function Chat({
   name,
   avatar,
   messages,
+  pending,
   active,
   send,
   older,
@@ -40,6 +48,7 @@ export function Chat({
   name: string;
   avatar: string;
   messages: Message[];
+  pending: AcceptedInput[];
   active: boolean;
   older?: React.ReactNode;
   works: WorkSummary[];
@@ -53,7 +62,7 @@ export function Chat({
   const pinned = useRef(true);
   useEffect(() => {
     if (active && pinned.current) end.current?.scrollIntoView({ block: "nearest" });
-  }, [active, messages.at(-1)?.id]);
+  }, [active, messages.at(-1)?.id, pending.at(-1)?.id]);
   return (
     <section className="aoa chat">
       <div
@@ -63,7 +72,7 @@ export function Chat({
           pinned.current = el.scrollHeight - el.clientHeight - el.scrollTop < 80;
         }}
       >
-        {messages.length === 0 ? (
+        {messages.length === 0 && pending.length === 0 ? (
           <div className="greeting">
             <img src={avatar} alt="" />
             <h2>我是「{name}」</h2>
@@ -151,6 +160,30 @@ export function Chat({
                   )}
                 </ChatMessage>
               </Fragment>
+            ))}
+            {pending.map((input) => (
+              <ChatMessage
+                key={input.id}
+                speaker="mine"
+                name="你"
+                selected={sameRun(input.run, target)}
+                status={
+                  openRun
+                    ? {
+                        ...("outcome" in input.run
+                          ? {
+                              ...runStatus(input.run.outcome),
+                              duration: elapsed(input.run, now ?? Date.now()),
+                            }
+                          : { label: "已提交" }),
+                        detailLabel: "查看这次处理的详情",
+                        onDetails: (source) => openRun(input.run, source),
+                      }
+                    : undefined
+                }
+              >
+                <p className="preserve">{input.text}</p>
+              </ChatMessage>
             ))}
             <div ref={end} />
           </div>

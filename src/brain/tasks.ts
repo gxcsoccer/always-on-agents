@@ -1572,7 +1572,7 @@ export class Tasks implements Wakes {
         else {
           // The work's record is whole and holds no answer to it, and it waits on it no longer: the question is over.
           this.#s.transaction(() => {
-            this.#s.sql.exec("UPDATE tasks SET status = 'running', pending = NULL, answering = NULL, updated_at = ? WHERE id = ? AND status = 'needs_input' AND json_extract(pending, '$.id') = ?", Date.now(), taskId, openAt.id);
+            this.#resumeQuestion(taskId,openAt.id,true);
             if (openAt.ask) this.#closeQuestion(openAt.ask, { state: "withdrawn" });
           });
           throw new Error("that question is over: the work no longer waits on it, and no answer to it took effect. Nothing was sent. If the work needs this again it will ask again, as a new question");
@@ -1769,12 +1769,7 @@ export class Tasks implements Wakes {
     // The worker may already have acted on an earlier answer to this question; report what it holds.
     const decided = answered.decision ?? intent.decision;
     // Only clear the question that was answered; a newer one may have arrived meanwhile.
-    this.#s.sql.exec(
-      "UPDATE tasks SET status = 'running', pending = NULL, updated_at = ? WHERE id = ? AND status = 'needs_input' AND json_extract(pending, '$.id') = ?",
-      Date.now(),
-      taskId,
-      intent.pending_id,
-    );
+    this.#resumeQuestion(taskId,intent.pending_id);
     const askedAs = task.pending ? (JSON.parse(task.pending) as { id?: string; ask?: string }) : {};
     // Whether the approval reaches the rest of the task is what the worker recorded, not what was
     // asked for just now: the decision in force may be an earlier one. A worker record that does
@@ -1832,6 +1827,7 @@ export class Tasks implements Wakes {
       const off = this.#s.transaction(() => {
         this.#s.sql.exec("UPDATE tasks SET status = 'cancelled', updated_at = ? WHERE id = ? AND status = 'queued'", Date.now(), taskId);
         if (this.#s.rows<Row>("SELECT status FROM tasks WHERE id = ?", taskId)[0]?.status !== "cancelled") return false;
+        this.#s.turns?.childClosed("task",taskId);
         workIs(this.#s, { id: taskId, worker: String(task.worker), sessionKey: String(task.session_key), person: (task.requested_by as string | null) ?? null }, taskEnd("cancelled"));
         // A place may have been asked for on an earlier turn of its, with the answer never heard: that taking is owed back.
         if (this.#s.rows<{ lease: string | null }>("SELECT lease FROM task_queued WHERE task_id = ?", taskId)[0]?.lease) this.#owe(taskId);
@@ -1895,6 +1891,13 @@ export class Tasks implements Wakes {
     if (how !== "stopped") throw new Error("the worker did not say that this stopped");
   }
 
+  #resumeQuestion(taskId: string, question: string, clearAnswer = false) {
+    const clear = clearAnswer ? ", answering=NULL" : "";
+    const resumed = this.#s.sql.exec(`UPDATE tasks SET status='running',pending=NULL,updated_at=?${clear}
+      WHERE id=? AND status='needs_input' AND json_extract(pending,'$.id')=?`,Date.now(),taskId,question);
+    if (resumed.rowsWritten) this.#s.turns?.taskResumed(taskId);
+  }
+
   /** A terminal status is final: a late or repeated report cannot bring a task back. */
   #set(taskId: string, status: string, fields: { pending?: string | null; result?: string; last_progress?: string }): boolean {
     const current = this.#s.rows<Row>("SELECT status, worker, session_key, requested_by FROM tasks WHERE id = ?", taskId)[0];
@@ -1908,6 +1911,7 @@ export class Tasks implements Wakes {
       Date.now(),
       taskId,
     );
+    if (status === "cancelled") this.#s.turns?.childClosed("task",taskId);
     if (status === "lost" || status === "unconfirmed") this.#s.turns?.task(taskId,"unknown","task_unconfirmed");
     if (status === "succeeded" || status === "failed") this.#s.turns?.task(taskId,"deciding","task_returned");
     if (TERMINAL_TASK.has(status)) workIs(this.#s, { id: taskId, worker: String(current.worker), sessionKey: String(current.session_key), person: (current.requested_by as string | null) ?? null }, taskEnd(status));
@@ -2050,7 +2054,7 @@ export class Tasks implements Wakes {
       if (kind === "withdrawn") {
         // The held request gave up; its question no longer stands.
         if (task.status === "needs_input" && task.pending && JSON.parse(task.pending).id === body.id) {
-          this.#s.sql.exec("UPDATE tasks SET status = 'running', pending = NULL, updated_at = ? WHERE id = ?", Date.now(), taskId);
+          this.#resumeQuestion(taskId,String(body.id));
           this.#closeQuestion((JSON.parse(task.pending) as { ask?: string }).ask, { state: "withdrawn" });
         }
         return { known: true, wake: false, terminal: false };
@@ -2076,7 +2080,6 @@ export class Tasks implements Wakes {
         let ask: string | undefined = `ask:${taskId}:${seq}`;
         try {
           if (!session) throw new Error("no conversation");
-          const how = truncated ? `This is too long to show in full, so it cannot be approved.\nTo refuse, reply: deny ${code}` : `To approve, reply: approve ${code}\nTo refuse, reply: deny ${code}`;
           const question: ApprovalQuestion = {
             id: ask,
             code,
@@ -2105,7 +2108,7 @@ export class Tasks implements Wakes {
             this.#owePushRefusal(taskId, refusing.question, String(ask), session.id, asked);
           }
           if (where) this.#s.turns?.link("outbox",ask,this.#s.turns.from("task",taskId));
-          if (where) this.#b.enqueue(ask, session.id, null, `Task "${task.title}" is paused and needs approval to ${what}\n\n${how}`, question, undefined, { target: where });
+          if (where) this.#b.enqueue(ask, session.id, null, approvalPrompt(question), question, undefined, { target: where, private: true });
           else {
             // (And so it is kept as not asked: nobody is told, and it cannot be approved.)
             this.#s.log("task_question_has_no_place", { task: taskId });
@@ -2255,7 +2258,7 @@ export class Tasks implements Wakes {
       if (answered?.ok) {
         this.#s.transaction(() => {
           this.#s.sql.exec("DELETE FROM task_refusals WHERE task_id = ? AND question_id = ?", owed.task_id, owed.question_id);
-          this.#s.sql.exec("UPDATE tasks SET status = 'running', pending = NULL, updated_at = ? WHERE id = ? AND status = 'needs_input' AND json_extract(pending, '$.id') = ?", Date.now(), owed.task_id, owed.question_id);
+          this.#resumeQuestion(owed.task_id,owed.question_id);
         });
         continue;
       }
@@ -2453,6 +2456,13 @@ export class ItemPaused extends Error {
   constructor(message: string, readonly paused: { repo: string; why: string; source?: string }, readonly feedback?: string) {
     super(message);
   }
+}
+
+/** The text counterpart of a structured approval card, including deny-only questions. */
+export function approvalPrompt(q: ApprovalQuestion): string {
+  const what = q.kind === "command" ? `run this command:\n${q.detail}` : q.detail + ".";
+  const how = q.can_approve ? `To approve, reply: approve ${q.code}` : "This is too long to show in full, so it cannot be approved.";
+  return `Task "${q.title}" is paused and needs approval to ${what}\n\n${how}\nTo refuse, reply: deny ${q.code}`;
 }
 
 /** What a held request would do, in words. Built from the worker's structured report. */

@@ -1,3 +1,4 @@
+import { ownedBy, type ViewerIdentity } from "../person-identity";
 import type { Entry } from "../connectors/declarations";
 import { privateSessionKey, type InboundEvent, type Scope } from "../events";
 import { canTransition, openOutcome, outcomeReasons, type ReasonCode, type AttemptReceipt, type PanelStep, type RunOutcome, type RunPanel, type Stage, type TurnAuthority } from "../run-panel";
@@ -60,6 +61,45 @@ export function canonicalTurnIdSql(kind: "inbound" | "workflow" | "task", source
     WHERE origin.kind='${kind}' AND origin.source=${source})`;
 }
 
+/** Read-only schema discovery also works on a scope rolled back to capture off. */
+export function hasTurnRecords(db: SqlStorage) {
+  return db.exec("SELECT 1 FROM sqlite_master WHERE type='table' AND name='turn_runs'").toArray().length > 0;
+}
+
+export function purgeTurnRecords(db: SqlStorage, before: number, now: number) {
+  if (!hasTurnRecords(db)) return false;
+  const batchSize = 500;
+  const hasBatchOwners = db.exec(`SELECT name FROM sqlite_master WHERE type='table'
+    AND name IN ('workflow_jobs','workflow_batches')`).toArray().length === 2;
+  // Each owner supplies its native state. A historical panel outcome cannot keep its own record alive.
+  // A merged workflow_input is still owned by its canonical batch until that batch settles.
+  const workflow = hasBatchOwners ? `AND NOT EXISTS (
+    SELECT 1 FROM turn_origins parent
+    JOIN workflow_batches b ON b.id=parent.source
+    JOIN workflow_jobs j ON j.id=b.binding AND j.generation=b.generation
+    WHERE parent.kind='workflow' AND parent.turn=coalesce(candidate.merged_into,candidate.id)
+      AND (b.state IN ('open','sealed') OR (b.state='running' AND b.until_at>?2)))` : "";
+  // Delete whole turns. ON DELETE CASCADE removes only their origins and spans.
+  const deleted = db.exec(`DELETE FROM turn_runs WHERE id IN (
+    SELECT candidate.id FROM turn_runs candidate WHERE candidate.decided<?1 AND NOT EXISTS (
+    SELECT 1 FROM turn_origins o WHERE o.turn=candidate.id AND (
+      (o.kind='run' AND o.source=(SELECT value FROM meta WHERE key='active_run')
+        AND EXISTS (SELECT 1 FROM runs WHERE id=o.source AND status='running')) OR
+      (o.kind='task' AND EXISTS (SELECT 1 FROM tasks WHERE id=o.source AND status IN ('dispatching','running','needs_input','unconfirmed'))) OR
+      (o.kind='request' AND EXISTS (SELECT 1 FROM continuations WHERE id=o.source AND ended_at IS NULL
+        AND until>?2 AND status IN ('waiting','resuming','answering'))) OR
+      (o.kind='inbound' AND EXISTS (SELECT 1 FROM inbox WHERE id=o.source AND status='pending')) OR
+      (o.kind IN ('workflow_lifecycle','outbox') AND EXISTS (
+        SELECT 1 FROM outbox WHERE idem=CASE o.kind WHEN 'workflow_lifecycle' THEN 'workflow-grant:'||o.source ELSE o.source END
+        AND status IN ('pending','draft'))) OR
+      (o.kind='workflow_lifecycle' AND EXISTS (
+        SELECT 1 FROM meta WHERE key='workflow-grant-prompt:'||json_extract(o.source,'$[0]')
+          AND json_extract(value,'$.idem')='workflow-grant:'||o.source
+          AND json_extract(value,'$.expires')>?2 AND coalesce(json_extract(value,'$.declined'),0)=0))
+    )) ${workflow} ORDER BY candidate.rowid LIMIT ?3) RETURNING id`, before, now, batchSize).toArray();
+  return deleted.length === batchSize;
+}
+
 /** A scope's own decision record. Sources are stable native keys, never audience credentials. */
 export class TurnRuns {
   constructor(private db: SqlStorage) {
@@ -95,9 +135,13 @@ export class TurnRuns {
   decide(id: string | undefined, to: RunOutcome, reason: ReasonCode, subject: Entry | null = null, deadline: number | null = null) {
     if (!id) return false;
     const row = this.get(id);
-    if (!row || !(outcomeReasons[to] as readonly string[]).includes(reason) || !canTransition(row.outcome,to,row.checkpoint ?? undefined)) return false;
+    if (!row || !(outcomeReasons[to] as readonly string[]).includes(reason)) return false;
+    const storedSubject = subject ? JSON.stringify(subject) : null;
+    const updatedWait = row.outcome === to && (to === "waiting_confirmation" || to === "waiting_grant")
+      && (row.subject !== storedSubject || row.deadline !== deadline);
+    if (!updatedWait && !canTransition(row.outcome,to,row.checkpoint ?? undefined,reason)) return false;
     this.db.exec("UPDATE turn_runs SET outcome=?,reason=?,subject=?,revision=revision+1,decided=?,checkpoint=?,deadline=?,ended=? WHERE id=? AND revision=?",
-      to,reason,subject ? JSON.stringify(subject) : null,Date.now(),to === "paused" || to === "unknown" ? row.outcome : null,deadline,openOutcome(to) ? null : Date.now(),id,row.revision);
+      to,reason,storedSubject,Date.now(),to === "paused" || to === "unknown" ? row.outcome : null,deadline,openOutcome(to) ? null : Date.now(),id,row.revision);
     return true;
   }
   merge(member: string, canonical: string) {
@@ -150,17 +194,71 @@ export class TurnRuns {
     if (state === "deciding" || state === "unknown") this.end(id,"task:"+taskId,now,state === "unknown");
     this.decide(id,state,reason);
   }
+  // An already closed child cannot settle siblings that are still working on the same input.
+  private hasOutstanding(turn: string) {
+    return this.db.exec(`SELECT 1 FROM turn_origins a WHERE a.turn=? AND (
+      (a.kind='task' AND EXISTS (SELECT 1 FROM tasks t WHERE t.id=a.source AND t.status NOT IN ('succeeded','failed','lost','cancelled'))) OR
+      (a.kind='request' AND EXISTS (SELECT 1 FROM continuations c WHERE c.id=a.source AND c.status IN ('waiting','resuming','answering'))) OR
+      (a.kind='run' AND EXISTS (SELECT 1 FROM runs r WHERE r.id=a.source AND r.status='running'))
+    ) LIMIT 1`,turn).toArray().length > 0;
+  }
+
+  childClosed(kind: "request" | "task", source: string) {
+    const turn = this.from(kind,source);
+    if (turn) this.settleTurn(turn);
+  }
+
+  taskResumed(task: string) {
+    const turn = this.from("task",task);
+    if (!turn) return;
+    const outcome = this.get(turn)?.outcome;
+    if (outcome === "waiting_confirmation") this.decide(turn,"deciding","wait_resumed");
+    else if (outcome !== "deciding") return;
+    this.task(task,"executing","task_accepted");
+  }
+
+  // Persist an addressee only when the person recorded by the wait owner has one
+  // unambiguous originating account. Another group approver, an ambiguous identity or a
+  // legacy request without that evidence gets the generic waiting message.
+  waitEntry(turn: string | undefined, person: string | null | undefined): Entry | null {
+    if (!turn || !person) return null;
+    const rows = this.db.exec<{ entry: string }>(`SELECT DISTINCT json_extract(authority,'$.entry') AS entry
+      FROM turn_runs WHERE (id=? OR merged_into=?) AND json_extract(authority,'$.entry.subject')=? LIMIT 2`,turn,turn,person).toArray();
+    return rows.length === 1 ? JSON.parse(rows[0].entry) : null;
+  }
+
+  taskWaitEntry(turn: string | undefined, outboxKey: string) {
+    if (!turn) return null;
+    const task = this.db.exec<{ requested_by: string | null }>(`SELECT t.requested_by FROM turn_origins a
+      JOIN tasks t ON t.id=a.source WHERE a.kind='task' AND a.turn=? AND t.status='needs_input'
+      AND json_extract(t.pending,'$.ask')=? LIMIT 1`,turn,outboxKey).toArray()[0];
+    return this.waitEntry(turn,task?.requested_by);
+  }
+
   /** A physical run can close before its final send or after the send finished. Both boundaries settle here. */
   settleChat(run: string) {
     const turn = this.from("run",run);
-    const current = turn && this.get(turn);
-    if (!current || !["deciding","delivery_unconfirmed"].includes(current.outcome)) return;
-    const closed = this.db.exec<{status:string}>("SELECT status FROM runs WHERE id=?",run).toArray()[0];
-    if (closed?.status !== "done") return;
-    const open = this.db.exec("SELECT 1 FROM tasks t JOIN turn_origins a ON a.source=t.id WHERE a.kind='task' AND a.turn=? AND t.status NOT IN ('succeeded','failed','lost','cancelled') LIMIT 1",turn!).toArray();
-    if (open.length) return;
-    const replies = this.db.exec<{status:string;refused:number}>(`SELECT status, EXISTS (SELECT 1 FROM spans s WHERE s.turn_id=? AND s.outbound_id=CAST(outbox.id AS TEXT) AND s.receipt='refused') AS refused FROM outbox WHERE run_id=? AND (authored=1 OR idem LIKE 'answer:%') AND ask IS NULL AND interaction IS NULL ORDER BY id`,turn!,run).toArray();
-    if (!replies.length || replies.some(r=>["pending","draft"].includes(r.status))) return;
+    if (turn && this.db.exec("SELECT 1 FROM runs WHERE id=? AND status='done'",run).toArray().length)
+      this.settleTurn(turn);
+  }
+
+  private settleTurn(turn: string) {
+    const current = this.get(turn);
+    if (!current || !["deciding","executing","waiting_confirmation","waiting_grant","delivery_unconfirmed","unknown"].includes(current.outcome)) return;
+    if (this.hasOutstanding(turn)) return;
+    const replies = this.db.exec<{status:string;refused:number}>(`SELECT o.status, EXISTS(
+      SELECT 1 FROM spans s WHERE s.turn_id=a.turn AND s.outbound_id=CAST(o.id AS TEXT) AND s.receipt='refused'
+    ) AS refused FROM turn_origins a
+    JOIN runs r ON r.id=a.source AND r.status='done' JOIN outbox o ON o.run_id=r.id
+    WHERE a.turn=? AND a.kind='run' AND (o.authored=1 OR o.idem LIKE 'answer:%') AND o.ask IS NULL AND o.interaction IS NULL`,turn).toArray();
+    if (!replies.length) {
+      this.decide(turn,"unknown","missing_evidence");
+      return;
+    }
+    if (replies.some(r=>["pending","draft"].includes(r.status))) return;
+    // When a denied request has ended, the normal final reply is evidence of delivery too.
+    if (current.outcome === "waiting_confirmation" || current.outcome === "waiting_grant")
+      this.decide(turn,"deciding","wait_resumed");
     if (replies.every(r=>r.status === "sent")) this.decide(turn,"delivered","channel_accepted");
     else if (replies.some(r=>["unverified","reconciling"].includes(r.status) || (r.status === "dead" && !r.refused))) this.decide(turn,"delivery_unconfirmed","receipt_missing");
     else if (replies.every(r=>r.status === "dead" && r.refused)) this.decide(turn,"send_failed","channel_refused");
@@ -182,11 +280,7 @@ export class TurnRuns {
       if (typeof row.run_id === "string") this.settleChat(row.run_id);
     }
   }
-  purge(before: number) {
-    this.db.exec("DELETE FROM spans WHERE started_at<?",before);
-    this.db.exec("DELETE FROM turn_runs WHERE decided<? AND outcome NOT IN ('executing','waiting_grant','waiting_confirmation','paused') AND id NOT IN (SELECT a.turn FROM turn_origins a JOIN runs r ON a.source=r.id WHERE a.kind='run' AND r.status='running')",before);
-  }
-  panel(turn: Turn, detailed: boolean, canStop: boolean, viewer: Entry | null, repository: string | null = null): RunPanel {
+  panel(turn: Turn, detailed: boolean, canStop: boolean, viewer: ViewerIdentity, repository: string | null = null): RunPanel {
     const spans = this.db.exec<Span>("SELECT * FROM spans WHERE turn_id=? ORDER BY started_at,rowid",turn.id).toArray();
     const deliveries = new Map<string,RunPanel["deliveries"][number]>();
     const steps: PanelStep[] = [];
@@ -207,20 +301,20 @@ export class TurnRuns {
         ended_at:s.duration_ms === null ? null : s.started_at+s.duration_ms,duration_ms:s.duration_ms});
     }
     const who: Entry | null = turn.subject ? JSON.parse(turn.subject) : null;
-    const self = who && viewer && who.issuer === viewer.issuer && who.realm === viewer.realm && who.subject === viewer.subject;
+    const viewerRef = { label: "你", ref: "self" };
+    const subject = ownedBy(viewer, who) ? viewerRef : null;
     const authority: TurnAuthority = JSON.parse(turn.authority);
     const input = detailed && turn.input_ref ? this.db.exec<{text:string|null}>("SELECT text FROM inbox WHERE id=? AND kind='message'",turn.input_ref).toArray()[0] : null;
-    const subject = self ? {label:"Self", ref:"self"} : null;
     return {turn_id:turn.id,outcome:turn.outcome,reason_code:turn.reason,
       title:input?.text?.split(/\r?\n/,1)[0]?.slice(0,160) || null,
-      origin:{kind:authority.kind,label:null},requested_by:detailed && authority.entry ? {label:"Self",ref:"self"} : null,
+      origin:{kind:authority.kind,label:null},requested_by:detailed && ownedBy(viewer, authority.entry) ? viewerRef : null,
       repository:detailed ? repository : null, ended_at:turn.ended,
-      wait:turn.deadline !== null && (turn.outcome === "waiting_grant" || turn.outcome === "waiting_confirmation") ? {deadline_at:turn.deadline,on:subject} : null,
+      wait:(turn.outcome === "waiting_grant" || turn.outcome === "waiting_confirmation") ? {deadline_at:turn.deadline,on:subject} : null,
       stopped_by:turn.outcome === "stopped" ? subject : null,stopped_at:turn.outcome === "stopped" ? turn.decided : null,
       merged_into:detailed ? turn.merged_into : null,
-      subject:self ? {kind:"person",label:"Self"} : null,decided_at:turn.decided,revision:turn.revision,
+      subject:subject ? {kind:"person",...subject} : null,decided_at:turn.decided,revision:turn.revision,
       started_at:turn.started,root_trace_id:detailed ? turn.root_trace : null,
-      not_reached:turn.outcome === "no_change" ? ["assistant","executor","receipt"] : [],can:{stop:canStop},
+      not_reached:turn.outcome === "no_change" ? ["assistant","executor","receipt"] : [],can:{stop:canStop && openOutcome(turn.outcome)},
       deliveries:[...deliveries.values()],steps};
   }
 }

@@ -18,7 +18,7 @@
 | --- | --- | --- | --- |
 | `deciding` | 判断中 | — | Brain 接纳输入并开始判断，记 `input_admitted`。 |
 | `executing` | 执行中 | v1 | 执行方接受交办，记 `task_accepted`，或确认子任务已运行。 |
-| `queued` | 排队中 | — | 收件箱或工作流队列接纳输入，但前一轮仍占用绑定，记 `binding_busy`。 |
+| `queued` | 排队中 | v1 | 每条新接纳的聊天输入、定时触发和工作流事件都以 `input_queued` 建档；认领后进入判断或归并。 |
 | `waiting_confirmation` | 等某人确认 | v1 | 请求所属对象保存待答问题和已向合资格者提问的证据。 |
 | `waiting_grant` | 等某人授权 | v1 | 续办请求记录已展示的授权请求、代次和期限。 |
 | `delivered` | 已送达 | v1 | 发件箱或工作流投递方取得渠道接受这条回复的证据。 |
@@ -27,7 +27,7 @@
 | `partial` | 部分完成 | — | 一部分工作有完成证据，另一部分有明确的条件缺口，回复已说明该缺口。结果引用三份依据。 |
 | `paused` | 已暂停 | — | 预算不足时在预扣处停下，或授权撤回后工作流所属对象挂起该代次。保存断点和原因，恢复前复核权限、相关性和预算。 |
 | `expired` | 已过期 | v1 | 等待所属对象确认问题仍开放，并在期限竞争中提交过期，记 `wait_deadline`。 |
-| `unknown` | 状态未知 | v1 | 来源证据缺失或互相矛盾，记 `missing_evidence` 或 `conflicting_evidence`。仅缺执行端进度不触发此状态。 |
+| `unknown` | 状态未知 | v1 | 证据缺失或冲突时使用 `missing_evidence` 或 `conflicting_evidence`。执行端未确认接单时使用 `task_unconfirmed`。 |
 | `no_reply` | 没有回复 | — | 聊天运行器结束了一个应答请求，没有结果、待接续工作、等待或出站。 |
 | `execution_error` | 执行出错 | v1 | 运行器或执行端完成重试处理后记录终局环境错误。 |
 | `send_failed` | 发送失败 | v1 | 渠道明确永久拒绝选中的发送。此前结果不确定的尝试仍可单独查看。 |
@@ -68,54 +68,51 @@
 
 排队中的工作取消派发。进行中的读取或模型调用尽量中止，晚到的输出按代次丢弃，已用额度照常结算。每次调用新工具、交办、认领写入和发送前都检查代次。取消所属的排队任务，已被执行端接单的任务通过原任务所属对象请求取消，直到收到证据才确认子任务已停。已认领的写入和发送保留原回执与读回路径。停止不会重发或撤回已经认领的动作。恢复等待、闹钟重试和晚到的子任务回调都须遵守停止标记。其他轮次和以后到期的定时触发各自运行。
 
-**面板读取契约。** 两个读端读取同一个版本。`RunOutcome` 即 §2 的枚举，`ReasonCode` 来自决定方的固定原因，`DeliveryReceipt` 引用该尝试的原生回执。时间为 Unix 毫秒。原因对象缺失或裁剪均返回 null。根 span 尚未采集时 `root_trace_id` 为空。先对投递、尝试、步骤和引用鉴权，之后再分页或计数。 首版九个写入点和读取路径先落地，尚未采集 span 时正常返回 `steps: []`。`not_reached` 只列所属对象能证明确实未到的站；缺 span 或受权限裁剪不表示没走到。`can.stop` 来自同一停止策略，开放主体链接和证据标签都须逐项鉴权。若只能展示操作标题，返回 `detail_hidden: true` 且证据列表为空。
+停止成功后，Brain 删除该轮次的非用户转录项，并清空尚待发送或处于草稿状态的发件箱文本。保留用户原话。
+
+两个读取入口都使用下面的 `RunPanel`。时间为 Unix 毫秒。标题、来源标签、发起人、仓库、等待对象、停止者、原因对象和步骤按查看者权限裁剪。当前查看者用 `ref: "self"` 标识，控制台通过 `displayName` 显示“你”。 [RunPanel](../../src/run-panel.ts) · [displayName](../../apps/console/src/run-status.ts)
 
 ```ts
-type Stage = "inbound" | "assistant" | "executor" | "receipt"
-
-type PanelResponse = {
-  turn_id: string
-  outcome: RunOutcome
-  reason_code: ReasonCode
-  subject: { kind: "person" | "authorization" | "workflow"; label: string; ref?: string } | null
-  started_at: number | null
-  decided_at: number
-  not_reached: Stage[]
-  can: { stop: boolean }
-  revision: number
-  root_trace_id: string | null
-  deliveries: Array<{
-    outbound_ref: string
-    receipt: DeliveryReceipt | null
-    attempts: Array<{ attempt_ref: string; receipt: DeliveryReceipt | null }>
-  }>
-  steps: Array<{
-    trace_id: string
-    span_id: string
-    stage: Stage
-    state: "done" | "active" | "problem"
-    duration_ms: number | null
-    detail_hidden: boolean
-    evidence: Array<{ kind: "repository" | "count" | "output"; label: string; ref?: string }>
-    title: string
-    summary: string | null
-    started_at: number
-    ended_at: number | null
-    output_ref?: string
-  }>
-}
+export type Stage = "inbound" | "assistant" | "executor" | "receipt";
+export type ReasonSubject = { kind: "person" | "workflow" | "authorization"; label: string; ref?: string };
+export type Evidence = { kind: "repository" | "pull_request" | "issue" | "commit" | "check" | "output"; label: string; ref?: string }
+  | { kind: "count"; label: string; value: number; total?: number };
+export type AttemptReceipt = { channel: string; at: number } & (
+  { state: "accepted" | "unconfirmed" } | { state: "refused"; reason_code: "channel_refused" }
+);
+type DisplayRef = {label:string; ref?:string};
+export type PanelStep = {
+  trace_id: string; span_id: string; stage: Stage; state: "done" | "active" | "problem";
+  duration_ms: number | null; detail_hidden: boolean; evidence: Evidence[];
+  title: string; summary: string | null; started_at: number; ended_at: number | null; output_ref?: string;
+};
+export type RunPanel = {
+  turn_id: string; outcome: RunOutcome; reason_code: ReasonCode; subject: ReasonSubject | null;
+  title: string | null; origin: {kind:TurnAuthority["kind"]; label:string|null; ref?:string};
+  requested_by: DisplayRef | null; repository: string | null; ended_at: number | null;
+  wait: {deadline_at:number|null; on:DisplayRef|null} | null;
+  stopped_by: DisplayRef|null; stopped_at:number|null; merged_into:string|null;
+  decided_at: number; started_at: number; revision: number; root_trace_id: string | null;
+  not_reached: Stage[]; can: { stop: boolean };
+  deliveries: { outbound_ref: string; receipt: AttemptReceipt | null; attempts: {
+    attempt_ref: string; receipt: AttemptReceipt | null;
+  }[] }[];
+  steps: PanelStep[];
+};
 ```
 
 **例子 · 聊天 → 任务 → 送达。** 以下始终是同一行运行记录，例中的可选原因对象为空。
 
 | 时点 | 写入的 `turn_runs.outcome / reason_code` | 步骤证据 |
 | --- | --- | --- |
-| 接收聊天输入 | `deciding / input_admitted`，版本 1 | trace A 记录渠道接收和助手的模型判断。 |
-| 执行端接单 | `executing / task_accepted`，版本 2 | A 记录交办，trace B 链接到交办并开始执行。 |
-| 收到回报，发出最终答复 | 渠道作出投递决定前仍为版本 2。 | B 结束。trace C 链接 B 和 A，记录处理回报和尝试发送。 |
-| 渠道接受最终答复 | `delivered / channel_accepted`，版本 3 | 回执指向该次发送。迟到的回执另开短 trace，链接原发送 span。 |
+| 收件箱接纳输入 | `queued / input_queued`，版本 1 | 渠道已接收。 |
+| Brain 认领 | `deciding / input_admitted`，版本 2 | trace A 记录模型判断。 |
+| 执行端接单 | `executing / task_accepted`，版本 3 | 工作者 trace 链接到交办步骤。 |
+| 收到回报并投递 | 报告记 `deciding / task_returned`，渠道确认最终答复后记 `delivered / channel_accepted`。 | 投递回执指向对应的尝试。 |
 
 ## 4. 保留、过期与实施
+
+每次清理闹钟最多删除 500 条运行及其所有 span 和来源关联。一次删满 500 条时，两分钟后专门续清运行记录。保留的运行同时保留所有步骤。运行记录在最后一次决定的 30 天后到期，仅当原生运行、任务、等待、待派发输入、投递或工作流批次仍在处理时保留。回退到 `off` 后，已有表仍按相同期限定期清理。
 
 - **两道清理边界。** 沿用工作记录和正文的 30 天边界。删除终态运行和发件箱明细前，先把已证实的收发关系压缩为无正文的事件凭据。只留作用域内的关联键、事件时间、渠道结论、正文清理标记和当前鉴权必需的不透明引用。按所关联、用于证明这次收发的全部事件记录中最早的到期时间或删除要求清除。Brain 当前为去重保留无正文入站身份 365 天，出站终态记录随工作明细在 30 天清理。现有规则没有单独授予新的出站凭据 365 天。若要新增能证明最终发送的长留事件及期限，须由所有者决定。在所有者决定出站凭据期限前不写 `answered`，保留期调整后续单独交付。[现有清理规则](../../src/brain/agent.ts) · [事件保留决定 §6.7](https://github.com/gxcsoccer/always-on-agents/blob/1c39d0b16e188ae1108ce128031867b38cbb01d2/docs/design/reply-trace.zh-CN.md#67-保留和采样)凭据里不留明文目的地、姓名、资源引用、步骤摘要或链接。详细 span 依 RFC #323 随其来源证据过期；读取详情时不能从转录副本取回过期正文。清理事务里，只有能配对且渠道已接受的最终答复，在正文确已清除后才把同一条运行记录从 `delivered` 改成 `answered`。这条精简的运行记录保留到第二道边界。因隐私裁剪或送达未确认仍按原结果。第二道边界清除凭据和因果关联。进行中的结算及原有去重规则继续有效。
 - **操作审批过期。** `Requests.resume` 的两条超时路径共用一个带状态检查的转换。同一事务记过期和唯一通知意图，目的地为原先获准的对话。投递时复核路由和披露资格，当前无权送达则记录抑制原因。审批先成功就不再过期。发送回执丢失只核对原尝试，多次闹钟至多有一条逻辑通知。通知不能恢复或批准操作。

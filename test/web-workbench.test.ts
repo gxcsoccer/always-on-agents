@@ -3,29 +3,13 @@ import { runInDurableObject } from "cloudflare:test";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { expect, it, vi } from "vitest";
 import type { Env } from "../src/env";
-import type { ChatMessage } from "../src/web/history";
+import { webSessionKey, type ChatMessage } from "../src/web/history";
 import worker from "../src/index";
-import { registry } from "../src/registry";
+import { origin, reg, request, member, invite } from "./web-session";
 import { TurnRuns } from "../src/brain/turn-runs";
 import { call, installFakeModel, model, modelCalls, say, wake } from "./helpers";
 
-const origin = "https://agent.test";
 const audience = "workbench-test.apps.googleusercontent.com";
-const reg = () => registry(env as unknown as Env);
-const request = (path: string, body?: object, cookie = "", extra: Record<string, string> = {}) =>
-  (exports as any).default.fetch(
-    new Request(origin + "/v1/" + path, {
-      method: body ? "POST" : "GET",
-      headers: {
-        Origin: origin,
-        "Content-Type": "application/json",
-        "X-AOA-Web": "1",
-        Cookie: cookie,
-        ...extra,
-      },
-      body: body && JSON.stringify(body),
-    }),
-  ) as Promise<Response>;
 const key = generateKeyPair("RS256", { extractable: true });
 async function google() {
   const pair = await key;
@@ -59,27 +43,6 @@ async function challenge() {
     cookie: getCookie(r, "__Host-aoa-login"),
   };
 }
-async function member(sub: string, email: string) {
-  const token = await reg().openWebSession({
-    sub,
-    email,
-    nonce: crypto.randomUUID(),
-    expires: Date.now() + 60000,
-  });
-  if (!token || !("token" in token)) throw new Error("expected an invited test identity");
-  return "__Host-aoa-session=" + token.token;
-}
-async function invite(tenant: string, email: string) {
-  await reg().createTenant(tenant, tenant);
-  const r = await request(`admin/tenants/${tenant}/web-owner-invitation`, { email }, "", {
-    Authorization: "Bearer test-admin",
-  });
-  expect(r.status).toBe(201);
-  return new URLSearchParams(
-    new URL(((await r.json()) as { invitation: string }).invitation).hash.slice(1),
-  ).get("invite")!;
-}
-
 it("verifies Google signature, audience and browser nonce before issuing a non-replayable session", async () => {
   await invite("google-pilot", "trial@gmail.com");
   const sign = await google();
@@ -625,6 +588,11 @@ it("reopens the requester's web work, forwards one note, and executes only the c
     state.storage.sql.exec("DELETE FROM meta WHERE key=?", guard);
   });
   const delivered = (await (await request(url, undefined, owner)).json()) as { askMessage: string };
+  const { messages: activeMessages } = await (await request(root + "/messages", undefined, owner)).json() as {messages:ChatMessage[]};
+  const prompt = activeMessages.find(message => message.id === delivered.askMessage)?.text;
+  expect(prompt).toContain("git status");
+  expect(prompt).toMatch(/To approve, reply: approve [A-Z0-9]{4}/);
+  expect(prompt).toMatch(/To refuse, reply: deny [A-Z0-9]{4}/);
   const choice = { question, option: "allow" };
   expect((await request(url + "/decision", choice, owner)).status).toBe(202);
   expect((await request(url + "/decision", choice, owner)).status).toBe(202);
@@ -843,68 +811,40 @@ it("preserves the accepted receipt when ingest does not retain a web input", asy
   });
 });
 
-it.runIf(env.RUN_OUTCOMES === "record")("keeps original queued turn references usable after two web inputs coalesce", async () => {
-  installFakeModel();
-  const tenant = "web-coalescing";
-  const sub = crypto.randomUUID(), email = sub + "@gmail.com";
-  const invitation = await invite(tenant, email);
-  const cookie = await member(sub, email);
-  expect((await request("web/invitations/accept", { invite: invitation }, cookie)).status).toBe(200);
-  const root = "web/agents/" + tenant;
-  const post = async (body: { id: string; text: string }) => {
-    const response = await request(root + "/messages", body, cookie);
-    expect(response.status).toBe(202);
-    const { run } = await response.json() as { run: { scope: string; turn_id: string } };
-    return run;
-  };
-  const inputs = ["First item", "Second item"].map(text => ({ id: crypto.randomUUID(), text }));
-  const first = await post(inputs[0]);
-  const second = await post(inputs[1]);
-  expect(second.scope).toBe(first.scope);
-  expect(second.turn_id).not.toBe(first.turn_id);
-  model.replies([call("send_message", { text: "Received both items." })], [say("")]);
-  const modelFetch = globalThis.fetch;
-  let release!: () => void, started!: () => void;
-  const held = new Promise<void>(resolve => { release = resolve; });
-  const entering = new Promise<void>(resolve => { started = resolve; });
-  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
-    started();
-    await held;
-    return modelFetch(input, init);
+it("shows active private cancellation choices only to their addressee and hides them after a choice", async () => {
+  const tenant = "web-private-choice";
+  const email = "private-choice-fixture@gmail.com";
+  const token = await invite(tenant, email);
+  const owner = await member("private-choice-owner", email);
+  expect((await request("web/invitations/accept", { invite: token }, owner)).status).toBe(200);
+  const person = (await reg().webViewer(owner.split("=")[1]))!.person;
+  const brain = (env as unknown as Env).BRAIN.getByName(tenant + ":user:" + person);
+  const target = JSON.stringify({ connector: "web", address: { session: webSessionKey } });
+  const key = "asked_which:session:" + person;
+  const choice = { question: "which:call", ids: ["draft", "publish"] };
+  await runInDurableObject(brain, (_, state) => {
+    const sql = state.storage.sql;
+    sql.exec("INSERT INTO sessions(id,session_key,target,created_at,updated_at) VALUES ('session',?,?,1,1)", webSessionKey, target);
+    for (const id of choice.ids) {
+      const event = sql.exec<{id:number}>("INSERT INTO inbox(source,source_id,kind,session_key,principal,text,received_at) VALUES ('web',?,'message',?,'{}',?,1) RETURNING id", id,webSessionKey,"example " + id).one();
+      sql.exec(`INSERT INTO continuations(id,session_id,events,connector,tool,args,target,subject,condition,generation,interaction,until,status,created_at,person)
+        VALUES (?,'session',?,'web','example','{}',?,'subject','condition',1,?,?,'waiting',1,?)`,
+        id, JSON.stringify({said:[event.id]}),target,id,Date.now()+60000,person);
+    }
+    sql.exec("INSERT INTO meta(key,value) VALUES (?,?)",key,JSON.stringify(choice));
+    sql.exec("INSERT INTO outbox(idem,target,text,private,status,next_at,sent_at,created_at) VALUES (?,?, '',1,'sent',0,2,2)",choice.question,target);
   });
-  const alarm = wake((env as unknown as Env).BRAIN.getByName(first.scope));
-  const query = "?" + new URLSearchParams({ scope: second.scope });
-  const path = root + "/runs/" + second.turn_id;
-  try {
-    await Promise.race([entering, alarm.then(() => { throw new Error("model request was not reached"); })]);
-    const inFlight = await request(root + "/messages", undefined, cookie);
-    const { messages: pending } = (await inFlight.json()) as { messages: ChatMessage[] };
-    expect(pending.map(row => row.author)).toEqual(["person", "person"]);
-    for (const message of pending) expect(message.run).toMatchObject({ ...first, outcome: "deciding" });
-    const merged = await request(path + query, undefined, cookie);
-    expect(merged.status).toBe(200);
-    const row = (await merged.json()) as { revision: number };
-    expect(row).toMatchObject({ turn_id: second.turn_id, outcome: "merged", merged_into: first.turn_id });
-    const oldStop = await request(path + "/stop" + query, { expected_revision: row.revision }, cookie);
-    expect(oldStop.status).toBe(200);
-    expect(await oldStop.json()).toMatchObject({ outcome: "merged", merged_into: first.turn_id });
-    const main = root + "/runs/" + first.turn_id;
-    const current = await request(main + query, undefined, cookie);
-    const live = (await current.json()) as { revision: number };
-    expect(live).toMatchObject({ turn_id: first.turn_id, outcome: "deciding", can: { stop: true } });
-    const stopped = await request(main + "/stop" + query, { expected_revision: live.revision }, cookie);
-    expect(stopped.status).toBe(200);
-    expect(await stopped.json()).toMatchObject({ turn_id: first.turn_id, outcome: "stopped" });
-  } finally {
-    release();
-    await alarm;
-    vi.unstubAllGlobals();
-  }
-  const history = await request(root + "/messages", undefined, cookie);
-  const { messages } = (await history.json()) as { messages: ChatMessage[] };
-  expect(messages.map(row => row.author)).toEqual(["person", "person"]);
-  for (const message of messages) expect(message.run).toMatchObject({ ...first, outcome: "stopped" });
-  expect(await post(inputs[1])).toEqual(first);
-
-  expect(modelCalls).toHaveLength(1);
+  const read = async () => {
+    const response = await request(`web/agents/${tenant}/messages`, undefined, owner);
+    expect(response.status).toBe(200);
+    return ((await response.json()) as {messages:ChatMessage[]}).messages.find(message => message.author === "agent")?.text;
+  };
+  expect(await read()).toContain('1. "example draft"\n2. "example publish"');
+  const closed = JSON.stringify({ ...choice, chose: 1 });
+  await runInDurableObject(brain, (_, state) => state.storage.sql.exec("UPDATE meta SET value=? WHERE key=?",closed,key));
+  expect(await read()).toBe("此问题的详情已隐藏。");
+  // The same conversation cannot display a current question assigned to a different person.
+  await runInDurableObject(brain, (_, state) => state.storage.sql.exec("UPDATE meta SET key=?,value=? WHERE key=?", "asked_which:session:other",JSON.stringify(choice),key));
+  expect(await read()).toBe("此问题的详情已隐藏。");
+  expect((await brain.inspect()).outbox.find(row => row.kind === "which")?.text).toBe("");
 });

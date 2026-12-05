@@ -4,6 +4,7 @@ import { env } from "cloudflare:workers";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { readDecision, readTiedDecision, wantsStanding } from "../src/brain/agent";
+import { TurnRuns } from "../src/brain/turn-runs";
 import { BUDGET_RECHECK_MS } from "../src/brain/runner";
 import { MIGRATIONS, migrate } from "../src/brain/schema";
 import { MAX_RESULT_TEXT, clipResult } from "../src/workers/sandbox/result";
@@ -1085,7 +1086,7 @@ describe("tasks and approvals", () => {
     // The Brain wakes for the report; the model has nothing to add to the question the system sent.
     model.replies([say("")]);
     await wake(scope.stub);
-    const question: string = (await scope.stub.inspect()).outbox.find((m: any) => m.text.includes("needs approval")).text;
+    const question: string = (await scope.stub.outboxSince("console", 0)).find((m: any) => m.text.includes("needs approval")).text;
     const code = question.match(/approve ([A-Z0-9]{4})/)![1];
     return { ...scope, id, code, question };
   }
@@ -1105,6 +1106,34 @@ describe("tasks and approvals", () => {
     );
 
   const answersSent = async (id: string) => (await task(id).calls()).filter((c: any) => c.method === "answer").map((c: any) => c.args);
+
+  it.runIf(env.RUN_OUTCOMES === "record").each(["result", "lost"] as const)(
+    "delivers the actual worker %s report after an approval was denied", async kind => {
+      const {stub, id, code} = await taskAwaitingApproval();
+      expect(await reply(stub,id,"bob",`deny ${code}`,"deny")).toMatchObject({decision:"deny"});
+      const panel = () => runInDurableObject(stub, (_, state) => {
+        const turns = new TurnRuns(state.storage.sql);
+        const turn = turns.get(turns.from("task",id)!)!;
+        return turns.panel(turn,true,true,{entry:null});
+      });
+      await stub.taskEvent(id, 2, kind, {text:"No change was made."});
+      if (kind === "lost") expect(await panel()).toMatchObject({outcome:"unknown",can:{stop:false}});
+      model.replies([call("send_message",{text:"Not done."})],[say("")]);
+      const fake = globalThis.fetch;
+      let observed = false;
+      vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (!observed && String(input).includes("responses")) {
+          observed = true;
+          expect(await panel()).toMatchObject({outcome:"deciding",can:{stop:true}});
+        }
+        return fake(input,init);
+      });
+      try { await wake(stub); } finally { vi.stubGlobal("fetch", fake); }
+      expect(observed).toBe(true);
+      expect(await panel()).toMatchObject({outcome:"delivered",can:{stop:false}});
+      expect((await stub.outboxSince("console",0)).map((row: {text:string}) => row.text)).toContain("Not done.");
+    },
+  );
 
   it("starts a task once and tells the worker which Brain to report to", async () => {
     const { stub, id, name } = await taskAwaitingApproval();
@@ -1412,7 +1441,9 @@ describe("tasks and approvals", () => {
 
   it("lets a button press answer only the question whose card it was on", async () => {
     const { stub, id, code } = await taskAwaitingApproval();
-    const asked = (await stub.inspect()).outbox.find((m: any) => m.text.includes("needs approval"));
+    expect((await stub.inspect()).outbox.find((m: any) => m.kind === "ask")).toMatchObject({ text: "" });
+    const stored = await runInDurableObject(stub, (_, state) => state.storage.sql.exec("SELECT text,private,status FROM outbox WHERE idem=?", `ask:${id}:1`).one());
+    expect(stored).toMatchObject({ text: "", private: 1, status: "sent" });
     // A press on a card from some earlier question that had the same code.
     await stub.ingest(message(`approve ${code}`, { user: "bob", session_key: "chat", data: { card: true, question: "ask:00000000-0000-0000-0000-000000000000:1" } }));
     model.replies([call("answer_task", { task_id: id, decision: "allow", reason: "" })], [say("")]);
@@ -1427,7 +1458,7 @@ describe("tasks and approvals", () => {
     model.replies([call("answer_task", { task_id: id, decision: "allow", reason: "" })], [say("")]);
     await wake(stub);
     expect(toolOutputs().at(-1)).toMatchObject({ ok: true, decision: "allow" });
-    void asked;
+
   });
 
   it("counts what the approver says next in the place an approval was typed, after it was moved to the question", async () => {
@@ -1586,7 +1617,7 @@ describe("tasks and approvals", () => {
       await scope.stub.taskEvent(id, 1, "needs_input", pushAsk);
       model.replies([say("")]);
       await wake(scope.stub);
-      const code = (await scope.stub.inspect()).outbox.find((m: any) => m.text.includes("needs approval")).text.match(/approve ([A-Z0-9]{4})/)![1];
+      const code = (await scope.stub.outboxSince("console", 0)).find((m: any) => m.text.includes("needs approval")).text.match(/approve ([A-Z0-9]{4})/)![1];
       return { ...scope, id, code };
     };
     const once = await waitingOnPush();
@@ -1634,7 +1665,7 @@ describe("tasks and approvals", () => {
     await scope.stub.taskEvent(tagTask, 1, "needs_input", { ...pushAsk, refs: [...pushAsk.refs, { ref: "refs/tags/v1", old: "0".repeat(40), new: "b".repeat(40) }] });
     model.replies([say("")]);
     await wake(scope.stub);
-    const tagCode = (await scope.stub.inspect()).outbox.find((m: any) => m.text.includes("needs approval")).text.match(/approve ([A-Z0-9]{4})/)![1];
+    const tagCode = (await scope.stub.outboxSince("console", 0)).find((m: any) => m.text.includes("needs approval")).text.match(/approve ([A-Z0-9]{4})/)![1];
     await reply(scope.stub, tagTask, "bob", `approve all ${tagCode}`);
     expect((await answersSent(tagTask)).at(-1)).toMatchObject({ decision: "allow", standing: false });
 
@@ -1815,7 +1846,7 @@ describe("tasks and approvals", () => {
     // (Each piece of work's question is taken up by itself.)
     model.replies([say("")], [say("")]);
     await wake(scope.stub);
-    const codes = (await scope.stub.inspect()).outbox.map((m: any) => m.text.match(/approve ([A-Z0-9]{4})/)?.[1]).filter(Boolean);
+    const codes = (await scope.stub.outboxSince("console", 0)).map((m: any) => m.text.match(/approve ([A-Z0-9]{4})/)?.[1]).filter(Boolean);
     expect(new Set(codes).size).toBe(2);
     // A reply quoting one code approves that question and not the other.
     model.replies([call("answer_task", { task_id: first, decision: "allow", reason: "" }), call("answer_task", { task_id: second, decision: "allow", reason: "" })], [say("")]);
@@ -1835,7 +1866,7 @@ describe("tasks and approvals", () => {
     await scope.stub.taskEvent(id, 1, "needs_input", { source: "gate", id: "q-1", command: "echo start...", truncated: true });
     model.replies([say("")]);
     await wake(scope.stub);
-    const question = (await scope.stub.inspect()).outbox.find((m: any) => m.text.includes("needs approval")).text;
+    const question = (await scope.stub.outboxSince("console", 0)).find((m: any) => m.text.includes("needs approval")).text;
     expect(question).not.toMatch(/To approve/);
     const code = question.match(/deny ([A-Z0-9]{4})/)[1];
     model.replies([call("answer_task", { task_id: id, decision: "allow", reason: "" })], [say("")]);
@@ -1941,7 +1972,7 @@ describe("tasks and approvals", () => {
     await scope.stub.taskEvent(id, 1, "needs_input", ask);
     model.replies([say("")]);
     await wake(scope.stub);
-    const code = (await scope.stub.inspect()).outbox.find((m: any) => m.text.includes("needs approval")).text.match(/approve ([A-Z0-9]{4})/)[1];
+    const code = (await scope.stub.outboxSince("console", 0)).find((m: any) => m.text.includes("needs approval")).text.match(/approve ([A-Z0-9]{4})/)[1];
     model.replies([call("answer_task", { task_id: id, decision: "allow", reason: "ok" })], [say("")]);
     await scope.stub.ingest(message(`approve ${code}`, { user: "dana", session_key: "pr:7" }));
     await wake(scope.stub);
@@ -1980,7 +2011,7 @@ describe("tasks and approvals", () => {
     expect(state.recent_events.filter((e: any) => e.kind === "worker.result")).toHaveLength(1);
     expect(state.recent_events.filter((e: any) => e.kind === "worker.needs_input")).toHaveLength(1);
     // The late question was put to nobody: one question was ever asked, the first.
-    expect(state.outbox.filter((m: any) => m.text.includes("needs approval"))).toHaveLength(1);
+    expect(state.outbox.filter((m: any) => m.kind === "ask")).toHaveLength(1);
   });
 
   it("closes an open question when its task is cancelled", async () => {
@@ -1989,6 +2020,9 @@ describe("tasks and approvals", () => {
     await stub.ingest(message("@agent never mind", { user: "bob", session_key: "chat" }));
     await wake(stub);
     expect((await stub.inspect()).tasks[0].status).toBe("cancelled");
+    const approval = (await stub.inspect()).outbox.find((row: {kind:string}) => row.kind === "ask");
+    const closed = (await stub.outboxSince("console",0)).find((row: {id:number}) => row.id === approval.id);
+    expect(closed.text).toBe("Private question details are no longer shown.");
     expect(await closures(stub)).toEqual([{ state: "withdrawn" }]);
   });
 

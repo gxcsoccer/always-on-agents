@@ -3,7 +3,6 @@ import type { Env } from "../env";
 import type { BindingReceipt, DeclarationRef, Entry } from "../connectors/declarations";
 import { digest, snapshot } from "../connectors/declarations/content";
 import { shadow } from "../connector-shadow";
-import { workflowDecision } from "./workflow-chat-view";
 import { recordDurableDecision, type OperationRow } from "./durable-operations";
 import { retireBindingPayloads, shadowEventBindings } from "./synthetic-work";
 import { WorkflowDispatcher, type DispatchHost } from "./workflow-dispatch";
@@ -120,7 +119,7 @@ class Definitions {
       const def=this.get<Definition>("definition",id);
       if (!def?.active || def.active.state!=="active" || def.active.generation!==generation) return false;
       this.put("definition",id,{...def,preview:undefined,pauseReason:reason,pausedAt:Date.now(),pauseAuthorization:undefined,active:{...def.active,...receipt}});
-      this.host.changed?.(id,receipt,active.spec);
+      this.host.changed?.(id,receipt,active.spec,reason);
       return true;
     });
   }
@@ -279,7 +278,11 @@ class Definitions {
     if (!delivered?.message || delivered.place !== reply.actor.place || reply.parent !== delivered.message ||
         !Number.isFinite(reply.at) || !Number.isFinite(delivered.at) || delivered.at < shown.issued ||
         reply.at < delivered.at || reply.at >= shown.expires || reply.at > Date.now()) return;
-    const decision = workflowDecision(reply.text);
+    const prior = this.get<{ ref: string; receipt: BindingReceipt }>("confirmation", event);
+    if (prior) return prior.ref === ref ? prior.receipt : undefined;
+    if (Date.now() >= shown.expires || this.get<Definition>("definition",spec.revision.pin.id)?.preview !== ref) return;
+    const decision = await this.host.readReply(ref, reply.text);
+    if (Date.now() >= shown.expires || this.host.currentReply?.(event) === false) return;
     if (decision === "deny") {
       this.storage.transactionSync(() => {
         const def = this.get<Definition>("definition", spec.revision.pin.id);
@@ -290,8 +293,8 @@ class Definitions {
       return;
     }
     if (decision !== "allow") return;
-    const prior = this.get<{ ref: string; receipt: BindingReceipt }>("confirmation", event);
-    if (prior) return prior.ref === ref ? prior.receipt : undefined;
+    const accepted = this.get<{ ref: string; receipt: BindingReceipt }>("confirmation", event);
+    if (accepted) return accepted.ref === ref ? accepted.receipt : undefined;
     const current = this.get<Definition>("definition", spec.revision.pin.id);
     if (!current || current.deleted || current.preview !== ref || (current.active && !await this.host.canControl(reply.actor, current.active.spec))) return;
     await this.host.beforeConfirm?.(spec);
@@ -326,6 +329,7 @@ class Definitions {
       previous.generation,{digest:workflowDigest,expiresAt:spec.expiresAt});
     if (!prepared || !sameValue(prepared.triggers,previous.spec.bindings) || !live()) return false;
     await this.host.beforeConfirm?.(spec);
+    if (!await this.host.stands(spec) || !live()) return false;
     const event = JSON.stringify(["restore-grant",id,previous.generation,workflowDigest]);
     const restored = await bindings.confirmWorkflow(authority,prepared.ref,prepared.digest,event,workflowDigest,receipt => {
       const def = live();

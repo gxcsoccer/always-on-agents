@@ -4,13 +4,13 @@ import { queueLowQuestion, sameLowScope } from "./github-low-approvals";
  * same transactions, through the shared store and what else the Brain hands it (RequestsHost). Nothing here is reachable
  * from outside the Brain.
  */
-import { type ApprovalQuestion, type CodeReview, type Holds, type Outcome, type Receipt, type Waiting, holds, markOf } from "../connectors";
+import { type Holds, type Outcome, type Receipt, type Waiting, holds, markOf } from "../connectors";
 import type { ReminderGrant } from "../connectors/types";
 import type { Env } from "../env";
 import { type Target, isPrivateSession } from "../events";
 import type { Item } from "../model/openai";
 import type { Said } from "./runner";
-import type { NoticeKey } from "./outbox";
+import type { NoticeKey, Outbox } from "./outbox";
 import { type WorkEnd, workIs } from "./work";
 import { anchorsStand, delegationOf, delegationStands, firingOf, writesStand } from "./delegation";
 import { firingLive } from "./reminder-confirm";
@@ -115,7 +115,7 @@ export interface RequestsHost {
   append(sessionId: string, runId: string, item: Item, outside?: boolean): void;
   actingFor(runId: string): Acting | undefined;
   actingOn(events: InboxRow[], kept?: number[], anchors?: Acting["anchors"]): Acting | undefined;
-  enqueueMessage(idem: string, sessionId: string, runId: string | null, text: string, ask?: ApprovalQuestion, review?: CodeReview, bound?: { continuation?: Continuation; interaction?: string; target?: string; authored?: boolean; run?: string | null }): { ok: true };
+  enqueueMessage: Outbox["enqueue"];
   notice(which: NoticeKey, sessionId: string): string;
   /** Whether a text is that fixed notice, in any of the languages it is said in. */
   noticeIs(which: NoticeKey, text: unknown): boolean;
@@ -288,6 +288,38 @@ export class Requests implements Wakes {
     return words.map((each, index) => (words.filter((other) => other === each).length > 1 ? `${each} → ${textsIn(JSON.parse(records[index].args)).join(" ")}` : each));
   }
 
+  /** Read only the question still assigned to this person in this conversation. */
+  activeChoice(question: string, session: string, person: string): string | undefined {
+    const which = this.#s.meta(askedWhich(session, person));
+    if (!which) return;
+    const choice = JSON.parse(which) as { ids: string[]; question: string; chose?: number };
+    if (choice.question !== question || choice.chose !== undefined) return;
+    const open = new Map(this.cancellable(session, person).filter(record => record.status !== "waiting" || record.until > Date.now()).map(record => [record.id, record]));
+    const candidates = choice.ids.map(id => open.get(id));
+    if (!candidates.length || !candidates.every((record): record is Continuation => !!record)) return;
+    return this.#choiceText(this.#b.notice("which", session), candidates);
+  }
+
+  /** The tenant reads a console group at its original broadcast address. A private or
+   * directed question, or one with two competing recipients, has no group projection. */
+  groupConsoleChoice(question: string, target: string): string | undefined {
+    const address = (JSON.parse(target) as Target).address;
+    if (!address || typeof address !== "object" || Array.isArray(address) || Object.keys(address).length !== 0) return;
+    const bindings = this.#s.rows<{session:string; session_key:string; target:string|null; person:string}>(`
+      SELECT s.id AS session, s.session_key,s.target, substr(m.key,length('asked_which:'||s.id||':')+1) AS person
+      FROM meta m JOIN sessions s ON substr(m.key,1,length('asked_which:'||s.id||':'))='asked_which:'||s.id||':'
+      WHERE m.key GLOB 'asked_which:*' AND json_extract(CASE WHEN json_valid(m.value) THEN m.value END,'$.question')=?
+        AND json_extract(CASE WHEN json_valid(m.value) THEN m.value END,'$.chose') IS NULL LIMIT 2`,question);
+    if (bindings.length !== 1) return;
+    const binding = bindings[0];
+    if (!binding.person || binding.target !== target || (binding.session_key !== "chat" && !binding.session_key.startsWith("thread:"))) return;
+    return this.activeChoice(question, binding.session, binding.person);
+  }
+
+  #choiceText(intro: string, candidates: Continuation[]): string {
+    return intro + "\n" + this.#labels(candidates).map((label, index) => `${index + 1}. "${label}"`).join("\n");
+  }
+
   /**
    * Keeps a request a tool could not carry out yet, and puts what the person has to do in front
    * of them. One step: the record, and the message that shows the way in, exist together or not
@@ -397,6 +429,7 @@ export class Requests implements Wakes {
       // as that, and nothing more is said to that request.
       if (again) this.#s.sql.exec("UPDATE outbox SET status = CASE WHEN uncertain = 0 THEN 'void' ELSE 'unverified' END WHERE idem LIKE 'invited:%' AND status = 'pending' AND json_valid(substr(idem, 9)) AND json_extract(substr(idem, 9), '$[0]') = ?", waiting.interaction);
       // The way in may be one already sent for an earlier request: how that went is known, and is said now.
+      if (!aside && this.#s.turns && this.#s.rows("SELECT 1 FROM outbox WHERE idem=? AND status='sent'",`invite:${waiting.interaction}`).length) this.#recordShownWait(now);
       if (aside) {
         const sent = moved ?? this.#s.rows<{ status: string; target: string }>("SELECT status, target FROM outbox WHERE idem = ?", `invite:${waiting.interaction}`)[0];
         if (moved) now.direct = 1;
@@ -440,6 +473,9 @@ export class Requests implements Wakes {
     // Shown where they asked, for them alone, and certainly not arrived: it goes to them
     // directly instead. Once: from then on it is a way in sent somewhere else, and how that
     // goes is said as for any such. The one that failed is left as it is.
+    if (how === "reached" && this.#s.turns) {
+      for (const waiting of this.#s.rows<Continuation>("SELECT * FROM continuations WHERE interaction=? AND status='waiting' AND direct=0",row.interaction)) this.#recordShownWait(waiting);
+    }
     const original = String(row.idem) === `invite:${row.interaction}`;
     const directly = (waiting: Continuation) => (JSON.parse(waiting.events) as { directly?: Target }).directly !== undefined;
     for (const waiting of this.#s.rows<Continuation>("SELECT * FROM continuations WHERE interaction = ? AND status = 'waiting' AND direct IN (1, 2)", row.interaction)) {
@@ -601,14 +637,19 @@ export class Requests implements Wakes {
     }
   }
 
-  #tell(waiting: Continuation, how: "reached" | "failed" | "unknown", target: string): void {
-    if (how === "reached" && this.#s.turns && waiting.status === "waiting") {
+  #recordShownWait(waiting: Continuation) {
+    if (this.#s.turns && waiting.status === "waiting") {
       const evidence = JSON.parse(waiting.events);
       const turn = this.#s.turns.from("request",waiting.id);
+      const person = this.#s.turns.waitEntry(turn,waiting.person);
       if (evidence.githubLowApproval || evidence.githubOperation || evidence.on === "approval")
-        this.#s.turns.decide(turn,"waiting_confirmation","question_shown",null,waiting.until);
-      else if (evidence.on === "authorisation") this.#s.turns.decide(turn,"waiting_grant","grant_requested",null,waiting.until);
+        this.#s.turns.decide(turn,"waiting_confirmation","question_shown",person,waiting.until);
+      else if (evidence.on === "authorisation") this.#s.turns.decide(turn,"waiting_grant","grant_requested",person,waiting.until);
     }
+  }
+
+  #tell(waiting: Continuation, how: "reached" | "failed" | "unknown", target: string): void {
+    if (how === "reached") this.#recordShownWait(waiting);
     // A way in that arrived where this request is shown, to its person in its place (as it was placed: see wait): that
     // conversation has told them of it, and stays having told them, whatever it comes to wait on next (see told).
     if (how === "reached" && waiting.direct === 2 && (JSON.parse(waiting.events) as { here?: string }).here === target) {
@@ -939,6 +980,7 @@ export class Requests implements Wakes {
     const shown = this.#s.rows<{ interaction: string }>("SELECT interaction FROM continuations WHERE id = ?", id)[0]?.interaction;
     const ended = this.#s.rows("UPDATE continuations SET status = ?, ended_at = ?, why = ? WHERE id = ? AND status IN ('waiting', 'resuming', 'answering') RETURNING id", status, Date.now(), why, id);
     if (ended.length && status === "expired") this.#s.turns?.decide(this.#s.turns.from("request",id),"expired","wait_deadline");
+    if (ended.length && ["void","failed","cancelled","unverified"].includes(status)) this.#s.turns?.childClosed("request",id);
     if (ended.length > 0) this.#s.audit("(system)", "request.ended", { request: id, as: status, why });
     // If whoever carried the work out has not said how it ended, the request's end says it only
     // where that is about the work itself: called off, out of time, no longer standing. That its
@@ -1153,7 +1195,7 @@ export class Requests implements Wakes {
     // which message asked, about which requests, and when it reached the person. Its opening
     // words are the model's, so that it is in the person's language; the list is their own words.
     const key = `which:${by}`;
-    this.#b.enqueueMessage(key, run.session_id, null, `${ask.trim() || this.#b.notice("which", run.session_id)}\n${this.#labels(candidates).map((label, index) => `${index + 1}. "${label}"`).join("\n")}`, undefined, undefined, { run: run.id });
+    this.#b.enqueueMessage(key, run.session_id, null, this.#choiceText(ask.trim() || this.#b.notice("which", run.session_id), candidates), undefined, undefined, { run: run.id, private: true });
     this.#s.setMeta(which, JSON.stringify({ ids: candidates.map((each) => each.id), question: key }));
     throw new Error(`more than one request could be meant, so none was cancelled. The person has been asked which one, by the system itself; do not ask again. They could mean: ${describe(candidates)}`);
   }

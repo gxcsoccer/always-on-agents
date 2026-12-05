@@ -11,6 +11,7 @@ import type { DispatchHost, WorkflowSignal } from "./workflow-dispatch";
 import type { WorkflowHost } from "./workflow-definition";
 import type { ChatSource } from "./workflow-chat-github";
 import type { ChatDraft } from "./workflow-chat-view";
+import { WorkflowEffectReceipts } from "./workflow-effect-receipts";
 import type { BrainStore, Row } from "./store";
 import { placeOf } from "./reminders";
 
@@ -56,12 +57,13 @@ export function nextWorkflowTick(expression: string, timeZone: string, after: nu
 }
 
 export class WorkflowRuntime {
+  readonly effects: WorkflowEffectReceipts;
   constructor(
     private env: Env,
     private storage: DurableObjectStorage,
     private store: BrainStore,
     private ports: Host,
-  ) {}
+  ) { this.effects = new WorkflowEffectReceipts(env,store); }
 
   private tables() {
     this.store.sql.exec(
@@ -208,7 +210,7 @@ export class WorkflowRuntime {
           : undefined,
       available: async (_s, pin) => this.live(job) && spec.plan.allowedTools.some((t) => t.key === pin.key),
       mayShowResult: async (s) => this.live(job) && (await base.stands(s)),
-      context: async ({ args, call, pin }) => {
+      context: async ({ args, call, pin, members }) => {
         if (
           typeof args.repo !== "string" ||
           args.repo.toLowerCase() !== draft.repository ||
@@ -216,6 +218,8 @@ export class WorkflowRuntime {
           !(await base.stands(spec))
         )
           return;
+        if (installation && grant.grant && ["github_comment","review.approve","review.request_changes","commit.signed","pull.merge"].includes(pin.key))
+          this.effects.remember(call,{binding:job.id, resource:repoId, installation, tool:pin.key, owner:grant.grant, hops:Math.max(0,...members.map(m=>m.hops))});
         const context: ToolContext = {
           env: this.env,
           scope: source.scope,
@@ -268,6 +272,7 @@ export class WorkflowRuntime {
       },
       readDelivery: async (_s, key) => delivery(key),
       toolReceipt: async (_spec, pin, call) => {
+        if (pin.key === "github_comment") return this.effects.comment(call);
         const id = "gh-op:" + (await hex(JSON.stringify([this.store.scopeName(), call])));
         const row = this.store.rows<{ proposal: string }>(
           "SELECT proposal FROM github_operation_origins WHERE id=?",
@@ -302,7 +307,7 @@ export class WorkflowRuntime {
         job.started,
         job.cursor,
       );
-      for (const { seq, fact } of events) {
+      for (const { seq, fact, cause } of events) {
         if (!this.live(job)) return;
         if (
           fact.repository === draft.repository &&
@@ -319,6 +324,7 @@ export class WorkflowRuntime {
             at: fact.occurred,
           });
           admitted = {
+            ...(cause && {cause}),
             resource: grant.resource,
             evidence,
             source: {

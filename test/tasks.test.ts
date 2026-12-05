@@ -30,8 +30,8 @@ function within<T>(use: (bench: ReturnType<typeof bench>) => T | Promise<T>, sco
 beforeEach(() => void openGit());
 afterEach(() => vi.restoreAllMocks());
 
-function bench(state: DurableObjectState) {
-  const store = new BrainStore(state);
+function bench(state: DurableObjectState, record?: "record") {
+  const store = new BrainStore(state,record);
   const settings = {
     deciders: [{ kind: "human", id: "alice", explicit: true }] as Principal[],
     revisable: new Set<string>(),
@@ -142,7 +142,7 @@ function bench(state: DurableObjectState) {
     enqueue: (idem, sessionId, runId, text, ask, _review, bound) => {
       const target = bound?.target ?? store.rows<{ target: string | null }>("SELECT target FROM sessions WHERE id = ?", sessionId)[0]?.target;
       if (!target) throw new Error("there is nowhere to send a message in this conversation");
-      store.sql.exec("INSERT OR IGNORE INTO outbox (idem, run_id, target, text, next_at, created_at, ask) VALUES (?, ?, ?, ?, 0, 0, ?)", idem, runId, target, text, ask ? JSON.stringify(ask) : null);
+      store.sql.exec("INSERT OR IGNORE INTO outbox (idem, run_id, target, text, next_at, created_at, ask, private) VALUES (?, ?, ?, ?, 0, 0, ?, ?)", idem, runId, target, text, ask ? JSON.stringify(ask) : null, bound?.private ? 1 : 0);
       return { ok: true };
     },
     amend: async (...args) => void amended.push(args),
@@ -2492,7 +2492,7 @@ describe("tasks, by themselves", () => {
         expect(pending.asked_at).toBeGreaterThanOrEqual(before);
         expect(store.rows<{ code: string }>("SELECT code FROM used_codes").map((each) => each.code)).toEqual([pending.code]);
         const asked = question("ask:t1:3");
-        expect(asked).toMatchObject({ run_id: null, target: TARGET, status: "pending" });
+        expect(asked).toMatchObject({ run_id: null, target: TARGET, status: "pending", private: 1 });
         expect(asked.text).toBe(`Task "Title of t1" is paused and needs approval to run this command:\nrm -rf build\n\nTo approve, reply: approve ${pending.code}\nTo refuse, reply: deny ${pending.code}`);
         expect(JSON.parse(asked.ask)).toEqual({ id: "ask:t1:3", code: pending.code, title: "Title of t1", kind: "command", detail: "rm -rf build", can_approve: true });
         const [event] = events();
@@ -2892,6 +2892,62 @@ describe("tasks, by themselves", () => {
         b.store.sql.exec("INSERT INTO unsettled (ask, task_id, question_id, next_at) VALUES ('a', 't', 'q', 9000), ('b', 't', 'q', 4000)");
         expect(b.tasks.nextWakeAt(0)).toBe(4_000);
       });
+    });
+  });
+
+  it("projects worker approval, resumption and cancellation onto the same turn", async () => {
+    await runInDurableObject(env.BRAIN.getByName("acme:user:" + crypto.randomUUID()),async (_brain,state) => {
+      const { store, tasks, task, asks, reply, answer, worker } = bench(state,"record");
+      const turns = store.turns!;
+      const person = {issuer:"fixture",realm:"team",subject:"alice"};
+      const id = turns.admit("task","t1",{kind:"chat",entry:person},10,"deciding");
+      const panel = () => turns.panel(turns.get(id)!,true,true,{entry:person});
+      task("t1");
+      turns.task("t1","executing","task_accepted");
+      const question = await asks("t1",1);
+      const recipient = turns.taskWaitEntry(id,question.ask);
+      expect(recipient).toEqual(person);
+      expect(turns.taskWaitEntry(id,"different-question")).toBeNull();
+      turns.decide(id,"waiting_confirmation","question_shown",recipient);
+      expect(panel()).toMatchObject({outcome:"waiting_confirmation",wait:{on:{ref:"self"},deadline_at:null}});
+      expect(turns.panel(turns.get(id)!,false,false,{entry:{...person,realm:"other"}}).wait?.on).toBeNull();
+      reply(`approve ${question.code}`);
+      expect(await answer("t1","allow")).toMatchObject({ok:true,decision:"allow"});
+      expect(worker.answered).toHaveLength(1);
+      expect(panel()).toMatchObject({outcome:"executing",wait:null,can:{stop:true}});
+      await tasks.cancel(SESSION_KEY,"t1");
+      expect(panel()).toMatchObject({outcome:"unknown",reason_code:"missing_evidence",can:{stop:false}});
+      const closed = panel();
+      turns.taskResumed("t1");
+      expect(panel()).toEqual(closed);
+    });
+  });
+
+  it("records the delivered reply after a denial, including a gap after the worker closes", async () => {
+    await runInDurableObject(env.BRAIN.getByName("acme:user:" + crypto.randomUUID()), async (_brain, state) => {
+      const { store, tasks, task, asks, reply, answer } = bench(state, "record");
+      const turns = store.turns!;
+      const id = turns.admit("task", "t1", { kind: "chat", entry: null }, 10, "deciding");
+      task("t1");
+      const question = await asks("t1", 1);
+      turns.decide(id, "waiting_confirmation", "question_shown");
+      reply(`deny ${question.code}`);
+      expect(await answer("t1", "deny")).toMatchObject({ decision: "deny" });
+      await tasks.cancel(SESSION_KEY, "t1");
+      expect(turns.get(id)?.outcome).toBe("unknown");
+
+      // A later reporting run and its delivery receipt have the original turn as their owner.
+      store.sql.exec("INSERT INTO runs(id,session_id,status,started_at) VALUES ('report','s1','done',1)");
+      turns.link("run", "report", id);
+      const [outbound] = store.rows<{ id: number; idem: string; run_id: string; attempts: number }>(
+        "INSERT INTO outbox(idem,run_id,target,text,authored,status,next_at,created_at) VALUES ('msg:report','report',?,'Not done',1,'pending',0,2) RETURNING id,idem,run_id,attempts", TARGET,
+      );
+      turns.settleChat("report");
+      expect(turns.get(id)?.outcome).toBe("unknown");
+      turns.delivery(outbound, "started", 3);
+      store.sql.exec("UPDATE outbox SET status='sent' WHERE id=?", outbound.id);
+      turns.delivery(outbound, "accepted", 4);
+      expect(turns.get(id)).toMatchObject({ outcome: "delivered", reason: "channel_accepted" });
     });
   });
 

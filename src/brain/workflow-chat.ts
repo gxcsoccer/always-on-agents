@@ -15,12 +15,12 @@ import { has, type Confirmed } from "./workflow-records";
 import { WorkflowRuntime } from "./workflow-runtime";
 import { teamWorkflowOwner } from "./team-workflows";
 import { defaultLimits, sameValue, type WorkSpec, type WorkflowHost } from "./workflow-definition";
+import { interpretReply } from "../connectors/github-ci-approval";
 import { inspectGithub, member, type ChatSource } from "./workflow-chat-github";
 import {
   playbooks,
   renderWorkflow,
   scheduledTurns,
-  workflowDecision,
   workflowPin,
   type ChatDraft,
   type WorkflowWords,
@@ -53,6 +53,7 @@ type Ports = {
   stillShown?(event: InboxRow, subject: string, text: string): Promise<boolean>;
   send(idem: string, event: InboxRow, text: string): void;
   enqueue?(key: string, source: ChatSource, text: string): void;
+  readReply?(question: string, words: string): Promise<"allow" | "deny" | undefined>;
   inspect?: typeof inspectGithub;
   member?: typeof member;
 };
@@ -94,6 +95,7 @@ export class WorkflowChat {
         if (!destination) throw Error("Missing original workflow destination");
         this.ports.enqueue(key,{...source,target:JSON.stringify(destination)},text);
       },
+      readReply: (question, words) => this.readReply(question, words),
       current: event => !!this.source(this.event(event.id)),
       verify: async event => !!this.source(this.event(event.id)) && (!ports.revisit || await ports.revisit(event)),
       shown: async (event,subject,text) => !ports.stillShown || await ports.stillShown(event,subject,text),
@@ -105,6 +107,13 @@ export class WorkflowChat {
         ports.enqueue(key, source, text);
       },
     });
+  }
+
+  private async readReply(question: string, words: string) {
+    if (this.ports.readReply) return this.ports.readReply(question, words);
+    const result = await interpretReply(this.env, question, [], words, "workflow").catch(() => "unreadable");
+    if (result === "approve") return "allow" as const;
+    if (result === "veto" || result === "stop") return "deny" as const;
   }
 
   private recoveryContext(id: string, def: Confirmed): GrantContext | undefined {
@@ -318,11 +327,23 @@ export class WorkflowChat {
       },
       beforeConfirm: spec => registry(this.env).indexWorkflowPlace(this.store.scopeName(),[spec.revision.pin.id],
         spec.grants.flatMap(g => g.connector === "github" && g.kind === "personalOAuth" ? [g.grant] : [])),
-      changed: (id, receipt, spec) => {
+      changed: (id, receipt, spec, reason) => {
+        if (reason === "hop_limit" && this.env.TEAM_WORKFLOWS === "dispatch") {
+          const original = settled(source.scope,source.session,JSON.parse(source.target));
+          if (original && this.ports.enqueue) {
+            const text = draft.language === "zh-CN" ? "「"+draft.name+"」已暂停：工作流的连续触发次数已达到上限。" :
+              draft.name+" has paused because the workflow reached its trigger hop limit.";
+            this.ports.enqueue("workflow-hop:"+JSON.stringify([id,receipt.generation]),{...source,target:JSON.stringify(original)},text);
+          }
+        }
         const context = {source:{...source,actor:spec.setter},draft:{...draft,markdown:""}};
         if (receipt.state === "active") this.store.setMeta("workflow-chat-context:"+id,JSON.stringify(context));
-        if (receipt.state === "stopped") this.store.sql.exec("DELETE FROM meta WHERE key IN (?,?,?)","workflow-chat-context:"+id,"workflow-grant-prompt:"+id,"workflow-grant-notices:"+id);
+        if (receipt.state === "stopped") this.store.sql.exec("DELETE FROM meta WHERE key IN (?,?,?,?)","workflow-missing-notice:"+id,"workflow-chat-context:"+id,"workflow-grant-prompt:"+id,"workflow-grant-notices:"+id);
         this.runtime.changed(id,receipt,context.source,draft);
+      },
+      readReply: async (ref, words) => {
+        const preview = this.previewBy(ref);
+        return preview && this.readReply(preview.body, words);
       },
       currentControl: opts.valid,
       currentReply: (id) => !!opts.answer && id === String(opts.answer.id) && !!this.source(this.event(opts.answer.id)),
@@ -497,13 +518,13 @@ export class WorkflowChat {
       actor.entry.subject,
     )[0];
     if (gap && (JSON.parse(gap.missing) as string[]).some((key) => !draft.events.includes(key))) {
-      const notice = this.store.rows<Row>("SELECT sent_at FROM outbox WHERE idem=? AND status='sent'", gap.idem)[0];
+      const notice = this.store.rows<Row>("SELECT sent_at,text FROM outbox WHERE idem=? AND status='sent'", gap.idem)[0];
       const at = JSON.parse(event.data!).written_at;
       if (
         !notice ||
         event.id <= gap.event ||
         at < notice.sent_at ||
-        workflowDecision(event.text ?? "") !== undefined ||
+        (await this.readReply(String(notice.text), event.text ?? "")) !== undefined ||
         (draft.schedule &&
           !/(?:schedule|poll|interval|hour|daily|weekly|every|at \d|改为|定时|轮询|每|周[一二三四五六日天])/iu.test(
             event.text ?? "",
@@ -664,7 +685,7 @@ export class WorkflowChat {
       Date.now(),
     );
     const matches = rows.filter((p) => this.tied(event, p));
-    if (matches.length !== 1 || !workflowDecision(event.text ?? "")) return unclear;
+    if (matches.length !== 1) return unclear;
     const p = matches[0],
       draft: ChatDraft = JSON.parse(p.draft);
     const initial = this.event(p.source);

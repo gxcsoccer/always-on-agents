@@ -114,7 +114,6 @@ export async function githubReadiness(url: URL, viewer: ConnectorViewer, env: En
   const { installation, name: repoName } = repo;
   const resource = { repository: repoName, id: repo.id };
   async function stillVisible() {
-    if (viewer.role === "agentAdmin" && (!viewer.entry || !await db.isConnectorAdmin(viewer.tenant, viewer.entry))) return false;
     if (installation) return await db.tenantForGithubInstallation(installation) === viewer.tenant;
     return (await db.githubRepo(repoName))?.tenant === viewer.tenant;
   }

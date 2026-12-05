@@ -1,3 +1,6 @@
+import { workflowPlaceVisible } from "./github-viewer";
+import { liveLinkGeneration } from "../person-links/lookup";
+import type { ViewerAttribution } from "../person-identity";
 import { teamWorkflowsEnabled } from "../env";
 import { queueRevocation, deliverRevocation, retryRevocations, deliveredImpact, queueGrantResume, resumeGrantDependents } from "./github-revoke-impact";
 import type { Affects, GrantImpact } from "../workflow-types";
@@ -487,9 +490,9 @@ interface Stored {
 const CONSOLE_USE_INTERVAL_MS = 5 * 60_000;
 type ConsoleUse = { generation: number; stamp: string | number; at: number };
 type ConsoleBinding = { account: string; binding: string };
-type RevokeRequest = { id: string; key: string; version: string; who: Who; link?: ConsoleBinding };
+type RevokeRequest = { id: string; key: string; version: string; who: Who; link?: ConsoleBinding; attribution: ViewerAttribution; linkGeneration?: number; admin: boolean };
 type FormerGrant = Pick<Stored, "who" | "bound" | "binding" | "generation">;
-type RevokeReceipt = { id: string; version: string; former: FormerGrant };
+type RevokeReceipt = { id: string; version: string; former: FormerGrant; attribution?: ViewerAttribution };
 type RevokeOutcome = { affects: Affects; pending?: true } | "missing" | "changed" | "key_conflict";
 const matchesBinding = (s: Stored | undefined, link: ConsoleBinding | undefined): s is Stored =>
   !!s && !!link && s.bound !== undefined && String(s.bound) === link.account && (s.binding ?? "") === link.binding;
@@ -610,8 +613,9 @@ export class GithubGrant extends DurableObject<Env> {
     if (!before || !first?.held) return undefined;
     const name = await grantName(before.who);
     const account = String(first.held.account);
-    const recover = teamWorkflowsEnabled(this.env) && (await this.ctx.storage.get("workflow-grant-revoked") ||
-      (await this.ctx.storage.list({prefix:"console-revoke:",limit:1})).size > 0);
+    const recover = teamWorkflowsEnabled(this.env) && ((await this.ctx.storage.get("workflow-grant-revoked")) !== undefined ||
+      (!await this.ctx.storage.get("workflow-legacy-recovery-scanned") &&
+        (await this.ctx.storage.list({prefix:"console-revoke:",limit:1})).size > 0));
     const claimed = await registry(this.env).claimGithubPerson(before.who.tenant, account, name, random(16), before.generation);
     if (!claimed) return "another";
     const now = Date.now();
@@ -714,7 +718,11 @@ export class GithubGrant extends DurableObject<Env> {
   /** Both the console and the existing chat/provider revocation end the same local grant. */
   async drop(only?: number): Promise<void> { await this.#drop(only); }
 
-  async revokeAuthorization(request: RevokeRequest): Promise<RevokeOutcome> { return this.#drop(undefined, request); }
+  async revokeAuthorization(request: RevokeRequest): Promise<RevokeOutcome> {
+    if (request.attribution.on_behalf_of && (request.linkGeneration === undefined ||
+        await liveLinkGeneration(this.env, request.who.tenant, request.attribution.actor) !== request.linkGeneration)) return "missing";
+    return this.#drop(undefined, request);
+  }
 
   async #drop(only?: number, request?: RevokeRequest): Promise<RevokeOutcome> {
     const outcome = await this.ctx.storage.transaction(async tx => {
@@ -738,13 +746,13 @@ export class GithubGrant extends DurableObject<Env> {
       await tx.delete("console-use");
       this.#queueStops(tx, await tx.list<number>({ prefix: "lent:" }));
       if (request && key) {
-        await tx.put(key, { id:request.id, version:request.version, former } satisfies RevokeReceipt);
+        await tx.put(key, { id:request.id, version:request.version, former, attribution:request.attribution } satisfies RevokeReceipt);
       }
       if (teamWorkflowsEnabled(this.env) && stored.bound !== undefined && stored.grant) {
         const revoked = request ? {id:request.id,version:request.version,at:Date.now()} :
           {version:await consoleVersion("provider",stored),at:Date.now(),workflowsOnly:true as const};
         await queueRevocation(tx,stored.who.tenant,await this.#impactBasis(stored,String(stored.bound)),revoked,stored.generation,stored.binding);
-        await tx.put("workflow-grant-revoked",true);
+        await tx.put("workflow-grant-revoked",stored.generation);
       }
       await tx.setAlarm(Date.now());
       return { state: "revoked" as const, former };
@@ -760,7 +768,11 @@ export class GithubGrant extends DurableObject<Env> {
       try {
         finished = await Promise.race([complete, new Promise<boolean>(resolve => {timeout = setTimeout(()=>resolve(false),1000);})]);
       } finally { clearTimeout(timeout); }
-      const affects = await deliveredImpact(this.ctx.storage, request.version);
+      const represented = request.attribution.on_behalf_of;
+      const reader = {entry:request.attribution.actor, ...(represented && request.linkGeneration !== undefined &&
+        {linked:{entry:represented, generation:request.linkGeneration}})};
+      const visible = (scope: string) => workflowPlaceVisible(this.env, parseScope(scope), reader, request.who, request.admin);
+      const affects = await deliveredImpact(this.ctx.storage, request.version, visible);
       return finished ? { affects } : {affects,pending:true};
     }
     const was = outcome.former;
@@ -2709,10 +2721,19 @@ export class GithubGrant extends DurableObject<Env> {
 
   async #post(call: string, recheck: Recheck): Promise<Op | "unauthorised" | "later" | "not_yet" | "held" | undefined> {
     const op = await this.op(call);
-    if (!op || op.stage === "posted" || op.stage === "failed") return op;
+    if (!op || op.stage === "failed") return op;
+    if (op.stage === "posted") return op;
     const end = async (stage: Op["stage"], more: Partial<Op> = {}) => {
       const now: Op = { ...op, ...more, stage };
       await this.ctx.storage.put(`op:${call}`, now);
+      if (this.env.TEAM_WORKFLOWS === "dispatch" && call.startsWith('["') &&
+          stage === "posted" && now.kind === "comment" && now.comment && now.brain && this.ctx.id.name) {
+        try {
+          await this.env.BRAIN.getByName(now.brain).workflowCommentPosted(call,this.ctx.id.name,now.repo_id,now.comment.id);
+        } catch {
+          console.warn("workflow_comment_receipt_unavailable");
+        }
+      }
       return now;
     };
     // One kept from before things were done at once: sent only where it was approved on a card as an account (and, below,

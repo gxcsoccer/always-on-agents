@@ -39,7 +39,8 @@ export interface WorkflowHost {
   canControl(actor: WorkflowActor, spec: WorkSpec): Promise<boolean>;
   shown(preview: string, digest: string): Promise<{ message: string; place: string; at: number } | undefined>;
   beforeConfirm?(spec: WorkSpec): Promise<void>;
-  changed?(id: string, receipt: BindingReceipt, spec: WorkSpec): void;
+  changed?(id: string, receipt: BindingReceipt, spec: WorkSpec, reason?: string): void;
+  readReply(ref: string, words: string): Promise<"allow" | "deny" | undefined>;
   currentControl?(): boolean;
   currentReply?(event: string): boolean;
   reply(event: string): Promise<{ actor: WorkflowActor; parent: string; text: string; at: number } | undefined>;

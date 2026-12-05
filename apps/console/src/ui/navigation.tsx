@@ -35,7 +35,7 @@ export function SidebarRow({
       aria-expanded={expanded}
       aria-label={description ?? label}
       aria-description={hint}
-      title={hint ? label + "，" + hint : description ?? label}
+      title={hint ? label + "，" + hint : (description ?? label)}
       onClick={onClick}
     >
       {icon && <Glyph icon={icon} />}
@@ -60,7 +60,7 @@ export function Sidebar({
   header?: ReactNode;
   onToggle?: () => void;
   onSearch?: () => void;
-  onSettings: () => void;
+  onSettings?: () => void;
   settingsCurrent?: boolean;
   children: ReactNode;
 }) {
@@ -79,13 +79,15 @@ export function Sidebar({
         )}
       </div>
       <div className="aoa-sidebar__items">{children}</div>
-      <SidebarRow
-        label="设置"
-        icon={IconSettings}
-        compact={compact}
-        current={settingsCurrent}
-        onClick={onSettings}
-      />
+      {onSettings && (
+        <SidebarRow
+          label="设置"
+          icon={IconSettings}
+          compact={compact}
+          current={settingsCurrent}
+          onClick={onSettings}
+        />
+      )}
     </nav>
   );
 }
