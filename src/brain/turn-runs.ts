@@ -1,5 +1,5 @@
 import type { Entry } from "../connectors/declarations";
-import type { InboundEvent } from "../events";
+import { privateSessionKey, type InboundEvent, type Scope } from "../events";
 import { canTransition, openOutcome, outcomeReasons, type ReasonCode, type AttemptReceipt, type PanelStep, type RunOutcome, type RunPanel, type Stage, type TurnAuthority } from "../run-panel";
 
 type Turn = {
@@ -33,7 +33,9 @@ const schema = [
 ];
 const hexId = () => crypto.randomUUID().replaceAll("-", "");
 
-export function inputAuthority(e: InboundEvent): TurnAuthority {
+const webSession = privateSessionKey("web", {});
+
+export function inputAuthority(e: InboundEvent, scope?: Scope): TurnAuthority {
   const origin = e.data?.origin as Record<string, unknown> | undefined;
   let entry: Entry | null = null;
   if (e.source === "feishu" && e.kind === "message" && e.principal.kind === "human" && e.principal.explicit &&
@@ -41,6 +43,11 @@ export function inputAuthority(e: InboundEvent): TurnAuthority {
       e.reply_to?.connector === "feishu" && typeof origin?.app_id === "string" && origin.app_id === e.reply_to.address.app_id &&
       typeof origin.tenant_key === "string" && origin.tenant_key) {
     entry = { issuer: "feishu", realm: JSON.stringify([origin.app_id, origin.tenant_key]), subject: e.principal.id };
+  }
+  if (e.source === "web" && scope?.kind === "user" && e.kind === "message" && e.data?.direct === true &&
+      e.session_key === webSession && e.reply_to?.connector === "web" && e.reply_to.address.session === webSession &&
+      e.principal.kind === "human" && e.principal.explicit && !e.principal.unlinked && e.principal.id === scope.id) {
+    entry = {issuer:"web", realm:scope.tenant, subject:scope.id};
   }
   return { kind: e.source === "timer" ? "timer" : e.kind === "message" ? "chat" : "event", entry };
 }
@@ -51,6 +58,16 @@ export class TurnRuns {
     for (const sql of schema) db.exec(sql);
   }
   get(id: string) { return this.db.exec<Turn>("SELECT * FROM turn_runs WHERE id=?", id).toArray()[0]; }
+  authority(row: Pick<Turn,"authority"|"input_ref">, scope: Scope): TurnAuthority {
+    const stored: TurnAuthority = JSON.parse(row.authority);
+    if (stored.entry || stored.kind !== "chat" || row.input_ref === null || scope.kind !== "user") return stored;
+    // Older web turns recorded no entry. Use only their own retained first-party input.
+    const input = this.db.exec<{source:string; source_id:string; kind:string; session_key:string; principal:string; data:string|null; reply_to:string|null}>(
+      "SELECT source,source_id,kind,session_key,principal,data,reply_to FROM inbox WHERE id=? AND source='web'", row.input_ref
+    ).toArray()[0];
+    return input ? inputAuthority({...input, principal:JSON.parse(input.principal),
+      data:JSON.parse(input.data ?? "null"), reply_to:JSON.parse(input.reply_to ?? "null")}, scope) : stored;
+  }
   from(kind: string, source: string): string | undefined {
     return this.db.exec<{turn:string}>("SELECT turn FROM turn_origins WHERE kind=? AND source=?",kind,source).toArray()[0]?.turn;
   }
@@ -102,10 +119,10 @@ export class TurnRuns {
     this.db.exec(`UPDATE spans SET duration_ms=MAX(0,?-started_at),status=?,receipt=? WHERE turn_id=? AND attempt_key=?
       AND (duration_ms IS NULL OR receipt='unconfirmed')`,at,problem ? "problem" : "done",receipt,id,key);
   }
-  input(sqlId: number, e: InboundEvent, now: number) {
+  input(sqlId: number, e: InboundEvent, now: number, scope?: Scope) {
     const parent = e.source === "worker" ? this.from("task",e.principal.id) : undefined;
     if (parent) this.link("inbound",String(sqlId),parent);
-    const authority = inputAuthority(e);
+    const authority = inputAuthority(e,scope);
     if (authority.kind === "timer" && e.principal.kind === "timer" && e.kind === "timer") {
       const row = this.db.exec<{delegation:string|null}>("SELECT delegation FROM timers WHERE id=?",e.principal.id).toArray()[0];
       const setter = row?.delegation && JSON.parse(row.delegation);

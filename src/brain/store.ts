@@ -164,7 +164,7 @@ export class BrainStore {
     );
     if (this.turns && !stoppedWorker && !late && !latest?.void) {
       const stored = this.rows<{id:number; received_at:number}>("SELECT id,received_at FROM inbox WHERE source=? AND source_id=?",event.source,event.source_id)[0];
-      this.turns.input(stored.id,event,stored.received_at);
+      this.turns.input(stored.id,event,stored.received_at,event.source === "web" ? this.scope() : undefined);
     }
     return true;
   }

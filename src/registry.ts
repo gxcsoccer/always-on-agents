@@ -596,6 +596,12 @@ export class Registry extends DurableObject<Env> {
     });
   }
 
+  async hasWebMember(tenant: string, person: string): Promise<boolean> {
+    return this.ctx.storage.sql.exec(
+      "SELECT 1 FROM web_accounts a JOIN web_members m ON m.sub=a.sub WHERE m.tenant=? AND a.person=?", tenant, person
+    ).toArray().length > 0;
+  }
+
   async webViewer(session: string) {
     return webViewer(this.ctx.storage.sql, await digest(session));
   }
