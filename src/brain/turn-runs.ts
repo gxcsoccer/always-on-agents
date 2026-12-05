@@ -1,6 +1,6 @@
 import type { Entry } from "../connectors/declarations";
 import { privateSessionKey, type InboundEvent, type Scope } from "../events";
-import { canTransition, openOutcome, outcomeReasons, type ReasonCode, type AttemptReceipt, type PanelStep, type RunOutcome, type RunPanel, type Stage, type TurnAuthority } from "../run-panel";
+import { canTransition, openOutcome, outcomeReasons, sameEntry, type ReasonCode, type AttemptReceipt, type PanelStep, type RunOutcome, type RunPanel, type Stage, type TurnAuthority } from "../run-panel";
 
 type Turn = {
   id: string; outcome: RunOutcome; reason: ReasonCode; revision: number; started: number; decided: number;
@@ -150,17 +150,62 @@ export class TurnRuns {
     if (state === "deciding" || state === "unknown") this.end(id,"task:"+taskId,now,state === "unknown");
     this.decide(id,state,reason);
   }
+  // An already closed child cannot settle siblings that are still working on the same input.
+  private hasOutstanding(turn: string) {
+    return !!this.db.exec(`SELECT 1 FROM turn_origins a WHERE a.turn=? AND (
+      (a.kind='task' AND EXISTS (SELECT 1 FROM tasks t WHERE t.id=a.source AND t.status NOT IN ('succeeded','failed','lost','cancelled'))) OR
+      (a.kind='request' AND EXISTS (SELECT 1 FROM continuations c WHERE c.id=a.source AND c.status IN ('waiting','resuming','answering'))) OR
+      (a.kind='run' AND EXISTS (SELECT 1 FROM runs r WHERE r.id=a.source AND r.status='running'))
+    ) LIMIT 1`,turn).toArray().length;
+  }
+
+  childClosed(kind: "request" | "task", source: string) {
+    const turn = this.from(kind,source);
+    if (turn && !this.hasOutstanding(turn)) this.decide(turn,"unknown","missing_evidence");
+  }
+
+  taskResumed(task: string) {
+    const turn = this.from("task",task);
+    if (!turn) return;
+    if (this.get(turn)?.outcome === "waiting_confirmation") this.decide(turn,"deciding","wait_resumed");
+    this.task(task,"executing","task_accepted");
+  }
+
+  // Persist an addressee only when the person recorded by the wait owner has one
+  // unambiguous originating account. A missing legacy identity stays private.
+  waitEntry(turn: string | undefined, person: string | null | undefined): Entry | null {
+    if (!turn || !person) return null;
+    const rows = this.db.exec<{ entry: string }>(`SELECT DISTINCT json_extract(authority,'$.entry') AS entry
+      FROM turn_runs WHERE (id=? OR merged_into=?) AND json_extract(authority,'$.entry.subject')=? LIMIT 2`,turn,turn,person).toArray();
+    return rows.length === 1 ? JSON.parse(rows[0].entry) : null;
+  }
+
+  taskWaitEntry(turn: string | undefined, outboxKey: string) {
+    if (!turn) return null;
+    const task = this.db.exec<{ requested_by: string | null }>(`SELECT t.requested_by FROM turn_origins a
+      JOIN tasks t ON t.id=a.source WHERE a.kind='task' AND a.turn=? AND t.status='needs_input'
+      AND json_extract(t.pending,'$.ask')=? LIMIT 1`,turn,outboxKey).toArray()[0];
+    return this.waitEntry(turn,task?.requested_by);
+  }
+
   /** A physical run can close before its final send or after the send finished. Both boundaries settle here. */
   settleChat(run: string) {
     const turn = this.from("run",run);
     const current = turn && this.get(turn);
-    if (!current || !["deciding","delivery_unconfirmed"].includes(current.outcome)) return;
+    if (!current || !["deciding","executing","waiting_confirmation","waiting_grant","delivery_unconfirmed"].includes(current.outcome)) return;
     const closed = this.db.exec<{status:string}>("SELECT status FROM runs WHERE id=?",run).toArray()[0];
     if (closed?.status !== "done") return;
-    const open = this.db.exec("SELECT 1 FROM tasks t JOIN turn_origins a ON a.source=t.id WHERE a.kind='task' AND a.turn=? AND t.status NOT IN ('succeeded','failed','lost','cancelled') LIMIT 1",turn!).toArray();
-    if (open.length) return;
+    if (this.hasOutstanding(current.id)) return;
+    if (current.outcome === "waiting_confirmation" || current.outcome === "waiting_grant") {
+      this.decide(turn,"unknown","missing_evidence");
+      return;
+    }
     const replies = this.db.exec<{status:string;refused:number}>(`SELECT status, EXISTS (SELECT 1 FROM spans s WHERE s.turn_id=? AND s.outbound_id=CAST(outbox.id AS TEXT) AND s.receipt='refused') AS refused FROM outbox WHERE run_id=? AND (authored=1 OR idem LIKE 'answer:%') AND ask IS NULL AND interaction IS NULL ORDER BY id`,turn!,run).toArray();
-    if (!replies.length || replies.some(r=>["pending","draft"].includes(r.status))) return;
+    if (!replies.length) {
+      this.decide(turn,"unknown","missing_evidence");
+      return;
+    }
+    if (replies.some(r=>["pending","draft"].includes(r.status))) return;
     if (replies.every(r=>r.status === "sent")) this.decide(turn,"delivered","channel_accepted");
     else if (replies.some(r=>["unverified","reconciling"].includes(r.status) || (r.status === "dead" && !r.refused))) this.decide(turn,"delivery_unconfirmed","receipt_missing");
     else if (replies.every(r=>r.status === "dead" && r.refused)) this.decide(turn,"send_failed","channel_refused");
@@ -207,7 +252,7 @@ export class TurnRuns {
         ended_at:s.duration_ms === null ? null : s.started_at+s.duration_ms,duration_ms:s.duration_ms});
     }
     const who: Entry | null = turn.subject ? JSON.parse(turn.subject) : null;
-    const self = who && viewer && who.issuer === viewer.issuer && who.realm === viewer.realm && who.subject === viewer.subject;
+    const self = sameEntry(who,viewer);
     const authority: TurnAuthority = JSON.parse(turn.authority);
     const input = detailed && turn.input_ref ? this.db.exec<{text:string|null}>("SELECT text FROM inbox WHERE id=? AND kind='message'",turn.input_ref).toArray()[0] : null;
     const subject = self ? {label:"Self", ref:"self"} : null;
@@ -215,12 +260,12 @@ export class TurnRuns {
       title:input?.text?.split(/\r?\n/,1)[0]?.slice(0,160) || null,
       origin:{kind:authority.kind,label:null},requested_by:detailed && authority.entry ? {label:"Self",ref:"self"} : null,
       repository:detailed ? repository : null, ended_at:turn.ended,
-      wait:turn.deadline !== null && (turn.outcome === "waiting_grant" || turn.outcome === "waiting_confirmation") ? {deadline_at:turn.deadline,on:subject} : null,
+      wait:(turn.outcome === "waiting_grant" || turn.outcome === "waiting_confirmation") ? {deadline_at:turn.deadline,on:subject} : null,
       stopped_by:turn.outcome === "stopped" ? subject : null,stopped_at:turn.outcome === "stopped" ? turn.decided : null,
       merged_into:detailed ? turn.merged_into : null,
       subject:self ? {kind:"person",label:"Self"} : null,decided_at:turn.decided,revision:turn.revision,
       started_at:turn.started,root_trace_id:detailed ? turn.root_trace : null,
-      not_reached:turn.outcome === "no_change" ? ["assistant","executor","receipt"] : [],can:{stop:canStop},
+      not_reached:turn.outcome === "no_change" ? ["assistant","executor","receipt"] : [],can:{stop:canStop && openOutcome(turn.outcome)},
       deliveries:[...deliveries.values()],steps};
   }
 }

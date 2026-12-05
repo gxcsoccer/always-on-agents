@@ -140,7 +140,13 @@ export class BrainStore {
     const before = latest ? this.rows<{ at: number; void: number }>("SELECT at, void FROM latest_states WHERE source = ? AND key = ?", event.source, latest.key)[0] : undefined;
     const late = latest !== undefined && before !== undefined && (before.at > latest.at || (before.at === latest.at && before.void === 1 && !latest.void));
     if (latest && !late) {
-      this.sql.exec(`UPDATE inbox SET status = 'dropped' WHERE status = 'pending' AND source = ? AND ${KEY} = ?`, event.source, latest.key);
+      const drop = `UPDATE inbox SET status = 'dropped' WHERE status = 'pending' AND source = ? AND ${KEY} = ?`;
+      if (this.turns) {
+        for (const { id } of this.rows<{ id: number }>(drop + " RETURNING id",event.source,latest.key)) {
+          const turn = this.turns.from("inbound",String(id));
+          if (turn && this.turns.get(turn)?.input_ref === id) this.turns.decide(turn,"unknown","missing_evidence");
+        }
+      } else this.sql.exec(drop,event.source,latest.key);
       this.sql.exec("INSERT INTO latest_states (source, key, at, void) VALUES (?, ?, ?, ?) ON CONFLICT(source, key) DO UPDATE SET at = excluded.at, void = excluded.void", event.source, latest.key, latest.at, latest.void ? 1 : 0);
     }
     if (latest || (event.data && "supersedes" in event.data)) {

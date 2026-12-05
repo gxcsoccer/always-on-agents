@@ -30,8 +30,8 @@ function within<T>(use: (bench: ReturnType<typeof bench>) => T | Promise<T>, sco
 beforeEach(() => void openGit());
 afterEach(() => vi.restoreAllMocks());
 
-function bench(state: DurableObjectState) {
-  const store = new BrainStore(state);
+function bench(state: DurableObjectState, record?: "record") {
+  const store = new BrainStore(state,record);
   const settings = {
     deciders: [{ kind: "human", id: "alice", explicit: true }] as Principal[],
     revisable: new Set<string>(),
@@ -2892,6 +2892,31 @@ describe("tasks, by themselves", () => {
         b.store.sql.exec("INSERT INTO unsettled (ask, task_id, question_id, next_at) VALUES ('a', 't', 'q', 9000), ('b', 't', 'q', 4000)");
         expect(b.tasks.nextWakeAt(0)).toBe(4_000);
       });
+    });
+  });
+
+  it("projects worker approval, resumption and cancellation onto the same turn", async () => {
+    await runInDurableObject(env.BRAIN.getByName("acme:user:" + crypto.randomUUID()),async (_brain,state) => {
+      const { store, tasks, task, asks, reply, answer, worker } = bench(state,"record");
+      const turns = store.turns!;
+      const person = {issuer:"fixture",realm:"team",subject:"alice"};
+      const id = turns.admit("task","t1",{kind:"chat",entry:person},10,"deciding");
+      const panel = () => turns.panel(turns.get(id)!,true,true,person);
+      task("t1");
+      turns.task("t1","executing","task_accepted");
+      const question = await asks("t1",1);
+      const recipient = turns.taskWaitEntry(id,question.ask);
+      expect(recipient).toEqual(person);
+      expect(turns.taskWaitEntry(id,"different-question")).toBeNull();
+      turns.decide(id,"waiting_confirmation","question_shown",recipient);
+      expect(panel()).toMatchObject({outcome:"waiting_confirmation",wait:{on:{ref:"self"},deadline_at:null}});
+      expect(turns.panel(turns.get(id)!,false,false,{...person,realm:"other"}).wait?.on).toBeNull();
+      reply(`approve ${question.code}`);
+      expect(await answer("t1","allow")).toMatchObject({ok:true,decision:"allow"});
+      expect(worker.answered).toHaveLength(1);
+      expect(panel()).toMatchObject({outcome:"executing",wait:null,can:{stop:true}});
+      await tasks.cancel(SESSION_KEY,"t1");
+      expect(panel()).toMatchObject({outcome:"unknown",reason_code:"missing_evidence",can:{stop:false}});
     });
   });
 
