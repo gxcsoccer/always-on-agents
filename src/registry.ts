@@ -223,6 +223,7 @@ export class Registry extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS tenants (id TEXT PRIMARY KEY, name TEXT NOT NULL, created_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS connector_admins (tenant TEXT NOT NULL, issuer TEXT NOT NULL, realm TEXT NOT NULL, subject TEXT NOT NULL,
         PRIMARY KEY (tenant, issuer, realm, subject));
+      CREATE TABLE IF NOT EXISTS workflow_stop_keys (tenant TEXT, actor TEXT, key TEXT, target TEXT NOT NULL, PRIMARY KEY(tenant,actor,key));
       CREATE TABLE IF NOT EXISTS api_keys (hash TEXT PRIMARY KEY, tenant TEXT NOT NULL, created_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS budget_waiters (tenant TEXT NOT NULL, scope TEXT NOT NULL, stamp TEXT NOT NULL, day TEXT NOT NULL, PRIMARY KEY(tenant,scope));
       CREATE TABLE IF NOT EXISTS tenant_limits (tenant TEXT PRIMARY KEY, limits TEXT NOT NULL, updated_at INTEGER NOT NULL);
@@ -496,15 +497,25 @@ export class Registry extends DurableObject<Env> {
     this.ctx.storage.sql.exec("INSERT INTO scopes (name, tenant, kind, first_at, noted_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET noted_at = excluded.noted_at", name, tenant, kind, now, now);
   }
 
+  async workflowStopKey(tenant: string, actor: string, key: string, target?: string) {
+    const db = this.ctx.storage.sql;
+    if (target) db.exec("INSERT OR IGNORE INTO workflow_stop_keys VALUES(?,?,?,?)",tenant,actor,key,target);
+    return db.exec<{target:string}>("SELECT target FROM workflow_stop_keys WHERE tenant=? AND actor=? AND key=?",tenant,actor,key).toArray()[0]?.target;
+  }
+
+  async releaseWorkflowStopKey(tenant: string, actor: string, key: string, target: string) {
+    this.ctx.storage.sql.exec("DELETE FROM workflow_stop_keys WHERE tenant=? AND actor=? AND key=? AND target=?",tenant,actor,key,target);
+  }
+
   /**
    * The scopes that have said they are there, by name, a page at a time: all of them, or those of
    * a tenant or a kind. `next` is where to go on from, where there are more. (By name, which does
    * not change, so that every one of them is reached however many are told of meanwhile.)
    */
-  async scopes(of: { tenant?: string; kind?: string; after?: string; limit?: number } = {}): Promise<{ scopes: { name: string; tenant: string; kind: string; first_at: number; noted_at: number }[]; next: string | null }> {
+  async scopes(of: { tenant?: string; kind?: string; after?: string; inclusive?: boolean; limit?: number } = {}): Promise<{ scopes: { name: string; tenant: string; kind: string; first_at: number; noted_at: number }[]; next: string | null }> {
     const limit = Math.max(1, Math.min(500, of.limit ?? 500));
     const found = this.ctx.storage.sql
-      .exec<{ name: string; tenant: string; kind: string; first_at: number; noted_at: number }>("SELECT name, tenant, kind, first_at, noted_at FROM scopes WHERE (?1 IS NULL OR tenant = ?1) AND (?2 IS NULL OR kind = ?2) AND name > ?3 ORDER BY name LIMIT ?4", of.tenant ?? null, of.kind ?? null, of.after ?? "", limit + 1)
+      .exec<{ name: string; tenant: string; kind: string; first_at: number; noted_at: number }>("SELECT name, tenant, kind, first_at, noted_at FROM scopes WHERE (?1 IS NULL OR tenant = ?1) AND (?2 IS NULL OR kind = ?2) AND (name > ?3 OR (?5 AND name = ?3)) ORDER BY name LIMIT ?4", of.tenant ?? null, of.kind ?? null, of.after ?? "", limit + 1, of.inclusive ? 1 : 0)
       .toArray();
     return { scopes: found.slice(0, limit), next: found.length > limit ? found[limit - 1].name : null };
   }

@@ -68,6 +68,8 @@ import { Watch } from "./watch";
 import type { Dest, Mentioned, Opened, SetterEvent, Update } from "../connectors/github-watch";
 import { type Continuation, HAND_OVER, Requests } from "./requests";
 import { currentRevisionFeishu, deliveredReplyText } from "../connectors/feishu";
+import type { ConnectorViewer } from "../connector-viewer";
+import { workflowPage, stopWorkflow, grantImpact, type StopInput, type GrantImpact } from "./workflow-console";
 import { WorkflowChat } from "./workflow-chat";
 import { BudgetControl } from "./budget-control";
 import { RunTools, unheard } from "./run-tools";
@@ -912,6 +914,15 @@ export class BrainAgent extends DurableObject<Env> {
     return turns.panel(current,member && owner,false,viewer.entry);
   }
 
+  async consoleWorkflows(viewer: ConnectorViewer, id?: string, after?: string, limit?: number) {
+    return workflowPage(this.env,this.#store,viewer,id,after,limit);
+  }
+  async consoleStop(viewer: ConnectorViewer, input: StopInput) {
+    return stopWorkflow(this.env,this.#store,this.ctx.storage,viewer,input,id => this.#workflows.runtime.remove(id));
+  }
+  async authorizationImpact(tenant: string, grant: GrantImpact) {
+    return grantImpact(this.#store,tenant,grant);
+  }
   async workflowEventReady(repository:string) {
     if (this.#workflows.runtime.eventReady(repository)) await this.#wakeBy(Date.now());
   }

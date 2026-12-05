@@ -1,3 +1,4 @@
+import { snapshot } from "../src/connectors/declarations/content";
 import { runInDurableObject } from "cloudflare:test";
 import { env, exports } from "cloudflare:workers";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -76,10 +77,10 @@ describe("workbench personal authorizations", () => {
     expect(adminRows.find(r => r.id === mine.id)?.authorization).toEqual({ ...mine.authorization, member: entry(first) });
     const peer = adminRows.find(r => r.id !== mine.id)!;
     expect(peer.authorization).toEqual({ ...summary, member: entry(other), providerLogin: "holder-" + other.account });
-    expect(await (await get(admin, "/" + peer.id)).json()).toEqual(peer);
+    expect(await (await get(admin, "/" + peer.id)).json()).toEqual({...peer, affects:{timers:[],workflows:[]}});
     const operatorAssertingAdmin = { ...admin, ...operator };
     expect((await list(operatorAssertingAdmin)).authorizations).toEqual(adminRows.map(r => ({ id: r.id, authorization: summary })));
-    expect(await (await get(operator, "/" + peer.id)).json()).toEqual({ id: peer.id, authorization: summary });
+    expect(await (await get(operator, "/" + peer.id)).json()).toEqual({ id: peer.id, authorization: summary, affects:{timers:[],workflows:[]} });
     expect((await get(member, "/" + peer.id)).status).toBe(404);
     expect((await get(member, "/" + await grantName(first.who))).status).toBe(404);
     const [peerAsOwner] = (await list(backend(entry(other)))).authorizations;
@@ -127,7 +128,7 @@ describe("workbench personal authorizations", () => {
     const results = await Promise.all([revoke(member, mine.id, version), revoke(member, mine.id, version)]);
     for (const res of results) {
       expect(res.status).toBe(200);
-      expect(await res.json()).toEqual({ id: mine.id, state: "revoked" });
+      expect(await res.json()).toEqual({ id: mine.id, state: "revoked", affects:{timers:[],workflows:[]} });
     }
     expect((await first.stored()).generation).toBe(2);
     expect((await stub.standing()).authorised).toBe(false);
@@ -269,5 +270,107 @@ describe("workbench personal authorizations", () => {
     expect((await get(operator, "/" + first.authorizations[0].id + "?page=1")).status).toBe(400);
     expect((await get({}, "")).status).toBe(401);
     expect((await exports.default.fetch(new Request(endpoint(), { headers: operator, method: "DELETE" }))).status).toBe(405);
+  });
+});
+
+// Reopen the same persisted records as a previously confirmed chat workflow. This
+// exercises the HTTP projection and the real binding owner across a Worker restart.
+async function confirmed(person: Person, scope: string, name: string, count = 1, mark = "synthetic-grant-1") {
+  await db().noteScope(scope);
+  const brain = deployment.BRAIN.getByName(scope);
+  const grant = await grantName(person.who);
+  const ids = Array.from({length:count},(_,n) => n.toString(16).padStart(4,"0") + crypto.randomUUID().replaceAll("-","") + "0".repeat(28));
+  await runInDurableObject(brain, (_brain,state) => {
+    const sql = state.storage.sql;
+    sql.exec("CREATE TABLE IF NOT EXISTS team_workflows(tenant TEXT,kind TEXT,id TEXT,value TEXT NOT NULL,PRIMARY KEY(tenant,kind,id))");
+    sql.exec("CREATE TABLE IF NOT EXISTS workflow_chat_names(id TEXT PRIMARY KEY,place TEXT,name TEXT)");
+    sql.exec("CREATE TABLE IF NOT EXISTS synthetic_work(key TEXT PRIMARY KEY,value TEXT NOT NULL)");
+    for (const id of ids) {
+      const place = JSON.stringify([scope,"session"]);
+      const author = entry(person), setter = {tenant,place,entry:author};
+      const revision = {pin:{id,revision:1,digest:id},scope:{kind:"group",ref:place},author,playbook:"prReview",limits:{dailyTokens:500,hops:3,windowMs:1000}};
+      const grants = [{kind:"personalOAuth",connector:"github",entry:author,account:String(person.account),resource:"1",place,grant,generation:JSON.stringify([1,mark]),basisRevision:"[]"}];
+      const spec = {revision,grants,setter};
+      sql.exec("INSERT INTO team_workflows VALUES(?,?,?,?)",tenant,"definition",id,JSON.stringify({scope:revision.scope,active:{state:"active",generation:1,confirmation:id,spec}}));
+      sql.exec("INSERT INTO workflow_chat_names VALUES(?,?,?)",id,place,name);
+      sql.exec("INSERT INTO synthetic_work VALUES(?,?)",JSON.stringify([JSON.stringify(["team-workflow",tenant,id]),"live"]),
+        JSON.stringify({generation:1,state:"active",spec:{workflowDigest:id,authority:{setter:JSON.stringify(snapshot(author)),place,grant:JSON.stringify(snapshot(grants))}}}));
+    }
+  });
+  return ids;
+}
+
+function flows(person: Person, path = "", options: {admin?:boolean;stop?:boolean;version?:string;key?:string} = {}) {
+  const headers: Record<string,string> = backend(entry(person),options.admin ? "agentAdmin" : "member");
+  if (options.version) headers["If-Match"] = '"' + options.version + '"';
+  if (options.key) headers["Idempotency-Key"] = options.key;
+  return exports.default.fetch(new Request(`https://console.test/v1/agents/${tenant}/workflows` + path,{headers,method:options.stop ? "POST" : "GET"}));
+}
+describe("workflow console", () => {
+  it("filters places and realms before cursor pagination, including workflows confirmed before any console read", async () => {
+    await setupGithubWorld();
+    const owner = newPerson(), member = newPerson(), outsider = newPerson();
+    const group = crypto.randomUUID();
+    world.gone.add(group + ":" + outsider.openId);
+    const groupIds = await confirmed(owner,tenant + ":chat:" + group,"Team reviews",21);
+    const [privateId] = await confirmed(owner,tenant + ":user:" + owner.openId,"Personal reviews");
+    const first = await (await flows(member)).json<any>();
+    expect(first.items.map((r:any) => r.id)).toEqual(groupIds.slice(0,20));
+    expect(await (await flows(member,"?cursor=" + first.nextCursor)).json()).toMatchObject({items:[{id:groupIds[20]}]});
+    expect(await (await flows(outsider)).json()).toEqual({items:[]});
+    expect((await flows(member,"/"+privateId)).status).toBe(404);
+    expect((await flows(owner,"/"+privateId)).status).toBe(200);
+    expect((await flows(outsider,"/"+privateId,{admin:true})).status).toBe(403);
+    await db().setConnectorAdmins(tenant,[entry(outsider)]);
+    expect((await flows(outsider,"/"+privateId,{admin:true})).status).toBe(200);
+    expect((await flows(owner,"?cursor=broken")).status).toBe(400);
+  });
+
+  it("stops the confirmed generation once, enforces the setter or admin, and binds replay keys across places", async () => {
+    await setupGithubWorld();
+    const owner = newPerson(), peer = newPerson();
+    const scope = tenant + ":chat:" + crypto.randomUUID();
+    const [id] = await confirmed(owner,scope,"Reviews");
+    const [other] = await confirmed(owner,tenant + ":user:" + owner.openId,"Private");
+    const detail = await (await flows(owner,"/"+id)).json<any>();
+    expect(detail).toMatchObject({id,name:"Reviews",generation:1,status:"active",recentTurns:[],usageToday:{tokens:0,turns:0}});
+    const path = "/" + id + "/stop";
+    const stop = {stop:true,key:"stop-me",version:detail.etag};
+    expect((await flows(peer,path,stop)).status).toBe(404);
+    expect((await flows(owner,path,{stop:true})).status).toBe(428);
+    expect((await flows(owner,path,{...stop,version:"0".repeat(64)})).status).toBe(412);
+    const stopped = await Promise.all([flows(owner,path,stop),flows(owner,path,stop)]);
+    for (const r of stopped) expect(await r.json()).toEqual({id,status:"stopped",generation:2});
+    const after = await (await flows(owner,"/"+id)).json<any>();
+    expect(after.status).toBe("stopped");
+    expect(after.etag).not.toBe(detail.etag);
+    expect((await flows(owner,path,{...stop,version:after.etag})).status).toBe(409);
+    const elsewhere = await (await flows(owner,"/"+other)).json<any>();
+    expect((await flows(owner,"/"+other+"/stop",{...stop,version:elsewhere.etag})).status).toBe(409);
+    await db().setConnectorAdmins(tenant,[entry(peer)]);
+    expect((await flows(peer,"/"+other+"/stop",{...stop,version:elsewhere.etag,admin:true})).status).toBe(200);
+    const live = await runInDurableObject(deployment.BRAIN.getByName(scope),(_,s) => s.storage.sql.exec<{value:string}>("SELECT value FROM synthetic_work WHERE json_extract(key,'$[1]')='live'").one());
+    expect(JSON.parse(live.value)).toMatchObject({generation:2,state:"stopped"});
+  });
+
+  it("reports matching live personal dependencies and returns the original impact on replay", async () => {
+    const owner = newPerson();
+    await seed(owner);
+    const scope = tenant + ":user:" + owner.openId;
+    const [id] = await confirmed(owner,scope,"My reviews");
+    await confirmed(owner,scope,"Replaced credential",1,"earlier");
+    const timer = crypto.randomUUID();
+    await runInDurableObject(deployment.BRAIN.getByName(scope),(_,s) => {
+      const d = {connector:"feishu",person:owner.openId,origin:{app_id:owner.who.chat_app_id,tenant_key:owner.who.tenant_key},made_from:[],
+        grants:[{repo:PUBLIC,setter:owner.openId,basis:{kind:"personal",account:owner.account,generation:0,mark:"previous"}}]};
+      s.storage.sql.exec("INSERT INTO timers(id,due_at,session_key,note,delegation,created_at) VALUES(?,?,?,?,?,?)",timer,Date.now()+86400000,"session","Review reminder",JSON.stringify(d),Date.now());
+    });
+    const headers = backend(entry(owner));
+    const [mine] = (await list(headers)).authorizations;
+    const affects = {timers:[{id:timer,name:"Review reminder"}],workflows:[{id,name:"My reviews"}]};
+    expect(await (await get(headers,"/"+mine.id)).json()).toMatchObject({affects});
+    const first = await revoke(headers,mine.id,mine.authorization.version!);
+    expect(await first.json()).toEqual({id:mine.id,state:"revoked",affects});
+    expect(await (await revoke(headers,mine.id,mine.authorization.version!)).json()).toEqual({id:mine.id,state:"revoked",affects});
   });
 });

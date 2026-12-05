@@ -5,6 +5,7 @@ import { feishuWorkflowChannel, workflowDelivery, workflowStanding } from "../co
 import { DeliveryVoid, isOn } from "../connectors";
 import type { Ctx } from "../connectors/declarations";
 import type { Env } from "../env";
+import { registry } from "../registry";
 import { scopeName } from "../events";
 import { placeOf } from "./reminders";
 import type { BrainStore, InboxRow, Row } from "./store";
@@ -623,6 +624,8 @@ export class WorkflowChat {
     )
       return unclear;
     const owner = this.owner(source, c, draft, { answer: event, ref: p.ref });
+    // Every confirmed workflow is discoverable even if the hourly scope announcement was interrupted.
+    await registry(this.env).noteScope(this.store.scopeName());
     const done = await owner.confirm(p.ref, p.hash, String(event.id));
     if (!done && !(await owner.declined(source.actor, p.ref))) return unclear;
     this.store.sql.exec("UPDATE workflow_chat_previews SET closed=? WHERE ref=?", done ? 2 : 1, p.ref);

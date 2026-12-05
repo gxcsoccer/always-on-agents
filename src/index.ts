@@ -7,6 +7,7 @@ import { connector, connectors, isOn } from "./connectors";
 import { apiError, apiJson, connectorViewer, invisible, isViewerEntry } from "./connector-viewer";
 import { githubAuthorizations } from "./connectors/github-authorizations";
 import { runPanelRoute } from "./run-panel-route";
+import { workflowsApi } from "./workflow-api";
 import { githubReadiness } from "./connectors/github-readiness";
 import type { Env } from "./env";
 import { registry } from "./registry";
@@ -47,6 +48,15 @@ export default {
       }
       if (path[1] === "agents" && path[3] === "runs" && path.length === 5) {
         return await runPanelRoute(request,env,path[2],path[4]);
+      }
+      if (path[1] === "agents" && path[3] === "workflows") {
+        try {
+          const viewer = await connectorViewer(request,env,path[2],false);
+          if (viewer instanceof Response) return viewer;
+          return await workflowsApi(request,url,viewer,env,path.slice(4));
+        } catch {
+          return apiError(503,"temporarily_unavailable","Workflow information is temporarily unavailable.");
+        }
       }
       if (path[1] === "agents" && path[3] === "connectors") {
         const readiness = path[5] === "readiness" && path.length === 6;

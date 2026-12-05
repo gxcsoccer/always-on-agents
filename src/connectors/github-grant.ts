@@ -1,3 +1,4 @@
+import type { Affects, GrantImpact } from "../brain/workflow-console";
 import { freezeOperation, recheckOperation, readOperation } from "./github-high-dispatch";
 import { runLowWrite, type LowKey } from "./github-write-dispatch";
 import { permitsGithubRead, type ReadEntry } from "./github-dispatch";
@@ -484,10 +485,10 @@ interface Stored {
 const CONSOLE_USE_INTERVAL_MS = 5 * 60_000;
 type ConsoleUse = { generation: number; stamp: string | number; at: number };
 type ConsoleBinding = { account: string; binding: string };
-type RevokeRequest = { id: string; key: string; version: string; who: Who; link?: ConsoleBinding };
+type RevokeRequest = { id: string; key: string; version: string; who: Who; link?: ConsoleBinding; affects?: Affects };
 type FormerGrant = Pick<Stored, "who" | "bound" | "binding" | "generation">;
-type RevokeReceipt = { id: string; version: string; former: FormerGrant };
-type RevokeOutcome = "revoked" | "missing" | "changed" | "key_conflict";
+type RevokeReceipt = { id: string; version: string; former: FormerGrant; affects?: Affects };
+type RevokeOutcome = { affects: Affects } | "missing" | "changed" | "key_conflict";
 const matchesBinding = (s: Stored | undefined, link: ConsoleBinding | undefined): s is Stored =>
   !!s && !!link && s.bound !== undefined && String(s.bound) === link.account && (s.binding ?? "") === link.binding;
 const consoleVersion = (id: string, s: Stored) => hex(JSON.stringify([id, s.generation, s.binding, s.grant?.mark ?? s.grant?.version ?? null]));
@@ -694,6 +695,18 @@ export class GithubGrant extends DurableObject<Env> {
     };
   }
 
+  async consoleImpactBasis(tenant: string, link: ConsoleBinding): Promise<GrantImpact | undefined> {
+    const stored = await this.#load();
+    if (!matchesBinding(stored,link) || stored.who.tenant !== tenant || !stored.grant || !this.#usable(stored.grant)) return;
+    const who = stored.who;
+    return {name:await grantName(who),account:link.account,generation:JSON.stringify([stored.generation,stored.grant.mark ?? null]),
+      entry:{issuer:"feishu",realm:JSON.stringify([who.chat_app_id,who.tenant_key]),subject:who.open_id}};
+  }
+
+  async revokedWorkflowAuthorization(generation: string) {
+    return this.ctx.storage.get<string>("console-ended:" + generation);
+  }
+
   /** Both the console and the existing chat/provider revocation end the same local grant. */
   async drop(only?: number): Promise<void> { await this.#drop(only); }
 
@@ -705,7 +718,7 @@ export class GithubGrant extends DurableObject<Env> {
       if (request && key) {
         const previous = await tx.get<RevokeReceipt>(key);
         if (previous && same(previous.former.who, request.who)) {
-          if (previous.id === request.id && previous.version === request.version) return { state: "revoked" as const, former: previous.former };
+          if (previous.id === request.id && previous.version === request.version) return { state: "revoked" as const, former: previous.former, affects:previous.affects };
           return { state: request.link || previous.id === request.id ? "key_conflict" as const : "missing" as const };
         }
       }
@@ -720,9 +733,12 @@ export class GithubGrant extends DurableObject<Env> {
       await tx.put("grant", { ...stored, generation: stored.generation + 1, pending: [], grant: undefined, bound: undefined, binding: undefined, linkedAt: undefined, owed });
       await tx.delete("console-use");
       this.#queueStops(tx, await tx.list<number>({ prefix: "lent:" }));
-      if (request && key) await tx.put(key, { id: request.id, version: request.version, former } satisfies RevokeReceipt);
+      if (request && key) {
+        await tx.put(key, { id:request.id, version:request.version, former, affects:request.affects } satisfies RevokeReceipt);
+        if (stored.grant?.mark) await tx.put("console-ended:" + JSON.stringify([stored.generation,stored.grant.mark]),request.id);
+      }
       await tx.setAlarm(Date.now());
-      return { state: "revoked" as const, former };
+      return { state: "revoked" as const, former, affects: request?.affects };
     });
     if (outcome.former) {
       // A retry after an interrupted Registry call repeats only this conditional cleanup.
@@ -730,7 +746,7 @@ export class GithubGrant extends DurableObject<Env> {
       await registry(this.env).releaseGithubPerson(await grantName(was.who), was.bound === undefined ? undefined : String(was.bound),
         was.bound === undefined ? undefined : was.binding, was.generation);
     }
-    return outcome.state;
+    return outcome.state === "revoked" ? { affects:outcome.affects ?? {timers:[],workflows:[]} } : outcome.state;
   }
 
   /**

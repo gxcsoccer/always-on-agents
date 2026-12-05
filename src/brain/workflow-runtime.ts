@@ -73,9 +73,7 @@ export class WorkflowRuntime {
   }
   changed(id: string, receipt: BindingReceipt, source: ChatSource, draft: ChatDraft) {
     if (this.env.TEAM_WORKFLOWS !== "dispatch") return;
-    this.tables();
-    this.store.sql.exec("DELETE FROM workflow_jobs WHERE id=?", id);
-    this.store.sql.exec("DELETE FROM workflow_output WHERE job=?", id);
+    this.remove(id);
     if (receipt.state !== "active") return;
     const now = Date.now(),
       tick = draft.schedule ? nextWorkflowTick(draft.schedule, draft.timeZone!, now) : null;
@@ -90,6 +88,11 @@ export class WorkflowRuntime {
       draft.events.length ? now : null,
       tick,
     );
+  }
+  remove(id: string) {
+    this.tables();
+    this.store.sql.exec("DELETE FROM workflow_jobs WHERE id=?", id);
+    this.store.sql.exec("DELETE FROM workflow_output WHERE job=?", id);
   }
   nextWakeAt() {
     if (this.env.TEAM_WORKFLOWS !== "dispatch") return null;

@@ -190,6 +190,10 @@ export class WorkflowQueue {
         .toArray()[0];
       if (!row || row.until_at > now || (row.state === "open" && row.due > now)) return;
       const lease = crypto.randomUUID();
+      if (!this.mark("turn", row.id)) {
+        this.save("turn", row.id, { at: now });
+        if (!row.steps && !row.delivery && !row.audience) this.save("turnTokens",row.id,0);
+      }
       this.db.exec(
         "UPDATE workflow_batches SET lease=?, until_at=?,state='running' WHERE id=?",
         lease,

@@ -14,7 +14,8 @@ import { bindingAuthority, bundleText, defaultLimits, sameValue, toolEffects, ty
 export type DisplayedWorkflow = WorkSpec & { bindings: BoundTrigger[] };
 type Displayed = DisplayedWorkflow;
 type Active = BindingReceipt & { spec: Displayed; confirmation: string };
-type Definition = { scope: WorkScope; candidate: SkillPin; active?: Active; preview?: string; deleted?: boolean; pauseReason?: string };
+export type WorkflowDefinition = { scope: WorkScope; candidate: SkillPin; active?: Active; preview?: string; deleted?: boolean; pauseReason?: string };
+type Definition = WorkflowDefinition;
 type PreviewRecord = OperationRow & { spec: Displayed; binding: { digest: string; workflowDigest: string }; issued: number };
 type Store = DurableObjectStorage;
 
