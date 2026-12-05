@@ -853,30 +853,30 @@ describe("the outbox, by itself", () => {
 
     it("is not sent at all if no attempt was ever begun, whatever back-off it is in", async () => {
       await within(async ({ outbox, row, set, sent }) => {
-        outbox.enqueue("q", SESSION, null, "may I?", { code: "A1" } as never);
+        outbox.enqueue("q", SESSION, null, "may I?", { code: "A1" } as never, undefined, { private: true });
         outbox.enqueue("m2", SESSION, null, "next");
         set("q", { closed: '{"how":"answered"}', next_at: Date.now() + 600_000 });
         await outbox.flush();
-        expect(row("q").status).toBe("withdrawn");
+        expect(row("q")).toMatchObject({ status: "withdrawn", text: "", ask: JSON.stringify({ code: "A1" }) });
         expect(sent()).toEqual(["m2"]);
       });
     });
 
     it("is found again under its own key if an attempt was begun, outside the queue, and then shown as closed", async () => {
       await within(async ({ outbox, row, set, channel, sent, closed }) => {
-        outbox.enqueue("q", SESSION, null, "may I?", { code: "A1" } as never);
+        outbox.enqueue("q", SESSION, null, "may I?", { code: "A1" } as never, undefined, { private: true });
         outbox.enqueue("m2", SESSION, null, "next");
         set("q", { closed: '{"how":"answered"}', started: 1, next_at: 0 });
         channel.q = fails(new Error("timeout"));
         await outbox.flush();
         // It holds nothing up, and its failing leaves it to be tried again by itself.
         expect(sent()).toEqual(["m2", "q"]);
-        expect(row("q")).toMatchObject({ status: "reconciling", attempts: 1 });
+        expect(row("q")).toMatchObject({ status: "reconciling", attempts: 1, text: "may I?", error: "delivery failed; the details are not kept" });
         expect(closed).toEqual([]);
         delete channel.q;
         set("q", { next_at: 0 });
         await outbox.flush();
-        expect(row("q").status).toBe("sent");
+        expect(row("q")).toMatchObject({ status: "sent", text: "", ask: JSON.stringify({ code: "A1" }), closed: JSON.stringify({ how: "answered" }) });
         expect(closed).toEqual(["q"]);
       });
     });

@@ -205,6 +205,8 @@ Two columns tie a pending message to what its run read, and neither is returned 
 
 A run that reads notes, for the length of the run only, what it read and what it read under: the call that reads it (which holds the document's link), the document's id, and the connector, condition and generation. This is so that the checks before each model call and each send can be made. The note is removed when the run ends. No message ids, hashes or passages of text are noted.
 
+Task approval prompts and cancellation choices are private. On the first activation of each Brain after deployment, migration 71 marks its `ask:` and `which:` outbox rows private, redacts stored errors, and erases the text of finished deliveries. Pending sends and reconciliation retain their text until they finish. The migration has no feature flag. Rolling back the Worker cannot recover erased text. Keep or redeploy the reader that reconstructs active prompts from their question state so people can still answer through pull channels.
+
 ### Fixed messages from the system
 
 These are the ones that go with requests that wait and with reads. They are written by code, not by the model, appear in `outbox` with their text, and are sent in Chinese if the person's latest message in that conversation has Chinese characters in it, in English otherwise (the English wording is shown here).

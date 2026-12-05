@@ -51,7 +51,7 @@ import { History } from "./history";
 import { Reminders } from "./reminders";
 import { Revisions, standingOfMark } from "./revisions";
 import { quotes } from "./approval";
-import { Tasks } from "./tasks";
+import { approvalPrompt, Tasks } from "./tasks";
 import { Marks } from "./marks";
 import { type Listening, SideChat, listeningLine } from "./side-chat";
 import { Timers } from "./timers";
@@ -1707,7 +1707,7 @@ export class BrainAgent extends DurableObject<Env> {
     if (!this.#store.meta("default_target")) this.#store.setMeta("default_target", JSON.stringify(target));
   }
 
-  async #webOutputReadable(id: string) {
+  async #taskOutputReadable(id: string) {
     return (await this.#tasks.guardsOf(id)).length === 0 && await this.#tasks.stands(id) === "holds";
   }
 
@@ -1722,7 +1722,7 @@ export class BrainAgent extends DurableObject<Env> {
     ]);
     await Promise.all([...visible].map(async (work) => {
       try {
-        if (await this.#webOutputReadable(work.id) && this.#tasks.materialAvailable(work.id)) {
+        if (await this.#taskOutputReadable(work.id) && this.#tasks.materialAvailable(work.id)) {
           work.title = workTitle(this.#store, work.id, work.title);
         }
       } catch {
@@ -1736,7 +1736,7 @@ export class BrainAgent extends DurableObject<Env> {
     if (!workRow(this.#store, id)) return null;
     // This pilot shows worker output for unguarded work. Grant-dependent content is
     // withheld from the browser, including the contents of any approval question.
-    const show = await this.#webOutputReadable(id);
+    const show = await this.#taskOutputReadable(id);
     const row = workRow(this.#store, id);
     return row ? workDetail(this.#store, row, show && this.#tasks.materialAvailable(id)) : null;
   }
@@ -1779,8 +1779,39 @@ export class BrainAgent extends DurableObject<Env> {
     return kept && same(kept.text) ? "accepted" : "stale";
   }
 
+  // A private outbox row no longer holds the words of a delivered prompt. Only these
+  // two reader-facing channels may reconstruct a still-open question at its original address.
+  async #activePrompt(id: number, connector: "web" | "console"): Promise<string> {
+    const query = () => this.#store.rows<{idem:string; ask:string|null; closed:string|null; guard:string|null; target:string}>(
+      "SELECT idem,ask,closed,guard,target FROM outbox WHERE id=? AND private=1 AND status='sent' AND text='' AND json_extract(target,'$.connector')=? AND (idem GLOB 'ask:*' OR idem GLOB 'which:*')", id, connector,
+    )[0];
+    const row = query();
+    if (!row) return "";
+    const hidden = connector === "web" ? "此问题的详情已隐藏。" : "Private question details are no longer shown.";
+    const scope = this.#store.scope();
+    if (row.closed || row.guard || (connector === "web" && (scope.kind !== "user" || JSON.parse(row.target).address?.session !== webSessionKey))) return hidden;
+    if (row.idem.startsWith("which:")) {
+      if (scope.kind !== "user") return hidden;
+      const session = this.#store.rows<{id:string}>("SELECT id FROM sessions WHERE session_key=?", connector === "web" ? webSessionKey : "dm")[0];
+      return (session && this.#requests.activeChoice(row.idem, session.id, scope.id)) ?? hidden;
+    }
+    const taskId = row.idem.slice(4, row.idem.lastIndexOf(":"));
+    const active = () => this.#store.rows(
+      `SELECT 1 FROM tasks WHERE id=? AND status='needs_input' AND json_extract(pending,'$.ask')=?
+       AND (? != 'web' OR (requested_by=? AND session_key=?))`, taskId, row.idem, connector, scope.id, webSessionKey,
+    ).length > 0;
+    if (!row.ask || !active() || !this.#tasks.materialAvailable(taskId) || !await this.#taskOutputReadable(taskId)) return hidden;
+    const fresh = query();
+    return fresh?.ask && !fresh.closed && !fresh.guard && active() ? approvalPrompt(JSON.parse(fresh.ask)) : hidden;
+  }
+
   async webHistory(direction: "after" | "before", cursor: number | null) {
-    return webMessages(this.#store, direction, cursor);
+    const page = webMessages(this.#store, direction, cursor);
+    for (const message of page.messages) {
+      if (message.author === "agent" && !message.text)
+        message.text = await this.#activePrompt(Number(message.id.slice(2)), "web");
+    }
+    return page;
   }
 
   async webPost(id: string, text: string, replyTo?: string) {
@@ -1819,12 +1850,16 @@ export class BrainAgent extends DurableObject<Env> {
    */
   async outboxSince(connector: string, afterId: number, limit = 50): Promise<{ id: number; text: string; status: string; created_at: number }[]> {
     // A question withdrawn before it went out was never said to anyone, on any channel.
-    return this.#store.rows(
+    const rows = this.#store.rows<{ id: number; text: string; status: string; created_at: number }>(
       "SELECT id, text, status, created_at FROM outbox WHERE id > ? AND json_extract(target, '$.connector') = ? AND status NOT IN ('withdrawn', 'reconciling', 'void', 'draft') AND NOT (status = 'pending' AND ask IS NOT NULL AND closed IS NOT NULL) ORDER BY id LIMIT ?",
       afterId,
       connector,
       Math.min(limit, 200),
     );
+    if (connector === "console") {
+      for (const row of rows) if (!row.text && row.status === "sent") row.text = await this.#activePrompt(row.id, connector);
+    }
+    return rows;
   }
 
   /**

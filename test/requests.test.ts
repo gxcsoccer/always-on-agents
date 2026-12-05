@@ -50,7 +50,7 @@ function bench(state: DurableObjectState, record?: "record") {
     enqueueMessage: (idem, sessionId, runId, text, _ask, _review, bound) => {
       const target = bound?.continuation?.target ?? bound?.target ?? store.rows<{ target: string | null }>("SELECT target FROM sessions WHERE id = ?", sessionId)[0]?.target;
       if (!target) throw new Error("there is nowhere to send a message in this conversation");
-      store.sql.exec("INSERT OR IGNORE INTO outbox (idem, run_id, target, text, next_at, created_at, continuation, interaction) VALUES (?, ?, ?, ?, 0, 0, ?, ?)", idem, runId, target, text, bound?.continuation?.id ?? null, bound?.interaction ?? null);
+      store.sql.exec("INSERT OR IGNORE INTO outbox (idem, run_id, target, text, next_at, created_at, continuation, interaction, private) VALUES (?, ?, ?, ?, 0, 0, ?, ?, ?)", idem, runId, target, text, bound?.continuation?.id ?? null, bound?.interaction ?? null, bound?.private ? 1 : 0);
       return { ok: true };
     },
     notice: (which) => `notice:${which}`,
@@ -599,6 +599,7 @@ describe("requests that wait, by themselves", () => {
       const hers = run("run_alice");
       message("取消", {}, "run_alice", "ou_1");
       expect(() => requests.mayCancel(hers, "r_a1", "call_a1")).toThrow(/more than one request could be meant/);
+      expect(sent("which:call_a1")).toMatchObject({ private: 1, run_id: null });
       expect(sent("which:call_a1").text).not.toMatch(/r_b/);
       expect(store.meta(`asked_which:${SESSION}:ou_1`)).toBeDefined();
       expect(store.meta(`asked_which:${SESSION}:ou_2`)).toBeUndefined();
