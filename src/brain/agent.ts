@@ -1,3 +1,6 @@
+import { BrainChannelDirectory } from "./channel-directory";
+import { directoryPilot } from "../channel-directory-config";
+import type { DirectoryChange } from "../channel-directory-index";
 import { appendImpact, type Affects } from "../workflow-types";
 import { adminAttribution, linkIsCurrent, liveViewerAdmin, viewerChatEntry, type ConnectorViewer, type WorkflowViewer } from "../connector-viewer";
 import { linkingEnabled, type ChatPerson } from "../person-links/types";
@@ -104,6 +107,7 @@ const SEND_ATTEMPT = "send_attempt:";
 export class BrainAgent extends DurableObject<Env> {
   /** The database, shared with every part of this Brain. */
   readonly #store: BrainStore;
+  readonly #directory?: BrainChannelDirectory;
   /** Calls in this invocation whose result came from a connector's tool, until they are recorded. */
   readonly #outside = new Set<string>();
   /** Requests that wait, and guards: the same database and transactions, in a file of their own. */
@@ -385,6 +389,10 @@ export class BrainAgent extends DurableObject<Env> {
     });
     this.#parts = [this.#workflows.runtime, this.#timers, this.#requests, this.#outbox, this.#tasks, this.#marks, this.#side, this.#watch, this.#ci, this.#operationChat, this.#operations, this.#operationRunner];
     migrate(ctx.storage);
+    const scope = ctx.id.name?.split(":");
+    if (scope && (scope[1] === "user" || scope[1] === "chat") && directoryPilot(env,scope[0]))
+      this.#directory = new BrainChannelDirectory(this.#store);
+    else BrainChannelDirectory.disable(this.#store);
     // If an invocation died between committing work and scheduling the wake-up for it, nothing else
     // would ever schedule it. Any activation of this object repairs that.
     void ctx.blockConcurrencyWhile(async () => {
@@ -750,7 +758,12 @@ export class BrainAgent extends DurableObject<Env> {
     if (typeof subject === "string") this.#revisions.revise(subject, Number(event.data?.revision ?? 0), false, String(event.data?.holder ?? ""));
     if (event.kind === "message" && typeof event.data?.question === "string" && this.#store.stops.fenced("outbox", event.data.question))
       return { accepted:true, duplicate:false };
-    const inserted = this.#store.insertEvent(event);
+    const inserted = this.#directory ? this.#store.transaction(()=>{
+      if (!this.#store.insertEvent(event)) return false;
+      const row = this.#store.rows<InboxRow>("SELECT id,kind,source,session_key,principal,data,reply_to,received_at FROM inbox WHERE source=? AND source_id=?",event.source,event.source_id)[0];
+      this.#directory!.observe(row);
+      return true;
+    }) : this.#store.insertEvent(event);
     // The fixed words about listening, from a member here: taken at once and without the model, and
     // done with as they are taken, so that no run takes them up (see #listeningSaid).
     const command = inserted ? this.#listeningCommandIn(event) : undefined;
@@ -1010,6 +1023,9 @@ export class BrainAgent extends DurableObject<Env> {
     return {result, panel:this.#store.turns.panel(record,access.detailed,false,access.audience)};
   }
 
+  async directoryPrepare() { return this.#directory ? {changes:this.#directory.prepare(),lag:this.#directory.lag()} : null; }
+  async directoryAck(changes: DirectoryChange[]) { return this.#directory?.ack(changes) ?? false; }
+
   async legacyWorkflowIndex() {
     return legacyWorkflowIndex(this.#store);
   }
@@ -1102,6 +1118,9 @@ export class BrainAgent extends DurableObject<Env> {
       this.#store.setMeta("wake_failures", String(Number(this.#store.meta("wake_failures") ?? 0) + 1));
       this.#store.log("wake_failed", { failures: Number(this.#store.meta("wake_failures")), kind: err instanceof Error ? err.name : typeof err });
     } finally {
+      if (this.#directory) {
+        this.ctx.waitUntil(this.#directory.flush((changes, lag) => registry(this.env).publishDirectory(this.#store.scopeName(), changes, lag)).catch(() => undefined));
+      }
       if (!failed && this.#store.meta("wake_failures") !== undefined) this.#store.sql.exec("DELETE FROM meta WHERE key = 'wake_failures'");
       await this.#rearm();
     }
@@ -1117,6 +1136,8 @@ export class BrainAgent extends DurableObject<Env> {
   async #rearm(): Promise<void> {
     const now = Date.now();
     const candidates: number[] = [];
+    const directoryAt = this.#directory?.nextWake(now);
+    if (directoryAt != null) candidates.push(directoryAt);
     const cancellation = this.#store.stops.nextWakeAt();
     if (cancellation !== null) candidates.push(cancellation);
     const active = this.#runner.activeRun();

@@ -98,9 +98,14 @@ type WorkSummary = {
   needsMe: boolean
   run: RunReference | null
 }
-type Page<T> = { items: T[]; nextCursor: string | null }
+type Page<T> = { items: T[]; nextCursor?: string; incomplete?: true }
+type PlacesPage = Page<Place> & { notices?: ["large_groups_omitted"] }
 type Badge = { count: number } | { atLeast: 100 } | { pending: true }
 ```
+
+Every pilot places response includes the notice code `large_groups_omitted`. The console renders the fixed wording. Final pages omit `nextCursor`, matching the workflow list.
+
+The directory foundation accepts a per-agent JSON binding, for example `CONSOLE_CHANNEL_DIRECTORY={"pilot-agent":{"mode":"shadow","viewers":[]}}`. Unset or `off` disables it. Shadow captures verified native places and binding revisions and backfills up to twelve owners per registry alarm. Builds follow native mutations after the initial pass, with a weekly repair scan. Repeated activity from the same person in the same conversation is coalesced for five minutes. The internal `directoryProgress(agent)` RPC reports remaining owners, last acknowledgement and the last observed replay lag in milliseconds. The foundation serves existing HTTP routes for both modes. Generic webhooks currently have no verified owner record and are omitted.
 
 After backend and console architecture approval, roll out two per-agent switches independently.
 

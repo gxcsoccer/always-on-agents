@@ -1,0 +1,43 @@
+import type { Env } from "./env";
+import { isViewerEntry } from "./connector-viewer";
+import type { Entry } from "./connectors/declarations";
+
+export type DirectoryPilot = { mode: "shadow" | "read"; viewers: Entry[] };
+
+/** Explicit seats keep a third viewer from consuming shared provider quota. Invalid config stays off. */
+export function directoryPilots(
+  env: Pick<Env, "CONSOLE_CHANNEL_DIRECTORY">,
+): Map<string, DirectoryPilot> {
+  const pilots = new Map<string, DirectoryPilot>();
+  const setting = env.CONSOLE_CHANNEL_DIRECTORY;
+  if (!setting || setting === "off") return pilots;
+  try {
+    for (const [tenant, pilot] of Object.entries(JSON.parse(setting)) as [
+      string,
+      DirectoryPilot,
+    ][]) {
+      if (
+        /^[a-z0-9][a-z0-9-]{0,39}$/.test(tenant) &&
+        pilot &&
+        (pilot.mode === "shadow" || pilot.mode === "read") &&
+        Array.isArray(pilot.viewers) &&
+        pilot.viewers.length <= 2 &&
+        pilot.viewers.every(isViewerEntry)
+      )
+        pilots.set(tenant, pilot);
+    }
+  } catch {
+    /* Malformed operator configuration admits nobody. */
+  }
+  return pilots;
+}
+
+export function directoryPilot(
+  env: Pick<Env, "CONSOLE_CHANNEL_DIRECTORY">,
+  tenant: string,
+) {
+  return env.CONSOLE_CHANNEL_DIRECTORY &&
+    env.CONSOLE_CHANNEL_DIRECTORY !== "off"
+    ? directoryPilots(env).get(tenant)
+    : undefined;
+}
