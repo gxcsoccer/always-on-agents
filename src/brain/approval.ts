@@ -33,6 +33,7 @@ export interface Facts {
   replies: Reply[];
   /** The worker owner supplies the decision for eligible ordinary text. Cards and old codes use their original evidence. */
   workerReply?: (event: InboxRow) => "allow" | "deny" | undefined;
+  workerVeto?: (event: InboxRow) => boolean;
   /** Whether one of those was edited and its new text has not arrived. */
   unresolved: boolean;
   /** Members' messages since the question went out that are still waiting in the inbox, likewise. */
@@ -80,6 +81,7 @@ export function decidingReply(decision: "allow" | "deny", asked: Asked, facts: F
   const tied = (event: InboxRow) => isTiedTo(event, asked.ask);
   const says = (event: InboxRow) => {
     const data = JSON.parse(event.data ?? "{}");
+    if (facts.workerVeto?.(event)) return "deny";
     if (!facts.workerReply || data.card || quotes(event.text ?? "", asked.code)) return saysAbout(event, asked);
     return facts.workerReply(event);
   };
@@ -88,14 +90,14 @@ export function decidingReply(decision: "allow" | "deny", asked: Asked, facts: F
   if (decision === "deny") {
     // A refusal has to be said too: "deny <code>". An unrelated message is not one.
     const refusals = read.filter(({ says }) => says === "deny");
-    if (refusals.length === 0) throw new Error(`no reply so far refuses this. Ask the requester to reply directly to the approval question if they want to refuse. Call this tool again whenever a new reply arrives`);
+    if (refusals.length === 0) throw new Error(`no reply so far refuses this. A member who wants to refuse can reply directly to the approval question. Call this tool again whenever a new reply arrives`);
     deciding = refusals.at(-1)!;
   } else {
     if (asked.truncated) throw new Error("the action is too long to be shown in full, so it cannot be approved; it can only be refused");
     // A refusal from any member wins over an approval, whichever came first. That includes one
     // that arrived after this run started and is still waiting in the inbox.
     const queued = facts.queued();
-    const waiting = queued.events.some((event) => about(event) && (tied(event) || quotes(event.text ?? "", asked.code)) && says(event) !== "allow");
+    const waiting = queued.events.some((event) => facts.workerVeto?.(event) || about(event) && (tied(event) || quotes(event.text ?? "", asked.code)) && says(event) !== "allow");
     if (waiting || read.some(({ says }) => says === "deny")) throw new Error("a reply refuses this; pass on a denial, not an approval");
     // The same goes for a waiting reply that has been edited into something not yet seen.
     if (queued.unresolved) throw new Error("a reply here was edited and its new text has not arrived yet; call this tool again when it has");
@@ -155,13 +157,14 @@ export function decidingReply(decision: "allow" | "deny", asked: Asked, facts: F
  * not confirmed by the worker: anything about the question that is not an approval, anything the
  * approver said at or after approving, or an edit among them that has not arrived.
  */
-export function speaksAgainst(later: { events: InboxRow[]; unresolved: boolean }, onRecord: { code: string; ask?: string }, approver: InboxRow | undefined, decidedBy: string): boolean {
+export function speaksAgainst(later: { events: InboxRow[]; unresolved: boolean }, onRecord: { code: string; ask?: string }, approver: InboxRow | undefined, decidedBy: string, workerVeto?: (event: InboxRow) => boolean): boolean {
   return (
     later.unresolved ||
     later.events.some(
       (event) =>
         // The same test as for a fresh decision: anything about this question, by its code or
         // by being tied to it, that is not an approval.
+        workerVeto?.(event) ||
         (isAbout(event, onRecord.ask) && (isTiedTo(event, onRecord.ask) || quotes(event.text ?? "", onRecord.code)) && saysAbout(event, onRecord) !== "allow") ||
         ((JSON.parse(event.principal) as Principal).id === decidedBy && approver !== undefined && saidAt(event) >= saidAt(approver)),
     )

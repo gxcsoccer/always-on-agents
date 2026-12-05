@@ -157,7 +157,7 @@ async function openWorkerConfirmation() {
     expect(await response.json()).toMatchObject({ outcome: "stopped", can: { stop: false } });
   };
   const respond = () => request(workPath + "/decision", { question: decision.id, option: "allow" }, owner);
-  return { work, panel, brain, stop, respond, history:fixture.history, detail:() => request(workPath,undefined,owner), reload: () => request(run + query, undefined, owner) };
+  return { work, panel, brain, stop, respond, say: (text: string) => request(root + "/messages", { id: crypto.randomUUID(), text }, owner), history:fixture.history, detail:() => request(workPath,undefined,owner), reload: () => request(run + query, undefined, owner) };
 }
 
 describe.runIf(env.RUN_OUTCOMES === "record")("stopping while the worker is waiting for a decision", () => {
@@ -180,6 +180,18 @@ describe.runIf(env.RUN_OUTCOMES === "record")("stopping while the worker is wait
     expect((await card.history()).filter(row => row.author === "agent").map(row => row.id)).toEqual(before);
     expect(await worker.decisionOn("read-example")).toEqual({ state: "undecided" });
     expect(await (await card.reload()).json()).toMatchObject({ outcome: "stopped" });
+  });
+
+  it("leaves the worker stopped when the requester later approves in plain words", async () => {
+    await card.stop();
+    model.workerReply("approve");
+    model.replies([call("answer_task", { task_id: card.work.id, decision: "allow", reason: "同意" })], [say("")]);
+    expect((await card.say("同意")).status).toBe(202);
+    await wake(card.brain);
+    const worker = task(card.work.id);
+    expect(await worker.decisionOn("read-example")).toEqual({ state: "undecided" });
+    expect((await worker.calls() as { method: string }[]).map(c => c.method)).toEqual(["start", "cancel"]);
+    expect(modelCalls.filter(c => c.text?.format?.name === "worker_approval_reply")).toHaveLength(0);
   });
 
   it("shows who is being waited on when a worker approval has no deadline", () => {

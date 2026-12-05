@@ -37,6 +37,7 @@ const HELD_LONG_MS = 60_000;
  */
 export type NoticeKey = keyof typeof NOTICES;
 const NOTICES = {
+  workerWhich: { en: "Which approval do you mean? Please reply to that question.", zh: "你指的是哪一项审批？请回复对应的审批消息。" },
   workerClarify: { en: "Please reply directly to the original approval question. Should the worker proceed?", zh: "请直接回复原来的审批消息。是否同意让 worker 继续执行？" },
   withheld: { en: "I stopped before finishing: the authorisation for what I was reading has ended. Please ask again.", zh: "我在完成之前停下了：读取所依据的授权已经结束。请再问一次。" },
   retired: { en: "I stopped before finishing: this rested on an earlier answer of mine that is no longer kept. Please ask again.", zh: "我在完成之前停下了：这件事依据的是我之前的一份答复，那份答复已经不再保存。请再问一次。" },

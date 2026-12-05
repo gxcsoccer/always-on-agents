@@ -26,7 +26,7 @@ In Feishu the question is a card with buttons. Pressing a button is the same as 
 
 | Rule | Enforced in |
 |---|---|
-| A reply must follow delivery of the approval question. The requester can reply to that question or send the next message at the same destination when only one worker question is open there. | `Tasks.answer` |
+| A reply must follow delivery of the approval question. The requester can reply to that question or answer at the same destination when they have one open worker question there. Acknowledgements and ordinary discussion leave it open. A later approval question or several open questions require a reply to the intended question. | `Tasks.answer` |
 | The model reads the original question and the requester’s actual words. A conditional or unclear answer leaves the worker waiting and prompts clarification. Code rechecks the person, question and message after the model call. | `interpretReply`, `Tasks.answer` |
 | Card buttons identify their own question. Existing questions still accept a typed `approve CODE` or `deny CODE`. | `ingest`, `decidingReply` |
 | If the action is too long to show in full, it can be refused but not approved. | `Tasks.event`, `Tasks.answer` |
@@ -36,7 +36,7 @@ In Feishu the question is a card with buttons. Pressing a button is the same as 
 
 | Rule | Enforced in |
 |---|---|
-| The requester can refuse in plain words. A refusal via a card or an existing question code keeps its original eligibility and precedence. | `Tasks.answer`, `decidingReply` |
+| Any eligible member can refuse in plain words under the question, or at the same destination when the question is unambiguous. This also applies while a decision is queued or waiting for its worker receipt. | `Tasks.answer`, `decidingReply` |
 | A refusal from **any** member wins over an approval, whichever came first, including one still waiting in the inbox. | `Tasks.answer` |
 | A refusal that arrives after the worker already acted on an approval is reported as too late, and the approval stays attributed to whoever gave it. | `Tasks.answer`, `TaskSandbox.answer` |
 

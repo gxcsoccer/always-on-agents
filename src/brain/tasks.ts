@@ -32,7 +32,7 @@ import { ATTACHED_GONE, Attached, LEFT_GONE } from "./attached";
 import { History } from "./history";
 import { noticeFor, type Outbox } from "./outbox";
 import { type WorkEnd, workIs } from "./work";
-import { decidingReply, quotes, speaksAgainst } from "./approval";
+import { decidingReply, quotes, readTiedDecision, speaksAgainst } from "./approval";
 import { placeOf } from "./reminders";
 import { forAskerAlone } from "./requests";
 import { saidAt, type Revisions } from "./revisions";
@@ -1514,31 +1514,33 @@ export class Tasks implements Wakes {
     };
   }
 
-  /** An explicit reply names the delivered question. A fresh message can answer only the one
-   * open question at this place, with no intervening conversation. */
-  #workerReply(run: RunRow, session: string, requester: string | null, ask: string, code: string, shown: Row): InboxRow | undefined {
-    const entries = this.#s.rows<InboxRow>(
-      "SELECT * FROM inbox WHERE run_id=? AND kind='message' AND json_extract(data,'$.card') IS NOT 1 LIMIT 2", run.id);
-    if (entries.length > 1) return;
-    const event = entries[0] ?? this.#s.rows<InboxRow>(
-      "SELECT * FROM inbox WHERE session_key=? AND status IN ('claimed','done') AND kind='message' AND json_extract(data,'$.question')=? AND json_extract(data,'$.card') IS NOT 1 AND json_extract(principal,'$.id')=? AND received_at>? ORDER BY id DESC LIMIT 1",
-      session, ask, requester, shown.sent_at)[0];
-    if (!event || event.session_key !== session || !event.text || saidAt(event) <= shown.sent_at ||
+  /** Resolve a member's own words against questions actually delivered before they spoke. */
+  #workerBinding(event: InboxRow, session: string, requester: string | null, ask: string, code: string, shown: Row) {
+    if (event.kind !== "message" || event.session_key !== session || !event.text || saidAt(event) <= shown.sent_at ||
         quotes(event.text, code) || /^(?:approve(?: all)?|deny|批准|同意|拒绝)[ :：]+[A-Z0-9]{4}[.!。！]?$/i.test(event.text.trim()) || !this.#r.stillStands(event)) return;
     const principal = JSON.parse(event.principal) as Principal;
     const data = JSON.parse(event.data ?? "{}");
-    if (principal.id !== requester || !this.#b.isDecider(principal, event.source) || data.card ||
-        data.github_discussion || data.replied_to_agent || data.consumed) return;
-    if (data.question !== undefined) return data.question === ask ? event : undefined;
+    if (!this.#b.isDecider(principal, event.source) || data.card || data.github_discussion || data.replied_to_agent || data.consumed) return;
+    if (data.question !== undefined) return data.question === ask ? "direct" : undefined;
     const place = placeOf(shown.target);
     if (!place || placeOf(event.reply_to) !== place || data.replies_to || data.reply_only || data.about_question || data.routed_from) return;
-    const opens = this.#s.rows<{ask: string}>(
-      "SELECT json_extract(t.pending,'$.ask') AS ask FROM tasks t JOIN outbox o ON o.idem=json_extract(t.pending,'$.ask') WHERE t.session_key=? AND t.status='needs_input' AND o.status='sent' AND o.closed IS NULL LIMIT 2", session);
-    if (opens.length !== 1 || opens[0].ask !== ask) return;
-    const intervening = this.#s.rows(
-      "SELECT 1 FROM inbox WHERE session_key=? AND kind='message' AND id!=? AND received_at>=? AND NOT (json_extract(data,'$.card') IS 1 AND json_extract(data,'$.question') IS ?) UNION ALL SELECT 1 FROM outbox WHERE (run_id IS NULL OR run_id IN (SELECT id FROM runs WHERE session_id=?)) AND idem!=? AND sent_at>=? LIMIT 1",
-      session, event.id, shown.sent_at, ask, run.session_id, ask, shown.sent_at);
-    return intervening.length ? undefined : event;
+
+    // The requester can answer their own single open question. Another member can veto
+    // an unaddressed question only when there is just one it could refer to at that place.
+    const open = this.#s.rows<{ idem: string; target: string }>(
+      `SELECT o.idem, o.target FROM tasks t JOIN outbox o ON o.idem=json_extract(t.pending,'$.ask')
+       WHERE t.session_key=? AND t.status='needs_input' AND o.status='sent' AND o.closed IS NULL
+         AND (? IS NULL OR t.requested_by=?)`, session, principal.id === requester ? requester : null, requester)
+      .filter(row => placeOf(row.target) === place);
+    if (!open.some(row => row.idem === ask)) return;
+    if (open.length !== 1) return "multiple";
+    // Even a now-closed question may have been the later one the person saw.
+    const later = this.#s.rows<{target: string}>(
+      `SELECT o.target FROM outbox o JOIN tasks t ON o.idem LIKE 'ask:' || t.id || ':%'
+       WHERE t.session_key=? AND o.ask IS NOT NULL AND o.status='sent' AND o.idem!=?
+         AND (o.sent_at>? OR (o.sent_at=? AND o.id>?)) AND o.sent_at<=?`,
+      session, ask, shown.sent_at, shown.sent_at, shown.id, saidAt(event));
+    return later.some(row => placeOf(row.target) === place) ? "multiple" : "open";
   }
 
   /** Record one eligible decision before calling the worker, so a retry reconciles the same question. */
@@ -1655,6 +1657,11 @@ export class Tasks implements Wakes {
       const now = this.#s.rows<Row>("SELECT status, pending, answering FROM tasks WHERE id = ?", taskId)[0];
       return now !== undefined && now.status === task.status && now.pending === task.pending && now.answering === task.answering;
     };
+    const vetoFor = (ask: string | undefined, code: string, shown: Row | undefined) => (event: InboxRow) => {
+      if (!ask || !shown || readTiedDecision(event.text ?? "", code) !== "deny") return false;
+      const bound = this.#workerBinding(event, sessionKey, task.requested_by, ask, code, shown);
+      return bound === "direct" || bound === "open";
+    };
     // Whether an approval on record no longer holds, by what is stored now: a refusal is proposed,
     // something speaks against it, or the message it rests on is gone or no longer says so.
     const stale = (held: Intent) => {
@@ -1666,7 +1673,8 @@ export class Tasks implements Wakes {
         this.#s.rows<InboxRow>("SELECT * FROM inbox WHERE session_key = ? AND received_at > ? AND id != ?", sessionKey, task.created_at ?? 0, held.deciding_event).filter((event) => this.#b.isDecider(JSON.parse(event.principal) as Principal, event.source)),
       );
       const against =
-        speaksAgainst(later, onRecord, approver, held.decided_by) ||
+        speaksAgainst(later, onRecord, approver, held.decided_by,
+          vetoFor(onRecord.ask, onRecord.code, this.#s.rows<Row>("SELECT id, target, sent_at FROM outbox WHERE idem=?", onRecord.ask ?? "")[0])) ||
         // And anything the approver has said since in the place the approval was typed, if it was moved here.
         (approver !== undefined && this.#r.saidSinceWhereTyped(approver, task.created_at ?? 0));
       return decision === "deny" || against || !approver || !this.#r.stillStands(approver);
@@ -1710,7 +1718,7 @@ export class Tasks implements Wakes {
       if (task.status !== "needs_input" || !task.pending) throw new Error(`task ${taskId} is ${task.status}; it is not waiting for an answer`);
       const pending = JSON.parse(task.pending) as { id: string; code: string; asked_at: number; ask?: string; truncated?: boolean };
       // "Asked" means the message actually went out, not merely that it was queued.
-      const asked = pending.ask ? this.#s.rows<Row>("SELECT status, sent_at, receipt, target, ask, guard, closed FROM outbox WHERE idem = ?", pending.ask)[0] : undefined;
+      const asked = pending.ask ? this.#s.rows<Row>("SELECT id, status, sent_at, receipt, target, ask, guard, closed FROM outbox WHERE idem = ?", pending.ask)[0] : undefined;
       if (asked?.status !== "sent") throw new Error("the question has not been delivered to anyone in this conversation yet, so it cannot be answered");
       // A question posted where it can be edited has to be the one just confirmed unchanged.
       if (decision === "allow" && asked.receipt && pending.ask !== confirmedAsk) throw new Error("the question changed while it was being checked; call this tool again");
@@ -1718,20 +1726,33 @@ export class Tasks implements Wakes {
       // A push is approved by the person who asked for the work, and nobody else, wherever it is asked (see
       // docs/design/draft-prs.zh-CN.md; before, anyone here who may write to the repository could): the very push it
       // was put to them as (its repository, refs, and each commit before and after), held by the task until answered.
-      const candidate = () => this.#workerReply(run, sessionKey, task.requested_by, pending.ask!, pending.code, asked);
-      const raw = asked.closed ? undefined : candidate();
+      const entries = this.#s.rows<InboxRow>(
+        "SELECT * FROM inbox WHERE run_id=? AND kind='message' AND json_extract(data,'$.card') IS NOT 1 LIMIT 2", run.id);
+      const raw = entries.length > 1 ? undefined : entries[0] ?? this.#s.rows<InboxRow>(
+        "SELECT * FROM inbox WHERE session_key=? AND status IN ('claimed','done') AND kind='message' AND json_extract(data,'$.question')=? AND json_extract(data,'$.card') IS NOT 1 AND json_extract(principal,'$.id')=? AND received_at>? ORDER BY id DESC LIMIT 1",
+        sessionKey, pending.ask, task.requested_by, asked.sent_at)[0];
+      const binding = () => raw && !asked.closed ? this.#workerBinding(raw, sessionKey, task.requested_by, pending.ask!, pending.code, asked) : undefined;
+      const bound = binding();
+      const requester = raw && (JSON.parse(raw.principal) as Principal).id === task.requested_by;
       let interpreted: "allow" | "deny" | undefined;
-      if (raw && asked.ask) {
+      if (raw && bound === "multiple" && requester) {
+        this.#b.enqueue(`worker-which:${run.session_id}:${raw.id}`, run.session_id, null, noticeFor("workerWhich", raw.text!), undefined, undefined, { target: asked.target });
+        throw new Error("Ask which approval question the requester means. The worker is still waiting.");
+      }
+      if (raw && (bound === "direct" || bound === "open") && asked.ask && (requester || decision === "deny")) {
         if (asked.guard) {
           const visible = await this.#b.over(JSON.parse(asked.guard)).then(over => over === undefined, () => false);
           requireOpenTurn();
-          if (!visible || !unchanged() || candidate()?.id !== raw.id || questionTouched()) throw new Error("The approval question is no longer available to read.");
+          if (!visible || !unchanged() || binding() !== bound || questionTouched()) throw new Error("The approval question is no longer available to read.");
         }
-        const value = await interpretReply(this.#b.env, approvalPrompt(JSON.parse(asked.ask)), [], raw.text!, "worker").catch(() => "unreadable");
+        const question = JSON.parse(asked.ask) as ApprovalQuestion;
+        const value = await interpretReply(this.#b.env, approvalPrompt(question), [], raw.text!, "worker").catch(() => "unreadable");
         requireOpenTurn();
-        if (!unchanged() || candidate()?.id !== raw.id || questionTouched() ||
+        if (!unchanged() || binding() !== bound || questionTouched() ||
             this.#s.rows("SELECT 1 FROM outbox WHERE idem=? AND status='sent' AND closed IS NULL", pending.ask).length !== 1) throw new Error(CHANGED);
-        interpreted = value === "approve" ? "allow" : value === "veto" ? "deny" : undefined;
+        interpreted = value === "approve" ? "allow" : value === "veto" ? "deny" :
+          value === "unreadable" && bound === "direct" ? readTiedDecision(raw.text!, pending.code) : undefined;
+        if (!requester && interpreted === "allow") interpreted = undefined;
         if (!interpreted) {
           const clarify = noticeFor("workerClarify", raw.text!);
           this.#b.enqueue(`worker-clarify:${pending.ask}:${raw.id}`, run.session_id, null, clarify, undefined, undefined, { target: asked.target });
@@ -1753,7 +1774,8 @@ export class Tasks implements Wakes {
         return decidingReply(decision, pending, {
           replies,
           unresolved: received.unresolved,
-          workerReply: event => event.id === raw?.id && candidate()?.id === event.id ? interpreted : undefined,
+          workerReply: event => event.id === raw?.id && binding() === bound ? interpreted : undefined,
+          workerVeto: vetoFor(pending.ask, pending.code, asked),
           // A refusal from any member wins over an approval. That includes one that arrived after
           // this run started and is still waiting in the inbox.
           queued: () =>

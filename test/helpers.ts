@@ -53,6 +53,7 @@ export function installFakeModel() {
     }
     modelCalls.push(body);
     if (body.text?.format?.name === "worker_approval_reply") {
+      if (workerDecision === "unavailable") return new Response("unavailable", { status: 400 });
       return Response.json({ status: "completed", output: [say(JSON.stringify({ decision: workerDecision ?? "uncertain" }))] });
     }
     const next = script.shift();
@@ -63,7 +64,7 @@ export function installFakeModel() {
 }
 
 export const model = {
-  workerReply(decision: "approve" | "veto" | "uncertain") { workerDecision = decision; },
+  workerReply(decision: "approve" | "veto" | "uncertain" | "unavailable") { workerDecision = decision; },
   replies(...outputs: Output[][]) {
     script.push(...outputs);
   },
