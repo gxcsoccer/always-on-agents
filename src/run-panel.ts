@@ -18,6 +18,7 @@ export const outcomeReasons = {
   nothing_to_report: ["explicit_quiet"], stopped: ["authorized_stop"], merged: ["coalesced"],
 } as const satisfies Record<RunOutcome, readonly string[]>;
 export type ReasonCode = typeof outcomeReasons[RunOutcome][number];
+export type WebRunReference = { turn_id: string; scope: string; outcome: RunOutcome; reason_code: ReasonCode; started_at: number; ended_at: number | null };
 export type Stage = "inbound" | "assistant" | "executor" | "receipt";
 export type ReasonSubject = { kind: "person" | "workflow" | "authorization"; label: string; ref?: string };
 export type Evidence = { kind: "repository" | "pull_request" | "issue" | "commit" | "check" | "output"; label: string; ref?: string }
