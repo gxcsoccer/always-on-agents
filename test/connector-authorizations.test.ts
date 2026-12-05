@@ -61,6 +61,14 @@ beforeEach(async () => {
 });
 
 describe("workbench personal authorizations", () => {
+  it("projects member-list access on an empty list from verified connector administration", async () => {
+    const principal = entry(newPerson());
+    await db().setConnectorAdmins(tenant,[principal]);
+    expect(await (await get(backend(principal))).json()).toMatchObject({authorizations:[],can:{viewMembers:false}});
+    expect(await (await get(backend(principal,"agentAdmin"))).json()).toMatchObject({authorizations:[],can:{viewMembers:true}});
+    expect(await (await get(operator)).json()).toMatchObject({authorizations:[],can:{viewMembers:false}});
+  });
+
   it("shows the member and login only in the tenant admin view and keeps revoke versions owner-only", async () => {
     const first = newPerson(), other = newPerson();
     await seed(first); await seed(other);

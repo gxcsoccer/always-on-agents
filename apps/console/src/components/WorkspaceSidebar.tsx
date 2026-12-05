@@ -4,6 +4,11 @@ import {
   IconChevronDown,
   IconChevronRight,
   IconFolder,
+  IconArrowLeft,
+  IconBrandGithub,
+  IconLock,
+  IconUsers,
+  IconUser,
   IconMessages,
   IconWorld,
 } from "@tabler/icons-react";
@@ -98,6 +103,59 @@ export function WorkspaceSidebar({
       </DropdownMenu.Root>
     </div>
   );
+  if (managing) {
+    return (
+      <Sidebar
+        name="设置"
+        compact={compact}
+        header={
+          <SidebarRow
+            label="回到工作"
+            icon={IconArrowLeft}
+            compact={compact}
+            onClick={() => navigate(base || "/")}
+          />
+        }
+      >
+        {picker}
+        {agent && (
+          <>
+            {!compact && <p className="settings-group-label">渠道</p>}
+            <SidebarRow
+              label="GitHub"
+              icon={IconBrandGithub}
+              compact={compact}
+              current={path === base + "/settings/github"}
+              onClick={() => navigate(base + "/settings/github")}
+            />
+            {canManageAgent(agent) && (
+              <SidebarRow
+                label="成员"
+                icon={IconUsers}
+                compact={compact}
+                current={membersPage}
+                onClick={() => navigate(base + "/settings/members")}
+              />
+            )}
+            <SidebarRow
+              label="我的授权"
+              icon={IconLock}
+              compact={compact}
+              current={path.startsWith(base + "/settings/authorizations")}
+              onClick={() => navigate(base + "/settings/authorizations")}
+            />
+          </>
+        )}
+        <SidebarRow
+          label="账号"
+          icon={IconUser}
+          compact={compact}
+          current={path === base + "/settings/account" || !agent}
+          onClick={() => navigate(base ? base + "/settings/account" : "/settings")}
+        />
+      </Sidebar>
+    );
+  }
   return (
     <Sidebar
       name={agent?.name ?? "工作台"}

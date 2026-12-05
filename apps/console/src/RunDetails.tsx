@@ -73,6 +73,7 @@ export function RunDetails({
   target,
   works,
   openTechnical,
+  openRepository,
   openMerged,
   close,
   onExpired,
@@ -80,6 +81,7 @@ export function RunDetails({
   now,
 }: {
   openTechnical: (id: string) => void;
+  openRepository: (repository: string) => void;
   agent: string;
   target: RunTarget;
   works: WorkSummary[];
@@ -244,6 +246,12 @@ export function RunDetails({
                         }
                       />
                     )}
+                    {panel.repository &&
+                      ["waiting_grant", "paused", "ineligible"].includes(panel.outcome) && (
+                        <Button onClick={() => openRepository(panel.repository!)}>
+                          查看仓库能用什么
+                        </Button>
+                      )}
                     {panel.outcome === "merged" && panel.merged_into && (
                       <Button
                         onClick={() =>
