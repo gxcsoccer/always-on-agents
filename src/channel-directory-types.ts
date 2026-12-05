@@ -1,8 +1,6 @@
 import type { RunOutcome, RunReference } from "./run-panel";
 import type { WorkflowItem } from "./workflow-types";
 
-/** The pilot notice is independent of the viewer's membership or number of groups. */
-export const largeGroupNotice = "部分大群暂不在这里显示";
 export type Place = {
   id: string;
   channel: "feishu_group" | "feishu_dm" | "github" | "webhook" | "web";
@@ -22,6 +20,9 @@ export type BindingSummary = Readonly<{
 }>;
 export type Page<T> = {
   items: T[];
-  nextCursor: string | null;
+  nextCursor?: string;
   incomplete?: true;
 };
+
+/** Set from enrollment on every pilot places page, including an empty page. */
+export type PlacesPage = Page<Place> & { notices?: ["large_groups_omitted"] };

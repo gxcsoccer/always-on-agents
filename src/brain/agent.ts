@@ -3,6 +3,7 @@ import { directoryPilot } from "../channel-directory-config";
 import type { DirectoryChange } from "../channel-directory-index";
 import { appendImpact, type Affects } from "../workflow-types";
 import { adminAttribution, linkIsCurrent, liveViewerAdmin, viewerChatEntry, type ConnectorViewer, type WorkflowViewer } from "../connector-viewer";
+import { linkingEnabled, type ChatPerson } from "../person-links/types";
 import { canonicalTurnIdSql, hasTurnRecords, purgeTurnRecords } from "./turn-runs";
 import { mayStopTurn } from "./turn-stops";
 import { actingFor, ownedBy } from "../person-identity";
@@ -39,7 +40,7 @@ import { workSpan } from "../work-trace";
 import { WORK_PAGE_SIZE, workOrder } from "../web/work-list";
 import { recordWorkSpan, listWorks, workTitle, workRow, workDetail, decisionFor } from "../web/works";
 import { teamWorkflowsEnabled, type Env } from "../env";
-import { type InboundEvent, type Principal, scopeName, isPrivateSession, type Target, type WorkerEventKind } from "../events";
+import { type InboundEvent, type Principal, privateSessionKey, scopeName, isPrivateSession, type Target, type WorkerEventKind } from "../events";
 import { messageText, respond } from "../model/openai";
 import { standsInChat } from "../connectors/feishu-docs";
 import { showableReminderGrant } from "../connectors/github-read";
@@ -1884,6 +1885,56 @@ export class BrainAgent extends DurableObject<Env> {
         message.text = await this.#activePrompt(Number(message.id.slice(2)), "web");
     }
     return page;
+  }
+
+  /** Identity consent cannot answer a different operational question in this private Feishu conversation. */
+  hasPendingFeishuQuestion(tenant: string, who: ChatPerson, room:string, promptAt:number): boolean {
+    const scope = this.#store.scope();
+    if (scope.tenant !== tenant || scope.kind !== "user" || scope.id !== who.subject) return true;
+    const key = privateSessionKey("feishu", { app_id: who.app, tenant_key: who.org }),
+      now = Date.now();
+    // A free-form question or any later assistant post can make a bare reply belong to the conversation.
+    const newer=this.#store.rows(`SELECT 1 FROM said a JOIN sessions s ON s.id=a.session_id WHERE s.session_key=? AND a.sent_at>=?
+      UNION ALL SELECT 1 FROM outbox WHERE status='sent' AND sent_at>=? AND json_extract(target,'$.connector')='feishu'
+      AND json_extract(target,'$.address.app_id')=? AND (json_extract(target,'$.address.chat_id')=? OR json_extract(target,'$.address.open_id')=?) LIMIT 1`,key,promptAt,promptAt,who.app,room,who.subject);
+    if(newer.length) return true;
+    const open = this.#store.rows(
+      `SELECT 1 FROM tasks WHERE session_key=? AND status='needs_input'
+      UNION ALL SELECT 1 FROM continuations c JOIN sessions s ON s.id=c.session_id WHERE s.session_key=? AND c.status IN ('waiting','resuming') AND c.until>?
+      UNION ALL SELECT 1 FROM github_low_questions WHERE session=? AND person=? AND decision IS NULL AND expires>?
+      UNION ALL SELECT 1 FROM ci_proposals p JOIN tasks t ON t.id=p.task WHERE t.session_key=? AND p.state IN ('asking','open')
+      UNION ALL SELECT 1 FROM (SELECT value FROM meta WHERE key GLOB 'reminder_confirm:*' AND json_valid(value)) m JOIN sessions s ON s.id=json_extract(m.value,'$.session_id')
+        WHERE json_extract(m.value,'$.state')='asked' AND s.session_key=?
+        AND json_extract(m.value,'$.setter')=? LIMIT 1`,
+      key,
+      key,
+      now,
+      key,
+      who.subject,
+      now,
+      key,
+      key,
+      who.subject,
+    );
+    if (open.length) return true;
+    return (
+      this.#store.rows("SELECT 1 FROM sqlite_master WHERE name='workflow_chat_previews'").length > 0 &&
+      this.#store.rows(
+        "SELECT 1 FROM workflow_chat_previews WHERE place=? AND closed=0 AND expires>? LIMIT 1",
+        JSON.stringify([scopeName(scope), key]),
+        now,
+      ).length > 0
+    );
+  }
+
+  /** A private system notice goes directly to this person's web outbox and starts no assistant turn. */
+  async webIdentityNotice(tenant: string, person: string, id: string, text: string) {
+    const scope = this.#store.scope();
+    if (!linkingEnabled(this.env, tenant) || scope.kind !== "user" || scope.tenant !== tenant || scope.id !== person) return false;
+    ensureWebTimeline(this.#store);
+    this.#sayFixed(id, { connector: "web", address: { session: webSessionKey } }, text);
+    await this.#wakeBy(Date.now());
+    return true;
   }
 
   async webPost(id: string, text: string, replyTo?: string) {

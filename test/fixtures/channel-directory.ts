@@ -1,8 +1,8 @@
-import {
-  largeGroupNotice,
-  type BindingSummary,
-  type Page,
-  type Place,
+import type {
+  BindingSummary,
+  Page,
+  Place,
+  PlacesPage,
 } from "../../src/channel-directory-types";
 
 const web: Place = { id: "p-self", channel: "web", name: "我的网页会话" };
@@ -16,48 +16,67 @@ const support: Place = {
   channel: "feishu_group",
   name: "客户支持",
 };
-const page = <T>(items: T[]): Page<T> => ({ items, nextCursor: null });
-type Fixture = {
-  places: Page<Place>;
-  bindings: Page<BindingSummary>;
-  notice: string;
+const places = (items: Place[], incomplete = false): PlacesPage => ({
+  items,
+  notices: ["large_groups_omitted"],
+  ...(incomplete && { incomplete: true }),
+});
+const workflow: BindingSummary = {
+  kind: "workflow",
+  id: "workflow-one",
+  place: product,
+  name: "每周汇总",
+  setter: null,
+  standing: "active",
+  lastRun: null,
 };
+type Fixture = { places: PlacesPage; bindings: Page<BindingSummary> };
 
-/** Console examples contain only what a viewer receives from these two read surfaces. */
+/** Each fixture is a pair of HTTP bodies suitable for a console smoke test. */
 export const directoryFixtures = {
-  noGroup: {
-    places: page([web]),
-    bindings: page([]),
-    notice: largeGroupNotice,
-  },
+  noGroup: { places: places([web]), bindings: { items: [] } },
   severalGroups: {
-    places: page([web, product, support]),
-    bindings: page([
-      {
-        id: "workflow-one",
-        kind: "workflow",
-        place: product,
-        name: "每周汇总",
-        setter: null,
-        standing: "active",
-        lastRun: null,
-      },
-    ]),
-    notice: largeGroupNotice,
+    places: places([web, product, support]),
+    bindings: { items: [workflow] },
   },
   unknownEligibility: {
-    places: { ...page([web]), incomplete: true },
-    bindings: { ...page([]), incomplete: true },
-    notice: largeGroupNotice,
+    places: places([web], true),
+    bindings: { items: [], incomplete: true },
   },
-  largeGroup: {
-    places: page([web]),
-    bindings: page([]),
-    notice: largeGroupNotice,
+  largeGroup: { places: places([web]), bindings: { items: [] } },
+  placeWithoutBinding: { places: places([support]), bindings: { items: [] } },
+  paused: {
+    places: places([product]),
+    bindings: {
+      items: [
+        { ...workflow, standing: "paused", pauseReason: { code: "budget" } },
+      ],
+    },
   },
-  placeWithoutBinding: {
-    places: page([support]),
-    bindings: page([]),
-    notice: largeGroupNotice,
+  lastRunLinked: {
+    places: places([product]),
+    bindings: {
+      items: [
+        {
+          ...workflow,
+          lastRun: {
+            at: 1700000000000,
+            outcome: "delivered",
+            run: { turn_id: "fixture-turn", scope: "fixture:chat:group" },
+          },
+        },
+      ],
+    },
+  },
+  lastRunWithoutLink: {
+    places: places([product]),
+    bindings: {
+      items: [
+        {
+          ...workflow,
+          lastRun: { at: 1700000000000, outcome: "answered", run: null },
+        },
+      ],
+    },
   },
 } satisfies Record<string, Fixture>;

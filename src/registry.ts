@@ -14,7 +14,11 @@ import type { MemberChange } from "./web/member-types";
 import { applyInvitations, manageMembers } from "./web/members";
 import { LinkLookupUnavailable, liveChatName } from "./person-links/directory";
 import { lookupRecord } from "./person-links/lookup-record";
-import { linkingEnabled } from "./person-links/types";
+import { decodeChat, linkingEnabled, type ChatPerson } from "./person-links/types";
+import { problem, unavailable, type BrowserAction, type ChatAction, type LinkResponse } from "./person-links/flow-types";
+import { isOn } from "./connectors/off";
+import { PersonLinks } from "./person-links/store";
+import { sendToPerson } from "./connectors/feishu-api";
 import type { ViewerLink } from "./person-identity";
 import { WEB_SCHEMA, SESSION_SECONDS, randomToken, digest, webViewer, claimOwner, pendingOwner } from "./web/accounts";
 import type { Env } from "./env";
@@ -670,6 +674,158 @@ export class Registry extends DurableObject<Env> {
       sql.exec("INSERT INTO web_sessions VALUES (?, ?, ?)", hash, identity.sub, now + SESSION_SECONDS * 1000);
       return { token };
     });
+  }
+
+  #identityStore?: PersonLinks;
+  get #links() {
+    return (this.#identityStore ??= new PersonLinks(this.ctx.storage));
+  }
+
+  async personLinkWeb(
+    tenant: string,
+    session: string,
+    action: BrowserAction,
+    ingress = "",
+  ): Promise<LinkResponse> {
+    if (!linkingEnabled(this.env, tenant))
+      return action.kind === "status" ? { status: 200, body: unavailable } : problem(404, "linking_unavailable");
+    const hash = await digest(session);
+    const who = this.#links.webUser(tenant, hash);
+    if (!who) return problem(404, "not_found");
+    switch (action.kind) {
+      case "status":
+        return this.#links.status(tenant, who);
+      case "issue":
+        return this.#links.issue(tenant, who, await digest(ingress));
+      case "challenge":
+        return this.#links.challenge(tenant, who, action.attempt);
+      case "cancel":
+        return this.#links.cancel(tenant, who, action.attempt);
+      case "confirm": {
+        const chat = this.#links.confirmedChat(tenant, who, action.attempt);
+        let name: string | null = null;
+        if (chat) {
+          try {
+            name = await liveChatName(this.env, chat);
+          } catch (failure) {
+            if (failure instanceof LinkLookupUnavailable && failure.reason === "permission")
+              await this.#directoryGuide(tenant, chat);
+            return problem(503, "chat_verification_unavailable");
+          }
+        }
+        if (chat && !name) return problem(503, "chat_verification_unavailable");
+        await this.#seeTo(Date.now());
+        const result = this.#links.confirmBrowser(tenant, who, action.attempt, chat ?? null, name);
+        await this.#seeTo(Date.now());
+        return result;
+      }
+      case "list":
+      case "remove": {
+        const entry = { issuer: "web", realm: tenant, subject: who.person };
+        const checked = this.#links.canManage(tenant, who) ? null : await this.lookupViewerLink(tenant, entry);
+        if (!this.#links.webUser(tenant, hash) || !this.#links.canManage(tenant, who, checked?.generation))
+          return problem(404, "not_found");
+        if (action.kind === "list") return this.#links.list(tenant, action.after);
+        await this.#seeTo(Date.now());
+        const result = this.#links.remove(tenant, who, action.generation, action.link, checked?.generation);
+        await this.#seeTo(Date.now());
+        return result;
+      }
+      case "unlink": {
+        await this.#seeTo(Date.now());
+        const result = this.#links.remove(tenant, who, action.generation);
+        await this.#seeTo(Date.now());
+        return result;
+      }
+    }
+  }
+
+  async #directoryGuide(tenant: string, who: ChatPerson) {
+    this.#links.directoryGuide(tenant, who);
+    await this.#seeTo(Date.now());
+  }
+
+  async knownLinkCodes(tenant:string,codes:string[],message?:{app:string;org:string;id:string}) {
+    if (!linkingEnabled(this.env,tenant) || !this.ctx.storage.sql.exec("SELECT 1 FROM sqlite_master WHERE name='person_link_attempts'").toArray().length) return false;
+    return this.#links.knownCodes(tenant,codes,message);
+  }
+  async personLinkPlain(
+    tenant: string,
+    who: ChatPerson,
+    event: string,
+    room: string,
+    at: number,
+    reply: { kind: "confirm" | "refuse"; specific: boolean },
+  ): Promise<boolean> {
+    if (!linkingEnabled(this.env, tenant) || !isOn(this.env, "feishu")) return false;
+    const pending = await this.#links.plainAttempt(tenant, who, event, room, at);
+    if (!pending) return false;
+    if ("seen" in pending) return !!pending.consume;
+    const brain = this.env.BRAIN.getByName(scopeName({ tenant, kind: "user", id: who.subject }));
+    const ambiguous = !reply.specific && (await brain.hasPendingFeishuQuestion(tenant, who, room, pending.promptAt));
+    await this.personLinkChat(
+      tenant,
+      who,
+      event,
+      ambiguous ? { kind: "clarify" } : { kind: reply.kind, attempt: pending.attempt },
+      room,
+    );
+    return !ambiguous;
+  }
+
+  async personLinkChat(tenant: string, sender: ChatPerson, event: string, action: ChatAction, room?: string) {
+    if (!linkingEnabled(this.env, tenant) || !isOn(this.env, "feishu")) return;
+    const app = await this.feishuApp(sender.app);
+    if (app?.tenant !== tenant) return;
+    let label: string | null = null,
+      permission = false;
+    if (action.kind === "confirm" && this.#links.claimedBy(tenant, sender, action.attempt)) {
+      try {
+        label = await liveChatName(this.env, sender);
+      } catch (failure) {
+        if (failure instanceof LinkLookupUnavailable && failure.reason === "permission") {
+          permission = true;
+          await this.#directoryGuide(tenant, sender);
+        }
+      }
+    }
+    await this.#seeTo(Date.now());
+    const consumed=await this.#links.chat(tenant, sender, event, action, label ?? undefined, room, permission);
+    await this.#seeTo(Date.now());
+    return consumed;
+  }
+
+  async #deliverLinkNotices(now: number): Promise<number | null> {
+    const tenants = (this.env.PERSON_IDENTITY_LINKING ?? "").split(/[\s,]+/).filter(Boolean);
+    if (
+      !tenants.length ||
+      !this.ctx.storage.sql.exec("SELECT 1 FROM sqlite_master WHERE name='person_link_notices'").toArray().length
+    )
+      return null;
+    for (const row of this.#links.due(now, tenants)) {
+      try {
+        if (row.target.startsWith("[")) {
+          if (!isOn(this.env, "feishu")) {
+            this.#links.retry(row.id, row.tries);
+            continue;
+          }
+          const chat = decodeChat(row.target);
+          if ((await this.feishuApp(chat.app))?.tenant !== row.tenant) {
+            this.#links.delivered(row.id);
+            continue;
+          }
+          await sendToPerson(this.env, chat.app, chat.subject, row.id, { text: row.text });
+        } else {
+          const brain = this.env.BRAIN.getByName(scopeName({ tenant: row.tenant, kind: "user", id: row.target }));
+          if (!(await brain.webIdentityNotice(row.tenant, row.target, row.id, row.text)))
+            throw new Error("private notice unavailable");
+        }
+        this.#links.delivered(row.id, true);
+      } catch {
+        this.#links.retry(row.id, row.tries);
+      }
+    }
+    return this.#links.nextNotice(tenants);
   }
 
   /** RPC serializes errors without subclass fields; preserve the reason explicitly across this one boundary. */
@@ -1582,8 +1738,10 @@ export class Registry extends DurableObject<Env> {
     if (guidanceEnabled(this.env)) await this.#setup.due();
     const next = sql.exec<{ at: number | null }>("SELECT MIN(at) AS at FROM (SELECT MIN(give_back_at) AS at FROM chat_link_tokens UNION ALL SELECT MIN(created_at) + ? FROM chat_link_visits UNION ALL SELECT MIN(tell_at) FROM chat_link_invitations UNION ALL SELECT MIN(next_at) FROM watch_handoffs UNION ALL SELECT MIN(received_at) FROM watch_intake WHERE done = 0)", CHAT_LINK_VISIT_MS).one().at;
     // (And the waiting watches' own times, apart: SQLite takes only so many parts in one compound SELECT.)
+    const identityNext = await this.#deliverLinkNotices(now);
     const waits = [
       this.#directory ? await this.#backfillDirectory() : null,
+      identityNext,
       guidanceEnabled(this.env) ? this.#setup.next() : null,
       sql.exec<{ at: number | null }>("SELECT MIN(next_at) AS at FROM installation_checks").one().at,
       sql.exec<{ at: number | null }>("SELECT MIN(next_at) AS at FROM watch_notices").one().at,

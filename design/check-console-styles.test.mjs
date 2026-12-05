@@ -40,3 +40,12 @@ test("checks both branches of inline styles and paint attributes", () => {
     'const row = <svg fill="blue" style={{ borderRadius: 3, color: ok ? "#ddd" : "var(--aoa-ink)", zIndex: -1 }} />';
   assert.equal(issues("sample.tsx", source).length, 4);
 });
+
+test("agent instructions use the workspace name in text and labels", () => {
+  assert.equal(
+    issues("sample.tsx", 'const content = <span aria-label="找助手">发给助手</span>').length,
+    2,
+  );
+  assert.equal(issues("sample.ts", "const text = `发送给${name}助手`").length, 1);
+  assert.deepEqual(issues("sample.tsx", "const content = <span>发给{name}</span>"), []);
+});

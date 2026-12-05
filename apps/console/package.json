@@ -5,7 +5,8 @@
   "scripts": {
     "dev": "vp dev",
     "build": "vp build",
-    "check": "tsc --noEmit"
+    "check": "tsc --noEmit",
+    "test": "vitest run"
   },
   "dependencies": {
     "@tabler/icons-react": "3.55.0",

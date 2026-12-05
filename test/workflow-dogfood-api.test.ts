@@ -1,8 +1,10 @@
 import { LinkLookupUnavailable } from "../src/person-links/lookup";
+import { browser, identityPath, setup as setupLink } from "./person-link-fixture";
+import { request as webRequest } from "./web-session";
 import type { OperationRequest } from "../src/connectors/github-operation";
 import type { OperationalWorkflowDetail, WorkflowDetail, WorkflowItem } from "../src/workflow-types";
 import { env, exports } from "cloudflare:workers";
-import { runInDurableObject } from "cloudflare:test";
+import { runInDurableObject, runDurableObjectAlarm } from "cloudflare:test";
 import { BrainStore } from "../src/brain/store";
 import { TurnRuns } from "../src/brain/turn-runs";
 import { sameEntry, type RunPanel } from "../src/run-panel";
@@ -1123,7 +1125,7 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
     expect((await browser(flow + "/stop", "POST", stop)).status).toBe(404);
   }, 15_000);
 
-  async function linkedBrowser(member: Member) {
+  async function signedInBrowser() {
     const db = registry(env as unknown as Env);
     const sub = crypto.randomUUID(),
       email = sub + "@gmail.com";
@@ -1154,6 +1156,30 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
     if (!session || !("token" in session)) throw new Error("expected an invited member");
     const account = (await db.webViewer(session.token))!;
     const web = { issuer: "web", realm: TENANT, subject: account.person };
+    const browser = (
+      path: string,
+      method = "GET",
+      headers: Record<string, string> = {},
+      body?: object,
+    ) =>
+      exports.default.fetch(
+        new Request(env.PUBLIC_ORIGIN + "/v1/web/agents/" + TENANT + "/" + path, {
+          method,
+          headers: {
+            Cookie: "__Host-aoa-session=" + session.token,
+            Origin: env.PUBLIC_ORIGIN!,
+            "X-AOA-Web": "1",
+            "Content-Type": "application/json",
+            ...headers,
+          },
+          body: body && JSON.stringify(body),
+        }),
+      );
+    return { web, browser };
+  }
+
+  async function linkedBrowser(member: Member) {
+    const { web, browser } = await signedInBrowser();
     const chat = entry(member);
     let generation = 1,
       connected = false;
@@ -1176,27 +1202,87 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
       generation++;
       connected = false;
     }
-    const browser = (
-      path: string,
-      method = "GET",
-      headers: Record<string, string> = {},
-      body?: object,
-    ) =>
-      exports.default.fetch(
-        new Request(env.PUBLIC_ORIGIN + "/v1/web/agents/" + TENANT + "/" + path, {
-          method,
-          headers: {
-            Cookie: "__Host-aoa-session=" + session.token,
-            Origin: env.PUBLIC_ORIGIN!,
-            "X-AOA-Web": "1",
-            "Content-Type": "application/json",
-            ...headers,
-          },
-          body: body && JSON.stringify(body),
-        }),
-      );
     return { web, chat, browser, connect, unlink, lookup };
   }
+
+  it("links a web member in a signed Feishu DM, revokes and stops their group workflow, then refuses both actions after unlink", async () => {
+    const fixture = await authorizeMember();
+    const { member, row, group } = fixture;
+    const chat = await activate(fixture, PRIVATE);
+    const { browser, web } = await signedInBrowser();
+    const grantList = "connectors/github/authorizations";
+    const grantPath = grantList + "/" + row.id;
+    const visibleGrantIds = async () => {
+      const response = await browser(grantList);
+      expect(response.status).toBe(200);
+      const { authorizations } = await response.json<{ authorizations: Row[] }>();
+      return authorizations.map(grant => grant.id);
+    };
+    expect(await visibleGrantIds()).not.toContain(row.id);
+
+    const issued = await browser("identity/code", "POST", {}, {});
+    expect(issued.status).toBe(201);
+    const { code, attempt } = await issued.json<{ code: string; attempt: string }>();
+    const dm = member.at();
+    await dm.saysViaFeishu("/link " + code);
+    await runDurableObjectAlarm(registry(env as unknown as Env));
+    await dm.saysViaFeishu("确认关联");
+    const challenge = await browser("identity/challenge?attempt=" + encodeURIComponent(attempt));
+    expect(challenge.status).toBe(200);
+    expect(await challenge.json()).toMatchObject({ state: "awaiting_browser", display_name: "Test colleague" });
+    expect(await visibleGrantIds()).not.toContain(row.id);
+    const confirmed = await browser("identity/confirm", "POST", {}, { attempt });
+    expect(confirmed.status).toBe(200);
+    const identity = await browser("identity");
+    expect(await identity.json()).toMatchObject({ link: { state: "linked" }, linked_entry_kinds: ["feishu"] });
+
+    expect(await visibleGrantIds()).toContain(row.id);
+    const workflows = await listWorkflows(browser);
+    const workflow = workflows.find(item => item.scope.id === group && item.name === name)!;
+    expect(workflow).toMatchObject({ status: "active" });
+    const workflowPath = "workflows/" + workflow.id;
+    const visibleGrant = await browser(grantPath);
+    expect(visibleGrant.status).toBe(200);
+    const { authorization } = await visibleGrant.json<Row>();
+    const remove = () => browser(grantPath, "DELETE", {
+      "If-Match": '"' + authorization.version + '"',
+      "Idempotency-Key": "dogfood-revoke",
+    });
+    const sentBefore = world.sent.length;
+    expect((await remove()).status).toBe(200);
+    await rest(chat.stub);
+    const paused = await browser(workflowPath);
+    expect(paused.status).toBe(200);
+    expect(await paused.json()).toMatchObject({ status: "paused", pauseReason: { code: "grant_revoked" } });
+    const notices = world.sent.slice(sentBefore).filter(message =>
+      message.type === "text" && String(message.content.text).includes("授权已撤销"),
+    );
+    expect(notices.map(message => message.to)).toEqual([group]);
+    expect(notices[0].content.text).toContain(name);
+
+    const stop = () => browser(workflowPath + "/stop", "POST", {
+      "If-Match": paused.headers.get("etag")!,
+      "Idempotency-Key": "dogfood-stop",
+    });
+    const stopped = await stop();
+    expect(stopped.status).toBe(200);
+    expect(await stopped.json()).toMatchObject({ id: workflow.id, status: "stopped" });
+    const receipts = await rowsOf(chat.stub, "SELECT value FROM team_workflows WHERE kind='console-stop'");
+    expect(receipts.map(receipt => JSON.parse(receipt.value).attribution)).toEqual([
+      { actor: web, on_behalf_of: entry(member) },
+    ]);
+
+    // Replay the same two requests on each side of unlink, including the original ETags and keys.
+    expect((await remove()).status).toBe(200);
+    expect((await stop()).status).toBe(200);
+    const unlinked = await browser("identity/unlink", "POST", { "If-Match": identity.headers.get("etag")! }, {});
+    expect(unlinked.status).toBe(200);
+    expect(await (await browser("identity")).json()).toMatchObject({ link: { state: "none" } });
+    expect((await browser(workflowPath)).status).toBe(404);
+    expect((await listWorkflows(browser)).map(item => item.id)).not.toContain(workflow.id);
+    expect((await remove()).status).toBe(404);
+    expect((await stop()).status).toBe(404);
+  }, 15_000);
 
   it("reads and revokes only the linked member's authorization and refuses the click after unlink", async () => {
     const { member, other, row, key } = await authorizeMember();
@@ -1686,5 +1772,36 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
     }
   }, 15_000);
 
-  it.todo("GET /v1/web/agents/{agent}/identity reports the web member's linked chat identity");
+
+});
+
+it("GET /v1/web/agents/{agent}/identity reports unavailable, none, pending, then the confirmed display name", async () => {
+  const off = await browser("identity-acceptance-off");
+  const status = async (tenant: string, cookie: string) => {
+    const response = await webRequest(identityPath(tenant), undefined, cookie);
+    expect(response.status).toBe(200);
+    return response.json();
+  };
+  expect(await status("identity-acceptance-off", off.cookie)).toEqual({
+    linking: "unavailable", link: { state: "none" }, linked_entry_kinds: [],
+  });
+  const { web, dm, base, issue, tenant } = await setupLink("identity-acceptance");
+  try {
+    expect(await status(tenant, web.cookie)).toEqual({
+      linking: "available", link: { state: "none" }, linked_entry_kinds: [],
+    });
+    const code = await issue(web.cookie);
+    expect(await status(tenant, web.cookie)).toEqual({
+      linking: "available", link: { state: "pending", expires_at: code.expires_at }, linked_entry_kinds: [],
+    });
+    await dm("/link " + code.code);
+    await runDurableObjectAlarm(registry(env as unknown as Env));
+    await dm("确认");
+    expect((await webRequest(base() + "/confirm", { attempt: code.attempt }, web.cookie)).status).toBe(200);
+    expect(await status(tenant, web.cookie)).toEqual({
+      linking: "available", link: { state: "linked", display_name: "Test colleague" }, linked_entry_kinds: ["feishu"],
+    });
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });

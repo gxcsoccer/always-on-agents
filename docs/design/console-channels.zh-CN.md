@@ -98,9 +98,12 @@ type WorkSummary = {
   needsMe: boolean
   run: RunReference | null
 }
-type Page<T> = { items: T[]; nextCursor: string | null }
+type Page<T> = { items: T[]; nextCursor?: string; incomplete?: true }
+type PlacesPage = Page<Place> & { notices?: ["large_groups_omitted"] }
 type Badge = { count: number } | { atLeast: 100 } | { pending: true }
 ```
+
+试用期间，每个地点列表响应都带有 `large_groups_omitted` 提示码，控制台据此显示固定文案。最后一页省略 `nextCursor`，与工作流列表一致。
 
 目录基础层接受按智能体配置的 JSON，例如 `CONSOLE_CHANNEL_DIRECTORY={"pilot-agent":{"mode":"shadow","viewers":[]}}`。未设置或设为 `off` 时关闭。影子模式采集经过验证的原生地点和绑定版本，注册表每次定时唤醒最多回填十二个所有者。内部 `directoryProgress(agent)` RPC 返回待回填数、最近一次确认时间和当时的重放延迟（毫秒）。基础层在两种模式下都沿用现有 HTTP 路由。通用 webhook 缺少经过验证的归属记录，暂时省略。
 
