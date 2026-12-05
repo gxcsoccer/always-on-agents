@@ -191,11 +191,11 @@ export async function handleWeb(request: Request, env: Env, path: string[]): Pro
       return error("请检查消息和引用。", 400);
     const messageId = data.id,
       text = data.text.trim();
-    const result = await workSpan("web.message", { "aoa.message.id": messageId }, () =>
+    const result = await workSpan("web.message", { "aoa.message.id": messageId }, async () =>
       brain.webPost(messageId, text, data.replyTo as string | undefined),
     );
-    return result === "accepted"
-      ? json({ accepted: true }, 202)
+    return typeof result === "object"
+      ? json(result, 202)
       : error(result === "missing" ? "原消息已不可见。" : "消息标识已被使用。", 409);
   }
   const direction = url.searchParams.has("after") ? "after" : "before";

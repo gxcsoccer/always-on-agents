@@ -555,7 +555,16 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
     });
     const active = await browser(flow);
     expect(active.status).toBe(200);
-    expect(await active.json()).toMatchObject({ status: "active", recentTurns: [expect.anything()] });
+    const runningWorkflow = await active.json<WorkflowDetail>();
+    expect(runningWorkflow).toMatchObject({ status: "active", recentTurns: [expect.anything()] });
+    const turn = runningWorkflow.recentTurns[0];
+    if (env.RUN_OUTCOMES === "record") {
+      expect(turn.run).toMatchObject({ turn_id: expect.any(String), scope: expect.any(String) });
+      const ref = turn.run!;
+      const panel = await browser("runs/" + ref.turn_id + "?" + new URLSearchParams({ scope: ref.scope }));
+      expect(panel.status).toBe(200);
+      expect(await panel.json()).toMatchObject({ turn_id: ref.turn_id });
+    } else expect(turn).not.toHaveProperty("run");
     // The chat-side owner revokes. The unlinked web account can only observe its effect.
     expect((await revoke(key, member, row.id, row.authorization.version!, "member-revoke")).status).toBe(200);
     const beforeReview = modelCalls.length;

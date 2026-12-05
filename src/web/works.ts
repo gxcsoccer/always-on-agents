@@ -1,4 +1,5 @@
 import type { ApprovalQuestion } from "../connectors/types";
+import { canonicalTurnIdSql } from "../brain/turn-runs";
 import { resultLead } from "./work-result";
 import type { WorkSpan } from "../work-trace";
 import { type BrainStore } from "../brain/store";
@@ -89,9 +90,14 @@ function summary(row: WorkRow) {
   };
 }
 export function listWorks(s: BrainStore) {
-  return s
-    .rows<WorkRow>(projection + " ORDER BY t.updated_at DESC,t.id", webSessionKey, s.scope().id)
-    .map(summary);
+  const ref = s.turns ? ", " + canonicalTurnIdSql("task", "visible.id") + " AS turn_id" : "";
+  const rows = s.rows<WorkRow & { turn_id?: string | null }>(
+    `SELECT visible.*${ref} FROM (${projection}) visible ORDER BY visible.updated_at DESC,visible.id`,
+    webSessionKey, s.scope().id,
+  );
+  return rows.map(row => row.turn_id === undefined ? summary(row) : {
+    ...summary(row), run: row.turn_id ? { turn_id: row.turn_id, scope: s.scopeName() } : null,
+  });
 }
 export function workRow(s: BrainStore, id: string) {
   return s.rows<WorkRow>(projection + " AND t.id=?3", webSessionKey, s.scope().id, id)[0];
