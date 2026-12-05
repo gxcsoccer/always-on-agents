@@ -76,25 +76,25 @@ function WorkflowIndex({ agent, params, navigate, onExpired }: Props) {
                 >
                   <span>
                     <b>{item.name}</b>
-                    <small>{trigger(item, true)}</small>
+                    <small title={trigger(item, true)}>{trigger(item, true)}</small>
+                    {pauseNotice(item) && <small title={pauseNotice(item)}>{pauseNotice(item)}</small>}
                   </span>
                   <span>
                     <b data-level={item.status === "paused" ? "unsure" : undefined}>
                       {state(item)}
                     </b>
-                    {why(item) && <small>{why(item)}</small>}
-                    {pauseNotice(item) && <small>{pauseNotice(item)}</small>}
+                    {why(item) && <small title={why(item)}>{why(item)}</small>}
                   </span>
                   <span>
                     <b data-level={usage(item).atLimit ? "unsure" : undefined}>
                       {usage(item).label}
                     </b>
-                    <small>{usage(item).detail}</small>
+                    <small title={usage(item).detail}>{usage(item).detail}</small>
                   </span>
                   <span>
                     <span className="workflow-mobile-label">最近运行</span>
                     <b>{item.lastTurn ? runStatus(item.lastTurn.outcome).label : "还没有运行"}</b>
-                    {item.lastTurn?.at != null && <small>{dateTime(item.lastTurn.at)}</small>}
+                    {item.lastTurn?.at != null && <small title={dateTime(item.lastTurn.at)}>{dateTime(item.lastTurn.at)}</small>}
                   </span>
                 </a>
               ))}

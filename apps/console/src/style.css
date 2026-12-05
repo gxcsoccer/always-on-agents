@@ -1536,6 +1536,7 @@ blockquote {
 .workflow-row { padding:var(--aoa-space-4) var(--aoa-space-3); text-decoration:none; color:var(--aoa-ink); border-bottom:1px solid var(--aoa-line); }
 .workflow-row:hover { background:var(--aoa-hover); }
 .workflow-row > span { min-width:0; overflow-wrap:anywhere; }
+.workflow-row small { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .workflow-row b { font:var(--aoa-type-body-strong); }
 .workflow-page small { display:block; margin-top:var(--aoa-space-1); font:var(--aoa-type-caption); color:var(--aoa-secondary); }
 .workflow-page .workflow-no-runs { padding:var(--aoa-space-4); }
