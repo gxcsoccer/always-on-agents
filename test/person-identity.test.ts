@@ -12,7 +12,7 @@ it("keeps the signed-in entry as the only viewer before link storage is enabled"
 
 it("retains the authenticated web actor and inherits admin only through a live link", async () => {
   const tenant = "viewer-link";
-  const email = "viewer-link@example.test";
+  const email = `${crypto.randomUUID()}@gmail.com`;
   const invitation = await invite(tenant, email);
   const cookie = await member("viewer-link-sub", email);
   expect((await request("web/invitations/accept", { invite: invitation }, cookie)).status).toBe(200);
