@@ -215,12 +215,12 @@ export function ChatIdentityPanel({
           <PanelRow
             title={
               view.state === "unverified"
-                ? "暂时无法确认聊天身份，稍后重试"
+                ? "暂时无法确认聊天身份"
                 : "暂时无法核对聊天身份"
             }
             action={
               <Button disabled={busy} onClick={refresh}>
-                重新查看
+                {view.state === "unverified" ? "重试" : "重新查看"}
               </Button>
             }
           />

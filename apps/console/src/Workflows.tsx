@@ -101,7 +101,7 @@ function WorkflowIndex({ agent, params, navigate, onExpired }: Props) {
             </div>
           )}
           {feed.data.incomplete && (
-            <p className="workflow-list-note">部分会话暂时无法确认，未在此列出。</p>
+            <p className="workflow-note">部分会话暂时无法确认，未在此列出。</p>
           )}
           <div className="access-pager">
             {cursor && <Button onClick={() => navigate(base)}>回到首页</Button>}
@@ -242,10 +242,10 @@ function WorkflowView({ agent, id, params, navigate, onExpired, works }: Props &
           </p>
         ) : detail && "view" in detail ? (
           <div className="workflow-heading">
-            <PageHeader
-              title={state(detail)}
-              description="这条工作流设在私聊里，这里只显示状态。"
-            />
+            <div>
+              <PageHeader title="私聊里的工作流" description={"状态 · " + state(detail)} />
+              <p className="workflow-note">这条工作流设在私聊里，这里只显示状态。</p>
+            </div>
             {stopControl}
           </div>
         ) : !item ? (

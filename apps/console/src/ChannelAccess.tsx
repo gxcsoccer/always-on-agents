@@ -86,7 +86,7 @@ export function MyAuthorizations({
         (list.error === "chat_verification_unavailable" || identity.data?.link?.state === "linked")) ? (
         <Panel title="GitHub">
           <PanelRow
-            title="暂时无法确认聊天身份，稍后重试"
+            title="暂时无法确认聊天身份"
             action={
               <Button
                 onClick={() => {
@@ -94,7 +94,7 @@ export function MyAuthorizations({
                   list.refresh();
                 }}
               >
-                重新查看
+                重试
               </Button>
             }
           />
@@ -230,10 +230,12 @@ function AuthorizationDetail({ name, agent, id, onExpired, navigate }: Props & {
         <Panel title="已撤销本地授权">
           <PanelRow
             title={receipt.pending ? "正在通知受影响的工作" : "撤销已完成"}
-            description={[
-              receipt.pending ? "部分工作尚未确认暂停。" : name + "已停止使用这项授权。",
-              receipt.affects.hasHiddenDependents && hiddenImpactNote,
-            ].filter(Boolean).join(" ")}
+            description={
+              <>
+                {receipt.pending ? "部分工作尚未确认暂停。" : name + "已停止使用这项授权。"}
+                {receipt.affects.hasHiddenDependents && <><br />{hiddenImpactNote}</>}
+              </>
+            }
           />
         </Panel>
       ) : detail.error || (detail.data && !mine) ? (
