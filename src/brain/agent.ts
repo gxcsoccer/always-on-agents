@@ -1,3 +1,4 @@
+import { projectBindings, type BindingKey } from "./directory-bindings";
 import { BrainChannelDirectory } from "./channel-directory";
 import { directoryPilot } from "../channel-directory-config";
 import type { DirectoryChange } from "../channel-directory-index";
@@ -1021,6 +1022,10 @@ export class BrainAgent extends DurableObject<Env> {
     const record = this.#store.turns.get(id)!;
     if (result === "stopped") await this.#wakeBy(Date.now());
     return {result, panel:this.#store.turns.panel(record,access.detailed,false,access.audience)};
+  }
+
+  async directoryBindings(viewer: ConnectorViewer, origin: string, keys: BindingKey[]) {
+    return this.#directory ? projectBindings(this.#store,this.env,viewer,origin,keys) : [];
   }
 
   async directoryPrepare() { return this.#directory ? {changes:this.#directory.prepare(),lag:this.#directory.lag()} : null; }

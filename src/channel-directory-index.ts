@@ -53,6 +53,7 @@ export class ChannelDirectoryIndex {
       CREATE TABLE IF NOT EXISTS directory_witnesses(place TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS directory_link_state(place TEXT PRIMARY KEY,versions TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS directory_scanned(owner TEXT PRIMARY KEY,checked INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS directory_excluded(place TEXT PRIMARY KEY,revision INTEGER NOT NULL,reason TEXT NOT NULL,expires INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS directory_progress(tenant TEXT PRIMARY KEY,last_ack_at INTEGER NOT NULL,replay_lag_ms INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS directory_backfill(owner TEXT PRIMARY KEY,retry INTEGER NOT NULL);
       CREATE VIEW IF NOT EXISTS directory_owners AS SELECT tenant,name,first_at FROM scopes WHERE kind IN ('user','chat')
@@ -199,6 +200,7 @@ export class ChannelDirectoryIndex {
     if (kind !== "chat" || !Number.isSafeInteger(at) || at <= 0) return;
     this.storage.transactionSync(() => {
       const place = this.place(owner, { channel: "feishu_group", realm });
+      this.sql.exec("DELETE FROM directory_excluded WHERE place=?",place);
       if (op === "installed" || op === "removed") {
         this.sql.exec(
           "UPDATE directory_places SET active=?,changed=?,revision=revision+1 WHERE place=? AND (changed<? OR (changed=? AND active>?))",
@@ -237,6 +239,8 @@ export class ChannelDirectoryIndex {
     admin: boolean,
     after: string,
     limit: number,
+    only?: string,
+    snapshot = Number.MAX_SAFE_INTEGER,
   ) {
     return this.sql
       .exec<{
@@ -248,18 +252,19 @@ export class ChannelDirectoryIndex {
         revision: number;
       }>(
         `WITH eligible(place) AS (
-      SELECT place FROM directory_people WHERE tenant=?1 AND person=?2 AND active=1 AND place>?5
+      SELECT place FROM directory_people WHERE tenant=?1 AND person=?2 AND active=1 AND place>?5 AND (?7 IS NULL OR place=?7)
       UNION SELECT e.place FROM directory_people e JOIN directory_places p ON p.place=e.place
-        WHERE e.tenant=?1 AND e.person=?3 AND e.active=1 AND p.channel='feishu_group' AND e.place>?5
-      UNION SELECT place FROM directory_places WHERE ?4 AND tenant=?1 AND channel='feishu_group' AND active=1 AND place>?5)
+        WHERE e.tenant=?1 AND e.person=?3 AND e.active=1 AND p.channel='feishu_group' AND e.place>?5 AND (?7 IS NULL OR e.place=?7)
+      UNION SELECT place FROM directory_places WHERE ?4 AND tenant=?1 AND channel='feishu_group' AND active=1 AND place>?5 AND (?7 IS NULL OR place=?7))
       SELECT p.place,p.owner,p.origin,p.channel,p.realm,p.revision FROM eligible e JOIN directory_places p ON p.place=e.place
-      WHERE p.tenant=?1 AND p.active=1 AND (p.channel<>'feishu_group' OR p.changed>0
+      WHERE p.tenant=?1 AND p.active=1 AND p.rowid<=?8 AND (p.channel<>'feishu_group' OR p.changed>0
       OR EXISTS(SELECT 1 FROM directory_witnesses w WHERE w.place=p.place)
       OR EXISTS(SELECT 1 FROM directory_people e WHERE e.place=p.place)
       OR EXISTS(SELECT 1 FROM directory_bindings b WHERE b.place=p.place)
       OR EXISTS(SELECT 1 FROM chat_repo_links l JOIN github_installations i ON i.tenant=l.tenant AND i.installation_id=l.installation
         WHERE l.tenant=p.tenant AND l.chat=substr(p.owner,length(p.tenant)+7) AND l.repo_id_source='verified'
         AND l.repo_id IS NOT NULL AND l.app_id=json_extract(p.realm,'$[0]') AND l.tenant_key=json_extract(p.realm,'$[1]')))
+      AND NOT EXISTS(SELECT 1 FROM directory_excluded x WHERE x.place=p.place AND x.revision=p.revision AND x.expires>?9 AND (x.reason='absent' OR NOT ?4))
       ORDER BY e.place LIMIT ?6`,
         tenant,
         entryKey(primary),
@@ -267,6 +272,8 @@ export class ChannelDirectoryIndex {
         Number(admin),
         after,
         limit,
+        only ?? null,
+        snapshot, Date.now(),
       )
       .toArray();
   }
@@ -347,18 +354,19 @@ export class ChannelDirectoryIndex {
 
   // A GitHub installation belongs to this tenant today and the verified link belongs to this realm.
   // The native link version distinguishes two placements of one repository and disappears on unlink.
-  sources(tenant: string, chat: string, realm: string) {
+  sources(tenant: string, chat: string, realm: string, snapshot = Number.MAX_SAFE_INTEGER) {
     const [app, org] = JSON.parse(realm) as [string, string];
     return this.sql
       .exec<{ version: string; repo: string }>(
         `SELECT l.version,l.repo FROM chat_repo_links l
       JOIN github_installations i ON i.installation_id=l.installation AND i.tenant=l.tenant
       WHERE l.tenant=? AND l.chat=? AND l.app_id=? AND l.tenant_key=? AND l.repo_id_source='verified'
-      AND l.repo_id IS NOT NULL ORDER BY l.version`,
+      AND l.repo_id IS NOT NULL AND l.linked_at<=? ORDER BY l.version`,
         tenant,
         chat,
         app,
         org,
+        snapshot,
       )
       .toArray();
   }
