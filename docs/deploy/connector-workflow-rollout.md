@@ -1,0 +1,76 @@
+# Roll out GitHub declarations and team workflows
+
+**English** | [简体中文](connector-workflow-rollout.zh-CN.md)
+
+Start with the existing handlers serving traffic. Change one decision at a time, first on an isolated test Worker, then on the production Worker. Both bindings apply across the target Worker. A test group on the production Worker still shares the production flags. Complete the test acceptance below before enabling the corresponding production stage.
+
+## Change the two bindings
+
+Use a clean checkout of the reviewed, already deployed commit. Record its SHA, the current Worker version, the two deployed binding values and the last known-good stage. Verify that the target configuration matches the deployment, including other variables, storage and container bindings. Set `ROLLOUT_CONFIG` to the absolute path of the standalone Wrangler configuration for that target. The checked-in configuration has no named staging environment. Start the ladder with both flags empty. If the target is partially rolled out, start from its verified matching row.
+
+The shell function sets both plain-text bindings explicitly on each deployment. It keeps other remotely set variables and skips container updates for this flags-only operation. An empty string selects the default for that binding. Record the new values in the target's deployment configuration so that a later ordinary deploy preserves them. [Worker configuration](../../wrangler.jsonc) · [Deployment and Durable Object handoff](../operations.md#deploying)
+
+```sh
+SHADOW='github-read-shadow,github-write-shadow,github-triggers-shadow'
+READ='github-read,github-write-shadow,github-triggers-shadow'
+WRITE='github-read,github-write,github-triggers-shadow'
+LIVE='github-read,github-write,github-triggers'
+
+stage() {
+  pnpm exec wrangler deploy --config "${ROLLOUT_CONFIG:?}" --keep-vars \
+    --containers-rollout none \
+    --var "CONNECTOR_DECLARATIONS:$1" --var "TEAM_WORKFLOWS:$2"
+}
+```
+
+## When to advance or roll back
+
+The times below are recommended **minimum observation periods** for this rollout. Start the clock when the target is serving the new version. Extend it until the listed traffic has actually occurred. At every stage, apply the signal checks below. Hold promotion on an unexplained mismatch or missing evidence. For a wrong audience, unapproved effect or duplicate send, run that row's rollback immediately.
+
+| Stage | Apply | Minimum soak and evidence to advance | Roll back one stage |
+| --- | --- | --- | --- |
+| 1 · Compare all three surfaces | `stage "$SHADOW" ''` | 24 h. Exercise an allowed and a denied read, a write with an approval decision, a review watch and a scheduled tick. Existing handlers produce the expected outcomes once. All three comparisons agree. | `stage '' ''` |
+| 2 · Serve declared reads | `stage "$READ" ''` | 24 h. Verify allowed reads return to the intended audience and loss of access prevents disclosure. Writes and triggers still agree in shadow. | `stage "$SHADOW" ''` |
+| 3a · Serve declared writes | `stage "$WRITE" ''` | 24 h. Exercise a low-impact test write and an approval-required proposal. An ineligible reply produces zero effects. The eligible approval and a duplicate delivery yield exactly one provider effect and a matching receipt. | `stage "$READ" ''` |
+| 3b · Serve declared triggers | `stage "$LIVE" ''` | 24 h **and** one full cycle of the watched timer. Verify a review event, its redelivery, a scheduled tick and a stop. Watch and timer keep their setter and destination. Check notification counts at the destination. | `stage "$WRITE" ''` |
+| 4 · Enable passive workflow definitions | `stage "$LIVE" shadow` | 24 h. Verify a pinned preview and one eligible confirmation in the test environment. A stale or wrong-person confirmation activates nothing. The workflow produces zero model turns and zero sends. Before chat wiring, the private-owner fixtures are the available evidence. | `stage "$LIVE" ''` |
+| 5 · Dispatch confirmed workflows | `stage "$LIVE" dispatch` | 48 h including a UTC day change. For production, require merged Step 4 live wiring on the target and successful test-environment review and CI playbooks. Check one logical turn for a duplicate review plus a CI failure in the same window, at most one approved repair per failure, no sends after stop, receipts and budget accounting across midnight. | `stage "$LIVE" shadow` |
+
+Rolling back changes the handler for subsequent work. Already sent messages, repository writes and receipts persist. Reconcile a claimed write or uncertain delivery with its original owner and provider readback before any further action. Preserve the journal and the generation. [Declaration modes and rollback](../design/connector-manifest.md) · [Workflow lifecycle](../design/team-workflows.md)
+
+## What to watch
+
+Start `pnpm exec wrangler tail --config "${ROLLOUT_CONFIG:?}" --format json` while exercising a case. Use retained Worker logs for the whole soak. Record stage, UTC interval, commit, case counts and outcomes. Keep message bodies and private identifiers out of the rollout report.
+
+| Signal | Interpretation and operator action |
+| --- | --- |
+| `connector_authority: "shadow"` or `connector_policy: "shadow"` | These are JSON fields. Authority disagreement can carry `mismatch: true` **or** unequal `live` and `shadow` values. Policy logs unequal decisions and the tier. Investigate `observer_failed` as missing comparison coverage. Reproduce the same refusal/approval before advancing. [Authority dispatch](../../src/connectors/github-dispatch.ts) · [Authority observer](../../src/connectors/github-authority-shadow.ts) · [Policy comparison](../../src/connector-policy.ts) |
+| `event: "trigger_shadow_mismatch"` or `"trigger_shadow_error"` | Inspect the reported site (watch, timer, probe or budget). An exception or catalogue error also leaves parity unproved. Repeat the matching event or tick in test and check the actual effect. [Trigger comparison](../../src/connector-triggers.ts) · [GitHub trigger adapter](../../src/connectors/github-trigger-dispatch.ts) |
+| `event: "invalid_connector_declarations"` | An unknown entry, an empty list element or two modes for one surface disables **all three** declaration surfaces. The parser reports once per isolate with `fallback: "native"`. Restore the previous row, correct the list and repeat the affected cases. [Flag parser](../../src/connectors/github-dispatch-modes.ts) |
+| Workflow active state `paused` with `reason` | Read the current generation through the authorized workflow owner. `grant_revoked` means a required grant no longer stands. Verify the setter, resource and grant. `hop_limit` means the chain exceeded its configured downstream-hop limit. Inspect the chain and its receipts. Resume with a fresh eligible preview and confirmation. A budget-parked turn waits for capacity. `awaiting_receipt` requires delivery readback. These have separate handling. [Owner status](../../src/brain/team-workflows.ts) · [Dispatcher](../../src/brain/workflow-dispatch.ts) |
+
+## Acceptance before production
+
+### Rehearse with fixtures
+
+Run `CONNECTOR_DECLARATIONS=github-read,github-write,github-triggers TEAM_WORKFLOWS=dispatch pnpm exec vitest run test/workflow-dispatch.test.ts test/team-workflows.test.ts test/github-operations.test.ts test/declared-triggers.test.ts`. Workers SQLite, the turn driver and the approval owner execute locally. Signals, model responses and provider delivery are simulated. CI covers individual shadow modes and selected active combinations. Exercise the mixed settings in the stage table on the test Worker. [CI matrix](../../.github/workflows/ci.yml)
+
+For a signed-event rehearsal, start the GitHub simulator as described in the local guide, then run `RYSTIC_PORT=8080 E2E_SCRIPTED_MODEL=1 pnpm e2e rystic-setter-watch` with its actual port. The repository, Feishu and the model are simulated. This case verifies a watch and redelivery of a PR-open event. [Local e2e setup](../local-runtime-e2e.zh-CN.md)
+
+### Watch → review → approve → stop
+
+Connect a dedicated test Feishu app and group, a GitHub App installed on a disposable repository, and the test Worker's model endpoint. Follow the local guide for authenticated callbacks and webhook delivery. The Worker can be local. Feishu, GitHub, the model and the approval interaction are real in this drill.
+
+1. In the group, ask to watch PR reviews. Use a test PR opened by someone other than the person who will approve the vote. Submit a substantive review, then redeliver that signed event. Wait through the watch's configured delivery window and verify one update in the intended group.
+2. Separately request an approval-required review vote on that PR's current head. Check that a different participant cannot approve it. The original requester approves the specific proposal by its personal approval route. Read back one vote on the expected revision.
+3. Let notifications for the approved vote settle. Stop the watch in the group, submit another review, and verify the stopped watch produces no new notification after its delivery window.
+
+### Review and CI playbooks after Step 4
+
+Once the test Worker contains the live wiring, run `stage "$LIVE" dispatch` on that isolated Worker to begin this drill. Select each bundled playbook, inspect its preview (revision, repository, destination, tools and limits), and confirm as the eligible setter.
+
+1. For PR review, submit feedback on the current head and verify the summary in the chosen group.
+2. For CI, fail a test check on the current head. Inspect the diagnosis and any proposed tested patch. To exercise repair, use a small reproducible failure and the signed-commit capability. Check zero pushes before the eligible repository writer approves the frozen change on the target PR, then verify one push and the resulting checks on the new head. Redeliver the original failure and confirm there is no second repair.
+3. Stop the workflows and repeat an event. Keep redacted delivery counts, approval and GitHub readback for each case. [Bundled playbooks](../../src/connectors/github/workflow-playbooks.ts) · [CI push approval](../design/ci-followup.zh-CN.md)
+
+**Hold production dispatch** until the candidate includes Step 4's chat, verified event, wake and delivery wiring and both live playbooks pass in test. A fixture pass or a quiet log cannot establish that. Never deploy from a dirty checkout, mix deployment targets during a rollback, or bypass the approval owner to make a drill pass.

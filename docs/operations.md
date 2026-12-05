@@ -4,6 +4,8 @@
 
 ## Deploying
 
+For an existing Worker, use the [GitHub declaration and team workflow rollout runbook](deploy/connector-workflow-rollout.md) to change flags, verify a stage and roll it back.
+
 You need a Cloudflare account on the Workers Paid plan (Durable Objects and Containers) with R2 enabled, and a Docker-compatible runtime on the machine you deploy from: `wrangler deploy` builds the sandbox image.
 
 ```bash
