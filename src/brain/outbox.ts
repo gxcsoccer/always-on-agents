@@ -185,7 +185,7 @@ export class Outbox implements Wakes {
       if (about != null && aside.has(about)) continue;
       candidates.push(row.next_at);
       // (The system's words of a watched repository step aside too: what else is said here does not wait for them.)
-      if (isWatchWords(row.idem) || /^workflow(?:-(?:preview|guidance))?:/.test(row.idem)) continue;
+      if (isWatchWords(row.idem) || /^workflow(?:-(?:preview|guidance|grant))?:/.test(row.idem)) continue;
       if (row.interaction == null) break;
       aside.add(row.interaction);
     }
@@ -355,12 +355,12 @@ export class Outbox implements Wakes {
         // has seen it and it is simply not sent. If one was begun, it may have reached people
         // although we never heard so: it is set aside to be found and shown as closed (below).
         if (row.ask && row.closed) {
-          this.#s.sql.exec("UPDATE outbox SET status = ?, error = NULL WHERE id = ? AND status = 'pending'", row.started ? "reconciling" : "withdrawn", row.id);
+          this.#s.sql.exec("UPDATE outbox SET status = ?, text = CASE WHEN private = 1 AND started = 0 THEN '' ELSE text END, error = NULL WHERE id = ? AND status = 'pending'", row.started ? "reconciling" : "withdrawn", row.id);
           continue;
         }
         // The system's words of a watched repository: looked at afresh and written just before each attempt, and never
         // holding up anything else here, whether they wait to be tried again or cannot be found out just now.
-        if (isWatchWords(row.idem) || /^workflow(?:-(?:preview|guidance))?:/.test(row.idem)) {
+        if (isWatchWords(row.idem) || /^workflow(?:-(?:preview|guidance|grant))?:/.test(row.idem)) {
           if (row.next_at > Date.now()) {
             aside.add(Number(row.id));
             continue;
@@ -603,7 +603,7 @@ export class Outbox implements Wakes {
         }
         if (sent && isWatchWords(row.idem)) this.#b.watchSent(row, receipt ?? undefined);
         // (A notice waiting to be answered: answerable from now, by the message as it was delivered.)
-        if (sent && (String(row.idem).startsWith("reminder_confirm:") || String(row.idem).startsWith("workflow:"))) this.#b.noticeSent(String(row.idem), receipt?.subject, sentAt);
+        if (sent && (String(row.idem).startsWith("reminder_confirm:") || String(row.idem).startsWith("workflow:") || String(row.idem).startsWith("workflow-grant:"))) this.#b.noticeSent(String(row.idem), receipt?.subject, sentAt);
         // Archive the actual delivery and its audience together, before the outbox can be cleared.
         if (sent && this.#isConversationMessage(row)) {
           const known = row.id > Number(this.#s.meta("legacy_delivery_through") ?? 0);

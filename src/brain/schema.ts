@@ -668,6 +668,14 @@ export const MIGRATIONS: string[] = [
      baseline TEXT, identity TEXT, skips INTEGER NOT NULL DEFAULT 0
    );
    CREATE TABLE IF NOT EXISTS budget_controls (event INTEGER PRIMARY KEY REFERENCES inbox(id) ON DELETE CASCADE, decision TEXT NOT NULL);`,
+  // Approval and disambiguation prompts contain a person's task or request words. Keep a live
+  // prompt deliverable and its structured question available for the connector's closed card.
+  `UPDATE outbox SET private = 1,
+       error = CASE WHEN status='unverified' AND started=1 AND error='turn_stopped_after_claim' THEN error
+                    WHEN error IS NOT NULL THEN 'delivery failed; the details are not kept' END,
+       text = CASE WHEN status IN ('sent','dead','unverified','void','withdrawn') THEN '' ELSE text END,
+       review = CASE WHEN status IN ('sent','dead','unverified','void','withdrawn') THEN NULL ELSE review END
+     WHERE idem GLOB 'ask:*' OR idem GLOB 'which:*';`,
 ];
 
 /** What a timer's kept place says of when it was set (timer_where.before): before places were kept (its place is made out as it first fires), or that none could be made out then, and it is to be set anew. */

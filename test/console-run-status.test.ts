@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { runOutcomes, outcomeReasons, type RunPanel } from "../src/run-panel";
-import { elapsed, runStatus, sameRun, verdict } from "../apps/console/src/run-status";
+import {
+  awaitingHistory,
+  elapsed,
+  runStatus,
+  sameRun,
+  verdict,
+} from "../apps/console/src/run-status";
 
 describe("reply details", () => {
   it("gives every recorded outcome and reason a visible conclusion", () => {
@@ -17,6 +23,9 @@ describe("reply details", () => {
         expect(verdict(panel).outcome.length).toBeGreaterThan(0);
       }
     }
+    const restored = verdict({outcome:"resumed",reason_code:"grant_restored"} as RunPanel);
+    expect(restored).toMatchObject({label:"已恢复",outcome:"GitHub 授权已恢复，工作流已继续运行。"});
+    expect(restored.level).toBeUndefined();
     expect(runStatus("delivered").level).toBeUndefined();
     expect(runStatus("delivery_unconfirmed").level).toBe("unsure");
     expect(runStatus("send_failed").level).toBe("fail");
@@ -25,6 +34,13 @@ describe("reply details", () => {
     expect(sameRun({ scope: "a", turn_id: "1" }, { scope: "b", turn_id: "1" })).toBe(false);
     expect(sameRun(null, null)).toBe(false);
     expect(sameRun({ scope: "a", turn_id: "1" }, { scope: "a", turn_id: "1" })).toBe(true);
+  });
+  it("reconciles accepted messages only with their own history row or exact scoped turn", () => {
+    const one = { id: "p:1", text: "one", run: { turn_id: "t", scope: "a" } };
+    const two = { id: "p:2", text: "two", run: { turn_id: "t", scope: "b" } };
+    expect(awaitingHistory([one, two], [])).toEqual([one, two]);
+    expect(awaitingHistory([one, two], [{ id: "p:1", run: null }])).toEqual([two]);
+    expect(awaitingHistory([one, two], [{ id: "a:9", run: two.run }])).toEqual([one]);
   });
   it("uses the whole interval and leaves missing terminal duration absent", () => {
     expect(elapsed({ started_at: 1000, ended_at: 3200, outcome: "delivered" }, 9999)).toBe("2 秒");

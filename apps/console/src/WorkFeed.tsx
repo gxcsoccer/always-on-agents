@@ -8,8 +8,12 @@ import { Composer } from "./ui";
 import { WorkPage } from "./WorkPage";
 import type { WorkDetail } from "./work";
 
-export function useWorkFeed<T>(path: string | null, onExpired: () => void) {
-  const [state, setState] = useState<{ path: string; data?: T; error?: string }>();
+export function useWorkFeed<T>(
+  path: string | null,
+  onExpired: () => void,
+  load: (path: string, data: undefined, signal: AbortSignal) => Promise<T> = api<T>,
+) {
+  const [state, setState] = useState<{ path: string; data?: T; error?: string; status?: number }>();
   const [revision, setRevision] = useState(0);
   const refresh = useCallback(() => setRevision((v) => v + 1), []);
   useEffect(() => {
@@ -25,7 +29,7 @@ export function useWorkFeed<T>(path: string | null, onExpired: () => void) {
       clearTimeout(timer);
       reading = true;
       try {
-        const data = await api<T>(path, undefined, controller.signal);
+        const data = await load(path, undefined, controller.signal);
         if (!controller.signal.aborted) setState({ path, data });
       } catch (e) {
         if (controller.signal.aborted) return;
@@ -38,6 +42,7 @@ export function useWorkFeed<T>(path: string | null, onExpired: () => void) {
         setState((old) => ({
           path,
           error,
+          status: e instanceof ApiError ? e.status : undefined,
           data: !inaccessible && old?.path === path ? old.data : undefined,
         }));
       } finally {
@@ -52,9 +57,10 @@ export function useWorkFeed<T>(path: string | null, onExpired: () => void) {
       clearTimeout(timer);
       document.removeEventListener("visibilitychange", read);
     };
-  }, [path, onExpired, revision]);
+  }, [path, onExpired, revision, load]);
   return {
     data: state?.path === path ? state?.data : undefined,
+    status: state?.path === path ? state?.status : undefined,
     error: state?.path === path ? state?.error : undefined,
     refresh,
   };

@@ -4,19 +4,19 @@ export const runOutcomes = [
   "deciding", "executing", "queued", "waiting_confirmation", "waiting_grant",
   "delivered", "answered", "delivery_unconfirmed", "partial", "paused", "expired",
   "unknown", "no_reply", "execution_error", "send_failed", "incomplete", "ineligible",
-  "no_change", "nothing_to_report", "stopped", "merged",
+  "no_change", "nothing_to_report", "stopped", "merged", "resumed",
 ] as const;
 export type RunReference = { turn_id: string; scope: string };
 export type RunOutcome = typeof runOutcomes[number];
 export const outcomeReasons = {
   queued: ["input_queued"], deciding: ["input_admitted","task_returned","wait_resumed","budget_restored"],
-  executing: ["task_accepted"], waiting_confirmation: ["question_shown"], waiting_grant: ["grant_requested"],
+  executing: ["task_accepted"], waiting_confirmation: ["question_shown","account_changed"], waiting_grant: ["grant_requested"],
   delivered: ["channel_accepted"], answered: ["body_purged"], delivery_unconfirmed: ["receipt_missing"],
-  partial: ["part_unavailable"], paused: ["budget_exhausted","grant_revoked"], expired: ["wait_deadline"],
+  partial: ["part_unavailable"], paused: ["budget_exhausted","grant_revoked","membership_unverified","repository_unavailable","revision_unavailable"], expired: ["wait_deadline"],
   unknown: ["missing_evidence","conflicting_evidence","task_unconfirmed"], no_reply: ["reply_missing"],
   execution_error: ["runtime_failed"], send_failed: ["channel_refused"], incomplete: ["step_limit"],
   ineligible: ["delegation_refused"], no_change: ["fingerprint_unchanged"],
-  nothing_to_report: ["explicit_quiet"], stopped: ["authorized_stop"], merged: ["coalesced"],
+  nothing_to_report: ["explicit_quiet"], resumed: ["grant_restored"], stopped: ["authorized_stop"], merged: ["coalesced"],
 } as const satisfies Record<RunOutcome, readonly string[]>;
 export type ReasonCode = typeof outcomeReasons[RunOutcome][number];
 export type WebRunReference = RunReference & { outcome: RunOutcome; reason_code: ReasonCode; started_at: number; ended_at: number | null };
@@ -58,10 +58,10 @@ const active: RunOutcome[] = ["queued","deciding","executing","paused","waiting_
 export function openOutcome(state: RunOutcome) { return active.includes(state); }
 
 /** Evidence is checked by the source owner. These edges keep late or repeated owner callbacks from reopening work. */
-export function canTransition(from: RunOutcome, to: RunOutcome, checkpoint?: RunOutcome): boolean {
+export function canTransition(from: RunOutcome, to: RunOutcome, checkpoint?: RunOutcome, reason?: ReasonCode): boolean {
   if (from === to) return false;
   if (openOutcome(from) && (to === "stopped" || to === "unknown")) return true;
-  if (from === "unknown") return to === checkpoint || ["delivered","delivery_unconfirmed","send_failed","execution_error","incomplete","partial","no_reply","no_change","nothing_to_report","ineligible","merged","expired"].includes(to);
+  if (from === "unknown") return (to === "deciding" && reason === "input_admitted") || to === checkpoint || ["delivered","delivery_unconfirmed","send_failed","execution_error","incomplete","partial","no_reply","no_change","nothing_to_report","ineligible","merged","expired"].includes(to);
   if (from === "delivery_unconfirmed") return to === "delivered" || to === "send_failed";
   if (from === "delivered") return to === "answered";
   if (from === "queued") return ["deciding","merged","paused"].includes(to);

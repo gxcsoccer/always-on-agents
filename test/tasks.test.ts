@@ -142,7 +142,7 @@ function bench(state: DurableObjectState, record?: "record") {
     enqueue: (idem, sessionId, runId, text, ask, _review, bound) => {
       const target = bound?.target ?? store.rows<{ target: string | null }>("SELECT target FROM sessions WHERE id = ?", sessionId)[0]?.target;
       if (!target) throw new Error("there is nowhere to send a message in this conversation");
-      store.sql.exec("INSERT OR IGNORE INTO outbox (idem, run_id, target, text, next_at, created_at, ask) VALUES (?, ?, ?, ?, 0, 0, ?)", idem, runId, target, text, ask ? JSON.stringify(ask) : null);
+      store.sql.exec("INSERT OR IGNORE INTO outbox (idem, run_id, target, text, next_at, created_at, ask, private) VALUES (?, ?, ?, ?, 0, 0, ?, ?)", idem, runId, target, text, ask ? JSON.stringify(ask) : null, bound?.private ? 1 : 0);
       return { ok: true };
     },
     amend: async (...args) => void amended.push(args),
@@ -2492,7 +2492,7 @@ describe("tasks, by themselves", () => {
         expect(pending.asked_at).toBeGreaterThanOrEqual(before);
         expect(store.rows<{ code: string }>("SELECT code FROM used_codes").map((each) => each.code)).toEqual([pending.code]);
         const asked = question("ask:t1:3");
-        expect(asked).toMatchObject({ run_id: null, target: TARGET, status: "pending" });
+        expect(asked).toMatchObject({ run_id: null, target: TARGET, status: "pending", private: 1 });
         expect(asked.text).toBe(`Task "Title of t1" is paused and needs approval to run this command:\nrm -rf build\n\nTo approve, reply: approve ${pending.code}\nTo refuse, reply: deny ${pending.code}`);
         expect(JSON.parse(asked.ask)).toEqual({ id: "ask:t1:3", code: pending.code, title: "Title of t1", kind: "command", detail: "rm -rf build", can_approve: true });
         const [event] = events();
@@ -2901,7 +2901,7 @@ describe("tasks, by themselves", () => {
       const turns = store.turns!;
       const person = {issuer:"fixture",realm:"team",subject:"alice"};
       const id = turns.admit("task","t1",{kind:"chat",entry:person},10,"deciding");
-      const panel = () => turns.panel(turns.get(id)!,true,true,person);
+      const panel = () => turns.panel(turns.get(id)!,true,true,{entry:person});
       task("t1");
       turns.task("t1","executing","task_accepted");
       const question = await asks("t1",1);
@@ -2910,7 +2910,7 @@ describe("tasks, by themselves", () => {
       expect(turns.taskWaitEntry(id,"different-question")).toBeNull();
       turns.decide(id,"waiting_confirmation","question_shown",recipient);
       expect(panel()).toMatchObject({outcome:"waiting_confirmation",wait:{on:{ref:"self"},deadline_at:null}});
-      expect(turns.panel(turns.get(id)!,false,false,{...person,realm:"other"}).wait?.on).toBeNull();
+      expect(turns.panel(turns.get(id)!,false,false,{entry:{...person,realm:"other"}}).wait?.on).toBeNull();
       reply(`approve ${question.code}`);
       expect(await answer("t1","allow")).toMatchObject({ok:true,decision:"allow"});
       expect(worker.answered).toHaveLength(1);

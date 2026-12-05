@@ -1,7 +1,8 @@
-import type { ConnectorViewer } from "../connector-viewer";
-import { canonicalTurnIdSql } from "./turn-runs";
+import { appendImpact, type Affects } from "../workflow-types";
+import { adminAttribution, linkIsCurrent, liveViewerAdmin, viewerChatEntry, type ConnectorViewer, type WorkflowViewer } from "../connector-viewer";
+import { canonicalTurnIdSql, hasTurnRecords, purgeTurnRecords } from "./turn-runs";
 import { mayStopTurn } from "./turn-stops";
-import { sameEntry } from "../run-panel";
+import { actingFor, ownedBy } from "../person-identity";
 import { verifiedGithubEntry } from "../connectors/github-viewer";
 import { lowReply, lowHolds } from "./github-low-approvals";
 import { githubWriteMode } from "../connectors/github-dispatch";
@@ -34,7 +35,7 @@ import { webMessages, webQuote, webSessionKey, ensureWebTimeline } from "../web/
 import { workSpan } from "../work-trace";
 import { WORK_PAGE_SIZE, workOrder } from "../web/work-list";
 import { recordWorkSpan, listWorks, workTitle, workRow, workDetail, decisionFor } from "../web/works";
-import type { Env } from "../env";
+import { teamWorkflowsEnabled, type Env } from "../env";
 import { type InboundEvent, type Principal, scopeName, isPrivateSession, type Target, type WorkerEventKind } from "../events";
 import { messageText, respond } from "../model/openai";
 import { standsInChat } from "../connectors/feishu-docs";
@@ -51,7 +52,7 @@ import { History } from "./history";
 import { Reminders } from "./reminders";
 import { Revisions, standingOfMark } from "./revisions";
 import { quotes } from "./approval";
-import { Tasks } from "./tasks";
+import { approvalPrompt, Tasks } from "./tasks";
 import { Marks } from "./marks";
 import { type Listening, SideChat, listeningLine } from "./side-chat";
 import { Timers } from "./timers";
@@ -320,6 +321,7 @@ export class BrainAgent extends DurableObject<Env> {
       actedFor: (runId) => this.#runner.actingFor(runId)?.person,
       showClosed: (ask) => this.#tasks.showClosed(ask),
       watchGate: async (row, window) => {
+        if (row.idem.startsWith("workflow-grant:")) return teamWorkflowsEnabled(this.env) && this.#workflows.recovery.deliverable(row.idem) && (!row.uncertain || (window && Date.now()-row.created_at < window)) ? "send" : "void";
         if (row.idem.startsWith("workflow:")) return await this.#workflows.runtime.outputStands(row.idem,row.target) && (!row.uncertain || (window && Date.now()-row.created_at<window)) ? "send" : "void";
         if (!/^workflow-(preview|guidance):/.test(row.idem)) return this.#watch.gate(row, window);
         if (row.uncertain && (!window || Date.now() - row.created_at >= window)) return "void";
@@ -328,7 +330,11 @@ export class BrainAgent extends DurableObject<Env> {
       },
       githubOperationVisible: (id) => this.#operationVisible(id),
       watchSent: (row, receipt) => this.#watch.sent(row, receipt),
-      noticeSent: (idem, subject, at) => idem.startsWith("workflow:") ? this.#workflows.runtime.delivered(idem) : confirmDelivered(this.#store, idem, subject, at),
+      noticeSent: (idem, subject, at) => {
+        if (idem.startsWith("workflow-grant:")) return this.#workflows.recovery.delivered(idem);
+        if (idem.startsWith("workflow:")) return this.#workflows.runtime.delivered(idem);
+        return confirmDelivered(this.#store, idem, subject, at);
+      },
       confirmGate: (idem) => this.#confirmGate(idem),
       reviewReceipt: (key) => key.startsWith("pr_review_batch:")
         ? import("./review-result").then(({ reviewResult }) => reviewResult(this.env, this.#store, key.slice("pr_review_batch:".length), {
@@ -591,6 +597,11 @@ export class BrainAgent extends DurableObject<Env> {
 
   async githubOperationOutcome(r:OperationRequest,result:OperationReceipt) {
     if(r.origin.brain!==this.#store.scopeName())return;
+    try {
+      await this.#workflows.runtime.effects.operation(r,result);
+    } catch {
+      this.#store.log("workflow_operation_receipt_unavailable",{});
+    }
     const visible=await operationPlaceStands(this.env,r);
     const detail=result.state==="done"?"操作已完成":result.state==="reached"?"目标状态已达成，归属未确认":result.state==="refused"?"操作未执行":"操作结果未知";
     const text=visible?[r.repo+(r.number ? " #"+r.number : ""),detail,result.status?"GitHub HTTP "+result.status:"",r.op.kind==="merge" && result.state==="done"?"合并无法撤销。":"",result.oid??"",result.signature ? "GitHub 签名核验："+result.signature : "",result.reviewId?"review #"+result.reviewId:""].filter(Boolean).join(" · "):"GitHub 操作已处理，当前对话无法核对详情。";
@@ -940,21 +951,39 @@ export class BrainAgent extends DurableObject<Env> {
     const record = turns?.get(id);
     if (!turns || !record || viewer.tenant !== scope.tenant || !viewer.entry) return null;
     const authority = turns.authority(record,scope);
-    const owner = sameEntry(authority.entry,viewer.entry);
+    // A web link extends its source-visible group view only. A registered admin, including one recognized through a live link,
+    // retains the usual redacted panel for any turn, including private turns.
+    const admin = viewer.role === "agentAdmin";
+    const groupLink = scope.kind === "chat" ? viewer.linked : undefined;
+    const audience = {entry:viewer.entry, linked:groupLink};
+    const owner = ownedBy(audience,authority.entry);
     let member = owner && viewer.entry.issuer === "web" && scope.kind === "user" &&
       viewer.entry.realm === scope.tenant && viewer.entry.subject === scope.id &&
       await registry(this.env).hasWebMember(scope.tenant,scope.id);
-    if (viewer.entry.issuer === "feishu" && authority.entry?.issuer === "feishu" && authority.entry.realm === viewer.entry.realm) {
-      const who = await verifiedGithubEntry(this.env,scope.tenant,viewer.entry);
-      if (who) member = scope.kind === "user" ? owner && scope.id === who.open_id :
-        scope.kind === "chat" && await standsInChat(this.env,who.chat_app_id,scope.id,who.open_id,who.tenant_key) === "yes";
+    const chat = viewerChatEntry({...viewer, linked:groupLink});
+    if (chat && authority.entry?.issuer === "feishu" && authority.entry.realm === chat.realm) {
+      const who = await verifiedGithubEntry(this.env,scope.tenant,chat);
+      if (who && scope.kind === "user") member = owner && scope.id === who.open_id;
+      if (who && scope.kind === "chat") {
+        const standing = await standsInChat(this.env,who.chat_app_id,scope.id,who.open_id,who.tenant_key);
+        if (standing === "unknown" && !admin) throw new Error("Group membership is temporarily unavailable");
+        member = standing === "yes";
+      }
     }
-    const admin = viewer.role === "agentAdmin" && await registry(this.env).isConnectorAdmin(scope.tenant,viewer.entry);
     if (!member && !admin) return null;
     const inputs = this.#store.stops.inputs(id);
-    const batch = !admin && authority.kind === "workflow" && this.#store.rows<{source:string}>("SELECT source FROM turn_origins WHERE kind='workflow' AND turn=?",id)[0]?.source;
-    const controller = !!batch && member && await this.#workflows.mayStopBatch(batch,viewer.entry);
-    return { detailed:member && owner, canControl:mayStopTurn(viewer.entry,inputs,member,admin,controller), inputs };
+    const batch = authority.kind === "workflow" && this.#store.rows<{source:string}>("SELECT source FROM turn_origins WHERE kind='workflow' AND turn=?",id)[0]?.source;
+    const controllerEntry = groupLink?.entry ?? viewer.entry;
+    const controller = !!batch && member && (!groupLink || owner) &&
+      await this.#workflows.mayStopBatch(batch,controllerEntry);
+    const ownStop = mayStopTurn(audience,inputs,member,false,controller);
+    // A coalesced turn can have a different canonical input. Attribute the stop to
+    // the owner matched by the admitted inputs, preferring the represented owner.
+    const represented = audience.linked?.entry;
+    const linkedInput = ownStop && represented && inputs.some(input => ownedBy({entry:represented},input.entry));
+    const attribution = linkedInput ? actingFor(audience,represented) :
+      ownStop ? {actor:viewer.entry} : adminAttribution(viewer,viewer.entry);
+    return { audience:member ? audience : {entry:viewer.entry}, detailed:member && owner, canControl:ownStop || (admin && inputs.length>0), ownStop, attribution, inputs };
   }
 
   async readTurnPanel(id: string, viewer: ConnectorViewer) {
@@ -962,27 +991,29 @@ export class BrainAgent extends DurableObject<Env> {
     const turns = this.#store.turns;
     const record = turns?.get(id);
     if (!access || !turns || !record) return null;
-    return turns.panel(record,access.detailed,access.canControl,viewer.entry);
+    return turns.panel(record,access.detailed,access.canControl,access.audience);
   }
 
   async stopTurn(id: string, viewer: ConnectorViewer, revision: number) {
     const access = await this.#turnAccess(id,viewer);
     if (!access?.canControl || !viewer.entry || !this.#store.turns?.get(id)) return null;
+    if (access.ownStop && access.attribution.on_behalf_of && !await linkIsCurrent(this.env,viewer)) return null;
+    if (!access.ownStop && !await liveViewerAdmin(this.env,viewer)) return null;
     // New members of a coalesced batch need their own authorization.
     if (JSON.stringify(access.inputs) !== JSON.stringify(this.#store.stops.inputs(id))) return null;
-    const result = this.#store.stops.stop(id,revision,viewer.entry,request=>this.#requests.endRequest(request,"cancelled","the turn was stopped"), task=>this.#closeStoppedQuestions(task));
+    const result = this.#store.stops.stop(id,revision,access.attribution,request=>this.#requests.endRequest(request,"cancelled","the turn was stopped"), task=>this.#closeStoppedQuestions(task));
     const record = this.#store.turns.get(id)!;
     if (result === "stopped") await this.#wakeBy(Date.now());
-    return {result, panel:this.#store.turns.panel(record,access.detailed,false,viewer.entry)};
+    return {result, panel:this.#store.turns.panel(record,access.detailed,false,access.audience)};
   }
 
   async legacyWorkflowIndex() {
     return legacyWorkflowIndex(this.#store);
   }
-  async consoleWorkflows(viewer: ConnectorViewer, id?: string, after?: string, limit?: number) {
+  async consoleWorkflows(viewer: WorkflowViewer, id?: string, after?: string, limit?: number) {
     return workflowPage(this.env,this.#store,viewer,id,after,limit);
   }
-  async consoleStop(viewer: ConnectorViewer, input: StopInput) {
+  async consoleStop(viewer: WorkflowViewer, input: StopInput) {
     return stopWorkflow(this.env,this.#store,this.ctx.storage,viewer,input,id => this.#workflows.runtime.remove(id));
   }
   async resumeAuthorizationTimers(tenant:string, owner:string, account:string, generation:number) {
@@ -990,12 +1021,32 @@ export class BrainAgent extends DurableObject<Env> {
     const at = this.#timers.nextWakeAt(Date.now());
     if (at !== null) await this.#wakeBy(at);
   }
+  async resumeAuthorizationDependents(tenant:string, owner:string, account:string, generation:number, mark?:string) {
+    if (!teamWorkflowsEnabled(this.env) || tenant !== this.#store.scope().tenant) return;
+    await this.resumeAuthorizationTimers(tenant,owner,account,generation);
+    const pending = await this.#workflows.recovery.installed(tenant,{owner,account,generation,mark});
+    await this.#wakeBy(Date.now());
+    return !!pending || (this.#store.rows("SELECT 1 FROM sqlite_master WHERE type='table' AND name='timer_grant_pauses'").length > 0 &&
+      this.#store.rows("SELECT 1 FROM timer_grant_pauses WHERE owner=? LIMIT 1",owner).length > 0);
+  }
   async pauseRevokedGrant(tenant: string, grant: GrantImpact, revoked: RevokedGrant) {
-    return pauseGrantDependents(this.#store,this.ctx.storage,tenant,grant,revoked,id => this.#workflows.runtime.remove(id));
+    if (!teamWorkflowsEnabled(this.env)) return {timers:[],workflows:[]};
+    const affected = pauseGrantDependents(this.#store,this.ctx.storage,tenant,grant,revoked,
+      id => this.#workflows.runtime.remove(id),(id,generation,def) => this.#workflows.recovery.paused(id,generation,def));
+    if (affected.workflows.length) await this.#wakeBy(Date.now());
+    return affected;
   }
-  async authorizationImpact(tenant: string, grant: GrantImpact) {
-    return grantImpact(this.#store,tenant,grant);
+  async authorizationImpact(tenant: string, grant: GrantImpact, visible = true) {
+    const found = grantImpact(this.#store,tenant,grant);
+    if (visible) return found;
+    const result: Affects = {timers:[], workflows:[]};
+    appendImpact(result,found,false);
+    return result;
   }
+  workflowCommentPosted(call: string, owner: string, repositoryId: number, commentId: number) {
+    return this.#workflows.runtime.effects.postedComment(call,owner,repositoryId,commentId);
+  }
+
   async workflowEventReady(repository:string) {
     if (this.#workflows.runtime.eventReady(repository)) await this.#wakeBy(Date.now());
   }
@@ -1079,8 +1130,11 @@ export class BrainAgent extends DurableObject<Env> {
     const strands = strandedWake(this.#store, now);
     if (strands !== null) candidates.push(strands);
     // Housekeeping is work too: a scope that has gone quiet still has old records to remove.
+    const turnPurgeAt = Number(this.#store.meta("turn_purge_at") ?? 0);
+    if (turnPurgeAt > 0) candidates.push(turnPurgeAt);
     const housekeeping = Number(this.#store.meta("housekeeping_at") ?? 0);
-    if (housekeeping > 0 && this.#store.rows("SELECT 1 FROM inbox LIMIT 1").length > 0) candidates.push(housekeeping);
+    if (housekeeping > 0 && (this.#store.rows("SELECT 1 FROM inbox LIMIT 1").length ||
+      (hasTurnRecords(this.#store.sql) && this.#store.rows("SELECT 1 FROM turn_runs LIMIT 1").length))) candidates.push(housekeeping);
     // (What is owed the registry of the messages this conversation holds something made from: soon.)
     if (this.#store.meta("holders_sync") !== undefined || this.#store.meta("holders_owed") !== undefined || this.#store.meta("holders_gone") !== undefined) candidates.push(Date.now() + 1_000);
     if (candidates.length === 0) return;
@@ -1113,11 +1167,18 @@ export class BrainAgent extends DurableObject<Env> {
 
   /** Once a day, removes what is finished and old. Nothing pending, running or recent is touched. */
   #housekeeping(now: number): void {
-    if (Number(this.#store.meta("housekeeping_at") ?? 0) > now) return;
-    this.#store.setMeta("housekeeping_at", String(now + 86_400_000));
+    const daily = Number(this.#store.meta("housekeeping_at") ?? 0) <= now;
+    const turnPurgeAt = Number(this.#store.meta("turn_purge_at") ?? 0);
+    if (!daily && !(turnPurgeAt > 0 && turnPurgeAt <= now)) return;
     const old = now - RETAIN_RECORDS_MS;
-    this.#store.turns?.purge(old);
     this.#store.transaction(() => {
+      if (purgeTurnRecords(this.#store.sql, old, now)) {
+        this.#store.setMeta("turn_purge_at", String(now + 2 * 60_000));
+      } else if (turnPurgeAt) {
+        this.#store.sql.exec("DELETE FROM meta WHERE key='turn_purge_at'");
+      }
+      if (!daily) return;
+      this.#store.setMeta("housekeeping_at", String(now + 86_400_000));
       this.#store.sql.exec("DELETE FROM github_low_questions WHERE expires<?",old);
       this.#store.sql.exec("DELETE FROM github_operation_origins WHERE expires<?",old);
       this.#store.sql.exec("DELETE FROM github_operation_locks WHERE expires<=?",now);
@@ -1732,7 +1793,7 @@ export class BrainAgent extends DurableObject<Env> {
     if (!this.#store.meta("default_target")) this.#store.setMeta("default_target", JSON.stringify(target));
   }
 
-  async #webOutputReadable(id: string) {
+  async #taskOutputReadable(id: string) {
     return (await this.#tasks.guardsOf(id)).length === 0 && await this.#tasks.stands(id) === "holds";
   }
 
@@ -1747,7 +1808,7 @@ export class BrainAgent extends DurableObject<Env> {
     ]);
     await Promise.all([...visible].map(async (work) => {
       try {
-        if (await this.#webOutputReadable(work.id) && this.#tasks.materialAvailable(work.id)) {
+        if (await this.#taskOutputReadable(work.id) && this.#tasks.materialAvailable(work.id)) {
           work.title = workTitle(this.#store, work.id, work.title);
         }
       } catch {
@@ -1761,7 +1822,7 @@ export class BrainAgent extends DurableObject<Env> {
     if (!workRow(this.#store, id)) return null;
     // This pilot shows worker output for unguarded work. Grant-dependent content is
     // withheld from the browser, including the contents of any approval question.
-    const show = await this.#webOutputReadable(id);
+    const show = await this.#taskOutputReadable(id);
     const row = workRow(this.#store, id);
     return row ? workDetail(this.#store, row, show && this.#tasks.materialAvailable(id)) : null;
   }
@@ -1808,8 +1869,44 @@ export class BrainAgent extends DurableObject<Env> {
     return kept && same(kept.text) ? "accepted" : "stale";
   }
 
+  // A private outbox row no longer holds the words of a delivered prompt. Only these
+  // two reader-facing channels may reconstruct a still-open question at its original address.
+  async #activePrompt(id: number, connector: "web" | "console"): Promise<string> {
+    const query = () => this.#store.rows<{idem:string; ask:string|null; closed:string|null; guard:string|null; target:string; status:string}>(
+      `SELECT idem,ask,closed,guard,target,status FROM outbox
+       WHERE id=? AND private=1 AND json_extract(target,'$.connector')=?
+         AND (idem GLOB 'ask:*' OR idem GLOB 'which:*')
+         AND ((status='sent' AND text='') OR (?='console' AND idem GLOB 'which:*'))`, id, connector, connector,
+    )[0];
+    const row = query();
+    if (!row) return "";
+    const hidden = connector === "web" ? "此问题的详情已隐藏。" : "Private question details are no longer shown.";
+    const scope = this.#store.scope();
+    if ((row.status !== "sent" && row.status !== "pending") || row.closed || row.guard) return hidden;
+    if (connector === "web" && (scope.kind !== "user" || JSON.parse(row.target).address?.session !== webSessionKey)) return hidden;
+    if (row.idem.startsWith("which:")) {
+      if (scope.kind === "chat" && connector === "console") return this.#requests.groupConsoleChoice(row.idem, row.target) ?? hidden;
+      if (scope.kind !== "user") return hidden;
+      const session = this.#store.rows<{id:string}>("SELECT id FROM sessions WHERE session_key=?", connector === "web" ? webSessionKey : "dm")[0];
+      return (session && this.#requests.activeChoice(row.idem, session.id, scope.id)) ?? hidden;
+    }
+    const taskId = row.idem.slice(4, row.idem.lastIndexOf(":"));
+    const active = () => this.#store.rows(
+      `SELECT 1 FROM tasks WHERE id=? AND status='needs_input' AND json_extract(pending,'$.ask')=?
+       AND (? != 'web' OR (requested_by=? AND session_key=?))`, taskId, row.idem, connector, scope.id, webSessionKey,
+    ).length > 0;
+    if (!row.ask || !active() || !this.#tasks.materialAvailable(taskId) || !await this.#taskOutputReadable(taskId)) return hidden;
+    const fresh = query();
+    return fresh?.ask && !fresh.closed && !fresh.guard && active() ? approvalPrompt(JSON.parse(fresh.ask)) : hidden;
+  }
+
   async webHistory(direction: "after" | "before", cursor: number | null) {
-    return webMessages(this.#store, direction, cursor);
+    const page = webMessages(this.#store, direction, cursor);
+    for (const message of page.messages) {
+      if (message.author === "agent" && !message.text)
+        message.text = await this.#activePrompt(Number(message.id.slice(2)), "web");
+    }
+    return page;
   }
 
   async webPost(id: string, text: string, replyTo?: string) {
@@ -1848,12 +1945,18 @@ export class BrainAgent extends DurableObject<Env> {
    */
   async outboxSince(connector: string, afterId: number, limit = 50): Promise<{ id: number; text: string; status: string; created_at: number }[]> {
     // A question withdrawn before it went out was never said to anyone, on any channel.
-    return this.#store.rows(
-      "SELECT id, text, status, created_at FROM outbox WHERE id > ? AND json_extract(target, '$.connector') = ? AND status NOT IN ('withdrawn', 'reconciling', 'void', 'draft') AND NOT (status = 'pending' AND ask IS NOT NULL AND closed IS NOT NULL) ORDER BY id LIMIT ?",
-      afterId,
-      connector,
-      Math.min(limit, 200),
+    const groupPull = connector === "console" && this.#store.scope().kind === "chat";
+    const rows = this.#store.rows<{ id: number; text: string; status: string; created_at: number; group_choice: number }>(
+      "SELECT id, text, status, created_at, (? AND private=1 AND idem GLOB 'which:*') AS group_choice FROM outbox WHERE id > ? AND json_extract(target, '$.connector') = ? AND status NOT IN ('withdrawn', 'reconciling', 'void', 'draft') AND NOT (status = 'pending' AND ask IS NOT NULL AND closed IS NOT NULL) ORDER BY id LIMIT ?",
+      groupPull ? 1 : 0, afterId, connector, Math.min(limit, 200),
     );
+    const messages = [];
+    for (const {group_choice, ...row} of rows) {
+      if (group_choice || (connector === "console" && !row.text && row.status === "sent"))
+        row.text = await this.#activePrompt(row.id, "console");
+      messages.push(row);
+    }
+    return messages;
   }
 
   /**

@@ -1,4 +1,5 @@
-import type { Affects, GrantImpact, RevokedGrant } from "../workflow-types";
+import type { PlaceVisibility } from "./github-viewer";
+import { appendImpact, type Affects, type GrantImpact, type RevokedGrant } from "../workflow-types";
 import type { Env } from "../env";
 import { backfillWorkflowIndex } from "../workflow-index";
 import { registry } from "../registry";
@@ -68,7 +69,9 @@ export async function deliverRevocation(env: Env, storage: DurableObjectStorage,
   }
 }
 
-export async function deliveredImpact(storage: DurableObjectStorage, version: string) {
+export async function deliveredImpact(
+  storage: DurableObjectStorage, version: string, visible?: (scope: string) => Promise<PlaceVisibility>,
+) {
   const results = "console-impact:" + version + ":";
   const affects: Affects = { timers: [], workflows: [] };
   let startAfter: string | undefined;
@@ -80,8 +83,7 @@ export async function deliveredImpact(storage: DurableObjectStorage, version: st
     });
     for (const [scope, found] of rows) {
       startAfter = scope;
-      affects.workflows.push(...found.workflows);
-      affects.timers.push(...found.timers);
+      appendImpact(affects, found, !visible || (await visible(scope.slice(results.length))) === true);
     }
     if (rows.size < 64) return affects;
   }
@@ -108,62 +110,78 @@ export async function retryRevocations(env: Env, storage: DurableObjectStorage) 
   }
 }
 
-type TimerResume = {
+type GrantResume = {
   tenant: string;
   name: string;
   account: string;
   generation: number;
+  mark?: string;
   after: string;
+  pending?: boolean;
 };
+type GrantHead = { generation: number; bound?: number; grant?: { mark?: string } };
+function matchesGrant(live: GrantHead | undefined, job: GrantResume) {
+  return !!live?.grant && live.generation === job.generation && String(live.bound) === job.account &&
+    (!job.mark || job.mark === live.grant.mark);
+}
 const resumePrefix = "console-resume:";
 
-// Only accounts with a committed console revoke need a resume notification.
-export async function needsTimerResume(storage: DurableObjectStorage, account: string) {
-  return !!(await storage.get("console-paused-account:" + account));
-}
-export function queueTimerResume(
+export function queueGrantResume(
   storage: DurableObjectStorage,
   tenant: string,
   name: string,
   account: string,
   generation: number,
+  mark: string,
 ) {
-  return storage.put(resumePrefix + JSON.stringify([account, generation]), {
+  return storage.put(resumePrefix + JSON.stringify([account, generation, mark]), {
     tenant,
     name,
     account,
     generation,
+    mark,
     after: "",
-  } satisfies TimerResume);
+  } satisfies GrantResume);
 }
-export async function resumeTimers(env: Env, storage: DurableObjectStorage) {
-  const jobs = await storage.list<TimerResume>({ prefix: resumePrefix });
+export async function resumeGrantDependents(env: Env, storage: DurableObjectStorage) {
+  const jobs = await storage.list<GrantResume>({ prefix: resumePrefix });
   let retry = false;
   for (const [key, job] of jobs) {
     try {
-      await backfillWorkflowIndex(env, job.tenant);
+      // An unchanged old job cannot act on a grant since replaced or revoked.
+      const live = await storage.get<GrantHead>("grant");
+      if (!matchesGrant(live, job)) {
+        await storage.delete(key);
+        continue;
+      }
+      // Revocation already backfilled the index. Query only this grant's places
+      // on reauthorization, including records created before workflows could resume.
       for (;;) {
         const rows = await registry(env).workflowPlaces(job.tenant, {
           grant: job.name,
           after: job.after,
         });
         for (const { scope } of rows) {
-          await env.BRAIN.getByName(scope).resumeAuthorizationTimers(
+          const pending = await env.BRAIN.getByName(scope).resumeAuthorizationDependents(
             job.tenant,
             job.name,
             job.account,
             job.generation,
+            job.mark ?? live?.grant?.mark,
           );
+          job.pending ||= pending;
           job.after = scope;
           await storage.put(key, job);
         }
         if (rows.length < 64) break;
       }
-      await storage.transaction(async (tx) => {
+      await storage.transaction(async tx => {
+        if (matchesGrant(await tx.get<GrantHead>("grant"), job)) {
+          await tx.put("workflow-legacy-recovery-scanned", true);
+          if (job.pending) await tx.put("workflow-grant-revoked", true);
+          else await tx.delete("workflow-grant-revoked");
+        }
         await tx.delete(key);
-        const accountKey = "console-paused-account:" + job.account;
-        const revoked = await tx.get<number>(accountKey);
-        if (revoked !== undefined && revoked < job.generation) await tx.delete(accountKey);
       });
     } catch {
       retry = true;

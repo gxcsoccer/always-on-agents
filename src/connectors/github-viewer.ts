@@ -1,5 +1,8 @@
+import type { ViewerIdentity } from "../person-identity";
 import type { Entry } from "./declarations";
 import type { Env } from "../env";
+import type { Scope } from "../events";
+import { standsInChat } from "./feishu-docs";
 import { registry } from "../registry";
 
 // The Feishu realm is the JSON tuple [chat app, organization]. Both participate in
@@ -15,4 +18,23 @@ export function githubEntry(tenant: string, entry: Entry | null) {
 export async function verifiedGithubEntry(env: Env, tenant: string, entry: Entry | null) {
   const who = githubEntry(tenant, entry);
   return who && (await registry(env).feishuApp(who.chat_app_id))?.tenant === tenant ? who : undefined;
+}
+
+export type PlaceVisibility = boolean | "unknown";
+
+/** Workflow and dependency lists expose a place's id, name and recent turns.
+ * Knowing a specific run id confers no right to discover the containing private place. */
+export async function workflowPlaceVisible(
+  env: Env, scope: Scope, viewer: ViewerIdentity, who: ReturnType<typeof githubEntry>, admin: boolean,
+): Promise<PlaceVisibility> {
+  if (!viewer.entry) return false;
+  if (scope.kind === "user") {
+    const actual = viewer.entry;
+    if (actual?.issuer === "web") return actual.realm === scope.tenant && actual.subject === scope.id;
+    return actual?.issuer === "feishu" && !!who && who.tenant === scope.tenant && who.open_id === scope.id;
+  }
+  if (!viewer.linked || admin) return true;
+  if (!who || scope.tenant !== who.tenant || scope.kind !== "chat") return false;
+  const standing = await standsInChat(env, who.chat_app_id, scope.id, who.open_id, who.tenant_key);
+  return standing === "unknown" ? "unknown" : standing === "yes";
 }

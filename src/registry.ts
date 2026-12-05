@@ -1,4 +1,4 @@
-import { WorkflowEvents, type WorkflowFact } from "./workflow-events";
+import { WorkflowEvents, type WorkflowEffect, type WorkflowFact } from "./workflow-events";
 import type { Entry } from "./connectors/declarations";
 /**
  * The tenant registry: who the tenants are, which API key belongs to which tenant, and how external
@@ -10,6 +10,10 @@ import { scopeName } from "./events";
 
 import type { MemberChange } from "./web/member-types";
 import { applyInvitations, manageMembers } from "./web/members";
+import { LinkLookupUnavailable, liveChatName } from "./person-links/directory";
+import { lookupRecord } from "./person-links/lookup-record";
+import { linkingEnabled } from "./person-links/types";
+import type { ViewerLink } from "./person-identity";
 import { WEB_SCHEMA, SESSION_SECONDS, randomToken, digest, webViewer, claimOwner, pendingOwner } from "./web/accounts";
 import type { Env } from "./env";
 import type { Mentioned, Opened, SetterEvent, Update } from "./connectors/github-watch";
@@ -188,6 +192,9 @@ export class Registry extends DurableObject<Env> {
 
   // An aggregate for a verified workflow preview. Include only selected watch kinds. Incomplete
   // history (for example CI signals) is reported separately by the caller.
+  recordWorkflowEffect(tenant: string, resource: number, installation: string, providerRef: string, cause: WorkflowEffect) {
+    if (this.env.TEAM_WORKFLOWS === "dispatch") new WorkflowEvents(this.ctx.storage.sql).effect(tenant,resource,installation,providerRef,cause,Date.now());
+  }
   async recordWorkflowEvent(tenant: string, fact: WorkflowFact) {
     if (this.env.TEAM_WORKFLOWS !== "dispatch") return;
     const listeners = new WorkflowEvents(this.ctx.storage.sql).record(tenant, fact, Date.now());
@@ -594,6 +601,21 @@ export class Registry extends DurableObject<Env> {
       sql.exec("INSERT INTO web_sessions VALUES (?, ?, ?)", hash, identity.sub, now + SESSION_SECONDS * 1000);
       return { token };
     });
+  }
+
+  /** RPC serializes errors without subclass fields; preserve the reason explicitly across this one boundary. */
+  async viewerLinkResult(tenant:string, authenticated:Entry) {
+    try { return {link:await this.lookupViewerLink(tenant,authenticated)}; }
+    catch (failure) { return {failure:failure instanceof LinkLookupUnavailable ? failure.reason : "temporary" as const}; }
+  }
+
+  async lookupViewerLink(tenant: string, authenticated: Entry): Promise<ViewerLink | null> {
+    if (!linkingEnabled(this.env, tenant)) return null;
+    const sql = this.ctx.storage.sql;
+    const before = lookupRecord(sql, tenant, authenticated);
+    if (!before || !await liveChatName(this.env, before.chat)) return null;
+    const current = lookupRecord(sql, tenant, authenticated);
+    return current?.counterpart.generation === before.counterpart.generation ? current.counterpart : null;
   }
 
   async hasWebMember(tenant: string, person: string): Promise<boolean> {

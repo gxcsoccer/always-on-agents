@@ -4,6 +4,12 @@ import {
   IconChevronDown,
   IconChevronRight,
   IconFolder,
+  IconGitBranch,
+  IconArrowLeft,
+  IconBrandGithub,
+  IconLock,
+  IconUsers,
+  IconUser,
   IconMessages,
   IconWorld,
 } from "@tabler/icons-react";
@@ -98,6 +104,61 @@ export function WorkspaceSidebar({
       </DropdownMenu.Root>
     </div>
   );
+  if (managing) {
+    return (
+      <Sidebar
+        name="设置"
+        compact={compact}
+        header={
+          <SidebarRow
+            label="回到工作"
+            icon={IconArrowLeft}
+            compact={compact}
+            onClick={() => navigate(base || "/")}
+          />
+        }
+      >
+        {picker}
+        {agent && (
+          <>
+            <div className="settings-channels">
+              {!compact && <p className="settings-group-label">渠道</p>}
+              <SidebarRow
+                label="GitHub"
+                icon={IconBrandGithub}
+                compact={compact}
+                current={path === base + "/settings/github"}
+                onClick={() => navigate(base + "/settings/github")}
+              />
+            </div>
+            {canManageAgent(agent) && (
+              <SidebarRow
+                label="成员"
+                icon={IconUsers}
+                compact={compact}
+                current={membersPage}
+                onClick={() => navigate(base + "/settings/members")}
+              />
+            )}
+            <SidebarRow
+              label="我的授权"
+              icon={IconLock}
+              compact={compact}
+              current={path.startsWith(base + "/settings/authorizations")}
+              onClick={() => navigate(base + "/settings/authorizations")}
+            />
+          </>
+        )}
+        <SidebarRow
+          label="账号"
+          icon={IconUser}
+          compact={compact}
+          current={path === base + "/settings/account" || !agent}
+          onClick={() => navigate(base ? base + "/settings/account" : "/settings")}
+        />
+      </Sidebar>
+    );
+  }
   return (
     <Sidebar
       name={agent?.name ?? "工作台"}
@@ -119,6 +180,15 @@ export function WorkspaceSidebar({
               <Badge count={waitingCount} needsAttention label={`${waitingCount} 件待你处理`} />
             )
           }
+        />
+      )}
+      {agent && (
+        <SidebarRow
+          label="工作流"
+          icon={IconGitBranch}
+          compact={compact}
+          current={path === base + "/workflows" || path.startsWith(base + "/workflows/")}
+          onClick={() => navigate(base + "/workflows")}
         />
       )}
       {channels.map((channel) => (

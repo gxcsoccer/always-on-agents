@@ -935,6 +935,7 @@
 .aoa-composer svg {
   stroke-width: 1.3;
 }
+.aoa .aoa-composer textarea:focus-visible { outline: 0; }
 .aoa-composer:focus-within {
   outline: var(--aoa-focus-ring) solid var(--aoa-focus);
   outline-offset: var(--aoa-focus-offset);

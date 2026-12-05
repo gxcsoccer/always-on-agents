@@ -2086,7 +2086,6 @@ export class Tasks implements Wakes {
         let ask: string | undefined = `ask:${taskId}:${seq}`;
         try {
           if (!session) throw new Error("no conversation");
-          const how = truncated ? `This is too long to show in full, so it cannot be approved.\nTo refuse, reply: deny ${code}` : `To approve, reply: approve ${code}\nTo refuse, reply: deny ${code}`;
           const question: ApprovalQuestion = {
             id: ask,
             code,
@@ -2115,7 +2114,7 @@ export class Tasks implements Wakes {
             this.#owePushRefusal(taskId, refusing.question, String(ask), session.id, asked);
           }
           if (where) this.#s.turns?.link("outbox",ask,this.#s.turns.from("task",taskId));
-          if (where) this.#b.enqueue(ask, session.id, null, `Task "${task.title}" is paused and needs approval to ${what}\n\n${how}`, question, undefined, { target: where });
+          if (where) this.#b.enqueue(ask, session.id, null, approvalPrompt(question), question, undefined, { target: where, private: true });
           else {
             // (And so it is kept as not asked: nobody is told, and it cannot be approved.)
             this.#s.log("task_question_has_no_place", { task: taskId });
@@ -2477,6 +2476,13 @@ export class ItemPaused extends Error {
   constructor(message: string, readonly paused: { repo: string; why: string; source?: string }, readonly feedback?: string) {
     super(message);
   }
+}
+
+/** The text counterpart of a structured approval card, including deny-only questions. */
+export function approvalPrompt(q: ApprovalQuestion): string {
+  const what = q.kind === "command" ? `run this command:\n${q.detail}` : q.detail + ".";
+  const how = q.can_approve ? `To approve, reply: approve ${q.code}` : "This is too long to show in full, so it cannot be approved.";
+  return `Task "${q.title}" is paused and needs approval to ${what}\n\n${how}\nTo refuse, reply: deny ${q.code}`;
 }
 
 /** What a held request would do, in words. Built from the worker's structured report. */

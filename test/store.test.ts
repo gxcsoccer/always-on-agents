@@ -18,6 +18,44 @@ function within<T>(use: (store: BrainStore, state: DurableObjectState) => T | Pr
 afterEach(() => vi.restoreAllMocks());
 
 describe("the steps a Brain's database is brought up to date by", () => {
+  it("scrubs legacy private system prompts while preserving live sends and approval state", async () => {
+    await within((store, state) => {
+      const live = ["pending", "draft", "reconciling"];
+      const statuses = [...live, "sent", "dead", "unverified", "void", "withdrawn"];
+      const prefixes = ["ask", "which", "asked_which", "ask-again", "which-other", "ASK", "unrelated"];
+      // Running the appended migration directly also covers a completely empty outbox.
+      const migration = MIGRATIONS.find(step => step.includes("idem GLOB 'which:*'"))!;
+      store.sql.exec(migration);
+      for (const prefix of prefixes) {
+        for (const status of statuses) {
+          store.sql.exec("INSERT INTO outbox (idem,target,text,status,next_at,created_at,error,ask,closed) VALUES (?, '{}','private example',?,0,0,'sensitive error',?,?)",
+            prefix + ":" + status, status, prefix === "ask" ? '{"code":"A1"}' : null, prefix === "ask" ? '{"how":"answered"}' : null);
+        }
+      }
+      store.sql.exec("INSERT INTO outbox(idem,target,text,status,started,uncertain,error,next_at,created_at) VALUES ('ask:stopped:1','{}','private example','unverified',1,1,'turn_stopped_after_claim',0,0)");
+      store.setMeta("schema_version", String(MIGRATIONS.length - 1));
+      migrate(state.storage);
+      store.sql.exec(migration); // Explicit replay, including rows already scrubbed.
+      expect(store.rows("SELECT private,text,error FROM outbox WHERE idem='ask:stopped:1'")).toEqual([
+        { private: 1, text: "", error: "turn_stopped_after_claim" },
+      ]);
+      for (const prefix of prefixes) {
+        const matches = prefix === "ask" || prefix === "which";
+        for (const status of statuses) {
+          const key = prefix + ":" + status;
+          const [row] = store.rows("SELECT private,text,error,ask,closed FROM outbox WHERE idem=?", key);
+          expect(row, key).toEqual({
+            private: matches ? 1 : 0,
+            text: !matches || live.includes(status) ? "private example" : "",
+            error: matches ? "delivery failed; the details are not kept" : "sensitive error",
+            ask: prefix === "ask" ? '{"code":"A1"}' : null,
+            closed: prefix === "ask" ? '{"how":"answered"}' : null,
+          });
+        }
+      }
+    });
+  });
+
   it("tells the original thread once when an upgrade withholds a finished reminder's answer", async () => {
     await within((store, state) => {
       const sql = store.sql;
@@ -124,7 +162,7 @@ describe("the steps a Brain's database is brought up to date by", () => {
     // Where each of the latest sits, by number: a step put in before one that databases already ran is never run for them.
     const at = (table: string) => MIGRATIONS.findIndex((step) => step.includes(`CREATE TABLE IF NOT EXISTS ${table} `));
     expect([at("task_lends"), at("latest_states"), at("approvals_void")]).toEqual([41, 42, 43]);
-    expect(MIGRATIONS).toHaveLength(70);
+    expect(MIGRATIONS).toHaveLength(71);
     expect([at("timer_probes"), at("budget_controls")]).toEqual([69, 69]);
     expect(at("setup_disclosures")).toBe(68);
     expect(MIGRATIONS[67]).toContain("CREATE INDEX IF NOT EXISTS side_chat_by_written");

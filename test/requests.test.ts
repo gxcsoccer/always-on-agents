@@ -50,7 +50,7 @@ function bench(state: DurableObjectState, record?: "record") {
     enqueueMessage: (idem, sessionId, runId, text, _ask, _review, bound) => {
       const target = bound?.continuation?.target ?? bound?.target ?? store.rows<{ target: string | null }>("SELECT target FROM sessions WHERE id = ?", sessionId)[0]?.target;
       if (!target) throw new Error("there is nowhere to send a message in this conversation");
-      store.sql.exec("INSERT OR IGNORE INTO outbox (idem, run_id, target, text, next_at, created_at, continuation, interaction) VALUES (?, ?, ?, ?, 0, 0, ?, ?)", idem, runId, target, text, bound?.continuation?.id ?? null, bound?.interaction ?? null);
+      store.sql.exec("INSERT OR IGNORE INTO outbox (idem, run_id, target, text, next_at, created_at, continuation, interaction, private) VALUES (?, ?, ?, ?, 0, 0, ?, ?, ?)", idem, runId, target, text, bound?.continuation?.id ?? null, bound?.interaction ?? null, bound?.private ? 1 : 0);
       return { ok: true };
     },
     notice: (which) => `notice:${which}`,
@@ -144,6 +144,23 @@ function bench(state: DurableObjectState, record?: "record") {
 }
 
 describe("requests that wait, by themselves", () => {
+  it("settles an ended request from an earlier delivered reply to the same turn", () =>
+    runInDurableObject(env.BRAIN.getByName("acme:user:" + crypto.randomUUID()), (_,state) => {
+      const { store, requests, request, run } = bench(state,"record");
+      const turns = store.turns!;
+      const asked = request("wait");
+      const turn = turns.admit("request",asked.id,{kind:"chat",entry:null},1,"deciding");
+      turns.decide(turn,"waiting_confirmation","question_shown");
+      run("report");
+      turns.link("run","report",turn);
+      store.sql.exec("UPDATE runs SET status='done' WHERE id='report'");
+      store.sql.exec("INSERT INTO outbox(idem,run_id,target,text,authored,status,next_at,created_at) VALUES ('msg:reply','report',?,'example',1,'sent',0,2)",TARGET);
+      turns.settleChat("report");
+      expect(turns.get(turn)?.outcome).toBe("waiting_confirmation");
+      requests.endRequest(asked.id,"void","request closed");
+      expect(turns.get(turn)).toMatchObject({outcome:"delivered",reason:"channel_accepted"});
+    }));
+
   it.each(["cancelled","void","failed"] as const)("closes a shown wait when its owner reports %s", async status => {
     await runInDurableObject(env.BRAIN.getByName("acme:user:" + crypto.randomUUID()), (_brain,state) => {
       const { store, requests, request } = bench(state,"record");
@@ -153,12 +170,51 @@ describe("requests that wait, by themselves", () => {
       const id = turns.admit("request",current.id,{kind:"chat",entry:person},10,"deciding");
       requests.shown({idem:"invite:" + current.interaction,interaction:current.interaction,target:TARGET},"reached");
       const waiting = turns.get(id)!;
-      expect(turns.panel(waiting,true,true,person).wait).toEqual({deadline_at:current.until,on:{label:"Self",ref:"self"}});
-      expect(turns.panel(waiting,false,false,{...person,realm:"other"}).wait?.on).toBeNull();
+      expect(turns.panel(waiting,true,true,{entry:person}).wait).toEqual({deadline_at:current.until,on:{label:"你",ref:"self"}});
+      expect(turns.panel(waiting,false,false,{entry:{...person,realm:"other"}}).wait?.on).toBeNull();
       requests.endRequest(current.id,status,"closed by owner");
-      expect(turns.panel(turns.get(id)!,true,true,person)).toMatchObject({outcome:"unknown",reason_code:"missing_evidence",ended_at:expect.any(Number),wait:null,can:{stop:false}});
+      expect(turns.panel(turns.get(id)!,true,true,{entry:person})).toMatchObject({outcome:"unknown",reason_code:"missing_evidence",ended_at:expect.any(Number),wait:null,can:{stop:false}});
     });
   });
+
+  it("rebuilds only the uniquely bound public question at its original console group address", () =>
+    runInDurableObject(env.BRAIN.getByName("acme:chat:" + crypto.randomUUID()), async (brain,state) => {
+      const {store, request, message} = bench(state);
+      const target = JSON.stringify({connector:"console",address:{}});
+      const direct = JSON.stringify({connector:"console",address:{visible_to:"alice"}});
+      store.sql.exec("UPDATE sessions SET session_key='chat',target=? WHERE id=?",target,SESSION);
+      const person = "alice";
+      const labels = ["Edit example", "Review example"];
+      for (const [index,text] of labels.entries()) {
+        const event = message(text,{},null,person);
+        request(String(index),{person,connector:"console",target,events:JSON.stringify({said:[event]})});
+      }
+      const binding = {question:"which:fixture",ids:["0","1"]};
+      const meta = `asked_which:${SESSION}:${person}`;
+      store.setMeta(meta, JSON.stringify(binding));
+      store.sql.exec("INSERT INTO outbox(idem,target,text,status,private,next_at,created_at) VALUES (?,?, '', 'sent',1,0,0)",binding.question,target);
+      const read = async () => (await brain.outboxSince("console",0))[0].text;
+      const hidden = "Private question details are no longer shown.";
+      expect(await read()).toContain('1. "Edit example"\n2. "Review example"');
+      for (const status of ["dead", "unverified"]) {
+        store.sql.exec("UPDATE outbox SET status=?,text='private words' WHERE idem=?",status,binding.question);
+        expect(await read()).toBe(hidden);
+      }
+      store.sql.exec("UPDATE outbox SET status='sent',text='' WHERE idem=?",binding.question);
+      store.setMeta(meta, JSON.stringify({...binding,chose:1}));
+      expect(await read()).toBe(hidden);
+      store.setMeta(meta, JSON.stringify(binding));
+      store.setMeta(`asked_which:${SESSION}:other`, JSON.stringify(binding));
+      expect(await read()).toBe(hidden);
+      store.sql.exec("DELETE FROM meta WHERE key=?",`asked_which:${SESSION}:other`);
+      store.sql.exec("UPDATE sessions SET session_key='dm' WHERE id=?",SESSION);
+      expect(await read()).toBe(hidden);
+      store.sql.exec("UPDATE sessions SET session_key='chat',target=? WHERE id=?",direct,SESSION);
+      store.sql.exec("UPDATE outbox SET target=? WHERE idem=?",direct,binding.question);
+      expect(await read()).toBe(hidden);
+      store.sql.exec("UPDATE outbox SET status='pending',text='private words' WHERE idem=?",binding.question);
+      expect(await read()).toBe(hidden);
+    }));
 
   it("ends a request once, says so once, and never reopens one that has ended", async () => {
     await within(({ requests, request, kept, audited }) => {
@@ -582,6 +638,7 @@ describe("requests that wait, by themselves", () => {
       const hers = run("run_alice");
       message("取消", {}, "run_alice", "ou_1");
       expect(() => requests.mayCancel(hers, "r_a1", "call_a1")).toThrow(/more than one request could be meant/);
+      expect(sent("which:call_a1")).toMatchObject({ private: 1, run_id: null });
       expect(sent("which:call_a1").text).not.toMatch(/r_b/);
       expect(store.meta(`asked_which:${SESSION}:ou_1`)).toBeDefined();
       expect(store.meta(`asked_which:${SESSION}:ou_2`)).toBeUndefined();

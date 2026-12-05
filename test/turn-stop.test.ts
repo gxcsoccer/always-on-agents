@@ -12,19 +12,19 @@ const other = {...asker,subject:"other"};
 const chat = {kind:"chat",entry:asker} as const;
 
 it("requires authority for all inputs and the workflow owner's independent control check", () => {
-  expect(mayStopTurn(asker,[chat],true,false,false)).toBe(true);
-  expect(mayStopTurn(asker,[chat,{...chat,entry:other}],true,false,false)).toBe(false);
-  expect(mayStopTurn(other,[chat],true,false,false)).toBe(false);
-  expect(mayStopTurn(other,[chat],false,true,false)).toBe(true);
+  expect(mayStopTurn({entry:asker},[chat],true,false,false)).toBe(true);
+  expect(mayStopTurn({entry:asker},[chat,{...chat,entry:other}],true,false,false)).toBe(false);
+  expect(mayStopTurn({entry:other},[chat],true,false,false)).toBe(false);
+  expect(mayStopTurn({entry:other},[chat],false,true,false)).toBe(true);
   const workflow = {kind:"workflow",entry:asker} as const;
-  expect(mayStopTurn(other,[workflow],false,true,false)).toBe(true);
-  expect(mayStopTurn(asker,[workflow],true,false,false)).toBe(false);
-  expect(mayStopTurn(other,[],false,true,false)).toBe(false);
+  expect(mayStopTurn({entry:other},[workflow],false,true,false)).toBe(true);
+  expect(mayStopTurn({entry:asker},[workflow],true,false,false)).toBe(false);
+  expect(mayStopTurn({entry:other},[],false,true,false)).toBe(false);
   const event = {kind:"event",entry:asker} as const;
-  expect(mayStopTurn(asker,[chat,event],true,false,true)).toBe(false);
-  expect(mayStopTurn(other,[chat,event,workflow],false,true,false)).toBe(true);
-  expect(mayStopTurn(other,[workflow],true,false,true)).toBe(true);
-  expect(mayStopTurn(asker,[{kind:"timer",entry:asker}],true,false,false)).toBe(true);
+  expect(mayStopTurn({entry:asker},[chat,event],true,false,true)).toBe(false);
+  expect(mayStopTurn({entry:other},[chat,event,workflow],false,true,false)).toBe(true);
+  expect(mayStopTurn({entry:other},[workflow],true,false,true)).toBe(true);
+  expect(mayStopTurn({entry:asker},[{kind:"timer",entry:asker}],true,false,false)).toBe(true);
 });
 
 it("atomically fences only this turn and resumes outstanding cancellations across disable and restart", async () => {
@@ -41,9 +41,9 @@ it("atomically fences only this turn and resumes outstanding cancellations acros
     turns.link("task","worker",id);
     for (const [key,run,started] of [["not sent","owned",0],["on wire","owned",1],["outside","independent",0]] as const)
       db.exec("INSERT INTO outbox(idem,run_id,target,text,next_at,created_at,started,uncertain) VALUES(?,?,'{}','message',0,0,?,?)",key,run,started,started);
-    expect(store.stops.stop(id,3,asker,()=>{},()=>{})).toBe("stale");
-    expect(store.stops.stop(id,1,asker,()=>{},()=>{})).toBe("stopped");
-    expect(store.stops.stop(id,1,other,()=>{},()=>{})).toBe("stopped");
+    expect(store.stops.stop(id,3,{actor:asker},()=>{},()=>{})).toBe("stale");
+    expect(store.stops.stop(id,1,{actor:asker},()=>{},()=>{})).toBe("stopped");
+    expect(store.stops.stop(id,1,{actor:other},()=>{},()=>{})).toBe("stopped");
     expect(turns.get(id)).toMatchObject({revision:2,outcome:"stopped",subject:JSON.stringify(asker)});
     expect(store.meta("active_run")).toBeUndefined();
     expect(store.rows("SELECT id,status FROM runs ORDER BY id")).toEqual([{id:"independent",status:"running"},{id:"owned",status:"done"}]);

@@ -3,7 +3,6 @@ import type { Env } from "../env";
 import type { BindingReceipt, DeclarationRef, Entry } from "../connectors/declarations";
 import { digest, snapshot } from "../connectors/declarations/content";
 import { shadow } from "../connector-shadow";
-import { workflowDecision } from "./workflow-chat-view";
 import { recordDurableDecision, type OperationRow } from "./durable-operations";
 import { retireBindingPayloads, shadowEventBindings } from "./synthetic-work";
 import { WorkflowDispatcher, type DispatchHost } from "./workflow-dispatch";
@@ -14,7 +13,7 @@ import { bindingAuthority, bundleText, defaultLimits, sameValue, toolEffects, ty
 export type DisplayedWorkflow = WorkSpec & { bindings: BoundTrigger[] };
 type Displayed = DisplayedWorkflow;
 type Active = BindingReceipt & { spec: Displayed; confirmation: string };
-export type WorkflowDefinition = { scope: WorkScope; candidate: SkillPin; active?: Active; preview?: string; deleted?: boolean; stoppedBy?:Entry; stoppedAt?:number; pauseReason?: string; pausedAt?:number; pauseAuthorization?:{id:string;entry:Entry} };
+export type WorkflowDefinition = { scope: WorkScope; candidate: SkillPin; active?: Active; preview?: string; deleted?: boolean; stoppedBy?:Entry; stoppedAt?:number; pauseReason?: string; pausedAt?:number; pauseAuthorization?:{id?:string;entry:Entry;previousPause?:string} };
 type Definition = WorkflowDefinition;
 type PreviewRecord = OperationRow & { spec: Displayed; binding: { digest: string; workflowDigest: string }; issued: number };
 type Store = DurableObjectStorage;
@@ -63,6 +62,12 @@ export function activeWorkflow(storage: Store, tenant: string, id: string) {
   if (!row) return;
   const def: Definition = JSON.parse(row.value);
   return !def.deleted && def.active?.state === "active" ? def.active : undefined;
+}
+
+// Used by the Brain after matching the installed grant to the paused definition.
+export async function restoreWorkflowBinding(storage: Store, tenant: string, host: WorkflowHost, previous: NonNullable<WorkflowDefinition["active"]>,
+  spec: WorkSpec, valid: () => boolean, committed: () => void) {
+  return new Definitions(storage,tenant,host).restoreGrant(previous,spec,valid,committed);
 }
 
 class Definitions {
@@ -114,7 +119,7 @@ class Definitions {
       const def=this.get<Definition>("definition",id);
       if (!def?.active || def.active.state!=="active" || def.active.generation!==generation) return false;
       this.put("definition",id,{...def,preview:undefined,pauseReason:reason,pausedAt:Date.now(),pauseAuthorization:undefined,active:{...def.active,...receipt}});
-      this.host.changed?.(id,receipt,active.spec);
+      this.host.changed?.(id,receipt,active.spec,reason);
       return true;
     });
   }
@@ -273,7 +278,11 @@ class Definitions {
     if (!delivered?.message || delivered.place !== reply.actor.place || reply.parent !== delivered.message ||
         !Number.isFinite(reply.at) || !Number.isFinite(delivered.at) || delivered.at < shown.issued ||
         reply.at < delivered.at || reply.at >= shown.expires || reply.at > Date.now()) return;
-    const decision = workflowDecision(reply.text);
+    const prior = this.get<{ ref: string; receipt: BindingReceipt }>("confirmation", event);
+    if (prior) return prior.ref === ref ? prior.receipt : undefined;
+    if (Date.now() >= shown.expires || this.get<Definition>("definition",spec.revision.pin.id)?.preview !== ref) return;
+    const decision = await this.host.readReply(ref, reply.text);
+    if (Date.now() >= shown.expires || this.host.currentReply?.(event) === false) return;
     if (decision === "deny") {
       this.storage.transactionSync(() => {
         const def = this.get<Definition>("definition", spec.revision.pin.id);
@@ -284,8 +293,8 @@ class Definitions {
       return;
     }
     if (decision !== "allow") return;
-    const prior = this.get<{ ref: string; receipt: BindingReceipt }>("confirmation", event);
-    if (prior) return prior.ref === ref ? prior.receipt : undefined;
+    const accepted = this.get<{ ref: string; receipt: BindingReceipt }>("confirmation", event);
+    if (accepted) return accepted.ref === ref ? accepted.receipt : undefined;
     const current = this.get<Definition>("definition", spec.revision.pin.id);
     if (!current || current.deleted || current.preview !== ref || (current.active && !await this.host.canControl(reply.actor, current.active.spec))) return;
     await this.host.beforeConfirm?.(spec);
@@ -301,6 +310,38 @@ class Definitions {
       this.put("confirmation", event, { ref, receipt });
       return true;
     });
+  }
+
+  async restoreGrant(previous: Active, spec: WorkSpec, valid: () => boolean, committed: () => void) {
+    const id = spec.revision.pin.id;
+    const live = () => {
+      const def = this.get<Definition>("definition",id);
+      return def && !def.deleted && !def.preview && sameValue(def.candidate,previous.spec.revision.pin) && def.pauseAuthorization && def.pauseReason === "grant_revoked" &&
+        def.active?.state === "paused" && def.active.generation === previous.generation &&
+        sameValue(def.active.spec, previous.spec) && valid() ? def : undefined;
+    };
+    if (!live() || !await this.access(spec.setter,spec.revision.scope,"edit") ||
+        !await this.host.canControl(spec.setter,previous.spec) || !await this.host.stands(spec)) return false;
+    const bindings = this.bindings(spec);
+    const workflowDigest = await digest(spec);
+    const authority = bindingAuthority(spec);
+    const prepared = await bindings.prepareWorkflow(authority,spec.plan.triggers,spec.plan.destination.channel,
+      previous.generation,{digest:workflowDigest,expiresAt:spec.expiresAt});
+    if (!prepared || !sameValue(prepared.triggers,previous.spec.bindings) || !live()) return false;
+    await this.host.beforeConfirm?.(spec);
+    if (!await this.host.stands(spec) || !live()) return false;
+    const event = JSON.stringify(["restore-grant",id,previous.generation,workflowDigest]);
+    const restored = await bindings.confirmWorkflow(authority,prepared.ref,prepared.digest,event,workflowDigest,receipt => {
+      const def = live();
+      if (!def) return false;
+      const displayed = {...spec,bindings:prepared.triggers};
+      this.put("definition",id,{...def,preview:undefined,pauseReason:undefined,pauseAuthorization:undefined,pausedAt:undefined,
+        active:{...previous,...receipt,spec:displayed}});
+      this.host.changed?.(id,receipt,spec);
+      committed();
+      return true;
+    });
+    return !!restored;
   }
 
   private decision(ref: string, shown: PreviewRecord, verdict: "approve" | "veto", event: string) {
