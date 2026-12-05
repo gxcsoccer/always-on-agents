@@ -16,6 +16,9 @@ import {
   type RunTarget,
   type RunPanel,
 } from "./run-status";
+import { GitHubSettings, MyAuthorizations } from "./ChannelAccess";
+import { Workflows } from "./Workflows";
+import { workflowPageTitle } from "./workflow-display";
 import { Members } from "./Members";
 import { canManageAgent, roleName, webRooms, type Agent, type Viewer } from "./workspace";
 import { Login } from "./Login";
@@ -47,11 +50,13 @@ function Conversation({
   openRun,
   closeRun,
   openTechnical,
+  openRepository,
 }: {
   target?: RunTarget;
   openRun: (run: RunTarget) => void;
   closeRun: () => void;
   openTechnical: (id: string) => void;
+  openRepository: (run: RunTarget, repository: string) => void;
   agent: Agent;
   active: boolean;
   onExpired: () => void;
@@ -284,6 +289,7 @@ function Conversation({
             close={closeRun}
             works={linkedWorks}
             openTechnical={openTechnical}
+            openRepository={(repository) => openRepository(target, repository)}
             onRead={updateRun}
             now={now}
             onExpired={onExpired}
@@ -365,12 +371,23 @@ function App() {
     void load();
   }, [load]);
   const route =
-    /^\/a\/([a-z0-9-]+)(\/settings|\/(?:settings\/)?members|\/works(?:\/([a-f0-9-]{36}))?)?\/?$/.exec(
+    /^\/a\/([a-z0-9-]+)(\/settings(?:\/(?:github|account|authorizations(?:\/[a-f0-9]{32})?))?|\/(?:settings\/)?members|\/workflows(?:\/[a-f0-9]{64})?|\/works(?:\/([a-f0-9-]{36}))?)?\/?$/.exec(
       path,
     );
   const agent = viewer?.agents.find((a) => a.id === route?.[1]);
   const membersPage = route?.[2]?.endsWith("/members") ?? false;
   const settingsHome = path === "/settings" || route?.[2] === "/settings";
+  const githubSettings = route?.[2] === "/settings/github";
+  const authorizations = route?.[2]?.startsWith("/settings/authorizations");
+  const accountSettings = route?.[2] === "/settings/account";
+  const inSettings = !!(
+    membersPage ||
+    settingsHome ||
+    githubSettings ||
+    authorizations ||
+    accountSettings
+  );
+  const workflowsPage = route?.[2]?.startsWith("/workflows") ?? false;
   const worksPage = route?.[2]?.startsWith("/works") ?? false;
   const workId = route?.[3];
   const feed = useWorkFeed<{ works: WorkSummary[] }>(
@@ -464,7 +481,7 @@ function App() {
         </section>
       </main>
     );
-  const area = settingsHome
+  const area = inSettings
     ? "settings"
     : !agent
       ? "account"
@@ -501,17 +518,24 @@ function App() {
       </Dialog.Trigger>
     </>
   );
-  const pageTitle =
-    area === "chat"
+  const pageTitle = workflowsPage
+    ? workflowPageTitle
+    : area === "chat"
       ? "对话"
       : area === "works"
         ? "全部工作"
         : area === "settings"
-          ? settingsHome
-            ? "设置"
-            : canManage
-              ? "成员"
-              : "成员管理"
+          ? githubSettings
+            ? "设置 · 渠道 · GitHub"
+            : authorizations
+              ? "设置 · 我的授权"
+              : accountSettings
+                ? "设置 · 账号"
+                : settingsHome
+                  ? "设置"
+                  : canManage
+                    ? "成员"
+                    : "成员管理"
           : path.startsWith("/a/")
             ? "无法打开此 agent"
             : "我的 agent";
@@ -544,7 +568,8 @@ function App() {
               title={pageTitle}
               context={agent?.name}
               action={
-                area === "chat" && (
+                area === "chat" &&
+                !workflowsPage && (
                   <button className="chat-all" onClick={allWorks}>
                     全部工作{feed.data && " " + works.length}
                   </button>
@@ -557,10 +582,62 @@ function App() {
               {error}
             </p>
           )}
-          {settingsHome ? (
+          {agent && workflowsPage ? (
+            <Workflows
+              key={viewer.email + "/" + agent.id}
+              agent={agent.id}
+              id={route?.[2]?.split("/")[2]}
+              params={params}
+              navigate={navigate}
+              onExpired={refreshIdentity}
+              works={works}
+            />
+          ) : agent && githubSettings ? (
+            <GitHubSettings
+              name={agent.name}
+              key={viewer.email + "/" + agent.id}
+              agent={agent.id}
+              onExpired={refreshIdentity}
+              navigate={navigate}
+              params={params}
+            />
+          ) : agent && authorizations ? (
+            <MyAuthorizations
+              name={agent.name}
+              key={viewer.email + "/" + agent.id}
+              agent={agent.id}
+              onExpired={refreshIdentity}
+              navigate={navigate}
+              id={route?.[2]?.split("/")[3]}
+            />
+          ) : settingsHome || accountSettings ? (
             <section className="aoa workspace-settings-page">
-              <PageHeader title="设置" />
-              {canManage && agent && (
+              <PageHeader title={accountSettings || !agent ? "账号" : "设置"} />
+              {agent && !accountSettings && (
+                <Panel title="渠道与授权">
+                  <PanelRow
+                    title="GitHub"
+                    description="查看仓库里可用的操作"
+                    action={
+                      <Button onClick={() => navigate("/a/" + agent.id + "/settings/github")}>
+                        能用什么
+                      </Button>
+                    }
+                  />
+                  <PanelRow
+                    title="我的授权"
+                    description="查看和撤销个人授权"
+                    action={
+                      <Button
+                        onClick={() => navigate("/a/" + agent.id + "/settings/authorizations")}
+                      >
+                        查看授权
+                      </Button>
+                    }
+                  />
+                </Panel>
+              )}
+              {canManage && agent && !accountSettings && (
                 <Panel title="工作台">
                   <PanelRow
                     title="成员"
@@ -663,11 +740,11 @@ function App() {
             </section>
           )}
           {agent && (
-            <div className="conversation-pane" hidden={membersPage || settingsHome || worksPage}>
+            <div className="conversation-pane" hidden={inSettings || worksPage || workflowsPage}>
               <Conversation
                 key={viewer.email + "/" + agent.id}
                 agent={agent}
-                active={!membersPage && !settingsHome && !worksPage}
+                active={!inSettings && !worksPage && !workflowsPage}
                 target={
                   params.get("turn") && params.get("scope")
                     ? { turn_id: params.get("turn")!, scope: params.get("scope")! }
@@ -679,6 +756,14 @@ function App() {
                     fromConversation: !params.get("turn") || history.state?.fromConversation,
                   });
                 }}
+                openRepository={(run, repository) =>
+                  navigate(
+                    "/a/" +
+                      agent.id +
+                      "/settings/github?" +
+                      new URLSearchParams({ repository, turn: run.turn_id, scope: run.scope }),
+                  )
+                }
                 closeRun={() =>
                   history.state?.fromConversation
                     ? history.back()

@@ -90,3 +90,5 @@ Once the test Worker contains the live wiring, run `stage "$LIVE" dispatch off` 
 3. Stop the workflows and repeat an event. Keep redacted delivery counts, approval and GitHub readback for each case. [Bundled playbooks](../../src/connectors/github/workflow-playbooks.ts) · [CI push approval](../design/ci-followup.zh-CN.md)
 
 **Hold production dispatch** until the candidate includes Step 4's chat, verified event, wake and delivery wiring and both live playbooks pass in test. A fixture pass or a quiet log cannot establish that. Never deploy from a dirty checkout, mix deployment targets during a rollback, or bypass the approval owner to make a drill pass.
+
+From Settings, open GitHub to check capabilities for an owner/repository. A verified connector agent admin also sees the members' authorizations tab. My authorizations shows the signed-in holder's records. Inspect the affected timers and workflows before confirming a local revocation. A pending receipt means that acknowledgements are still outstanding.

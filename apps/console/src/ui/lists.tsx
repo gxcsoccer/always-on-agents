@@ -1,3 +1,4 @@
+import { WorkbenchIcon } from "../components/WorkbenchIcon";
 import type { ReactNode } from "react";
 import { RadioGroup, Tabs as RadixTabs } from "radix-ui";
 import { IconSearch } from "@tabler/icons-react";
@@ -209,5 +210,34 @@ export function PanelValue({ label, value }: { label: string; value: ReactNode }
       <dt>{label}</dt>
       <dd>{value}</dd>
     </dl>
+  );
+}
+
+export function Facts({ values }: { values: Record<string, ReactNode> }) {
+  return (
+    <dl className="run-facts">
+      {Object.entries(values).map(
+        ([label, value]) =>
+          value != null &&
+          value !== "" && (
+            <div key={label}>
+              <dt>{label}</dt>
+              <dd>{value}</dd>
+            </div>
+          ),
+      )}
+    </dl>
+  );
+}
+
+export function Disclosure({ label, children }: { label: ReactNode; children: ReactNode }) {
+  return (
+    <details className="fact-disclosure">
+      <summary>
+        <WorkbenchIcon name="disclosure" size={14} />
+        {label}
+      </summary>
+      {children}
+    </details>
   );
 }
