@@ -16,6 +16,10 @@ export function useWorkFeed<T>(
   const [state, setState] = useState<{ path: string; data?: T; error?: string; status?: number }>();
   const [revision, setRevision] = useState(0);
   const refresh = useCallback(() => setRevision((v) => v + 1), []);
+  const invalidate = useCallback(() => {
+    setState(undefined);
+    refresh();
+  }, [refresh]);
   useEffect(() => {
     if (!path) {
       setState(undefined);
@@ -63,6 +67,7 @@ export function useWorkFeed<T>(
     status: state?.path === path ? state?.status : undefined,
     error: state?.path === path ? state?.error : undefined,
     refresh,
+    invalidate,
   };
 }
 

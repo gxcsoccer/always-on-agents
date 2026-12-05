@@ -2,16 +2,19 @@ export class ApiError extends Error {
   constructor(
     readonly status: number,
     message: string,
+    readonly retryAt?: number,
   ) {
     super(message);
   }
 }
-export async function api<T>(
+type Mutation = { method: "DELETE" | "POST"; headers: Record<string, string> };
+
+export async function apiResponse<T>(
   path: string,
   data?: object,
   signal?: AbortSignal,
-  mutation?: { method: "DELETE" | "POST"; headers: Record<string, string> },
-): Promise<T> {
+  mutation?: Mutation,
+): Promise<{ data: T; headers: Headers }> {
   const response = await fetch("/v1/web/" + path, {
     method: mutation?.method ?? (data ? "POST" : "GET"),
     credentials: "same-origin",
@@ -30,6 +33,16 @@ export async function api<T>(
       response.status,
       (typeof body.error === "string" ? body.error : body.error?.message) ||
         "暂时无法访问工作台，请重试。",
+      Number.isSafeInteger(body.retry_at) ? body.retry_at : undefined,
     );
-  return body;
+  return { data: body, headers: response.headers };
+}
+
+export async function api<T>(
+  path: string,
+  data?: object,
+  signal?: AbortSignal,
+  mutation?: Mutation,
+): Promise<T> {
+  return (await apiResponse<T>(path, data, signal, mutation)).data;
 }
