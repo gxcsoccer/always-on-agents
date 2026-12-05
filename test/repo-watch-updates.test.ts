@@ -4,7 +4,7 @@
  * hours, and said by the system, under the thing's first message, only as it still may be when it is sent. With the
  * real Registry and Brain, and stand-ins for GitHub, the chat service and the model.
  */
-import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
+import { reset, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { env, exports } from "cloudflare:workers";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -232,6 +232,8 @@ async function bindGithub(account: number, open_id: string, at: { app_id?: strin
 const unbindGithub = (account: number) => registry().githubPersonGrant(TENANT, String(account)).then((noted: any) => noted && registry().releaseGithubPerson(noted.grant, String(account)));
 
 beforeEach(async () => {
+  // Each webhook should fan out only to watches created by this test.
+  await reset();
   install();
   Object.assign(env as any, { GITHUB_APP_ID: "4343", GITHUB_APP_PRIVATE_KEY: key });
   await registry().createTenant(TENANT, TENANT);
