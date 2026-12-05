@@ -24,6 +24,16 @@ stage() {
 }
 ```
 
+Record the following bindings alongside the stage flags. The CI settings are JSON arrays in the target Wrangler configuration. Use a fresh epoch for each activation. [CI configuration and example entries](../ci-followup.md)
+
+| Binding | Default | Effect |
+| --- | --- | --- |
+| `GITHUB_CI_FOLLOWUP` | Empty list | Selects signed CI intake by tenant, repository name, numeric repository ID and epoch. Set `mode` to `off` for explicit follow-up or `on` for automatic diagnosis. |
+| `GITHUB_CI_REPAIR` | Empty list | For the separate repository CI service, a matching intake entry and epoch allow sandbox preparation at `prepare` or a PR approval request at `push`. Leave the list empty for the reporting drill. |
+| `WATCH_FILTER_MODEL` | Unset | Optionally uses this model to filter repository-watch updates before the normal notification decision. |
+| `INTENT_MODEL` | `BRAIN_MODEL` | Chooses the model for GitHub intent and approval interpretation. |
+| `STRICT_TRANSITIONS` | Off | Set to `1` to throw on an invalid GitHub write-state transition. By default the stored state stays at its previous step. |
+
 ## When to advance or roll back
 
 The times below are recommended **minimum observation periods** for this rollout. Start the clock when the target is serving the new version. Extend it until the listed traffic has actually occurred. At every stage, apply the signal checks below. Hold promotion on an unexplained mismatch or missing evidence. For a wrong audience, unapproved effect or duplicate send, run that row's rollback immediately.
@@ -35,7 +45,8 @@ The times below are recommended **minimum observation periods** for this rollout
 | 3a · Serve declared writes | `stage "$WRITE" '' off` | 24 h. Exercise a low-impact test write and an approval-required proposal. An ineligible reply produces zero effects. The eligible approval and a duplicate delivery yield exactly one provider effect and a matching receipt. | `stage "$READ" '' off` |
 | 3b · Serve declared triggers | `stage "$LIVE" '' off` | 24 h **and** one full cycle of the watched timer. Verify a review event, its redelivery, a scheduled tick and a stop. Watch and timer keep their setter and destination. Check notification counts at the destination. | `stage "$WRITE" '' off` |
 | 4 · Enable passive workflow definitions | `stage "$LIVE" shadow off` | 24 h. Verify a pinned preview and one eligible confirmation in the test environment. A stale or wrong-person confirmation activates nothing. The workflow produces zero model turns and zero sends. | `stage "$LIVE" '' off` |
-| 5 · Dispatch confirmed workflows | `stage "$LIVE" dispatch off` | 48 h including a UTC day change. Verify the review and CI playbooks on the isolated test Worker before production dispatch. Check one logical turn for a duplicate review plus a CI failure in the same window, at most one approved repair per failure, no sends after stop, receipts and budget accounting across midnight. | `stage "$LIVE" shadow off` |
+| CI intake · Isolated test Worker | Add the disposable repository to `GITHUB_CI_FOLLOWUP` with a fresh epoch and `mode: "off"`. Set `GITHUB_CI_REPAIR` to `[]` in the target configuration and repeat stage 4. | Verify signed failure intake for the selected repository and record the head and check name. Keep repair disabled throughout stage 5. | Restore the previous CI bindings in the target configuration and repeat stage 4. |
+| 5 · Dispatch confirmed workflows | `stage "$LIVE" dispatch off` | 48 h including a UTC day change. Verify the review and CI playbooks on the isolated test Worker before production dispatch. Check one logical turn for a duplicate review plus a CI failure in the same window, one failure report and zero repair pushes, no sends after stop, receipts and budget accounting across midnight. | `stage "$LIVE" shadow off` |
 | 6 · Record runs and enable stop | `stage "$LIVE" dispatch record` | Complete one request in the test group. On a second, stoppable run, use the panel as an eligible viewer to stop it. Verify each outcome, the stop taking effect, and a 404 for a viewer without access. | `stage "$LIVE" dispatch off` |
 
 Stage 6 enables `RUN_OUTCOMES=record` independently. Returning to `off` stops new run records and makes both the run panel and stop endpoint return 404. Workflows stay in `dispatch`. Previously accepted stops remain effective and outstanding cancellations continue. Housekeeping continues to remove up to 500 expired turns and their spans per alarm, including in workflow-only scopes. A full batch schedules a turn-only pass two minutes later, including after rollback. The 30-day cutoff uses the last decision and preserves the steps of live or still-retained turns. [Run panel and stop routes](../../src/run-panel-route.ts) · [Stop and rollback tests](../../test/turn-stop.test.ts)
@@ -86,8 +97,8 @@ Connect a dedicated test Feishu app and group, a GitHub App installed on a dispo
 Once the test Worker contains the live wiring, run `stage "$LIVE" dispatch off` on that isolated Worker to begin this drill. Select each bundled playbook, inspect its preview (revision, repository, destination, tools and limits), and confirm as the eligible setter.
 
 1. For PR review, submit feedback on the current head and verify the summary in the chosen group.
-2. For CI, fail a test check on the current head. Inspect the diagnosis and any proposed tested patch. To exercise repair, use a small reproducible failure and the signed-commit capability. Check zero pushes before the eligible repository writer approves the frozen change on the target PR, then verify one push and the resulting checks on the new head. Redeliver the original failure and confirm there is no second repair.
-3. Stop the workflows and repeat an event. Keep redacted delivery counts, approval and GitHub readback for each case. [Bundled playbooks](../../src/connectors/github/workflow-playbooks.ts) · [CI push approval](../design/ci-followup.zh-CN.md)
+2. For CI, fail a test check on the current head. Verify that the chosen destination receives one report naming the check and revision. Redeliver the failure and verify the report count stays at one and the PR head stays unchanged. The first chat-created CI workflow reports failures only. Repair requires a future host implementation of `preparedRepair` before the workflow can offer `commit.signed`.
+3. Stop the workflows and repeat an event. Keep redacted delivery counts, approval and GitHub readback for each case. [Bundled playbooks](../../src/connectors/github/workflow-playbooks.ts) · [Repository CI configuration](../ci-followup.md)
 
 **Hold production dispatch** until the candidate includes Step 4's chat, verified event, wake and delivery wiring and both live playbooks pass in test. A fixture pass or a quiet log cannot establish that. Never deploy from a dirty checkout, mix deployment targets during a rollback, or bypass the approval owner to make a drill pass.
 

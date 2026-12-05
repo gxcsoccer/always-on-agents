@@ -285,6 +285,8 @@ export class GitHubOperations {
     const row = this.row(id);
     if (!active(row)) return row?.phase === "withdrawn";
     const {origin} = JSON.parse(row.proposal) as OperationRequest;
+    // Only the originating Brain knows whether this worker was stopped. Let an RPC
+    // failure abort this decision before writing anything; the caller can retry it.
     if (!origin.task || !await this.env.BRAIN.getByName(origin.brain).taskTurnStopped(origin.task)) return false;
     const current = this.row(id);
     if (!active(current)) return current?.phase === "withdrawn";

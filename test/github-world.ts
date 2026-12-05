@@ -292,6 +292,16 @@ export function installWorld() {
     if (url.host === "open.feishu.cn") {
       const body = init?.body ? JSON.parse(String(init.body)) : {};
       if (url.pathname.endsWith("/auth/v3/tenant_access_token/internal")) return Response.json({ code: 0, tenant_access_token: String(body.app_id).startsWith("cli_says_") ? `t-${body.app_id}` : "t-app", expire: 7200 });
+      const directoryUser = /^\/open-apis\/contact\/v3\/users\/([^/]+)$/.exec(url.pathname);
+      if (directoryUser && (init?.method ?? "GET") === "GET") {
+        const openId = directoryUser[1];
+        const person = world.people.get(openId);
+        if (!person) return new Response(null, { status: 404 });
+        return Response.json({
+          code: 0,
+          data: { user: { open_id: openId, tenant_key: person.org, name: "Test colleague", status: { is_activated: true } } },
+        });
+      }
       // One message, asked for by id (a message replied to that the agent was not sent): as the test wrote it.
       const asked = (init?.method ?? "GET") === "GET" ? /\/im\/v1\/messages\/([^/]+)$/.exec(url.pathname) : null;
       if (asked) {
