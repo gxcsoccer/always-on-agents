@@ -44,6 +44,7 @@ const labels: Record<RunOutcome, string> = {
   nothing_to_report: "无需汇报",
   stopped: "已停止",
   merged: "已合并",
+  resumed: "已恢复",
 };
 const levels: Partial<Record<RunOutcome, Attention>> = {
   waiting_confirmation: "wait",
@@ -69,6 +70,11 @@ const reasons: Record<ReasonCode, string> = {
   part_unavailable: "只完成了部分工作。",
   budget_exhausted: "可用额度已用完，工作已暂停。",
   grant_revoked: "所需授权已撤回，工作已暂停。",
+  grant_restored: "GitHub 授权已恢复，工作流已继续运行。",
+  account_changed: "GitHub 账号已更换，正在等原设置人确认。",
+  membership_unverified: "无法确认设置人仍是原会话成员，工作流保持暂停。",
+  repository_unavailable: "当前授权无法访问工作流需要的仓库，工作流保持暂停。",
+  revision_unavailable: "需要重新预览并确认连接器版本，工作流保持暂停。",
   wait_deadline: "等待期限已过，这次处理已结束。",
   missing_evidence: "现有记录不足以确定这次处理的结果。",
   conflicting_evidence: "记录之间存在冲突，暂时无法确定结果。",

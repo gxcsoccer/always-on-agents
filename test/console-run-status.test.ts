@@ -23,6 +23,9 @@ describe("reply details", () => {
         expect(verdict(panel).outcome.length).toBeGreaterThan(0);
       }
     }
+    const restored = verdict({outcome:"resumed",reason_code:"grant_restored"} as RunPanel);
+    expect(restored).toMatchObject({label:"已恢复",outcome:"GitHub 授权已恢复，工作流已继续运行。"});
+    expect(restored.level).toBeUndefined();
     expect(runStatus("delivered").level).toBeUndefined();
     expect(runStatus("delivery_unconfirmed").level).toBe("unsure");
     expect(runStatus("send_failed").level).toBe("fail");

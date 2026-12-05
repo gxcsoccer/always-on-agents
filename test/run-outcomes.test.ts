@@ -18,8 +18,8 @@ describe("persisted turn outcomes", () => {
     const active = ["queued","deciding","executing","paused","waiting_confirmation","waiting_grant"];
     const settle = ["delivered","delivery_unconfirmed","partial","execution_error","send_failed","no_reply","incomplete","ineligible","no_change","nothing_to_report"];
     const allowed: Partial<Record<RunOutcome,string[]>> = {
-      queued:["deciding","merged","paused"], deciding:["executing","waiting_grant","waiting_confirmation","paused",...settle],
-      executing:["deciding","waiting_grant","waiting_confirmation","paused",...settle],
+      queued:["deciding","merged","paused"], deciding:["executing","waiting_grant","waiting_confirmation","paused",...settle,"resumed"],
+      executing:["deciding","waiting_grant","waiting_confirmation","paused",...settle,"resumed"],
       waiting_grant:["deciding","paused","expired"], waiting_confirmation:["deciding","paused","expired"],
       delivered:["answered"], delivery_unconfirmed:["delivered","send_failed"],
       unknown:[...settle,"merged","expired"],
