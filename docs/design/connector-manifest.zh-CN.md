@@ -31,9 +31,36 @@ src/connectors/github/skills/review.ts
 src/connectors/github/skills/review.{en,zh-CN}.md
 ```
 
-以上是拟议路径。`agent.config.ts` 每个连接器静态导入一次，注册清单及带类型的处理器表。编译器为每次部署生成不可变目录和内容摘要。团队可以将自写说明作为有作用范围的版本化数据，并为其选择已审阅的能力。可执行处理器来自部署目录。适配器代码属于受信任、需评审的代码，清单自身不能隔离任意代码。聊天输入不能引入远程模块，清单不存凭据。
+以上是拟议路径。v1 在 `agent.config.ts` 静态注册第一方包，编译器为每次部署生成不可变目录。团队可为指定范围编写版本化说明并选择目录中的能力。处理器按槽位解析到已固定摘要的适配器产物；以后安装的包可以使用相同契约。清单只包含数据。
 
 声明地址为 `(connector, kind, key, revision)`。下文引用默认在同一个包内解析；跨连接器组合由组合层显式限定。`key` 是稳定字符串，`revision` 是正整数，行为契约变化时递增。存下声明和技能正文的摘要，使已开始的工作能找回原版本。启动时拒绝重复键、未知版本或字段、未解析或类型不符的引用、处理器签名错误、越界文件路径与无效参数模式。CI 提前检验注册表。仍有在途工作时保留旧版本，或明确标出迁移原因并暂停。待批准的操作不能静默切换版本。
+
+### 第三方连接器的安装路径
+
+**v1 保留的公共契约。** 发布序列化声明格式、`schemaVersion`、§5 的版本化槽位与端口签名，以及配套的一致性测试。编译器拒绝不支持的版本。声明按规范编码计算摘要，签名包的索引固定各声明的摘要、适配器模块、技能、权限、出站规则和接口版本。工作记录同时固定整包摘要和声明修订。静态导入只是 v1 的打包方式。适配器只能通过公共 SDK 访问宿主，CI 检查其导入关系。槽位通过可序列化的值与限于本次调用的能力同宿主通信。凭据、环境绑定、存储客户端和可执行回调均留在边界内的持有方。
+
+**Cloudflare 隔离方式。** 按摘要保存核验过的产物，由宿主选择执行方式。
+
+| 方案 | 适用场景与取舍 |
+| --- | --- |
+| **动态 Worker Loader（推荐）** | 每次调用用 `load()` 加载已安装的摘要，创建新 Worker，避免模块状态带入上一位调用者的数据。显式设置 `globalOutbound: null`，只提供本次调用所需的宿主出口。适合聊天安装与按次授权，每次安装无需单独部署。 [Worker Loader API](https://developers.cloudflare.com/dynamic-workers/api-reference/) · [出站控制](https://developers.cloudflare.com/dynamic-workers/usage/egress-control/) |
+| Workers for Platforms / dispatch namespace | 适合独立部署用户 Worker。宿主需要维护命名空间、派发路由、拦截全局 fetch 的出站 Worker，以及受限的绑定清单。通过绑定发出的请求不经过出站拦截。 [派发模型](https://developers.cloudflare.com/cloudflare-for-platforms/workers-for-platforms/how-workers-for-platforms-works/) · [出站 Worker](https://developers.cloudflare.com/cloudflare-for-platforms/workers-for-platforms/configuration/outbound-workers/) |
+| 每个连接器一个 Worker，通过 service binding 调用 | 私有绑定可为第一方服务提供明确的 RPC 边界。每个新目标均需部署和配置绑定，私有调用入口本身不能限制目标 Worker 向外发起请求。 [服务绑定](https://developers.cloudflare.com/workers/runtime-apis/bindings/service-bindings/) |
+
+**一次调用如何执行。** 宿主验证入口，选定安装实例及其摘要，给 Loader 设置 CPU 和子请求上限。宿主另设实际经过时间的截止点，到时使本次能力失效，并尽可能中止仍在等待的 I/O。适配器只收到当前槽位需要的数据，负责编码平台操作和解释返回的证据。凭据、身份选择、披露对象、批准、认领、预算和审计均由宿主持有。每次外发前，宿主选择独立核准的操作规则，核验安装代次、提供方源站、路由、方法、资源、允许发送的数据和实际效果。发布者自报的等级不能单独决定效果分级。效果无法识别或重定向超出批准路径就拒绝。出口自行附加凭据，只返回筛选后的数据和宿主持有的证据引用。适配器没有直接网络或存储访问权，只能使用本次调用指定的绑定，也拿不到秘密或原始 OAuth 回调。[调用限额](https://developers.cloudflare.com/dynamic-workers/usage/limits/)
+
+高影响操作只有在所属 Durable Object 持有有效的 §27 认领，且操作和执行身份均与批准时冻结的值一致时，出口才允许发送。发布者签名、安装同意和适配器自己的判定均不能授予发送权。请求已发出后超时，由原所有者读回。宿主支持按安装实例或包摘要停用，在派发和出口两处检查，也能拦下在途调用的后续请求。
+
+**安装、更新与卸载。** 用受信任的发布者密钥验证包签名，并检查密钥撤销状态。在聊天中预览发布者、确切摘要、请求的工具与效果、可读数据、提供方权限及允许的出站目的地。Agent 管理员批准该 agent 安装，已验证的设置人在聊天中确认同一摘要和范围。同一人具备两种资格时可完成两项确认。宿主重验管理员和设置人的资格，原子启用预览过的摘要，记录双方身份及摘要。重复确认返回已有安装。提供方授权仍有各自的范围，持有人可独立撤销。
+
+切换摘要前先展示差异。扩大权限、效果、数据访问或出站范围，须由管理员重新批准，并由设置人重新确认。在途工作固定原摘要，直至显式迁移。回滚只为新工作选用签名仍有效且已获同意的旧摘要，已经撤销的授权继续失效。撤销安装立即关闭出口、停止接收新调用。卸载还会停止定时器、订阅和待审批提案，解除该安装的授权绑定并撤销其专用凭据。其他授权和审计回执保留。已经发出的写入仅由宿主在仍有授权时读回，无法核实则记录 `unknown`。
+
+| 阶段 | 进入下一阶段前的验收条件 |
+| --- | --- |
+| A · v1 随代码发布已评审的第一方包 | 两个连接器通过公共声明校验、摘要固定和仅导入 SDK 的检查。所有需要凭据的外发调用都经过宿主出口。 |
+| B · 第一方包进入隔离环境 | 同一个 GitLab 适配器产物在新 Worker 中通过 §10。验证出站拒绝、调用间数据隔离、限额、停用开关和超时后读回。 |
+| C · 私有或组织内部发布者 | Agent 管理员和设置人仅通过聊天完成签名私有包的安装。验证拒绝不受信任的签名、未经同意的扩权更新和撤销后的新写入。带在途任务演练回滚与卸载。 |
+| D · 公开注册表 | 类似 `eve add` 的目录用于发现发布者、版本及不可变摘要。演练发布者密钥撤销、包下架和安装审计。每次安装仍经过相同的预览、同意和隔离流程。[eve 安装与注册表格式](https://eve.dev/docs/install-integrations) |
 
 ## 3. 声明字段类型与完整 GitHub 示例
 
@@ -288,7 +315,7 @@ const bundle: Bundle = { schemaVersion: 1, connector: "github",
 
 ## 5. 宿主接口与状态归属
 
-以下签名约定跨边界传递的值。`Ref` 是租户内不透明引用；秘密材料保存在凭据持有方。`Ctx`、`Claim` 由宿主创建，不能出现在工具入参中或由模型构造。编译时按槽位的类型解析每个 `Handler`。事务、时钟、去重和身份选择归宿主；适配器提供平台证据和实际请求编码。
+以下签名描述宿主接口。隔离适配器只收到 `AdapterPorts`，其中的 `provider` 端口绑定到本次执行。`Ref` 是租户内不透明引用；秘密材料保存在凭据持有方。`Ctx`、`Claim` 由宿主创建，不能出现在工具入参中或由模型构造。编译时按槽位的类型解析每个 `Handler`。事务、时钟、去重和身份选择归宿主；适配器提供平台证据和实际请求编码。
 
 ```typescript
 type Ref = string
@@ -306,6 +333,7 @@ type Readiness = { state: "ready" | "operator" | "installation_owner" | "syncing
 type Result = { outcome: "done" | "reached" | "refused" | "unknown"; evidence: Ref[] }
 type Claim = { readonly ticket: Ref }          // resolved against durable state before sending
 type HostPorts = {
+  provider(operation: Key, input: Json): Promise<{ data: Json; evidence: Ref }>
   resolve(ctx: Ctx, connection: Key, eligible: Identity[]): Promise<Frozen | null>
   stands(ctx: Ctx, frozen: Frozen): Promise<boolean>
   readiness(ctx: Ctx, connection: Key, needs: Key[]): Promise<Readiness>
@@ -315,6 +343,7 @@ type HostPorts = {
   claim(ctx: Ctx, proposal: Ref): Promise<Claim | null>
   settle(ctx: Ctx, claim: Claim, receipt: Result): Promise<void>
 }
+type AdapterPorts = Pick<HostPorts, "provider">
 ```
 
 | 边界 | 契约及失败语义 |
@@ -327,7 +356,7 @@ type HostPorts = {
 
 ### 适配器槽位签名
 
-具名绑定只在本连接器已审阅的表中解析。以下简写签名明确值由谁提供。`Raw` 表示原请求字节及头部，`Envelope` 是宿主接收的事件（主体、租户、资源、地点、修订和明确/被动种类），`Proposal` 为上文定义的冻结操作，`Payload` 是已通过适配器校验的平台 JSON。认证可引导本人跳转，只有验证成功的回调才能落授权。
+以下是宿主完成一个槽位所需的端到端签名。受信任的宿主包装器持有原始请求头、OAuth 回调、密钥和认领。它验证传入事件的签名和身份，只向适配器传递该槽位需要的已筛选载荷及不透明引用。适配器返回的编码、受众建议、归一化事件及证明材料均需宿主核验。宿主核准效果、披露与最终回执。`Raw` 为宿主接收的原始请求，`Envelope` 为核准后的事件，`Proposal` 为冻结提案，`Payload` 为已校验的提供方数据。
 
 ```text
 Slot                      Input → result (async permitted)
@@ -344,7 +373,7 @@ resource / match          (Ctx,input) → stable resource ref | (Envelope,resour
 validate / fingerprint    (probe input,read-tool contract) → allow/deny | (read-only context,probe input) → digest/unavailable
 ```
 
-虽然槽名都叫 `execute`，读和低影响写拿到的能力不同，前者只能限定读取，后者只能按幂等键执行已分级的一项效果。`fingerprint` 只得到已注册的读能力和有效性检查。`send` 须证明本次调用在所属 Durable Object 赢得认领。仅拿到提案引用或票据字符串不能发送。平台适配器在现有出口使用凭据，模型工具、技能文件和触发参数都接触不到令牌或通用网络执行能力。
+宿主按槽位缩小能力。适配器只通过公共槽位和 `HostPorts` 的受限视图通信。唯一的提供方出口 `provider(operation, input)` 绑定本次调用、安装代次、已批准出站规则和效果，不接受自选身份或 URL。`read` 与 `fingerprint` 仅可读，低影响写绑定调用幂等键。高影响 `send` 由宿主绑定所属 DO 的唯一认领；适配器拿不到 `decide`、`claim` 或 `settle`。OAuth 交换、签名和附加凭据只在宿主出口执行。
 
 ## 6. 模型可见面和工作流所需接口
 
@@ -409,7 +438,7 @@ GitHub 适配器只按实际请求分类一次，再把结果映射到下表。�
 | `low` | Tool · `lowWrite` | 在已核实的请求和幂等约束下写入。 |
 | `high` | Tool · `proposeHighWrite` | 生成冻结提案，交给 §27 批准和认领。 |
 | `subscribe` | Trigger 绑定 | 核验设置人、资源与地点，按订阅绑定管理生命周期。 |
-| `app` | Connection 安装范围 | 由连接适配器核验安装覆盖范围并管理安装令牌，仅供宿主使用。 |
+| `app` | Connection 安装范围 | 适配器说明安装范围的提供方证据，宿主独占安装令牌、校验证据并决定覆盖范围。 |
 
 | 当前文件 | 拟议归属 |
 | --- | --- |
@@ -417,7 +446,7 @@ GitHub 适配器只按实际请求分类一次，再把结果映射到下表。�
 | `github-app.ts`、`github-grant.ts`、`github-link.ts`、`github-lend.ts`、`github-read-identity.ts`、`github-scheduled-authority.ts` | 连接适配器负责安装、个人授权及撤销、地点绑定、读身份、冻结设置人。把授权模块中混合的工具处理器和凭据存储分开。 |
 | `github-capabilities.ts`、`github-guidance.ts` | 需求、应用声明和安装实况、缺项归属及面向有资格者的修复链接。保留 watch 条件需求与灰度开关。 |
 | `github-call.ts`、`github-public.ts`、`github-read.ts`、`github-pulls.ts`、`github-search.ts` | 适配器传输和读取工具，保留可见性、分页、搜索限制、公开匿名读取和通用 API 入口。 |
-| `github-policy.ts`、`github-propose-operation.ts`、`github-operation.ts`、`github-prewrite.ts`、`github-approved-write.ts`、`github-signed-commit.ts` | 映射实际效果、冻结操作编解码、合格路径、证据校验、写入及读回。签名和 head 核验留在平台端。只有宿主持有决定与认领。 |
+| `github-policy.ts`、`github-propose-operation.ts`、`github-operation.ts`、`github-prewrite.ts`、`github-approved-write.ts`、`github-signed-commit.ts` | 映射实际效果、冻结操作编解码、合格路径、证据校验、写入及读回。平台编解码描述签名与 head 核验，密钥和签名操作留在宿主出口。只有宿主持有决定与认领。 |
 | `github-edits.ts`、`github-reviewers.ts` | 低影响动作及撤回、读回适配器，保留标签、受托人及请求评审人的变更归属。 |
 | `github-pr-review.ts`、`github-personal-review.ts`、`github-review-access.ts`、`github-review-source.ts`、`github-review-targets.ts`、`github-review-executor.ts` | 评审对象与目标编解码、个人投票、覆盖范围、受限来源、普通评论、行内线程和归属证据。复用认领路径，保留 GitHub 的资格与证据语义。 |
 | `github-watch.ts`、`github-probe.ts` | 事件匹配、watch 来源核验、只读校验和指纹投影。调度、暂停、去重和代次作废由通用宿主负责。 |
@@ -476,12 +505,14 @@ GitHub 适配器只按实际请求分类一次，再把结果映射到下表。�
 
 **退出标准。** ① 第二步后，共享宿主没有 GitHub 专用的审批引擎、定时器或状态机。依赖检查阻止公共生命周期导入或判断 GitHub，平台证据与旧数据解码均在适配器边界后。② 新增连接器只需声明、适配器和一处静态注册；用 GitLab 样例验证宿主策略、调度、存储状态转换和页面模板均无需修改。③ **团队自写说明也无需代码**。从内置技能派生，编辑并确认正文，为同一设置人、同一目的地绑定 PR 开启、CI 失败、提交评审和定时四种触发器。在同一窗口内投递同一评审两次和一次 CI 失败，预期只启动一个模型轮次，含两条有序信封。派发前暂停应产生零轮次。重复停止/删除，或重启后重放批次，都不能产生额外轮次或写入。验证聊天和控制台管理技能的权限与结果一致。第一步用样例验证预览、校验与最小授权绑定；第三、四步再验真实编排和聊天体验。新增外部能力仍须评审适配器。
 
-## 11. 待所有者决定
+**隔离验收（阶段 B）。** 将 §8 的同一份 GitLab 只读适配器产物原样放进选定的动态 Worker Loader，逐项比对进程内与隔离运行的读取结果、披露判定和审计证据。缺授权、越项目及写请求仍须被拒绝。验收记录须包含相同的包摘要和两次运行的回执，以证明公共契约可在进程外运行。
+
+## 11. 所有者决定
 
 | 决定 | 建议默认 |
 | --- | --- |
 | 已关联入口能否复用授权？ | **不复用。** 授权留在给出它的入口，另一入口按需单独授权；已有提案和设置人委托继续冻结。 |
-| 怎样发布连接器版本？ | 随代码发布已评审的清单和适配器，先用 GitLab 验证后再考虑独立注册表。 |
+| 怎样发布连接器版本？ | **已定。** v1 随代码发布经过评审的包。安装第三方连接器是明确支持的长期目标，v1 必须保留 §2 的安装路径。 |
 | 模型可以免哪一层提示？ | 仅可免自身的可选 `auto` 提示；全部代码门槛和 §27 每项操作的批准规则继续生效。 |
 | 谁能启用团队工作、调整额度？ | 具备所需权限的已核实设置人确认确切预览，agent 管理员调配额。加入团队本身不增加授权或批准渠道。 |
 | 除设置人外，谁可编辑或停止团队工作流？ | 建议允许设置人，以及在同一地点对同一资源和动作具备等效权限的已验证成员。每次编辑都重新预览，确认时明示下一代次使用谁的授权；叫停不用借用他人的凭据。 |

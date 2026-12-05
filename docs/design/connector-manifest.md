@@ -31,9 +31,36 @@ src/connectors/github/skills/review.ts
 src/connectors/github/skills/review.{en,zh-CN}.md
 ```
 
-These are proposed paths. A single static import per connector in `agent.config.ts` registers its bundle and typed binding table. The compiler emits an immutable catalogue for each deployment and a digest of the declaration contents. Teams can write scoped playbooks as versioned data and select reviewed capabilities for them. The deployed catalogue supplies the executable handlers. Connector code is trusted, reviewed code; a manifest alone is not a sandbox for arbitrary code. No URL resolver, dynamic import from chat or secrets in declarations.
+These are proposed paths. In v1, `agent.config.ts` statically registers first-party bundles and the compiler builds an immutable deployment catalogue. Teams can write versioned, scoped playbooks and select capabilities from that catalogue. Slot names resolve to a pinned adapter artifact. An installed bundle can use the same contract. Declarations contain data only.
 
 A declaration is addressed by `(connector, kind, key, revision)`. References below are local to a single bundle unless explicitly qualified by the composition layer. `key` is a stable string; `revision` is a positive integer advanced for changes to the signed-off behaviour. Definition digests pin active work and loaded skill text. Startup rejects duplicate keys, bad versions, unknown fields, unresolved or wrong-kind references, incompatible handlers, path traversal and invalid schemas. Validate the registry in CI before rollout. Keep the old revision available for live work, or pause with an explicit migration reason. Never silently rebind pending work to a new definition.
+
+### Path to third-party connectors
+
+**What v1 keeps portable.** The public contract is the serialized declaration format, its `schemaVersion`, and the versioned §5 slot and port signatures. Publish the schema and conformance fixtures. The compiler rejects unsupported versions. Canonically encode the declarations and hash them. A signed package index pins those hashes plus the adapter modules, skills, permissions, egress rules and ABI version by digest. Work records pin the entire bundle digest as well as the declaration revision. A static import is v1's packaging choice. Adapters access the host only through the public SDK. CI rejects imports of host internals. A slot exchanges serializable values and scoped capabilities with the host. Credentials, environment bindings, storage clients and executable callbacks cannot cross that interface.
+
+**Isolation choice.** Store verified artifacts by digest and choose the execution backend in the host. Comparing the Cloudflare options:
+
+| Option | Fit for this design |
+| --- | --- |
+| **Dynamic Worker Loader (recommended)** | Load the installed digest with `load()` for each invocation. Each call gets a fresh Worker, so module state cannot carry a previous caller's data. Set `globalOutbound: null` explicitly and supply only the invocation's typed host exit. This fits chat installation and per-call authority without a deployment per installation. [Worker Loader API](https://developers.cloudflare.com/dynamic-workers/api-reference/) · [Egress controls](https://developers.cloudflare.com/dynamic-workers/usage/egress-control/) |
+| Workers for Platforms / dispatch namespace | Well suited to independently deployed user Workers. The host would maintain the namespace, dispatch routing, an outbound Worker for global fetch and a restricted binding inventory. Binding calls are outside outbound interception. [Dispatch model](https://developers.cloudflare.com/cloudflare-for-platforms/workers-for-platforms/how-workers-for-platforms-works/) · [Outbound Workers](https://developers.cloudflare.com/cloudflare-for-platforms/workers-for-platforms/configuration/outbound-workers/) |
+| Separate Worker per connector with a service binding | A private binding gives first-party services an explicit RPC boundary. Each new target needs deployment and binding configuration. A private ingress binding alone does not confine the target's own outbound access. [Service bindings](https://developers.cloudflare.com/workers/runtime-apis/bindings/service-bindings/) |
+
+**One invocation.** The host authenticates ingress, selects the installation and pinned digest, and sets CPU and subrequest caps on the loader. A host wall-clock deadline expires the invocation's capabilities and aborts outstanding I/O where possible. The guest receives only the data needed by its slot. It can propose a provider operation and interpret returned evidence. The host alone holds credentials, chooses identity and audience, owns approvals and claims, meters budget and writes the audit trail. The host selects an independently approved operation profile and checks installation generation, provider origin, route, method, resource, permitted data and actual effect before each send. A publisher’s tier label alone cannot classify a call. It rejects unrecognised effects and redirects outside the approved route, attaches credentials itself and returns filtered data and host-owned evidence references. The guest receives no ambient network, storage, secrets, arbitrary host bindings or raw OAuth callbacks. [Invocation limits](https://developers.cloudflare.com/dynamic-workers/usage/limits/)
+
+For a high-impact effect the exit requires the owning Durable Object's live §27 claim bound to the exact approved operation and frozen executor. A signed publisher, installation consent or an adapter's own verdict confers no send authority. A timeout after dispatch triggers readback at the original owner. Per-installation and per-digest kill switches take effect at dispatch and at the exit, including calls already in progress.
+
+**Install, update and remove.** Verify the package signature against the publisher's trusted key and check its revocation status. In chat, preview the publisher, exact digest, requested tools and effects, data and provider permissions, and allowed egress destinations. An Agent admin authorises installation for that agent. A verified setter confirms that same digest and scope in chat. The same person may satisfy both checks if eligible. The host rechecks admin and setter standing, atomically activates the previewed digest and audits both identities and the digest. Replayed confirmation returns the existing installation. Provider grants remain separate, scoped and revocable by their owners.
+
+Show the diff before switching digests. Any increase in permissions, effects, data access or egress requires fresh admin authorisation and setter consent. Existing work stays pinned until explicitly migrated. Rollback selects a previously verified, still-consented digest for new work and cannot restore revoked grants. Revocation immediately closes exits and stops new calls. Uninstall also stops timers, watches and pending approvals, detaches this installation's grants and revokes credentials dedicated to it. Preserve unrelated grants and audit receipts. For a write that already left the host, use authorised host-side readback only. Record `unknown` if verification is unavailable.
+
+| Stage | Exit criterion |
+| --- | --- |
+| A · Reviewed first-party bundles shipped with v1 | Two connectors pass the public schema, pinned-digest and SDK-only import checks. Host exits own every authenticated provider call. |
+| B · Isolated first-party bundles | The same GitLab adapter artifact passes §10 in a fresh Worker. Tests cover refused egress, cross-invocation data isolation, limits, kill and readback after timeout. |
+| C · Private or organisation publishers | An Agent admin and setter install a signed private package entirely in chat. Verify rejection of an untrusted signer, wider updates without consent, and new writes after revoke. Exercise rollback and uninstall with in-flight work. |
+| D · Public registry | An `eve add`-style catalogue resolves publisher, version and immutable digest for discovery. Exercise publisher key revocation, package withdrawal and auditable installs. Every install still goes through the same preview, consent and sandbox. [eve installation and registry format](https://eve.dev/docs/install-integrations) |
 
 ## 3. Declaration types and a complete GitHub example
 
@@ -288,7 +315,7 @@ Readback first verifies the original object and requested effect. Record `done` 
 
 ## 5. Host ports and state ownership
 
-The following signatures specify boundary values. `Ref` is an opaque tenant-scoped reference; secret material stays in the credential store. Host-created `Ctx` and `Claim` cannot appear in tool input or be supplied by the model. Each `Handler` slot resolves against a typed adapter interface at build time. The host owns transactions, clocks, deduplication and authority selection. The adapter supplies provider evidence and wire encoding.
+These signatures describe the host interface. An isolated adapter receives only `AdapterPorts`, with `provider` bound to that invocation. `Ref` is an opaque tenant-scoped reference; secret material stays in the credential store. Host-created `Ctx` and `Claim` cannot appear in tool input or be supplied by the model. Each `Handler` slot resolves against a typed adapter interface at build time. The host owns transactions, clocks, deduplication and authority selection. The adapter supplies provider evidence and wire encoding.
 
 ```typescript
 type Ref = string
@@ -306,6 +333,7 @@ type Readiness = { state: "ready" | "operator" | "installation_owner" | "syncing
 type Result = { outcome: "done" | "reached" | "refused" | "unknown"; evidence: Ref[] }
 type Claim = { readonly ticket: Ref }          // resolved against durable state before sending
 type HostPorts = {
+  provider(operation: Key, input: Json): Promise<{ data: Json; evidence: Ref }>
   resolve(ctx: Ctx, connection: Key, eligible: Identity[]): Promise<Frozen | null>
   stands(ctx: Ctx, frozen: Frozen): Promise<boolean>
   readiness(ctx: Ctx, connection: Key, needs: Key[]): Promise<Readiness>
@@ -315,6 +343,7 @@ type HostPorts = {
   claim(ctx: Ctx, proposal: Ref): Promise<Claim | null>
   settle(ctx: Ctx, claim: Claim, receipt: Result): Promise<void>
 }
+type AdapterPorts = Pick<HostPorts, "provider">
 ```
 
 | Boundary | Contract and failure behaviour |
@@ -327,7 +356,7 @@ type HostPorts = {
 
 ### Adapter binding signatures
 
-Each named binding resolves only within its connector's reviewed table. The abbreviated signatures below specify the owner of each value. `Raw` is the original request bytes and headers, `Envelope` is the host-accepted event (principal, tenant, resource, place, revision and explicit/passive kind), `Proposal` is the frozen operation above, and `Payload` is provider JSON validated by the adapter. Authentication redirects are user-facing; only verified callbacks may commit a grant.
+These are end-to-end slot signatures. The trusted host wrapper owns raw request headers, OAuth callbacks, keys and claims. It authenticates ingress signatures and origin and passes only the slot’s filtered payload and opaque references to the adapter. Adapter encodings, proposed audiences, normalised events and evidence are inputs to host validation. The host authorises effects and disclosure and settles receipts. `Raw` denotes the host’s original request, `Envelope` its accepted event, `Proposal` a frozen proposal and `Payload` validated provider data.
 
 ```text
 Slot                      Input → result (async permitted)
@@ -344,7 +373,7 @@ resource / match          (Ctx,input) → stable resource ref | (Envelope,resour
 validate / fingerprint    (probe input,read-tool contract) → allow/deny | (read-only context,probe input) → digest/unavailable
 ```
 
-`read` and `lowWrite` receive different capabilities in `execute`: scoped reader versus an idempotent writer for one classified effect. A `fingerprint` receives only the registered read capability and a liveness check. `send` requires proof that this invocation won the claim at the owning Durable Object. Holding a proposal reference or a ticket string alone cannot authorise a send. The provider adapter owns credential use at the existing outbound boundary; no generic fetch or token goes into model tools, skill files or trigger parameters.
+The host narrows capabilities by slot. Adapters communicate only through public slots and a restricted view of `HostPorts`. The sole provider exit, `provider(operation, input)`, is bound to the invocation, installation generation, approved egress rule and effect. Identity and URL cannot be chosen by the caller. `read` and `fingerprint` receive read access only. A low-impact writer is bound to its idempotency key. The host binds a high-impact `send` to the owning DO’s single claim and withholds `decide`, `claim` and `settle` from adapters. OAuth exchange, signing and credential attachment occur only at the host exit.
 
 ## 6. What the model sees and what a workflow will need
 
@@ -409,7 +438,7 @@ The GitHub adapter classifies the actual request once and maps the result as fol
 | `low` | Tool · `lowWrite` | Write under a verified request with call-level idempotency. |
 | `high` | Tool · `proposeHighWrite` | Freeze the proposal for §27 approval and claim. |
 | `subscribe` | Trigger binding | Verify setter, resource and place. The binding owns the subscription lifecycle. |
-| `app` | Connection installation scope | The connection adapter checks installation coverage and handles installation tokens on the host. |
+| `app` | Connection installation scope | The adapter describes provider evidence of coverage. The host verifies coverage and exclusively holds installation tokens. |
 
 | Current files | Destination |
 | --- | --- |
@@ -417,7 +446,7 @@ The GitHub adapter classifies the actual request once and maps the result as fol
 | `github-app.ts`, `github-grant.ts`, `github-link.ts`, `github-lend.ts`, `github-read-identity.ts`, `github-scheduled-authority.ts` | Connection adapters for installation, personal grants and revocation, place bindings, read identity and frozen setter authority. Split the mixed tool handlers in the grant module from credential storage. |
 | `github-capabilities.ts`, `github-guidance.ts` | Requirements, observed registration/installation evidence, gap classification and viewer-appropriate fix links. Keep conditional watch requirements and rollout flags. |
 | `github-call.ts`, `github-public.ts`, `github-read.ts`, `github-pulls.ts`, `github-search.ts` | Adapter transport and read tools; preserve visibility, pagination, restricted search, anonymous public access and the generic API facade. |
-| `github-policy.ts`, `github-propose-operation.ts`, `github-operation.ts`, `github-prewrite.ts`, `github-approved-write.ts`, `github-signed-commit.ts` | Effect classifier, frozen operation codecs, eligible routes, evidence validation, write and readback adapters. Provider-specific signing and head verification stay here. The host alone owns decisions and claims. |
+| `github-policy.ts`, `github-propose-operation.ts`, `github-operation.ts`, `github-prewrite.ts`, `github-approved-write.ts`, `github-signed-commit.ts` | Effect classifier, frozen operation codecs, eligible routes, evidence validation, write and readback adapters. Provider codecs describe signing and head checks. Secrets and signing operations stay in the host exit. The host alone owns decisions and claims. |
 | `github-edits.ts`, `github-reviewers.ts` | Low-impact action and undo/readback adapters. Preserve provenance of changes to labels, assignees and requested reviewers. |
 | `github-pr-review.ts`, `github-personal-review.ts`, `github-review-access.ts`, `github-review-source.ts`, `github-review-targets.ts`, `github-review-executor.ts` | Review object and target codecs, personal voting, coverage, restricted sources, review comments, line threads and attribution. Share the claim path; retain GitHub's eligibility and evidence semantics. |
 | `github-watch.ts`, `github-probe.ts` | Event matching, watch source verification, read-tool validation and fingerprint projection. The common host schedules, pauses, deduplicates and invalidates generations. |
@@ -476,12 +505,14 @@ Run `pnpm check` to exit zero on every implementation PR. Preserve both good out
 
 **Exit tests.** (1) After Step 2, the shared host has no GitHub-specific approval engine, timer or state machine. A dependency check rejects GitHub imports/branches in the common lifecycle; provider proof and versioned legacy decoding live behind adapter boundaries. (2) Add a new connector using its declarations, adapter and static registration only; run the GitLab fixture with zero edits to host policy, schedulers, storage transitions or page templates. (3) Create a team-specific workflow without writing code, **including its own playbook text**. Fork a bundled playbook, edit and confirm it, then attach PR-opened, CI-failed, review-submitted and scheduled triggers to one setter and destination. Deliver the same review twice and a CI failure during the same window: expect one model turn with two ordered envelopes. Pause before dispatch and expect zero turns. Repeat stop/delete and replay the batch after restart; neither path may create another turn or a write. Verify equivalent playbook controls in chat and the console. In Step 1 test preview/validation and least-privilege binding with fixtures; Steps 3–4 own live authoring and chat acceptance. A new external capability still needs a reviewed adapter.
 
+**Isolation acceptance (stage B).** Run the §8 read-only GitLab adapter unchanged inside the chosen Dynamic Worker Loader. Compare reads, disclosure decisions and audit evidence against the in-process fixture. Both runs must refuse missing grants, cross-project access and writes. Record the identical bundle digest and receipts from each backend to demonstrate that the contract works outside the host process.
+
 ## 11. Owner decisions
 
 | Decision | Recommended default |
 | --- | --- |
 | Reuse a grant across linked entries? | **No.** Keep it with the entry that granted it. Reauthorise at another entry if needed. Existing proposals and setter grants stay frozen. |
-| How are connector revisions distributed? | Ship reviewed code and declarations together. Test with GitLab before considering an independent registry. |
+| How are connector revisions distributed? | **Agreed.** v1 ships code-reviewed bundles. Installing third-party connectors is a supported long-term goal. v1 must preserve the path in §2. |
 | Which policy can the model relax? | Only its own optional `auto` prompt. Keep every code-enforced baseline and §27 operation-specific approval. |
 | Who may activate team work and manage quotas? | A verified setter holding the required authority confirms an exact preview. Agent admins adjust quotas. Team membership alone confers no grant or approval route. |
 | Who besides the setter may edit or stop a team workflow? | The setter and a verified person holding equivalent authority over the same resources and actions in that place. Re-preview every edit. Confirmation explicitly identifies whose grant will run the next generation; a stop needs no borrowed credential. |
