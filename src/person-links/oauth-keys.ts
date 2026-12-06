@@ -3,6 +3,7 @@ import { open, seal } from "../oauth-crypto";
 
 export type TokenBinding = {
   tenant: string;
+  web: string;
   generation: number | string;
   purpose: "access" | "refresh";
 };
@@ -50,6 +51,7 @@ export class IdentityTokenKeys {
       "person-link",
       kid,
       binding.tenant,
+      binding.web,
       binding.generation,
       binding.purpose,
     ]);

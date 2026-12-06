@@ -398,6 +398,11 @@ export class Registry extends DurableObject<Env> {
     this.#addColumn("feishu_apps", "transport TEXT NOT NULL DEFAULT 'webhook'");
     this.#addColumn("feishu_apps", "identity_org TEXT");
     this.#addColumn("feishu_apps", "identity_org_checked INTEGER NOT NULL DEFAULT 0");
+    if (env.PERSON_IDENTITY_LINKING?.trim()) ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS person_oauth_attempts (
+      id TEXT PRIMARY KEY, state_hash TEXT UNIQUE NOT NULL, tenant TEXT NOT NULL, web TEXT NOT NULL,
+      session TEXT NOT NULL, app TEXT NOT NULL, org TEXT NOT NULL, verifier TEXT, expires INTEGER NOT NULL,
+      UNIQUE(tenant,web));
+      CREATE INDEX IF NOT EXISTS person_oauth_attempt_expiry ON person_oauth_attempts(expires)`);
     this.#addColumn("feishu_apps", "oauth_v2 INTEGER NOT NULL DEFAULT 0");
     this.#addColumn("feishu_apps", "oauth_offline INTEGER NOT NULL DEFAULT 0");
     this.#addColumn("feishu_apps", "group_documents INTEGER NOT NULL DEFAULT 0");

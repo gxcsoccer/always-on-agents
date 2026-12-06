@@ -27,13 +27,6 @@ export class IdentityOAuthState {
     private env: Pick<Env, "PERSON_IDENTITY_LINKING">,
   ) {}
 
-  private prepare() {
-    this.storage.sql.exec(`CREATE TABLE IF NOT EXISTS person_oauth_attempts (
-      id TEXT PRIMARY KEY, state_hash TEXT UNIQUE NOT NULL, tenant TEXT NOT NULL, web TEXT NOT NULL,
-      session TEXT NOT NULL, app TEXT NOT NULL, org TEXT NOT NULL, verifier TEXT, expires INTEGER NOT NULL,
-      UNIQUE(tenant,web));
-      CREATE INDEX IF NOT EXISTS person_oauth_attempt_expiry ON person_oauth_attempts(expires)`);
-  }
   private member(tenant: string, session: string, app: string, now: number) {
     return this.storage.sql
       .exec<{ person: string }>(
@@ -57,7 +50,6 @@ export class IdentityOAuthState {
       const now = Date.now();
       const web = this.member(tenant, session, installation.app, now);
       if (!web) return null;
-      this.prepare();
       this.storage.sql.exec("DELETE FROM person_oauth_attempts WHERE expires<=?", now);
       const expires = now + LINK_LIFETIME;
       this.storage.sql.exec(
