@@ -647,11 +647,14 @@ export function App() {
             <section className="page"><MissingPage workspace={agent.id} /></section>
           ) : agent && scopedList ? (
             <ListPage headline={group.ready ? (worksPage ? "工作" : "工作流") : null}
+              toolbar={{
+                navigation,
+                context: group.place?.name,
+                action: <Action onClick={() => navigate(group.path("messages"))}>返回{group.place?.name || "会话"}</Action>,
+              }}
               detail={groupRun?.run && <RunDetails agent={agent.id} target={groupRun.run} works={[]} context={groupRun.title}
                   close={() => navigate(group.path("works", undefined, group.cursor))}
-                  onExpired={refreshIdentity} now={Date.now()} />}
-              summary={group.ready ? group.place?.name : undefined}
-              actions={group.ready && <div className="group-links">{navigation}<Action onClick={() => navigate(group.path("messages"))}>← 返回群聊</Action></div>}>
+                  onExpired={refreshIdentity} now={Date.now()} />}>
               {group.lost ? <MissingPage workspace={agent.id} /> : group.failure ? (
                 <p role="alert">暂时无法读取群内记录。 <DirectoryRetry read={group.failure} /></p>
               ) : !group.ready ? <PlaceLoading /> : <>

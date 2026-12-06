@@ -1,5 +1,6 @@
 import { Action, TextLink, IconButton } from "./controls";
-import { useEffect, useLayoutEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode, type ComponentProps } from "react";
+import { WorkspaceToolbar } from "../components/WorkspaceToolbar";
 import { WorkbenchIcon } from "../components/WorkbenchIcon";
 import { Dialog } from "radix-ui";
 import { StatusMark, StatusWord } from "./status";
@@ -34,13 +35,14 @@ function PageContent({ children, headline, summary, actions, tabs, beforeHead, c
   );
 }
 
-export function ListPage({ detail, ...props }: PageProps & { detail?: ReactNode }) {
+export function ListPage({ detail, toolbar, ...props }: PageProps & { detail?: ReactNode; toolbar?: Omit<ComponentProps<typeof WorkspaceToolbar>, "title" | "list"> }) {
+  const shellHeader = toolbar && typeof props.headline === "string" ? <WorkspaceToolbar {...toolbar} list title={props.headline} /> : null;
   const page = (
     <section className="aoa template-page" data-template="list">
-      <PageContent {...props} />
+      <PageContent {...props} headline={shellHeader ? null : props.headline} />
     </section>
   );
-  return detail ? <div className="run-layout" data-open>{page}{detail}</div> : page;
+  return <>{shellHeader}{detail ? <div className="run-layout" data-open>{page}{detail}</div> : page}</>;
 }
 
 export function FormPage(props: PageProps) {

@@ -1495,7 +1495,13 @@ blockquote {
 .place-page .place-history { color: var(--aoa-secondary); margin-bottom: var(--aoa-space-6); }
 .work-list-filters { display: flex; align-items: center; flex-wrap: wrap; gap: var(--aoa-space-3); margin-bottom: var(--aoa-space-4); }
 .work-list-filters > span { font: var(--aoa-type-caption); color: var(--aoa-secondary); }
-.directory-group .directory-notice { margin-inline-start: calc(var(--aoa-space-2) + 16px + var(--aoa-space-2)); }
+.directory-group .directory-notice {
+  display: grid;
+  align-items: center;
+  min-height: var(--aoa-space-row);
+  margin: 0;
+  padding-inline: var(--aoa-space-8) var(--aoa-space-2);
+}
 .directory-channel-label { display: flex; align-items: center; gap: var(--aoa-space-2); padding-inline: var(--aoa-space-2); min-height: var(--aoa-space-row); color: var(--aoa-secondary); font: var(--aoa-type-body); }
 
 .workflow-page > .workflow-rules, .workflow-page > .aoa-panel { margin-block: var(--aoa-space-6); }
