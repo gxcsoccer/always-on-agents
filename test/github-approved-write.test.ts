@@ -141,6 +141,15 @@ describe("only a frozen close or merge can be sent", () => {
       expect(await targetStands(get, request(frozen.ok!))).toBe(mode === "same");
     },
   );
+  it.each([429, 403])("defers an approved write until GitHub's rate limit clears (%i)", async status => {
+    const r = request((await freezeWrite(api(), repo, 33, 7, {kind: "merge", method: "squash"})).ok!);
+    const at = Date.now();
+    vi.stubGlobal("fetch", async () => Response.json({message: "rate limit exceeded"}, {status, headers: {"retry-after": "90"}}));
+    const result = await sendApprovedWrite("fixture", r, {credential:"installation",account:77,started:at,until:at+30_000});
+    expect(result).toMatchObject({state: "not_sent", status});
+    expect(result).toHaveProperty("retryAt", expect.any(Number));
+    expect((result as {retryAt: number}).retryAt).toBeGreaterThanOrEqual(at + 90_000);
+  });
   it.each(["protected", "success", "lost but ours", "lost and manual", "two events"])(
     "merge response and readback: %s",
     async (mode) => {

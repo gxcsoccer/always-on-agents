@@ -13,6 +13,7 @@ import {
   type OperationReceipt,
 } from "../connectors/github-approved-write";
 import type { OperationRequest, OperationDecision } from "../connectors/github-operation";
+import { releaseUnsentClaim } from "./github-operation-journal";
 import { GitHubOperations } from "./github-operations";
 import { BrainStore } from "./store";
 
@@ -60,9 +61,9 @@ export class OperationRunner {
       id,
       nonce,
     )[0];
-    return row?.ticket
-      ? { request: JSON.parse(row.proposal), ticket: JSON.parse(row.ticket) }
-      : null;
+    if (!row?.ticket) return null;
+    const ticket = JSON.parse(row.ticket) as WriteTicket;
+    return ticket.dispatchStarted === false ? null : { request: JSON.parse(row.proposal), ticket };
   }
   async settle(now: number) {
     const rows = this.store.rows<Job>(
@@ -109,6 +110,10 @@ export class OperationRunner {
           ticket.until,
           j.id,
         );
+        return;
+      }
+      if (ticket.dispatchStarted === false && j.nonce) {
+        releaseUnsentClaim(this.store, r.id, j.nonce, null, Math.min(Date.now(), j.expires));
         return;
       }
       const unknown: OperationReceipt = {
@@ -212,6 +217,7 @@ export class OperationRunner {
             account,
             started,
             until: started + 30000,
+            dispatchStarted: false,
           },
         };
       },
@@ -237,23 +243,30 @@ export class OperationRunner {
     }
     // The owner has just won the durable claim. Keep the native send bound to this
     // request in this isolate; a serialized ticket cannot recreate the invocation.
-    const result = await sendAfterGithubClaim(r.id, async () =>
-      person && r.personal
-        ? await this.env.GITHUB_GRANTS.getByName(r.personal.grant).sendClaimedOperation(
-            this.store.scopeName(),
-            r.id,
-            claimed.ok.nonce,
-          )
-        : token
-          ? await sendApprovedWrite(
-              token,
-              r,
-              claimed.ok.ticket,
-              await signedPayload(this.env, r),
-              async () => !!(await signedPayload(this.env, r)),
-            )
-          : { state: "unknown" as const, why: "execution credential unavailable" }, await sendBinding(this.env, r)
-    );
+    const result = await sendAfterGithubClaim(r.id, async () => {
+      const input = person ? undefined : await signedPayload(this.env, r);
+      // A crash before this write is proof no sender was entered. From this point onward
+      // only an explicit non-execution receipt or provider readback can settle the attempt.
+      const marked = this.store.rows(
+        `UPDATE github_operation_jobs SET ticket=json_set(ticket,'$.dispatchStarted',json('true'))
+         WHERE id=? AND nonce=? AND result IS NULL AND json_extract(ticket,'$.dispatchStarted')=0
+         AND json_extract(ticket,'$.until')>? RETURNING id`,
+        r.id, claimed.ok.nonce, Date.now(),
+      );
+      if (!marked.length) throw Error("send ticket is no longer live");
+      if (person && r.personal)
+        return this.env.GITHUB_GRANTS.getByName(r.personal.grant).sendClaimedOperation(
+          this.store.scopeName(), r.id, claimed.ok.nonce);
+      if (!token) return { state: "not_sent", why: "execution credential unavailable" };
+      return sendApprovedWrite(token, r, claimed.ok.ticket, input, async () => !!(await signedPayload(this.env, r)));
+    }, await sendBinding(this.env, r));
+    if (result.state === "not_sent") {
+      const terminal = result.retryAt === undefined
+        ? JSON.stringify({state: "refused", why: result.why, status: result.status})
+        : null;
+      releaseUnsentClaim(this.store, r.id, claimed.ok.nonce, terminal, Math.min(result.retryAt ?? Date.now(), j.expires));
+      return;
+    }
     await this.finish(r, result, claimed.ok.nonce);
   }
 }

@@ -52,3 +52,19 @@ export function githubOperationJournal(store: BrainStore): OperationJournal<Stor
     },
   };
 }
+
+
+/** Only the nonce that owns the outstanding claim can release it. A later attempt must win a fresh claim. */
+export function releaseUnsentClaim(store: BrainStore, id: string, nonce: string, result: string | null, due: number) {
+  store.transaction(() => {
+    const released = store.rows(
+      `UPDATE github_operation_jobs SET result=?, due=?, nonce=NULL, ticket=NULL
+       WHERE id=? AND nonce=? AND result IS NULL AND EXISTS(
+         SELECT 1 FROM github_operations WHERE id=? AND phase='claimed') RETURNING id`,
+      result, due, id, nonce, id,
+    );
+    if (!released.length) return;
+    store.sql.exec("DELETE FROM github_operation_locks WHERE request=?", id);
+    store.sql.exec("UPDATE github_operations SET phase=?, revision=revision+1 WHERE id=?", result ? "withdrawn" : "approved", id);
+  });
+}

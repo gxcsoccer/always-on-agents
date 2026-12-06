@@ -320,3 +320,5 @@ curl -X PUT -H "authorization: Bearer $ADMIN_KEY" -H "content-type: application/
 1. 在部署用的密钥管理器生成新的 32 字节随机 AES 密钥，用标准 base64 编码并分配唯一版本号。将完整 JSON 对象 `{"active":"v1","keys":{"v1":"<base64 密钥>"}}` 存为 Worker secret `PERSON_LINK_TOKEN_KEYS`。针对目标部署，通过标准输入将 JSON 交给 `pnpm exec wrangler secret put PERSON_LINK_TOKEN_KEYS`。在密钥管理器保留可恢复的副本，命令行参数、日志、Wrangler vars 和 Registry 数据库均不得包含密钥原文。
 2. 轮换时先同时发布新旧两把密钥，写入仍使用旧版。等所有 Worker 实例都能读取两个版本，再将同一份配置的 active 切为新版。此后新写入和成功续期都使用新版。回滚期间保留对两个版本的读取能力。
 3. 检查待确认和生效中的身份凭据，只有引用旧版的凭据都已续期、重新加密或清除后，才移除旧密钥。尚未核实时保留旧版。若密钥遗失导致凭据不可读，暂停关联带来的访问，请成员重新关联。
+
+已批准的 GitHub 写入遇到限流时会释放目标锁。执行器等到 GitHub 指定的重试时间后，重新核验原来的批准和目标，再领取新票据。明确在发出前过期的票据可以释放。发送结果不明或旧票据缺少发送记录时，仍须回读 GitHub 核实。

@@ -566,6 +566,57 @@ describe("durable text input before the Feishu acknowledgement", () => {
 });
 
 describe("the shared durable operation owner", () => {
+  it("releases only the unsent claim and obtains a new ticket after the provider delay", async () => {
+    const r = await fixture(), start = Date.now(), due = start + 90_000;
+    const send = vi.fn().mockResolvedValueOnce({state:"not_sent",why:"rate limited",retryAt:due,status:429})
+      .mockResolvedValueOnce({state:"done",why:"accepted"});
+    const e = {...env, BRAIN:{getByName:()=>({githubBasisStands:async()=>true})},
+      GITHUB_GRANTS:{getByName:()=>({sees:async()=>({...r.personal,push:true}), operationStands:async()=>true, sendClaimedOperation:send})}} as any;
+    const place = vi.spyOn(places, "operationPlaceStands").mockResolvedValue(true);
+    const now = vi.spyOn(Date,"now").mockReturnValue(start);
+    try {
+      await runInDurableObject(env.BRAIN.getByName("op:repo:" + repo), async (_, state) => {
+        const db = new BrainStore(state), ops = new GitHubOperations(db,e);
+        const runner = () => new OperationRunner(db,e,ops);
+        expect(await ops.open(r)).toBe(true);
+        runner().track(r);
+        await ops.chat({...actor,id:r.id,event:"card",button:"approve"});
+        await runner().settle(start);
+        expect(db.rows("SELECT target FROM github_operation_locks WHERE request=?",r.id)).toEqual([]);
+        expect(ops.row(r.id).phase).toBe("approved");
+        expect(db.rows("SELECT result,nonce,ticket,due FROM github_operation_jobs WHERE id=?", r.id))
+          .toEqual([{result:null,nonce:null,ticket:null,due}]);
+        now.mockReturnValue(due-1);
+        await runner().settle(due-1);
+        expect(send).toHaveBeenCalledTimes(1);
+        now.mockReturnValue(due);
+        await runner().settle(due);
+        expect(send).toHaveBeenCalledTimes(2);
+        expect(send.mock.calls[0][2]).not.toBe(send.mock.calls[1][2]);
+      });
+    } finally {now.mockRestore(); place.mockRestore();}
+  });
+  it.each(["unstarted", "legacy", "dispatched"])("recovers an expired %s send ticket without guessing", async mode => {
+    const r = {...await fixture(), repo: "acme/recovery-" + mode}, start = Date.now(), due = start - 1000;
+    const ticket: WriteTicket = {credential:"personal",account:10,started:due-30_000,until:due,
+      ...(mode === "legacy" ? {} : {dispatchStarted:mode === "dispatched"})};
+    const read = vi.fn(async () => ({state:"unknown", why:"no receipt"}));
+    const e = {...env, GITHUB_GRANTS:{getByName:()=>({readOperationResult:read})}} as any;
+    await runInDurableObject(env.BRAIN.getByName("op:repo:" + r.repo), async (_, state) => {
+      const db = new BrainStore(state), ops = new GitHubOperations(db,e), runner = new OperationRunner(db,e,ops);
+      expect(await ops.open(r)).toBe(true);
+      runner.track(r);
+      db.sql.exec("UPDATE github_operations SET phase='claimed',winner=? WHERE id=?",
+        JSON.stringify({via:"feishu",account:10,event:"card"}),r.id);
+      db.sql.exec("UPDATE github_operation_jobs SET nonce='ticket', ticket=?,due=? WHERE id=?",JSON.stringify(ticket),due,r.id);
+      db.sql.exec("INSERT INTO github_operation_locks VALUES(?,?,?)","55:7",r.id,start+60_000);
+      await runner.settle(start);
+      const locks = db.rows("SELECT request FROM github_operation_locks WHERE request=?",r.id);
+      expect(locks.length).toBe(mode === "unstarted" ? 0 : 1);
+      expect(read).toHaveBeenCalledTimes(mode === "unstarted" ? 0 : 1);
+      expect(ops.row(r.id).phase).toBe(mode === "unstarted" ? "approved" : "claimed");
+    });
+  });
   it.each(["card first", "provider first", "edited before proof returns", "withdraw winning reply"] as const)(
     "serializes both ingress callbacks: %s", async order => {
       const r = { ...(await fixture()), installation: "12" };

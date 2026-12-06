@@ -15,7 +15,7 @@ type Slots = {
   freeze: [[ctx: Ctx, input: Json, candidates: Frozen[]], Json];
   "route.verify": [[ctx: Ctx, proposal: Json, decision: Ref], Via | null];
   recheck: [[ctx: Ctx, proposal: Json, account: Frozen], boolean];
-  send: [[proposal: Json], Result];
+  send: [[proposal: Json], Result | { outcome: "not_sent"; evidence: Ref[] }];
   readback: [[proposal: Json, evidence: Ref[]], Result];
   "channel.verify": [[verifiedPayload: Json, source: Ref], Json | null];
   dedupe: [[delivery: Json], string];
