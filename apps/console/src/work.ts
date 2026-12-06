@@ -63,6 +63,12 @@ export function dayOf(at: number) {
     : day.toLocaleDateString("zh-CN");
 }
 
+export function calendarDateTime(at: number) {
+  const date = new Date(at);
+  const year = date.getFullYear() === new Date().getFullYear() ? "" : date.getFullYear() + " 年 ";
+  return year + (date.getMonth() + 1) + " 月 " + date.getDate() + " 日 " + timeOf(at);
+}
+
 export function timeOf(at: number) {
   return new Intl.DateTimeFormat("zh-CN", {
     hour: "2-digit",

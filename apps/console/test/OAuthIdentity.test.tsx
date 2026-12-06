@@ -131,6 +131,16 @@ it.each([{}, { display_name: "上次关联的姓名", linked_at: 1 }])("shows st
   } finally { vi.useRealTimers(); }
 });
 
+it("shows the link date and time in the console format, including the year only for older dates", async () => {
+  for (const year of [new Date().getFullYear(), new Date().getFullYear() - 1]) {
+    const date = new Date(year, 3, 5, 7, 8);
+    reply({ linking: "available", link: { state: "linked", display_name: "阿澄", linked_at: date.getTime() }, linked_entry_kinds: ["feishu"] });
+    await mount(null);
+    expect(host.querySelector("small")?.textContent).toBe(" · " + (year === new Date().getFullYear() ? "" : year + " 年 ") + "4 月 5 日 07:08");
+    await act(async () => root.render(null));
+  }
+});
+
 it.each([["pending", "关联飞书账号"], ["suspended", "重新关联"]])(
   "lets a %s member start OAuth and leaves the start button locked during navigation", async (state, button) => {
     const assign = vi.spyOn(window.location, "assign").mockImplementation(() => {});

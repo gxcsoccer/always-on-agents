@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Popover } from "radix-ui";
 import type { WebIdentityResponse } from "../../../src/person-identity";
+import { calendarDateTime } from "./work";
 import { identityGeneration } from "./chat-identity";
 import { api, apiResponse, ApiError } from "./api";
 import { Action, Button, IconButton, Panel, PanelRow, PanelValue, StatusWord } from "./ui";
@@ -114,8 +115,7 @@ export function OAuthIdentity({ agent, channel, attempt, navigate, onExpired }: 
           setView({ state: "linked", name: link.display_name || title, time: link.linked_at,
             generation });
         } else if (link?.state === "temporarily_unconfirmed") {
-          const stored: { display_name?: string | null; linked_at?: number | null } & typeof link = link;
-          setView({ state: link.state, name: stored.display_name, time: stored.linked_at });
+          setView({ state: link.state, name: link.display_name, time: link.linked_at });
           retry = setTimeout(check, 30_000);
         } else if (link?.state === "pending" || link?.state === "none") {
           setView({ state: "none" });
@@ -183,7 +183,7 @@ export function OAuthIdentity({ agent, channel, attempt, navigate, onExpired }: 
       action={<Button disabled={busy} onClick={() => void act("start")}>重新关联</Button>} />}
     {(view.state === "linked" || view.state === "temporarily_unconfirmed") && <PanelRow title={view.name || title}
       description={<>{hasStoredLink && <>已关联{title}{typeof view.time === "number" && Number.isFinite(view.time) &&
-        <small> · {new Date(view.time).toLocaleString("zh-CN", { dateStyle: "medium", timeStyle: "short" })}</small>}</>}
+        <small> · {calendarDateTime(view.time)}</small>}</>}
         {view.state === "temporarily_unconfirmed" && <>{hasStoredLink && <br />}暂时无法确认你的{channel.display_name}账号，系统会自动重试，无需操作。</>}</>}
       action={view.state === "temporarily_unconfirmed" ? undefined : view.generation ? <Unlink name={view.name} channel={channel.display_name} busy={busy} submit={() => void act("unlink")} /> :
         <Button onClick={() => refresh(value => value + 1)}>重新核对关联</Button>} />}
