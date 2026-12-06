@@ -48,6 +48,7 @@ function ShellExample() {
     <div className={"preview-shell" + (compact ? " collapsed" : "")}>
       <aside className="aoa" id="preview-sidebar" data-compact={compact} aria-label="示例导航">
         <WorkspaceSidebar
+          returnAddress={agent ? "/a/" + agent.id : "/"}
           viewer={demoViewer}
           rooms={workspaceRooms(agent, [], (id) => "/a/" + agent?.id + "?place=" + id)}
           works={[]}

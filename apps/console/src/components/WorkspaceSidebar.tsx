@@ -36,6 +36,7 @@ export function WorkspaceSidebar({
   agent,
   compact,
   area,
+  returnAddress,
   membersPage,
   rooms,
   path,
@@ -53,6 +54,7 @@ export function WorkspaceSidebar({
   agent?: Agent;
   compact: boolean;
   area: "chat" | "works" | "settings" | "account";
+  returnAddress: string;
   membersPage?: boolean;
   rooms: WorkspaceRoom[];
   path: string;
@@ -143,7 +145,7 @@ export function WorkspaceSidebar({
               label="回到工作"
               icon={IconArrowLeft}
               compact={compact}
-              onClick={() => navigate(base || "/")}
+              onClick={() => navigate(returnAddress)}
             />
             {toggle}
           </>

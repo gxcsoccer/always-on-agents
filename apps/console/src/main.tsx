@@ -1,3 +1,4 @@
+import { navigationScope, returnToWork, settingsOrigin } from "./settings-navigation";
 import { matchConsoleRoute } from "../../../src/web/console-routes";
 import type { PlacesPage } from "../../../src/channel-directory-types";
 import {
@@ -323,7 +324,7 @@ function readInvite() {
 function App() {
   useSidebarMenuFocus();
   const [invite, setInvite] = useState(readInvite);
-  const [viewer, setViewer] = useState<Viewer | null | undefined>();
+  const [viewer, setViewer] = useState<(Viewer & { navigationScope: string }) | null | undefined>();
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [address, setAddress] = useState(location.pathname + location.search);
@@ -337,8 +338,10 @@ function App() {
   const [drawer, openDrawer] = useState(false);
   const navigate = (to: string, replace = false, state: object | null = null) => {
     if (location.pathname + location.search !== to) {
-      if (replace) history.replaceState(state, "", to);
-      else history.pushState(state, "", to);
+      const origin = viewer && settingsOrigin(location.pathname + location.search, to, viewer.navigationScope, history.state?.settingsOrigin);
+      const entry = origin ? { ...state, settingsOrigin: origin } : state;
+      if (replace) history.replaceState(entry, "", to);
+      else history.pushState(entry, "", to);
     }
     setAddress(to);
     openDrawer(false);
@@ -362,7 +365,8 @@ function App() {
   }, [drawer]);
   const load = useCallback(async () => {
     try {
-      setViewer(await api<Viewer>("session"));
+      const current = await api<Viewer>("session");
+      setViewer({ ...current, navigationScope: await navigationScope(current.email).catch(() => "") });
       setError("");
     } catch (e) {
       if (e instanceof ApiError && e.status === 401) {
@@ -527,6 +531,7 @@ function App() {
       agent={agent}
       compact={compact}
       area={area}
+      returnAddress={returnToWork(history.state?.settingsOrigin, viewer.navigationScope, agent?.id)}
       membersPage={membersPage}
       key={viewer.email + "/" + base}
       path={placeId ? roomPath(placeId) : directoryRoute ? address : path.replace(/\/$/, "")}
