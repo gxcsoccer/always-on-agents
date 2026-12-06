@@ -28,11 +28,19 @@ export function lookupRecord(sql: SqlStorage, tenant: string, authenticated: Ent
 }
 
 /** Shared last check before a caller returns data obtained through the linked entry. */
-export function credentialCurrent(sql:SqlStorage,tenant:string,generation:number) {
-    if (!sql.exec("SELECT 1 FROM sqlite_master WHERE type='table' AND name='person_oauth_credentials'").toArray().length) return "code";
-    const row=sql.exec<{status:string;expires:number;org:string;pin:string|null}>(`SELECT c.status,c.expires,c.org,f.identity_org AS pin
-      FROM person_oauth_credentials c LEFT JOIN feishu_apps f ON f.app_id=c.app AND f.tenant=c.tenant
-      WHERE c.tenant=? AND c.generation=?`,tenant,generation).toArray()[0];
-    if (!row) return sql.exec("SELECT 1 FROM person_links WHERE tenant=? AND generation=? AND oauth=0",tenant,generation).toArray().length ? "code" : false;
-    return (row.status==="active" && row.org===row.pin && row.expires>Date.now());
+export function credentialCurrent(sql: SqlStorage, tenant: string, generation: number) {
+  const installed = sql.exec("SELECT 1 FROM sqlite_master WHERE name='person_oauth_credentials'").toArray().length;
+  if (installed) {
+    const row = sql.exec<{status:string; expires:number; due:number; org:string; pin:string|null}>(
+      `SELECT c.status,c.expires,c.due,c.org,f.identity_org AS pin
+       FROM person_oauth_credentials c LEFT JOIN feishu_apps f ON f.app_id=c.app AND f.tenant=c.tenant
+       WHERE c.tenant=? AND c.generation=?`, tenant, generation,
+    ).toArray()[0];
+    const now = Date.now();
+    if (row) return row.status === "active" && row.org === row.pin && row.due > now && row.expires > now;
   }
+  // Code links created before the OAuth migration have no marker. Marked OAuth links always need a proof.
+  const marked = sql.exec("SELECT 1 FROM pragma_table_info('person_links') WHERE name='oauth'").toArray().length;
+  const code = sql.exec("SELECT 1 FROM person_links WHERE tenant=? AND generation=?" + (marked ? " AND oauth=0" : ""), tenant, generation);
+  return code.toArray().length ? "code" : false;
+}

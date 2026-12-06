@@ -1,6 +1,6 @@
 import type { Env } from "../env";
 import { IdentityTokenKeys } from "./oauth-keys";
-import { identify, ProviderFailure } from "./oauth-provider";
+import { identify, ProviderFailure, renewalDue } from "./oauth-provider";
 import type { PersonLinks } from "./store";
 import { decodeChat, linkingEnabled } from "./types";
 import { LINK_LIFETIME } from "./flow-types";
@@ -72,20 +72,22 @@ export class IdentityRenewal {
     await this.wake(Date.now());
     return false;
   }
-  private async retry(r: Row) {
-    const tries = r.tries + 1,
-      due = Date.now() + 30_000 * 2 ** r.tries;
-    if (tries > 3 || due >= r.expires) return this.suspend(r);
+  private async delay(r: Row, keyUnavailable = false) {
+    const latest = this.credential(r.tenant, r.generation);
+    if (latest?.status !== "refreshing") return false;
+    const now = Date.now();
+    if (latest.expires <= now) return this.suspend(latest);
+    // After three retries retain the pairing, with borrowing disabled, until actual expiry.
+    const due = Math.min(latest.expires, keyUnavailable ? now + 300_000 :
+      latest.tries >= 3 ? latest.expires : now + 30_000 * 2 ** latest.tries);
     this.sql.exec(
-      "UPDATE person_oauth_credentials SET status='retry',due=?,tries=? WHERE generation=? AND status='refreshing'",
-      due,
-      tries,
-      r.generation,
+      "UPDATE person_oauth_credentials SET status=?,due=?,tries=? WHERE generation=? AND status='refreshing'",
+      keyUnavailable ? "key_unavailable" : "retry", due, latest.tries + (keyUnavailable ? 0 : 1), r.generation,
     );
     await this.wake(due);
     return false;
   }
-  /** Both alarm and read path join this flight. After an eviction a durable in-flight marker prevents a second send. */
+  /** Both alarm and read path join this flight. After an eviction, the persisted watchdog delays the retry. */
   async current(tenant: string, generation: number): Promise<boolean> {
     if (!linkingEnabled(this.env, tenant) || !isOn(this.env, "feishu")) return false;
     const link = this.sql
@@ -103,17 +105,17 @@ export class IdentityRenewal {
     const r = this.credential(tenant, generation);
     if (!r) return this.suspend({ tenant, web: link.web, generation });
     if (r.status === "quarantined") return false;
-    if (r.expires <= Date.now() || r.status === "suspended" || !this.eligible(r))
+    if (r.expires <= Date.now() || !this.eligible(r))
       return this.suspend(r);
     if (r.due > Date.now()) return r.status === "active";
-    if (r.status === "refreshing") return this.suspend(r);
-    if (r.status !== "active" && r.status !== "retry") return false;
+    if (r.status === "refreshing") return this.delay(r);
+    if (!["active", "retry", "key_unavailable"].includes(r.status)) return false;
     const work = this.rotate(r).finally(() => this.flights.delete(generation));
     this.flights.set(generation, work);
     return work;
   }
   private async rotate(r: Row) {
-    const deadline = Date.now() + timeout;
+    const deadline = Math.min(r.expires, Date.now() + timeout);
     this.sql.exec(
       "UPDATE person_oauth_credentials SET status='refreshing',due=? WHERE generation=?",
       deadline,
@@ -126,40 +128,37 @@ export class IdentityRenewal {
       generation: r.generation,
       purpose: "refresh" as const,
     };
+    let keys: IdentityTokenKeys, secret: string;
     try {
-      const keys = await IdentityTokenKeys.load(this.env);
-      const secret = await keys.decrypt({ kid: r.kid, value: r.sealed }, binding);
-      const chat = decodeChat(r.chat);
-      const app = this.eligible(r);
-      if (
-        !app ||
-        this.credential(r.tenant, r.generation)?.status !== "refreshing" ||
-        r.expires <= Date.now()
-      )
-        return this.suspend(r);
-      const fresh = await identify(app, { refresh: secret });
-      if (fresh.openId !== chat.subject || fresh.org !== r.org) return this.suspend(r);
-      const box = await keys.encrypt(fresh.refresh, binding);
-      if (!this.eligible(r)) return this.suspend(r);
-      const due = Math.floor((fresh.issued + fresh.expires) / 2);
-      const updated =
-        this.sql
-          .exec(
-            `UPDATE person_oauth_credentials SET kid=?,sealed=?,issued=?,expires=?,due=?,status='active',tries=0
-        WHERE generation=? AND status='refreshing' RETURNING generation`,
-            box.kid,
-            box.value,
-            fresh.issued,
-            fresh.expires,
-            due,
-            r.generation,
-          )
-          .toArray().length === 1;
-      if (updated) await this.wake(due);
-      return updated;
-    } catch (e) {
-      if (e instanceof ProviderFailure && e.reason === "retry") return this.retry(r);
-      return this.suspend(r);
+      keys = await IdentityTokenKeys.load(this.env);
+      if (!keys.has(r.kid)) return this.suspend(r);
+      secret = await keys.decrypt({ kid: r.kid, value: r.sealed }, binding);
+    } catch {
+      return this.delay(r, true);
+    }
+
+    const stillRefreshing = () => this.credential(r.tenant, r.generation)?.status === "refreshing";
+    const app = this.eligible(r);
+    if (!stillRefreshing() || !app || r.expires <= Date.now()) return this.suspend(r);
+    try {
+      const fresh = await identify(app, { refresh: secret }, async (rotation) => {
+        const box = await keys.encrypt(rotation.refresh, binding);
+        if (!this.eligible(r) || !stillRefreshing()) throw new ProviderFailure("invalid");
+        // The old token was consumed. Save its replacement even if the subsequent user-info call fails.
+        this.sql.exec(
+          "UPDATE person_oauth_credentials SET kid=?,sealed=?,issued=?,expires=? WHERE generation=? AND status='refreshing'",
+          box.kid, box.value, rotation.issued, rotation.expires, r.generation,
+        );
+      });
+      if (!stillRefreshing() || !this.eligible(r) || fresh.openId !== decodeChat(r.chat).subject ||
+          fresh.org !== r.org || fresh.expires <= Date.now()) return this.suspend(r);
+      const due = renewalDue(fresh.issued, fresh.expires);
+      this.sql.exec("UPDATE person_oauth_credentials SET due=?,status='active',tries=0 WHERE generation=? AND status='refreshing'", due, r.generation);
+      await this.wake(due);
+      return true;
+    } catch (error) {
+      if (error instanceof ProviderFailure && error.reason === "invalid") return this.suspend(r);
+      return this.delay(r);
     }
   }
 
@@ -220,8 +219,8 @@ export class IdentityRenewal {
     for (const r of this.sql
       .exec<{ tenant: string; generation: number }>(
         `SELECT tenant,generation FROM person_oauth_credentials
-      WHERE tenant IN (SELECT value FROM json_each(?)) AND status IN ('active','retry','refreshing','suspended') AND (due<=? OR status='suspended')
-      ORDER BY due LIMIT 12`,
+      WHERE tenant IN (SELECT value FROM json_each(?)) AND status IN ('active','retry','refreshing','key_unavailable') AND due<=?
+      ORDER BY due,generation LIMIT 1`,
         enabled,
         Date.now(),
       )
@@ -231,8 +230,8 @@ export class IdentityRenewal {
       .exec<{ at: number | null }>(
         `SELECT min(at) AS at FROM (
       SELECT ? AS at UNION ALL
-      SELECT min(CASE WHEN status='suspended' THEN 0 ELSE due END) FROM person_oauth_credentials
-      WHERE status IN ('active','retry','refreshing','suspended') AND tenant IN (SELECT value FROM json_each(?)))`,
+      SELECT min(due) FROM person_oauth_credentials
+      WHERE status IN ('active','retry','refreshing','key_unavailable') AND tenant IN (SELECT value FROM json_each(?)))`,
         cleanup,
         enabled,
       )

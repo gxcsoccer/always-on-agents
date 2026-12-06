@@ -12,8 +12,14 @@ export type RenewableIdentity = {
   issued: number;
   expires: number;
 };
+type Rotation = Pick<RenewableIdentity, "issued" | "expires" | "refresh">;
+
+export function renewalDue(issued: number, expires: number) {
+  return issued + Math.min(86_400_000, Math.floor((expires - issued) / 2));
+}
+
 export class ProviderFailure extends Error {
-  constructor(readonly reason: "invalid" | "uncertain" | "retry") {
+  constructor(readonly reason: "invalid" | "uncertain") {
     super("identity provider " + reason);
   }
 }
@@ -25,6 +31,7 @@ function safeId(s: unknown): s is string {
 export async function identify(
   app: App,
   grant: { code: string; verifier: string; redirect: string } | { refresh: string },
+  saveRotation?: (rotation: Rotation) => Promise<void>,
 ): Promise<RenewableIdentity> {
   const data =
     "code" in grant
@@ -54,14 +61,10 @@ export async function identify(
   } catch {
     throw new ProviderFailure("uncertain");
   }
-  // The provider explicitly rejected admission. An ambiguous timeout or a lost response must never replay a single-use refresh.
-  if (
-    response.status === 429 &&
-    token?.code === 99991400 &&
-    !token.access_token &&
-    !token.refresh_token
-  )
-    throw new ProviderFailure("retry");
+  // A failed exchange revokes the link only when Feishu identifies an unusable user grant.
+  if (response.status >= 400 && response.status < 500 &&
+      typeof token?.code === "number" && [20008, 20010, 20026, 20037, 20064, 20066, 20073].includes(token.code))
+    throw new ProviderFailure("invalid");
   const lifetime = token?.refresh_token_expires_in;
   if (
     !response.ok ||
@@ -77,7 +80,9 @@ export async function identify(
     lifetime <= 0 ||
     !Number.isSafeInteger(issued + lifetime * 1000)
   )
-    throw new ProviderFailure("invalid");
+    throw new ProviderFailure("uncertain");
+  const rotation = { refresh: token.refresh_token, issued, expires: issued + lifetime * 1000 };
+  await saveRotation?.(rotation);
   let info;
   try {
     const found = await fetch(API + "/authen/v1/user_info", {
@@ -102,7 +107,7 @@ export async function identify(
     throw new ProviderFailure("uncertain");
   }
   const who = info.data;
-  if (!who || !safeId(who.open_id) || !safeId(who.tenant_key)) throw new ProviderFailure("invalid");
+  if (!who || !safeId(who.open_id) || !safeId(who.tenant_key)) throw new ProviderFailure("uncertain");
   const label = (value: unknown) => {
     if (typeof value !== "string") return null;
     const clean = value.trim();
@@ -136,8 +141,6 @@ export async function identify(
     name: label(who.name) ?? "飞书账号",
     secondName: label(who.en_name),
     avatar,
-    refresh: token.refresh_token,
-    issued,
-    expires: issued + lifetime * 1000,
+    ...rotation,
   };
 }

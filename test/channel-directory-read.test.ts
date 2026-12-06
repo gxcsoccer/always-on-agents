@@ -1214,6 +1214,21 @@ it("invalidates borrowed directory handles and cursors when the provider suspend
   const first=await (await get("places?limit=1",cookie,true)).json<any>();
   expect(first.items).toHaveLength(1);
   expect(first.nextCursor).toBeTruthy();
+  // A directory read on an overdue generation must try the provider before serving the borrowed page.
+  const original=globalThis.fetch.bind(globalThis);
+  let exchanges=0;
+  const token=vi.spyOn(globalThis,"fetch").mockImplementation(async(input,init)=>{
+    const url=new URL(input instanceof Request ? input.url : String(input));
+    if(url.host==="accounts.feishu.cn" && url.pathname==="/oauth/v3/token") {
+      exchanges++;
+      return new Response(null,{status:503});
+    }
+    return original(input,init);
+  });
+  await runInDurableObject(reg,(_,ctx)=>void ctx.storage.sql.exec("UPDATE person_oauth_credentials SET due=0 WHERE tenant=?",tenant));
+  expect((await get("bindings?place="+first.items[0].id,cookie,true)).status).toBe(404);
+  expect(exchanges).toBe(1);
+  token.mockRestore();
   await revoke();
   for(const path of ["places?limit=1&cursor="+first.nextCursor,"bindings?place="+first.items[0].id])
     expect((await get(path,cookie,true)).status).toBe(404);

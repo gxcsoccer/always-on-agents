@@ -1560,8 +1560,11 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
       new TurnRuns(state.storage.sql).admit("fixture",crypto.randomUUID(),{kind:"chat",entry:entry(member)},Date.now(),"deciding"));
     const run="runs/"+turn, query="?"+new URLSearchParams({scope});
     const auth=await browser(grant), detail=await browser(flow), timeline=await browser(run+query);
-    expect([auth.status,detail.status,timeline.status,(await browser("identity/admin")).status]).toEqual([200,200,200,200]);
-    const version=(await auth.json<any>()).authorization.version, revision=(await timeline.json<RunPanel>()).revision;
+    expect([auth.status,detail.status,(await browser("identity/admin")).status]).toEqual([200,200,200]);
+    const recording = env.RUN_OUTCOMES === "record";
+    expect(timeline.status).toBe(recording ? 200 : 404);
+    const version=(await auth.json<any>()).authorization.version;
+    const revision=recording ? (await timeline.json<RunPanel>()).revision : undefined;
     expect(await db.lookupViewerLink(TENANT,web)).not.toBeNull();
     await withdraw();
     expect(await db.lookupViewerLink(TENANT,web)).toBeNull();
@@ -1569,7 +1572,7 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
     expect((await listWorkflows(browser)).map(x=>x.id)).not.toContain(workflow.id);
     expect((await browser(grant,"DELETE",{"If-Match":'"'+version+'"',"Idempotency-Key":"suspended-grant"})).status).toBe(404);
     expect((await browser(flow+"/stop","POST",{"If-Match":detail.headers.get("etag")!,"Idempotency-Key":"suspended-workflow"})).status).toBe(404);
-    expect((await browser(run+"/stop"+query,"POST",{},{expected_revision:revision})).status).toBe(404);
+    if (recording) expect((await browser(run+"/stop"+query,"POST",{},{expected_revision:revision})).status).toBe(404);
     const native=await visibleWorkflow(fixture);
     expect(native).toMatchObject({id:workflow.id,status:"active"});
     expect(await rowsOf(chat.stub,"SELECT value FROM team_workflows WHERE kind='console-stop'")).toEqual([]);

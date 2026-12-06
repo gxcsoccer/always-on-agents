@@ -1,4 +1,5 @@
 import { timerDetailRef } from "./timer-console-index";
+import { IdentityTokenKeys } from "./person-links/oauth-keys";
 import { IdentityRenewal } from "./person-links/oauth-refresh";
 import { canManageRole } from "./web/member-types";
 import { recordVerifiedOrganization } from "./person-links/oauth-installation";
@@ -186,8 +187,18 @@ export class Registry extends DurableObject<Env> {
   #guidance?: GithubGuidance;
   get #setup() { return this.#guidance ??= new GithubGuidance(this.env, this.ctx.storage); }
 
-  status() {
-    return { version: this.env.VERSION?.id ?? null };
+  async status() {
+    const version = this.env.VERSION?.id ?? null;
+    if (!this.env.PERSON_IDENTITY_LINKING?.trim()) return {version};
+    try {
+      await IdentityTokenKeys.load(this.env);
+    } catch {
+      return {version, identity_token_keys: "unavailable"};
+    }
+    const sql = this.ctx.storage.sql;
+    const unreadable = sql.exec("SELECT 1 FROM sqlite_master WHERE name='person_oauth_credentials'").toArray().length &&
+      sql.exec("SELECT 1 FROM person_oauth_credentials WHERE status='key_unavailable' LIMIT 1").toArray().length;
+    return {version, identity_token_keys: unreadable ? "needs_recheck" : "ready"};
   }
 
   async githubSetupSeen(target:RepoSetup) {
@@ -417,6 +428,11 @@ export class Registry extends DurableObject<Env> {
     if (ctx.storage.sql.exec("SELECT 1 FROM sqlite_master WHERE type='table' AND name='person_oauth_credentials'").toArray().length &&
         this.#addColumn("person_oauth_credentials","authorized INTEGER"))
       ctx.storage.sql.exec("UPDATE person_oauth_credentials SET authorized=issued WHERE authorized IS NULL");
+    if (ctx.storage.sql.exec("SELECT 1 FROM sqlite_master WHERE name='person_oauth_credentials'").toArray().length) {
+      ctx.storage.sql.exec("UPDATE person_oauth_credentials SET due=issued+86400000 WHERE status IN ('active','pending') AND due>issued+86400000");
+      const next = ctx.storage.sql.exec<{at:number|null}>("SELECT min(due) AS at FROM person_oauth_credentials WHERE status='active' AND tenant IN (SELECT value FROM json_each(?))", JSON.stringify((env.PERSON_IDENTITY_LINKING ?? "").split(/[\s,]+/))).one().at;
+      if (next !== null && isOn(env,"feishu")) ctx.waitUntil(this.#seeTo(Math.max(Date.now(), next)));
+    }
     this.#addColumn("feishu_apps", "identity_org TEXT");
     this.#addColumn("feishu_apps", "identity_org_checked INTEGER NOT NULL DEFAULT 0");
     if (env.PERSON_IDENTITY_LINKING?.trim()) ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS person_oauth_attempts (

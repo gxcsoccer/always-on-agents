@@ -3,7 +3,7 @@ import { isOn } from "../connectors/off";
 import { expireOAuthAttempts, IdentityOAuthState } from "./oauth-state";
 import { IdentityTokenKeys } from "./oauth-keys";
 import { pinnedOrganization } from "./oauth-installation";
-import { identify, identityAuthorize } from "./oauth-provider";
+import { identify, identityAuthorize, renewalDue } from "./oauth-provider";
 import { encodeChat, linkingEnabled } from "./types";
 import type { PersonLinks } from "./store";
 
@@ -210,7 +210,7 @@ export class IdentityOAuth {
         box.value,
         token.issued,
         token.expires,
-        Math.floor((token.issued + token.expires) / 2),
+        renewalDue(token.issued, token.expires),
         token.issued,
       );
       this.sql.exec(
