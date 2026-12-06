@@ -2463,13 +2463,15 @@ describe("tasks, by themselves", () => {
     });
 
     it("are taken once: a repeat changes nothing, but does again what may not have happened after the first", async () => {
-      await within(async ({ tasks, task, store, events, woken, slots }) => {
+      await within(async ({ tasks, task, store, events, woken, slots, host }) => {
         task("t1");
-        await tasks.event("t1", 1, "result", { text: "done" });
+        vi.spyOn(host, "wakeBy").mockRejectedValueOnce(new Error("alarm unavailable"));
+        await expect(tasks.event("t1", 1, "result", { text: "done" })).rejects.toThrow("alarm unavailable");
+        expect(woken).toEqual([]);
         expect(await tasks.event("t1", 1, "result", { text: "done differently" })).toEqual({ ok: true });
         expect(store.rows("SELECT 1 FROM task_events")).toHaveLength(1);
         expect(events()).toHaveLength(1);
-        expect(woken).toHaveLength(2);
+        expect(woken).toHaveLength(1);
         expect(slots.released).toEqual(["t1", "t1"]);
       });
     });
