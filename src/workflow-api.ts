@@ -1,6 +1,8 @@
+import { timerWindowSize } from "./timer-console-index";
+import type { ListedTimer, TimerCandidate } from "./brain/console-timer-list";
 import type { PlaceVisibility } from "./connectors/github-viewer";
-import { apiError, apiJson, invisible, workflowViewer, type ConnectorViewer } from "./connector-viewer";
-import { appendImpact, type Affects, type GrantImpact } from "./workflow-types";
+import { apiError, apiJson, invisible, linkIsCurrent, liveViewerAdmin, workflowViewer, type ConnectorViewer } from "./connector-viewer";
+import { appendImpact, type Affects, type GrantImpact, type WorkflowFeedItem } from "./workflow-types";
 import type { Env } from "./env";
 import { registry } from "./registry";
 import { backfillWorkflowPage, indexedWorkflowPlaces, workflowPlaces } from "./workflow-index";
@@ -88,6 +90,73 @@ export async function stopTimerApi(request: Request, viewer: ConnectorViewer, en
   return apiJson(outcome);
 }
 
+/** Inspect a bounded index window, spending live proof slots on audiences and repository reads, not raw references. */
+async function appendTimerPage(
+  env: Env, viewer: ConnectorViewer, after: string, items: WorkflowFeedItem[],
+  workflowCursor: Position | undefined, incomplete: boolean,
+) {
+  const page = await registry(env).listTimerCandidates(viewer, after);
+  const window = page.slice(0, timerWindowSize);
+  const batches = new Map<string, string[]>();
+  for (const { scope, timer } of window) {
+    let ids = batches.get(scope);
+    if (!ids) {
+      if (batches.size === 8) break;
+      ids = [];
+      batches.set(scope, ids);
+    }
+    ids.push(timer);
+  }
+  const plans = new Map<string, Map<string, TimerCandidate>>();
+  const selected = new Map<string, TimerCandidate[]>();
+  let inspectedCount = 0;
+  if (items.length < 20) {
+    for (const [scope, ids] of batches) {
+      const candidates = await env.BRAIN.getByName(scope).consoleTimerPageCandidates(viewer, ids);
+      plans.set(scope, new Map(candidates.map(row => [row.id, row])));
+    }
+    // Assign the proof budget in cursor order, even when timers from different rooms are interleaved.
+    const groups = new Set<string>();
+    let budget = 2;
+    for (const { scope, timer } of window) {
+      const plan = plans.get(scope);
+      if (!plan) break;
+      const row = plan.get(timer);
+      if (row) {
+        const group = row.origin.channel === "feishu_group" && JSON.stringify([scope, row.origin.realm]);
+        if (row.repositories || (group && !groups.has(group))) {
+          if (!budget) break;
+          budget--;
+          if (group && !row.repositories) groups.add(group);
+        }
+        const batch = selected.get(scope);
+        if (batch) batch.push(row);
+        else selected.set(scope, [row]);
+      }
+      inspectedCount++;
+    }
+  }
+  const rowsByOwner = new Map<string, Map<string, ListedTimer>>();
+  for (const [scope, candidates] of selected) {
+    rowsByOwner.set(scope, await env.BRAIN.getByName(scope).consoleTimerBatch(viewer, candidates));
+  }
+  if ((viewer.linked && !await linkIsCurrent(env, viewer)) ||
+      (viewer.role === "agentAdmin" && !await liveViewerAdmin(env, viewer))) return invisible();
+
+  let last = after;
+  for (const [i, { scope, ref, timer }] of page.entries()) {
+    const row = rowsByOwner.get(scope)?.get(timer);
+    if (i === inspectedCount || (items.length === 20 && row && row !== "unavailable")) {
+      const nextCursor = last ? "timer." + last : encodeCursor(workflowCursor!);
+      return apiJson({ items, nextCursor, ...(incomplete && { incomplete: true }) });
+    }
+    last = ref;
+    if (row === "unavailable") incomplete = true;
+    else if (row) items.push(row);
+  }
+  return apiJson({ items, ...(incomplete && { incomplete: true }) });
+}
+
 export async function workflowsApi(
   request: Request,
   url: URL,
@@ -117,7 +186,7 @@ export async function workflowsApi(
       (id || (!pos && !timerCursor) || (kind === "timer" && pos) || (kind === "workflow" && timerCursor)))
   )
     return apiError(400, "invalid_query", "Supply a valid list cursor and kind.");
-  const items: import("./workflow-types").WorkflowFeedItem[] = [];
+  const items: WorkflowFeedItem[] = [];
   let last: Position | undefined;
   const db = registry(env);
   let incomplete = !id && !stopping && kind !== "workflow" && await db.scheduleTimerBackfill(viewer.tenant);
@@ -172,15 +241,8 @@ export async function workflowsApi(
     }
   }
   if (kind !== "workflow" && !stopping) {
-    const page = timerTarget ?? await db.consoleTimerCandidates(viewer.tenant, timerCursor || "");
-    // Two candidate projections per request, including invisible rows. Resume after the last candidate inspected.
-    let inspected = timerCursor || "";
-    for (const candidate of page.slice(0, 2)) {
-      if (!id && items.length === 20) {
-        const cursor = inspected ? "timer." + inspected : encodeCursor(last!);
-        return apiJson({ items, nextCursor: cursor, ...(incomplete && { incomplete: true }) });
-      }
-      inspected = candidate.ref;
+    if (!id) return appendTimerPage(env, viewer, timerCursor || "", items, last, incomplete);
+    for (const candidate of timerTarget ?? []) {
       const brain = env.BRAIN.getByName(candidate.scope);
       if (resuming) {
         const precondition = mutationPrecondition(request);
@@ -212,22 +274,14 @@ export async function workflowsApi(
           return apiError(409, "idempotency_conflict", "This key was used for another confirmation.");
         return apiJson({ state: "resumed" });
       }
-      const row = await brain.consoleTimerView(viewer, candidate.timer, !!id);
-      if (row === "unavailable") {
-        if (id) return apiError(503, "temporarily_unavailable", "Group membership could not be verified.");
-        incomplete = true;
-        continue;
-      }
-      if (!row) continue;
-      if (id && "etag" in row) {
+      const row = await brain.consoleTimerView(viewer, candidate.timer, true);
+      if (row === "unavailable") return apiError(503, "temporarily_unavailable", "Group membership could not be verified.");
+      if (row && "etag" in row) {
         const response = apiJson(row);
         response.headers.set("ETag", '"' + row.etag + '"');
         return response;
       }
-      items.push(row);
     }
-    if (!id && page.length > 2)
-      return apiJson({ items, nextCursor: "timer." + inspected, ...(incomplete && { incomplete: true }) });
   }
   return id ? invisible() : apiJson({ items, ...(incomplete && { incomplete: true }) });
 }

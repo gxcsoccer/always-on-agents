@@ -9,6 +9,12 @@ const places = [privateChat, group, github, web,
 ];
 const turn = "b".repeat(32);
 const started = Date.UTC(2026, 11, 6, 2);
+const timer = {
+  kind: "timer", id: "sample", detailRef: "a".repeat(64), name: "每日检查", status: "active",
+  isSetter: true, setter: { name: "我" }, place: group, attention: "viewer", lastRun: null,
+  schedule: { nextDueAt: started, repeatEverySeconds: 86400 },
+  read: { state: "all_paused", firstPausedAt: started, totalCount: 1, pausedCount: 1, notice: "delivered" },
+};
 const run = { scope: "web", turn_id: turn, started_at: started, ended_at: started + 7250, outcome: "delivered", reason_code: null };
 // A stored timer instruction can also be its display title.
 const longTitle = "每个工作日九点检查订单、支付和退款三条链路的回归结果，按仓库整理失败用例和对应的构建记录，把需要负责人跟进的事项汇总到发布协作群。遇到无法核实的结果时，保留原始日志和最近一次通过的记录，等发布负责人确认后再发送最终摘要。同时附上失败用例的负责人、复测时间以及最终处理结果。";
@@ -68,13 +74,13 @@ export function fidelitySample(url) {
   }
   if (path === "workflows") {
     if (url.searchParams.has("place")) return { items: [] };
-    return { items: [{
-      kind: "timer", id: "sample", detailRef: "a".repeat(64), name: "每日检查", status: "active",
-      isSetter: true, setter: { name: "我" }, place: group, attention: "viewer", lastRun: null,
-      schedule: { nextDueAt: started, repeatEverySeconds: 86400 },
-      read: { state: "all_paused", firstPausedAt: started, totalCount: 1, pausedCount: 1, notice: "delivered" },
-    }] };
+    return { items: [timer] };
   }
+  if (path === "workflows/" + timer.detailRef) return {
+    ...timer, can: { stop: false }, etag: "sample", recentRuns: [], instruction: "用 github_read 查看当天的发布结果。",
+    read: { ...timer.read, repositories: [{ repo: "acme/click", state: "paused", reason: "awaiting_confirmation",
+      firstPausedAt: started, notice: "delivered", can: { resume: false }, next: "wait_for_other", resume: null }] },
+  };
   if (path === "bindings") {
     const place = places.find(p => p.id === url.searchParams.get("place"));
     if (place?.id === github.id) return {

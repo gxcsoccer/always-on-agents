@@ -16,7 +16,7 @@ import {
   timerHeadline,
   timerSchedule,
 } from "./timer-display";
-import { Button, DetailPanel, Dialog, RecordRow, StatusWord, TextLink } from "./ui";
+import { Button, DetailPanel, Dialog, Disclosure, RecordRow, StatusWord, TextLink } from "./ui";
 import { submitTimerRepositoryAction, timerRepositoryAction } from "./workflow-feed";
 
 export type TimerFeedback = { role: "alert" | "status"; message: string };
@@ -305,7 +305,7 @@ export function TimerPanel(props: Props) {
           );
         })}
         {!read.repositories.length && (
-          <p>{read.incomplete ? "暂无可显示的仓库。" : "这个定时没有读取仓库。"}</p>
+          <p>{read.incomplete ? "暂无可显示的仓库。" : "我没有记下这个定时会读哪些仓库。"}</p>
         )}
         {read.incomplete && <p>仅列出当前可确认的仓库。</p>}
       </section>
@@ -350,6 +350,7 @@ export function TimerPanel(props: Props) {
       >
         <p className="detail-note">{timerSchedule(timer, place)}</p>
         {account && <p>{account}</p>}
+        {timer.instruction && <Disclosure label="完整执行指令"><p className="preserve">{timer.instruction}</p></Disclosure>}
       </div>
     </DetailPanel>
   );

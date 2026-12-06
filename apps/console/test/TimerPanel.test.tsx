@@ -343,3 +343,32 @@ it("discards an incorrect merge destination after reading only the verified orig
     expect(navigation).toHaveBeenLastCalledWith(path, true);
   });
 });
+
+it.each([false, true])("distinguishes unrecorded repositories from incomplete verification (incomplete=%s)", async incomplete => {
+  const detail = { ...timer, instruction: "完整任务指令 m33", read: {
+    ...timer.read, state: "normal", repositories: [], totalCount: 0, pausedCount: 0, incomplete,
+  } };
+  vi.stubGlobal("fetch", vi.fn(async (path: string) => Response.json(path.endsWith("/workflows") ? { items: [timer] } : detail)));
+  const host = document.createElement("main");
+  document.body.append(host);
+  const measure = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 1100, 860));
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(<Workflows agent="acme" id={detailRef} params={new URLSearchParams()}
+      navigate={vi.fn()} onExpired={() => {}} works={[]} />));
+    const panel = host.querySelector<HTMLElement>('[data-template="detail"]')!;
+    expect(panel.textContent).toContain(incomplete ? "暂无可显示的仓库。" : "我没有记下这个定时会读哪些仓库。");
+    expect(panel.textContent?.includes("仅列出当前可确认的仓库。")).toBe(incomplete);
+    const disclosure = panel.querySelector<HTMLDetailsElement>("details")!;
+    expect(disclosure.open).toBe(false);
+    expect(disclosure.querySelector("summary")?.textContent).toBe("完整执行指令");
+    disclosure.querySelector("summary")!.click();
+    expect(disclosure.open).toBe(true);
+    expect(disclosure.textContent).toContain(detail.instruction);
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    measure.mockRestore();
+    vi.unstubAllGlobals();
+  }
+});

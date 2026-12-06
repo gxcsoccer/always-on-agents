@@ -159,6 +159,12 @@ async function walk(origin, captures, baseline, names) {
       await page.keyboard.press("Enter");
       await page.waitForFunction(() => location.search.includes("place=release") && !document.querySelector(".aoa-command,.drawer"));
       assert((await page.url()).includes("/a/acme?place=release"), "Search selection from Settings opens the conversation");
+      await page.goto(root + "/workflows/" + "a".repeat(64));
+      const instruction = 'details > summary:text-is("完整执行指令")';
+      await page.waitForSelector(instruction);
+      assert(!(await page.evaluate(() => document.querySelector("details.fact-disclosure").open)), "The timer instruction starts collapsed");
+      await page.click(instruction);
+      await page.waitForSelector('details[open] p:has-text("github_read")');
       await page.goto(root + "?place=web-regression");
       await page.waitForSelector('main #workspace-title:has-text("回归讨论")');
       if (phone) await page.click('main button[aria-label="打开导航"]');
