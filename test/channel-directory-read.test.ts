@@ -153,9 +153,11 @@ it.runIf(env.RUN_OUTCOMES === "record")("1.1 lists the pilot group and its chat-
     expect(place).toMatchObject({ name: "试点群" });
     const bindings = await get("bindings?place=" + encodeURIComponent(place!.id), cookie, true);
     expect(bindings.status).toBe(200);
-    expect((await bindings.json<Page<BindingSummary>>()).items).toEqual([
-      expect.objectContaining({ kind: "timer", standing: "active", place }),
-    ]);
+    const items=(await bindings.json<Page<BindingSummary>>()).items;
+    expect(items).toEqual([expect.objectContaining({kind:"timer",standing:"active",name:"查看进度",place})]);
+    const detail=await get("workflows/"+items[0].detailRef,cookie,true);
+    expect(detail.status).toBe(200);
+    expect(await detail.json()).toMatchObject({id:items[0].id,name:items[0].name,isSetter:false});
   } finally {
     await reg.setConnectorAdmins(tenant, []);
   }

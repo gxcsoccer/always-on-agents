@@ -1,6 +1,7 @@
-import { linkIsCurrent, workflowViewer, type ConnectorViewer } from "../connector-viewer";
+import { liveViewerAdmin, linkIsCurrent, workflowViewer, type ConnectorViewer } from "../connector-viewer";
 import { digest } from "../connectors/declarations/content";
-import { standsInChat } from "../connectors/feishu-docs";
+import { chatFactsFor } from "../connectors/feishu-api";
+import { chatIs, standsInChat } from "../connectors/feishu-docs";
 import { grantName, repositoryOf } from "../connectors/github-grant";
 import { readingIdentity, reminderGrant } from "../connectors/github-read";
 import type { ReminderGrant } from "../connectors/types";
@@ -77,6 +78,7 @@ export async function consoleTimer(
   id: string,
   detail: boolean,
   directoryOrigin?: string,
+  action = false,
 ) {
   const scope = s.scope(),
     snap = timerSnapshot(s, id);
@@ -85,11 +87,17 @@ export async function consoleTimer(
   const directory = directoryOrigin !== undefined && directoryOrigin === originKey(origin);
   const authority = !directory || detail ? await workflowViewer(env, viewer) : undefined;
   const named: { name?: string } = {};
-  const member = async () => {
+  const member = async (requireMembership = action) => {
     if (directory) return true; // The directory validates this exact audience after collecting every native row.
     if (viewer.linked && !(await linkIsCurrent(env, viewer))) return false;
     if (origin.channel !== "feishu_group")
       return (origin.channel === "web" || !!authority?.who) && ownedBy({ entry: viewer.entry }, origin.entry);
+    if (!requireMembership && viewer.role === "agentAdmin" && await liveViewerAdmin(env,viewer)) {
+      const [app, org]=JSON.parse(origin.realm) as [string,string];
+      if ((await registry(env).feishuApp(app))?.tenant !== scope.tenant) return false;
+      const facts=await chatFactsFor(env,app,scope.id,named);
+      return chatIs(facts,org)==="internal";
+    }
     const who = authority?.who;
     if (!who || JSON.stringify([who.chat_app_id, who.tenant_key]) !== origin.realm) return false;
     const result = await standsInChat(env, who.chat_app_id, scope.id, who.open_id, who.tenant_key, named);
@@ -109,6 +117,7 @@ export async function consoleTimer(
           ? { issuer: origin.channel === "web" ? "web" : "feishu", realm, subject: data.by }
           : null));
   const isSetter = ownedBy(viewer, setter);
+  const setterInPlace = isSetter && (!detail || viewer.role!=="agentAdmin" || await member(true));
   const refs = await timerDetailRef(s.scopeName(), id);
   const repositories: TimerRepository[] = [];
   let hiddenCount = 0,
@@ -159,7 +168,7 @@ export async function consoleTimer(
     let resume: TimerRepository["resume"] = null;
     if (
       paused &&
-      isSetter &&
+      setterInPlace &&
       d &&
       d.place &&
       d.place === snap.target &&
@@ -267,7 +276,7 @@ export async function consoleTimer(
 
 export type TimerResumeInput = { id: string; itemRef: string; version: string; key: string };
 export async function resumeTimer(env: Env, s: BrainStore, viewer: ConnectorViewer, input: TimerResumeInput) {
-  const view = await consoleTimer(env, s, viewer, input.id, true);
+  const view = await consoleTimer(env, s, viewer, input.id, true, undefined, true);
   if (!view) return "missing";
   if (!view.item.isSetter) return "forbidden";
   const receipt =

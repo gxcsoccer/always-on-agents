@@ -32,7 +32,7 @@ const limited = (error: "directory_viewer_quota" | "directory_proof_limited"): P
 const unavailable = (): PageReply => ({ status: 503, body: { error: "temporarily_unavailable" } });
 type Candidate = { key: string; source?: { version: string; repo: string }; binding?: OwnerSummary };
 type Segment = { a: Audience; candidates: Candidate[]; more: boolean };
-type Proof = { timerMember?:boolean; visibility: PlaceVisibility; name: string; unverified?: true; exclude?: "large" | "absent" };
+type Proof = { timerVisible?:boolean; visibility: PlaceVisibility; name: string; unverified?: true; exclude?: "large" | "absent" };
 const ok = (
   items: (Place | BindingSummary)[],
   nextCursor: string | null,
@@ -196,6 +196,7 @@ export class DirectoryReads {
       return {
         visibility: requireInternal && unknown && !absent ? "unknown" : state !== "external" && !absent,
         ...(unknown && !absent && { unverified: true as const }),
+        timerVisible: state === "internal" && !absent,
         ...(absent && { exclude: "absent" as const }),
         name: state === "internal" ? named.name || "飞书群" : "飞书群",
       };
@@ -304,16 +305,7 @@ export class DirectoryReads {
     }
     // All Brain projections are collected before the last live group checks. Only one verdict is used per audience.
     const proofs: Proof[] = [];
-    for (const {a,candidates} of segments) {
-      const proof=await this.proof(a,viewer,admin,budget);
-      if (admin && a.channel==="feishu_group" && proof.visibility===true && candidates.some(c=>c.binding?.kind==="timer")) {
-        // Directory admin standing reveals group operations. Timer notes are visible to current members.
-        const who=githubEntry(tenant,viewerChatEntry(viewer));
-        proof.timerMember=!!who && JSON.stringify([who.chat_app_id,who.tenant_key])===a.realm &&
-          await standsInChat(this.env,who.chat_app_id,parseScope(a.owner).id,who.open_id,who.tenant_key,undefined,budget.group())==="yes";
-      }
-      proofs.push(proof);
-    }
+    for (const {a} of segments) proofs.push(await this.proof(a,viewer,admin,budget));
     if (budget.exhausted) return limited("directory_proof_limited");
     if (!(await stillCurrent())) return miss();
     const output: (Place | BindingSummary)[] = [];
@@ -357,7 +349,7 @@ export class DirectoryReads {
         });
         if (q.place !== null) scopedPlace = placeFor(q.place, source?.repo);
         for (const c of candidates) {
-          if (q.route === "bindings" && (!c.binding || c.binding.kind==="timer" && proof.timerMember===false)) continue;
+          if (q.route === "bindings" && (!c.binding || c.binding.kind==="timer" && proof.timerVisible===false)) continue;
           if (c.source && !sources.some((s) => s.version === c.source!.version)) continue;
           if (output.length === q.limit) break;
           const place = placeFor(this.pages.issue(tenant, person, gen, a, c.source?.version), c.source?.repo);
