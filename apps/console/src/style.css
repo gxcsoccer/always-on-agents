@@ -85,18 +85,24 @@ small,
   z-index: var(--aoa-z-base);
   background: radial-gradient(ellipse at 80% 56%, var(--aoa-home-blue), transparent 45%);
 }
-.horizon:before {
+/* The horizon is the upper arc of an ellipse centered below the viewport. */
+.horizon::before {
   content: "";
   position: absolute;
-  inset: 53% -8% auto;
-  height: 10vh;
-  border-top: 1px solid var(--aoa-on-ink);
-  border-radius: var(--aoa-radius-pill);
-  box-shadow:
-    0 -14px 54px -5px var(--aoa-warm-core),
-    0 12px 64px var(--aoa-warm-edge);
-  opacity: 0.46;
+  inset: 0;
+  background: radial-gradient(ellipse 180% 57% at 50% 110%,
+    transparent 88%, var(--aoa-warm-edge) 98%, var(--aoa-on-ink) 100%,
+    var(--aoa-warm-core) 101%, transparent 111%);
+  opacity: 0.32;
 }
+.signin-retry {
+  border: 1px solid var(--aoa-control);
+  border-radius: var(--aoa-radius-row);
+  background: var(--aoa-panel);
+  padding: 6px 10px;
+}
+.signin-retry:hover { background: var(--aoa-hover); }
+.signin-retry:active { background: var(--aoa-selected); }
 .shell {
   display: grid;
   grid-template-columns: var(--aoa-layout-sidebar) minmax(0, 1fr);
@@ -1406,10 +1412,6 @@ blockquote {
 
 .aoa.work-head .aoa-tabs { flex: none; border-bottom: 0; }
 .process > .aoa-composer-wrap { padding: var(--aoa-space-3) var(--aoa-space-4); }
-.aoa.signin .aoa-pagehead { text-align: center; }
-.aoa.signin .aoa-pagehead p { margin-top: var(--aoa-space-2); }
-.aoa.signin [role="alert"] { margin-top: var(--aoa-space-5); }
-.aoa.signin [role="alert"] button { margin-top: var(--aoa-space-3); }
 
 .run-layout { flex:1; display:flex; min-height:0; min-width:0; container-type:inline-size; }
 .run-layout .chat { min-width:0; }
