@@ -220,14 +220,7 @@ export function useWorkList({
   }
   return {
     headline,
-    summary:
-      filter === "issues"
-        ? fallback
-          ? "这里显示失败、失去联系或等待启动回执的工作。"
-          : "这里显示失败、失去联系或等待启动回执的工作，以及执行出错、发送失败、没有完成、送达未确认或状态未知的运行。"
-        : fallback
-          ? "这里显示与你有关的工作。"
-          : "这里显示你有权查看的会话和运行记录。",
+    summary: "这里显示你有权查看的会话和运行记录。",
     detail: selectedRun && agent && (
       <RunDetails
         agent={agent}
@@ -316,9 +309,9 @@ export function useWorkList({
               </nav>
             )}
             {filter === "issues" && items.length > 0 && (
-              <p className="template-accountability">
+              <footer className="template-list-footer">
                 找不到某个人说的那条？这里只能说明当前条件下没有找到记录。
-              </p>
+              </footer>
             )}
           </Tabs.Content>
         </Tabs.Root>

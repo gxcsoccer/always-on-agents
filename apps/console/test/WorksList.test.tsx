@@ -117,6 +117,8 @@ it("counts the authorised scopes and keeps the private detail apart from a cross
   ]);
   await show("status=issues");
   expect(host.querySelectorAll(".template-list-row")).toHaveLength(1);
+  expect(host.querySelector(".template-head p")?.textContent).toBe("这里显示你有权查看的会话和运行记录。");
+  expect(host.querySelector("footer.template-list-footer")?.textContent).toContain("当前条件下");
   expect(host.querySelector(".template-list-row")?.getAttribute("href")).toContain("status=issues&scope=");
   expect(host.textContent).not.toContain("当前网页私聊");
   fetcher.mockResolvedValue(new Response(null, { status: 403 }));
