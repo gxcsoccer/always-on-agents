@@ -3,6 +3,8 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { useWorkList } from "../src/WorksList";
 import { ListPage } from "../src/ui";
+import { useDirectoryPage } from "../src/PlaceDirectory";
+import { useWorkBadge } from "../src/use-work-badge";
 import { WORK_PAGE_SIZE, type WorkSummary } from "../src/work";
 
 const row = {
@@ -20,7 +22,7 @@ const row = {
 } satisfies WorkSummary;
 const run = { scope: "test-group", turn_id: "c".repeat(32) };
 const groupWork = {
-  id: "group-work",
+  id: run.turn_id,
   place: { id: "group", channel: "feishu_group", name: "测试群" },
   source: "feishu_group",
   title: "发布通知",
@@ -46,17 +48,20 @@ const url = (input: RequestInfo | URL) => new URL(String(input), "http://fixture
 let root: ReturnType<typeof createRoot>;
 let host: HTMLElement;
 
-function Works({ query, viewer, rows }: { query: string; viewer: string; rows: WorkSummary[] }) {
+function Works({ query, viewer, rows, capability = "available" }: {
+  query: string; viewer: string; rows?: WorkSummary[]; capability?: "available" | "pending" | "missing";
+}) {
   const params = new URLSearchParams(query);
   const page = useWorkList({
     agent: "acme",
+    capability,
     channels: [{ id: "feishu", display_name: "工作消息" }],
     params,
     viewer,
     page: Number(params.get("page")),
     navigate,
     expired,
-    legacy: { ...legacy, data: { works: rows } },
+    legacy: { ...legacy, data: rows && { works: rows } },
   });
   return (
     <ListPage headline={page.headline} summary={page.summary} detail={page.detail}>
@@ -102,7 +107,7 @@ it("counts the authorised scopes and keeps the private detail apart from a cross
     });
   });
   await show();
-  expect(host.querySelector("h1")?.textContent).toBe("1 件事出了问题");
+  expect(host.querySelector("h1")?.textContent).toBe("查看最近的工作");
   const items = host.querySelectorAll<HTMLElement>(".template-list-row");
   expect(items.length).toBe(3);
   expect(items[0].textContent).toContain("工作消息 · 测试群");
@@ -111,11 +116,12 @@ it("counts the authorised scopes and keeps the private detail apart from a cross
   expect(items[2].tagName).toBe("DIV");
   expect([...host.querySelectorAll('[role="tab"]')].map((tab) => tab.textContent)).toEqual([
     "全部",
-    "出问题的1",
+    "出问题的",
     "在做",
     "做完",
   ]);
   await show("status=issues");
+  expect(host.querySelector("h1")?.textContent).toBe("1 件事出了问题");
   expect(host.querySelectorAll(".template-list-row")).toHaveLength(1);
   expect(host.querySelector(".template-head p")?.textContent).toBe("这里显示你有权查看的会话和运行记录。");
   expect(host.querySelector("footer.template-list-footer")?.textContent).toContain("当前条件下");
@@ -157,15 +163,108 @@ it("keeps the pilot-off page, filtered links and a working empty-state action", 
     id: String(i),
     state: "失败",
   }));
-  await show("status=issues&page=1", "owner", rows);
+  await act(() => root.render(<Works query="status=issues&page=1" viewer="owner" rows={rows} capability="missing" />));
   expect(host.querySelectorAll(".template-list-row")).toHaveLength(1);
   expect(host.querySelector(".template-list-row")?.getAttribute("href")).toBe(
     "/a/acme/works/" + WORK_PAGE_SIZE,
   );
-  await show("status=open", "owner", rows);
+  await act(() => root.render(<Works query="status=open" viewer="owner" rows={rows} capability="missing" />));
   expect(host.textContent).toContain("当前筛选下没有工作");
   await act(() =>
     [...host.querySelectorAll("button")].find((button) => button.textContent === "查看全部工作")!.click(),
   );
   expect(navigate).toHaveBeenCalledWith("/a/acme/works");
+});
+
+it("reads only the requested filter or cursor and reuses only a proven issue count for the same viewer", async () => {
+  const requests: string[] = [];
+  fetcher.mockImplementation(async input => {
+    const { searchParams } = url(input);
+    requests.push(searchParams.toString());
+    const status = searchParams.get("status");
+    if (status === "issues") return Response.json({ items: [groupWork], nextCursor: "another" });
+    if (status === "open") return Response.json({ items: [] });
+    return Response.json({ items: [groupWork] });
+  });
+  await show("status=open");
+  expect(requests).toEqual(["view=all&status=open"]);
+  expect(host.querySelector("h1")?.textContent).toBe("查看最近的工作");
+  await show();
+  expect(host.querySelector("h1")?.textContent).toBe("1 件事出了问题");
+  await show("status=issues");
+  expect(host.querySelector("h1")?.textContent).toBe("至少 1 件事出了问题");
+  await show("status=issues&cursor=another");
+  expect(host.querySelector("h1")?.textContent).toBe("至少 1 件事出了问题");
+  await show("status=open");
+  expect(host.querySelector("h1")?.textContent).toBe("至少 1 件事出了问题");
+  await show("status=open", "different");
+  expect(host.querySelector("h1")?.textContent).toBe("查看最近的工作");
+  expect(requests).toEqual([
+    "view=all&status=open", "view=all", "view=all&status=issues",
+    "view=all&status=issues&cursor=another", "view=all&status=open", "view=all&status=open",
+  ]);
+});
+
+it("keeps the selected tab and honours Retry-After without automatically retrying a viewer quota refusal", async () => {
+  vi.useFakeTimers();
+  try {
+    fetcher.mockImplementation(async input => url(input).searchParams.get("status") === "issues"
+      ? Response.json({ items: [groupWork] })
+      : Response.json({ error: "directory_viewer_quota" }, { status: 429, headers: { "Retry-After": "2" } }));
+    await show("status=issues");
+    await show("status=open");
+    expect(host.querySelector('[aria-selected="true"]')?.textContent).toBe("在做");
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain("现在查不了，请稍后再试。");
+    expect(host.querySelector("p[role=alert] button")?.hasAttribute("disabled")).toBe(true);
+    expect(host.textContent).not.toContain(groupWork.title);
+    await show("status=finished");
+    expect(host.querySelector('[aria-selected="true"]')?.textContent).toBe("做完");
+    await act(() => vi.advanceTimersByTimeAsync(3000));
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(host.querySelector("p[role=alert] button")?.textContent).toBe("重试");
+    await act(() => host.querySelector<HTMLButtonElement>("p[role=alert] button")!.click());
+    expect(fetcher).toHaveBeenCalledTimes(3);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("waits for the private task read before choosing the destination of a web row", async () => {
+  const web = { ...groupWork, id: row.id, source: "web", place: { id: "web", name: "网页", channel: "web" } };
+  fetcher.mockResolvedValueOnce(Response.json({ items: [groupWork, web] }));
+  await act(() => root.render(<Works query="" viewer="owner" />));
+  expect(host.querySelectorAll(".template-list-row")).toHaveLength(1);
+  expect(host.textContent).toContain("正在读取工作");
+  await show();
+  expect(host.querySelectorAll(".template-list-row")).toHaveLength(2);
+  expect(host.querySelectorAll(".template-list-row")[1].getAttribute("href")).toBe("/a/acme/works/private");
+});
+
+it("reuses the workspace sidebar on a return from settings and isolates the next signed-in viewer", async () => {
+  vi.useFakeTimers();
+  const recent = "agents/acme/places?view=recent&limit=2";
+  function Sidebar({ viewer, active }: { viewer: string; active: boolean }) {
+    const rooms = useDirectoryPage<{ label: string }>(viewer, recent, expired, { active, minInterval: 60_000 });
+    useWorkBadge("acme", viewer, expired, active);
+    return <span>{active && rooms.data?.label}</span>;
+  }
+  const render = (viewer: string, active: boolean) => act(() => root.render(<Sidebar viewer={viewer} active={active} />));
+  try {
+    fetcher.mockImplementation(async input => Response.json(url(input).pathname.endsWith("/badge") ? { pending: true } : { label: "可见会话" }));
+    await render("member", true);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    await render("member", false);
+    await act(() => vi.advanceTimersByTimeAsync(12_000));
+    await render("member", true);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(host.textContent).toBe("可见会话");
+    await act(() => vi.advanceTimersByTimeAsync(48_001));
+    expect(fetcher).toHaveBeenCalledTimes(3);
+    fetcher.mockImplementation(() => new Promise(() => {}));
+    await render("other", true);
+    expect(fetcher).toHaveBeenCalledTimes(5);
+    expect(host.textContent).not.toContain("可见会话");
+  } finally {
+    vi.useRealTimers();
+  }
 });

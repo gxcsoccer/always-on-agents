@@ -445,8 +445,8 @@ export function App() {
   );
   const recent = useDirectoryPage<RecentPlaces>(
     viewer?.email,
-    agent && !inSettings ? "agents/" + agent.id + "/places?view=recent&limit=2" : null,
-    refreshIdentity,
+    agent ? "agents/" + agent.id + "/places?view=recent&limit=2" : null,
+    refreshIdentity, { active: !inSettings, minInterval: 60_000 },
   );
   const recentChannels = recent.data?.channels ?? [];
   const recentRooms = workspaceRooms(agent, recentChannels.flatMap(ch => ch.items), id => placePath(base, undefined, id));
@@ -459,7 +459,7 @@ export function App() {
     room.channel === (directoryChannel === "feishu_group" ? "feishu" : directoryChannel));
   const openDirectory = (cursor?: string, selectedChannel = directoryChannel) =>
     navigate(placePath(base, cursor, undefined, selectedChannel));
-  const workBadge = useWorkBadge(!inSettings ? agent?.id : undefined, viewer?.email, refreshIdentity);
+  const workBadge = useWorkBadge(agent?.id, viewer?.email, refreshIdentity, !inSettings);
   const privateChat = !!agent && !missingAgent && !inSettings && !worksPage && !workflowsPage && !directoryRoute;
   const workId = worksPage ? route.id : undefined;
   const feed = useWorkFeed<{ works: WorkSummary[] }>(
@@ -472,6 +472,7 @@ export function App() {
     refreshIdentity,
   );
   const workList = useWorkList({ agent: worksPage && !scopedList && !workId ? agent?.id : undefined,
+    capability: !workBadge ? "pending" : workBadge.unavailable ? "missing" : "available",
     viewer: viewer?.email, channels: agent?.chat_channels ?? [], params, page: listPage, legacy: feed, navigate, expired: refreshIdentity });
   const works = feed.data?.works ?? [];
   const badge = workBadge?.data;

@@ -1,5 +1,6 @@
 import { Tabs } from "radix-ui";
-import type { Page, WorkSummary as DirectoryWork } from "../../../src/channel-directory-types";
+import { useEffect, useRef, useState } from "react";
+import { issueRunOutcomes, type Page, type WorkSummary as DirectoryWork } from "../../../src/channel-directory-types";
 import { DirectoryRetry, useDirectoryPage } from "./PlaceDirectory";
 import { RunDetails } from "./RunDetails";
 import { useWorkFeed } from "./WorkFeed";
@@ -50,6 +51,22 @@ function pageCount(page?: DirectoryPage, count = page?.items?.length) {
   return page.incomplete || page.nextCursor ? (count ? count + "+" : undefined) : count;
 }
 
+function visibleIssueCount(page: DirectoryPage, privateWorks: WorkSummary[]) {
+  if (page.incomplete || page.nextCursor) return undefined;
+  let count = 0;
+  for (const row of page.items) {
+    if (row.run?.turn_id === row.id && row.outcome) {
+      if (issueRunOutcomes.has(row.outcome)) count++;
+    } else {
+      // A task's linked run can have a different outcome from the task itself.
+      const task = row.place.channel === "web" && privateWorks.find(work => work.id === row.id);
+      if (!task) return undefined;
+      if (legacyMatches(task, "issues")) count++;
+    }
+  }
+  return count;
+}
+
 function directoryStatus(work: DirectoryWork, onIssuesPage: boolean): { label: string; level?: Attention } {
   if (work.needsMe) return { label: "待你确认", level: "wait" as const };
   if (!work.outcome) {
@@ -71,6 +88,7 @@ function directoryStatus(work: DirectoryWork, onIssuesPage: boolean): { label: s
 export function useWorkList({
   agent,
   channels,
+  capability,
   viewer,
   params,
   page,
@@ -80,6 +98,7 @@ export function useWorkList({
 }: {
   agent?: string;
   channels: Agent["chat_channels"];
+  capability: "pending" | "available" | "missing";
   viewer?: string;
   params: URLSearchParams;
   page: number;
@@ -91,33 +110,37 @@ export function useWorkList({
   const endpoint = "agents/" + encodeURIComponent(agent ?? "") + "/works?view=all";
   const filter = filters.find((tab) => tab.value === params.get("status"))?.value ?? "all";
   const cursor = params.get("cursor") || undefined;
-  const first = useDirectoryPage<DirectoryPage>(viewer, agent ? endpoint : null, expired);
-  // An unfiltered 404 is the pilot-off contract. Neither a refused filtered page nor
-  // a timed-out permission check should silently switch the viewer's work list.
-  const enabled = Array.isArray(first.data?.items) && !first.status;
-  const fallback = first.status === 404 && !cursor;
-  const issues = useDirectoryPage<DirectoryPage>(
-    viewer,
-    enabled ? endpoint + "&status=issues" : null,
-    expired,
-  );
+  const identity = JSON.stringify([viewer, agent]);
+  const [verifiedDirectory, setVerifiedDirectory] = useState<string>();
+  const [refusal, setRefusal] = useState<{ identity: string; path: string; until: number }>();
+  const [lastCount, setLastCount] = useState<{ identity: string; at: number; value: number | string }>();
+  const needsCapability = filter !== "all" && !cursor && verifiedDirectory !== identity;
+  const probe = needsCapability && capability === "missing";
   const query = new URLSearchParams();
-  if (filter !== "all") query.set("status", filter);
+  if (filter !== "all" && !probe) query.set("status", filter);
   if (cursor) query.set("cursor", cursor);
-  const otherPage = useDirectoryPage<DirectoryPage>(
-    viewer,
-    enabled && (cursor || (filter !== "all" && filter !== "issues")) ? endpoint + "&" + query : null,
-    expired,
-  );
-  const read = !enabled
-    ? first
-    : cursor
-      ? otherPage
-      : filter === "all"
-        ? first
-        : filter === "issues"
-          ? issues
-          : otherPage;
+  const path = agent && !(needsCapability && capability === "pending")
+    ? endpoint + (query.size ? "&" + query : "") : null;
+  const blocked = refusal?.identity === identity && (refusal.path === path || Date.now() < refusal.until);
+  const request = useDirectoryPage<DirectoryPage>(viewer, blocked ? null : path, expired);
+  useEffect(() => {
+    if (path && request.status === 429 && request.retryAt !== undefined) {
+      setRefusal({ identity, path, until: request.retryAt });
+    } else if (!agent || request.data) setRefusal(undefined);
+  }, [identity, agent, path, request.status, request.retryAt, request.data]);
+  // A quota refusal applies to this viewer across tabs. Navigation must not
+  // turn it into a burst of new requests or reveal an older work page.
+  const read = blocked
+    ? { ...request, data: undefined, status: 429, retryAt: refusal.until, retry: () => {
+        if (Date.now() >= refusal.until) setRefusal(undefined);
+      } }
+    : request;
+  const enabled = Array.isArray(read.data?.items) && !read.status;
+  const fallback = !cursor && !query.size && read.status === 404;
+  useEffect(() => {
+    if (enabled) setVerifiedDirectory(identity);
+    else if (!agent || read.status === 403 || read.status === 404) setVerifiedDirectory(undefined);
+  }, [enabled, agent, identity, read.status]);
   const rows = legacy.data?.works ?? [];
   const legacyFiltered = rows.filter((row) => legacyMatches(row, filter));
   const pages = Math.ceil(legacyFiltered.length / WORK_PAGE_SIZE);
@@ -132,9 +155,38 @@ export function useWorkList({
       }),
     );
   const selectedRun = selected && selected.run;
-  const issueCount = fallback
-    ? rows.filter((row) => legacyMatches(row, "issues")).length
-    : pageCount(issues.data);
+  const listRef = useRef<HTMLDivElement>(null);
+  const selectedHref = selectedRun ? listUrl(base, filter, 0, cursor, selectedRun) : undefined;
+  const selectedRow = () =>
+    Array.from(listRef.current?.querySelectorAll<HTMLAnchorElement>("a[href]") ?? [])
+      .find((link) => link.getAttribute("href") === selectedHref) ?? null;
+  const [now, tick] = useState(Date.now);
+  const live = !!selectedRun && selected.endedAt === null;
+  useEffect(() => {
+    if (!live) return;
+    tick(Date.now());
+    const timer = setInterval(() => tick(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [live]);
+  // Cache only a number from a verified first page. Rows and opaque cursors always
+  // come from the current request. A filtered or partial list cannot prove a total.
+  const measured = !cursor && enabled && !probe && read.data
+    ? filter === "issues" ? pageCount(read.data)
+      : filter === "all" ? visibleIssueCount(read.data, legacy.error ? [] : rows) : undefined
+    : undefined;
+  useEffect(() => {
+    if (!agent || read.status) setLastCount(undefined);
+    else if (measured !== undefined && read.verifiedAt !== undefined)
+      setLastCount({ identity, at: read.verifiedAt, value: measured });
+  }, [identity, agent, read.status, read.verifiedAt, measured]);
+  useEffect(() => {
+    if (!lastCount) return;
+    const timeout = setTimeout(() => setLastCount(undefined), Math.max(0, lastCount.at + 60_000 - Date.now()));
+    return () => clearTimeout(timeout);
+  }, [lastCount]);
+  const cachedCount = lastCount?.identity === identity && !read.status &&
+    Date.now() < lastCount.at + 60_000 ? lastCount.value : undefined;
+  const issueCount = fallback ? rows.filter(row => legacyMatches(row, "issues")).length : measured ?? cachedCount;
   const tabs = filters.map((tab) => ({ ...tab, count: tab.value === "issues" ? issueCount : undefined }));
   const headline =
     typeof issueCount === "number" && issueCount > 0
@@ -144,6 +196,7 @@ export function useWorkList({
         : issueCount === 0
           ? "当前没有需排查的工作"
           : "查看最近的工作";
+  const checkingPrivate = !fallback && !legacy.data && legacy.status !== 403 && legacy.status !== 404 && visible.some(work => work.place.channel === "web");
   const items: ListItem[] = fallback
     ? legacyFiltered.slice(current * WORK_PAGE_SIZE, (current + 1) * WORK_PAGE_SIZE).map((work) => ({
         key: work.id,
@@ -154,7 +207,7 @@ export function useWorkList({
         updatedAt: work.updatedAt,
         href: base + "/" + encodeURIComponent(work.id),
       }))
-    : visible.map((work) => {
+    : visible.filter(work => !(checkingPrivate && work.place.channel === "web")).map((work) => {
         const channelId = work.source.startsWith("feishu_") ? "feishu" : work.source;
         const source =
           channels.find((channel) => channel.id === channelId)?.display_name ??
@@ -196,17 +249,9 @@ export function useWorkList({
         </div>
       ),
     };
-  const loadingFilter = enabled && !read.data && !read.status;
-  if (!fallback && !loadingFilter && (!read.data || !Array.isArray(read.data.items) || read.status)) {
-    if (!read.status && !read.data)
-      return {
-        headline: null,
-        content: (
-          <div className="loading" role="status">
-            正在读取工作…
-          </div>
-        ),
-      };
+  const loadingFilter = (!read.data && !read.status) || (probe && enabled);
+  const limited = read.status === 429;
+  if (!fallback && !loadingFilter && !limited && (!read.data || !Array.isArray(read.data.items) || read.status)) {
     return {
       headline: null,
       content: (
@@ -219,17 +264,20 @@ export function useWorkList({
     };
   }
   return {
-    headline,
+    headline: !enabled && !fallback ? null : headline,
     summary: "这里显示你有权查看的会话和运行记录。",
     detail: selectedRun && agent && (
       <RunDetails
+        key={JSON.stringify([selectedRun.scope, selectedRun.turn_id])}
         agent={agent}
+        returnTarget={selectedRow}
+        escapeScope={selectedRow}
         target={selectedRun}
         works={[]}
         context={selected.title}
         close={() => navigate(listUrl(base, filter, 0, cursor))}
         onExpired={expired}
-        now={Date.now()}
+        now={live ? now : Date.now()}
       />
     ),
     content: (
@@ -241,9 +289,11 @@ export function useWorkList({
         )}
         <Tabs.Root value={filter} onValueChange={(value) => navigate(listUrl(base, value as Filter))}>
           <TabList label="工作筛选" items={tabs} />
-          <Tabs.Content className="works-results" value={filter}>
-            {loadingFilter && <p role="status">正在读取工作…</p>}
-            {items.map((item) => (
+          <Tabs.Content ref={listRef} className="works-results" value={filter}>
+            {(loadingFilter || (checkingPrivate && !legacy.error)) && <p role="status">正在读取工作…</p>}
+            {checkingPrivate && legacy.error && <p role="alert">暂时无法读取网页交办的工作。 <Action onClick={legacy.refresh}>重试</Action></p>}
+            {limited && <p role="alert">现在查不了，请稍后再试。 <DirectoryRetry read={read} /></p>}
+            {!loadingFilter && items.map((item) => (
               <ListRow
                 key={item.key}
                 title={item.title}
@@ -258,6 +308,7 @@ export function useWorkList({
                     {dayOf(item.updatedAt)} {timeOf(item.updatedAt)}
                   </time>
                 }
+                selected={!!selectedHref && selectedHref === item.href}
                 href={item.href}
                 onOpen={item.href ? () => navigate(item.href!) : undefined}
               />
@@ -267,7 +318,7 @@ export function useWorkList({
                 部分记录暂时无法确认。 <DirectoryRetry read={read} />
               </p>
             )}
-            {!loadingFilter && !items.length && !(enabled && read.data?.incomplete) && (
+            {!limited && !loadingFilter && !checkingPrivate && !items.length && !(enabled && read.data?.incomplete) && (
               <EmptyState
                 title={filter === "all" ? "还没有工作" : "当前筛选下没有工作"}
                 reason={filter === "all" ? "在对话里，把第一件事交给它。" : "可以查看其他状态的工作。"}

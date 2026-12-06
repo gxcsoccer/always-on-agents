@@ -14,7 +14,7 @@ const records = [
 ].map(([title, location, outcome, status], i) => {
   const place = places[location];
   const at = i === 4 ? clock - (18 * 60 + 5) * 60000 : clock - i * 25 * 60000;
-  const id = i === 3 ? "00000000-0000-4000-8000-000000000009" : "sample-work-" + i;
+  const id = i === 3 ? "00000000-0000-4000-8000-000000000009" : (i + 1).toString().repeat(32);
   return {
     id,
     place,

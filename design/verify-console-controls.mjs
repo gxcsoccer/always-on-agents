@@ -155,6 +155,13 @@ async function walk(origin, captures, baseline) {
     });
     assert(!defaultBlue.length, "Browser default link colour in main: " + defaultBlue.join(", "));
   }
+  async function directoryRequests() {
+    return page.evaluate(() => performance.getEntriesByType("resource")
+      .map(entry => new URL(entry.name))
+      .filter(url => url.pathname.startsWith("/v1/web/agents/acme/") &&
+        (url.searchParams.has("view") || url.pathname.endsWith("/works/badge")))
+      .map(url => url.pathname.split("/").at(-1) + url.search));
+  }
   async function checkWorkRows(count) {
     await page.waitForFunction(n => document.querySelectorAll("main a.template-list-row").length === n, count);
     await checkMainColors();
@@ -268,9 +275,15 @@ async function walk(origin, captures, baseline) {
       await page.waitForSelector('[role="alert"]');
       await page.click('button:has-text("返回工作台")');
       if (!baseline) {
-        await page.goto(origin+"/a/acme/works");
-        await page.waitForSelector('[aria-label="工作筛选"] [role="tab"]');
+        await page.goto(origin+"/a/acme/works?status=open");
+        await checkWorkRows(2);
+        const cold = await directoryRequests();
+        assert(cold.length === 3 && cold.includes("places?view=recent&limit=2") && cold.includes("badge") &&
+          cold.includes("works?view=all&status=open"), "Cold work route reads the sidebar twice and the selected list once: " + cold);
+        await page.click('[aria-label="工作筛选"] [role="tab"]:text-is("全部")');
         await checkWorkRows(5);
+        const afterAll = await directoryRequests();
+        assert(afterAll.length === cold.length + 1 && afterAll.at(-1) === "works?view=all", "The all tab needs one fresh list read");
         await page.waitForSelector('main h1:has-text("3 件事出了问题")');
         assert(await page.evaluate(() => !document.querySelector("main .aoa-rows__head") && !document.querySelector("main").textContent.includes("当前网页私聊 ·")), "Work scope must follow the data");
         if (!phone) {
@@ -293,7 +306,21 @@ async function walk(origin, captures, baseline) {
         }
         await page.click('[role="tab"]:has-text("出问题的")');
         await checkWorkRows(3);
+        const afterIssues = await directoryRequests();
+        assert(afterIssues.length === afterAll.length + 1 && afterIssues.at(-1) === "works?view=all&status=issues", "The issues tab needs one fresh list read");
         assert(await page.evaluate(() => [...document.querySelectorAll("main .works-results .status-word")].every(el => el.querySelector(".status-mark") && getComputedStyle(el).color === getComputedStyle(el.closest("main")).color)), "Only the work status mark carries attention colour");
+        await page.click("main .works-results a:first-of-type");
+        await page.click('button:text-is("技术细节")');
+        await page.waitForSelector(".detail-technical");
+        if (!phone) {
+          await page.click("main .works-results a:nth-of-type(2)");
+          await page.waitForSelector('a.template-list-row[aria-current="true"]:has-text("跑一下")');
+          await page.waitForSelector('button:text-is("技术细节")');
+          assert(!await page.evaluate(() => !!document.querySelector(".detail-technical")), "A different run has its own technical disclosure");
+        }
+        await page.keyboard.press("Escape");
+        await page.waitForFunction(title => document.activeElement?.matches("a.template-list-row") &&
+          document.activeElement.textContent.includes(title), phone ? "把结果" : "跑一下");
         if(phone) { await checkEdges('[aria-label="工作筛选"] [role="tab"]'); await snapshot('coarse-scope',width,theme); }
         if(!phone) {
           await page.goto(origin+"/a/acme/works/00000000-0000-4000-8000-000000000009");
