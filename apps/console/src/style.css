@@ -1557,6 +1557,7 @@ blockquote {
 
 .aoa-sidebar__head .side-top { flex: 1; min-width: 0; }
 .aoa-sidebar__head > button { flex: none; }
+.aoa-sidebar[data-compact="false"] .aoa-sidebar__head > .aoa-nav { flex: 1; min-width: 0; width: auto; }
 .aoa-sidebar__head .workspace-picker { min-width: 0; }
 .aoa-sidebar__head .workspace-picker strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .aoa .directory-group { margin-block: var(--aoa-space-1); }

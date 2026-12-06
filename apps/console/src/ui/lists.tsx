@@ -158,13 +158,17 @@ export function Tabs({
   label,
   items,
   defaultValue,
+  value,
+  onValueChange,
 }: {
   label: string;
   items: (Option & { content: ReactNode })[];
-  defaultValue: string;
+  defaultValue?: string;
+  value?: string;
+  onValueChange?: (value: string) => void;
 }) {
   return (
-    <RadixTabs.Root defaultValue={defaultValue}>
+    <RadixTabs.Root defaultValue={defaultValue} value={value} onValueChange={onValueChange}>
       <TabList label={label} items={items} />
       {items.map((item) => (
         <RadixTabs.Content className="aoa-tabbody" key={item.value} value={item.value}>

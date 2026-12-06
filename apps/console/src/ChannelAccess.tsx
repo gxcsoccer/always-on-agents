@@ -398,7 +398,13 @@ export function GitHubSettings({
       {canView ? (
         <Tabs
           label="GitHub 设置"
-          defaultValue="ready"
+          value={params.get("tab") === "members" ? "members" : "ready"}
+          onValueChange={(tab) => {
+            const next = new URLSearchParams(params);
+            if (tab === "members") next.set("tab", tab);
+            else next.delete("tab");
+            navigate("/a/" + agent + "/settings/github" + (next.size ? "?" + next : ""));
+          }}
           items={[
             { value: "ready", label: "能用什么", content: ready },
             {

@@ -1,3 +1,4 @@
+import { returnToWork, settingsOrigin } from "./settings-navigation";
 import { matchConsoleRoute } from "../../../src/web/console-routes";
 import type { PlacesPage } from "../../../src/channel-directory-types";
 import {
@@ -337,8 +338,10 @@ function App() {
   const [drawer, openDrawer] = useState(false);
   const navigate = (to: string, replace = false, state: object | null = null) => {
     if (location.pathname + location.search !== to) {
-      if (replace) history.replaceState(state, "", to);
-      else history.pushState(state, "", to);
+      const origin = viewer && settingsOrigin(location.pathname + location.search, to, viewer.email, history.state?.settingsOrigin);
+      const entry = origin ? { ...state, settingsOrigin: origin } : state;
+      if (replace) history.replaceState(entry, "", to);
+      else history.pushState(entry, "", to);
     }
     setAddress(to);
     openDrawer(false);
@@ -527,6 +530,7 @@ function App() {
       agent={agent}
       compact={compact}
       area={area}
+      returnAddress={returnToWork(history.state?.settingsOrigin, viewer.email, agent?.id)}
       membersPage={membersPage}
       key={viewer.email + "/" + base}
       path={placeId ? roomPath(placeId) : directoryRoute ? address : path.replace(/\/$/, "")}
