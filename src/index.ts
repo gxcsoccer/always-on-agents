@@ -129,6 +129,9 @@ async function admin(request: Request, env: Env, path: string[], url: URL): Prom
   const method = request.method;
   const body = async () => ((await request.json().catch(() => ({}))) ?? {}) as Record<string, any>;
 
+  if (method === "GET" && path.length === 2 && path[0] === "registry" && path[1] === "status")
+    return apiJson(await registry(env).status());
+
   if (path.length === 3 && path[0] === "tenants" && path[2] === "connector-admins" && method === "PUT") {
     if (!await registry(env).hasConnectorAgent(path[1])) return invisible();
     const payload = await body();

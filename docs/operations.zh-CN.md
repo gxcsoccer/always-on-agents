@@ -25,7 +25,9 @@ Worker 的地址是 `https://always-on-agent.<你的子域>.workers.dev`。如�
 
 Cloudflare 默认允许活跃的 Durable Object 在部署后继续运行旧代码最多五分钟。进行中的 run 会依据对话记录继续，沙箱任务保留自己的容器。飞书长连接单独处理换版。[Cloudflare 代码更新机制](https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/)
 
-正向部署后，每分钟的 cron 会把当前 Worker 的版本告知各条已注册的长连接。读取 `GET /v1/admin/feishu-links/:app_id` 或注册该应用也会告知版本。旧连接收到新版提示后安排 100 毫秒后的交接，每 500 毫秒检查一次正在处理的帧、未收齐的分片和仍在后台处理的卡片操作。十秒后仍有未完成的工作，这次主动交接就会放弃，交由 Cloudflare 按默认策略换版。连接空闲时，先持久化一个 500 毫秒后唤醒的闹钟，再关闭连接并重启。实际断线时长还取决于平台调度、飞书服务发现和握手。部署后没有其他请求时，发现新版可能要等一个 cron 周期。验收时，对比状态中的 `version` 与 Wrangler 部署的版本 ID，并检查 `connected`。
+每次部署后，用管理员密钥查询 `GET /v1/admin/registry/status`，并对每条在用的飞书长连接查询 `GET /v1/admin/feishu-links/:app_id`。把各自返回的 `version` 与 Wrangler 部署时输出的版本 ID 对照。等 Registry 和各条长连接都匹配，再验证开关变更或请人测试。`version` 为 `null` 表示该对象没有版本元数据。
+
+正向部署后，每分钟的 cron 会把当前 Worker 的版本告知各条已注册的长连接。读取 `GET /v1/admin/feishu-links/:app_id` 或注册该应用也会告知版本。旧连接收到新版提示后安排 100 毫秒后的交接，每 500 毫秒检查一次正在处理的帧、未收齐的分片和仍在后台处理的卡片操作。十秒后仍有未完成的工作，这次主动交接就会放弃，交由 Cloudflare 按默认策略换版。连接空闲时，先持久化一个 500 毫秒后唤醒的闹钟，再关闭连接并重启。实际断线时长还取决于平台调度、飞书服务发现和握手。部署后没有其他请求时，发现新版可能要等一个 cron 周期。另外检查连接状态为 `connected: true`。
 
 只有 ID 不同且上传时间更晚的版本才能触发交接。连接会持久化已见过的最新时间，重复通知不会反复断线。上传时间属于构建版本，灰度和回滚时实际分配哪个版本由 Cloudflare 决定。回滚到较早构建、缺少版本信息或首次从不支持交接的旧代码升级，都可能需要等平台默认的五分钟。[版本元数据](https://developers.cloudflare.com/workers/runtime-apis/bindings/version-metadata/)
 
@@ -133,6 +135,7 @@ POST 和 DELETE 都要发送 `X-AOA-Web: 1` 和 `Content-Type: application/json`
 | `GET /v1/admin/tasks/:id/files/{events,hooks,stderr}` | 该任务某个日志的末尾部分 |
 | `POST /v1/admin/tasks/:id/probe` | 在任务的容器里做一组检查（它能访问什么、持有什么） |
 | `POST /v1/admin/tasks/:id/kill-container` | 销毁容器，用来演练恢复 |
+| `GET /v1/admin/registry/status` | Registry 对象当前运行的版本 ID；缺少版本元数据时为 `null`。 |
 | `GET /v1/admin/feishu-links/:app_id` | 一条飞书长连接的状态 |
 | `POST /v1/admin/feishu-apps/:app_id/oauth` | 该应用的授权如何取得：`{"token_endpoint":"v2"}` 或 `"v3"`（默认）决定用飞书的哪个接口换令牌；`{"offline_access":true}` 表示请用户允许续期，让授权长期有效。可以只给其中一项。见 [Connector](connectors.zh-CN.md) |
 | `POST /v1/admin/feishu-apps/:app_id/ambient` | `{"announce":true}`（可单独给，也可和 `allowed` 一起、一次保存）让打开群聊记录时在群里发一张说明卡片（没有关闭按钮，关闭只在后台）；默认不发，群里什么都看不到。只影响之后打开的群；正在打开的群按它打开时的设置走完。单独给时不能带别的参数（`default_on`、`backfill`、`cursor` 要和 `allowed` 一起给，否则返回 400）。`{"allowed":true}` 允许这个应用的群打开群聊记录；加 `"default_on":true` 设为默认打开（机器人进内部群就打开，并把它已在、没人决定过的内部群一并打开，按页处理机器人所在的群，一次一页（最多 50 个），返回打开了几个、跳过了几个和 `next_cursor`，带上 `"cursor"` 再调一次接着做下一页，直到 `next_cursor` 为 `null`（列不出群时返回 503，带同一个游标再调即可）；再加 `"backfill":false` 就只对以后新进的群生效，不碰已在的群）；`false` 立即关掉它所有群的记录（各群“有没有人决定过”保持不变：没人决定过的，重新允许并默认打开后会再打开；手动打开过的要再手动打开）。见 [Connector](connectors.zh-CN.md) |

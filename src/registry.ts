@@ -178,6 +178,10 @@ export class Registry extends DurableObject<Env> {
   #guidance?: GithubGuidance;
   get #setup() { return this.#guidance ??= new GithubGuidance(this.env, this.ctx.storage); }
 
+  status() {
+    return { version: this.env.VERSION?.id ?? null };
+  }
+
   async githubSetupSeen(target:RepoSetup) {
     return guidanceEnabled(this.env) && this.#setup.sql.exec("SELECT 1 FROM capability_uses WHERE tenant=? AND installation=? AND repo_id=? AND repo=? AND until=0 LIMIT 1",target.tenant,target.installation,target.id,target.repo).toArray().length>0;
   }
