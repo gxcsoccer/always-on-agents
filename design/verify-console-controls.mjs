@@ -294,13 +294,12 @@ async function walk(origin, captures, baseline) {
       }
     }
     await page.goto(root + "?places=1&channel=github");
-    const repository = 'main .aoa-panel__row button:has-text("acme/click")';
-    await page.waitForSelector(repository);
+    await page.waitForSelector('main .aoa-panel__row:has-text("acme/click")');
     assert(await page.evaluate(() => [...document.querySelectorAll("main .aoa-panel__row")].every(row => {
       const box = row.getBoundingClientRect();
       return box.left >= 0 && box.right <= innerWidth && row.scrollWidth <= row.clientWidth + 1;
     })), "Conversation directory rows fit the phone");
-    await page.click(repository);
+    await page.click('main .aoa-panel__row button:text-is("打开")');
     await page.waitForSelector('main .template-list-row:has-text("部分状态待核实")');
     assert((await page.url()).includes("place=repo"), "Open the repository from the conversation directory");
   }
