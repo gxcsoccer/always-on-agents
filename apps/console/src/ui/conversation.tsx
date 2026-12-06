@@ -1,4 +1,5 @@
 import { QuoteText } from "../Prose";
+import { StatusWord } from "./status";
 import type { ComponentProps, ReactNode } from "react";
 import { Composer as MessageInput } from "../components/Composer";
 import { type Attention } from "./controls";
@@ -18,7 +19,7 @@ export function ReplyStatus({ label, level, duration, onDetails, detailLabel, co
   return (
     <div className="aoa-statusline">
       {context && <span>{context}</span>}
-      <span data-level={level}>{label}</span>
+      <StatusWord level={level} reply>{label}</StatusWord>
       {duration && (
         <>
           <span aria-hidden="true">·</span>

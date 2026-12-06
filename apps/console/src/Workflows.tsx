@@ -4,7 +4,7 @@ import { api, ApiError } from "./api";
 import { useWorkFeed } from "./WorkFeed";
 import { RunDetails } from "./RunDetails";
 import { dateTime, runStatus, sameRun, type RunTarget } from "./run-status";
-import { Button, Dialog, Disclosure, Facts, PageHeader, Panel } from "./ui";
+import { Button, Dialog, Disclosure, Facts, PageHeader, Panel, StatusWord } from "./ui";
 import type { WorkSummary } from "./work";
 
 import {
@@ -60,44 +60,47 @@ function WorkflowIndex({ agent, params, navigate, onExpired }: Props) {
                 <span>今日用量</span>
                 <span>最近运行</span>
               </div>
-              {feed.data.items.map((item) => (
-                <a
-                  className="workflow-row"
-                  key={item.id}
-                  href={
-                    base + "/" + item.id + (cursor ? "?" + new URLSearchParams({ cursor }) : "")
-                  }
-                  onClick={(e) => {
-                    if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
-                      e.preventDefault();
-                      navigate(e.currentTarget.pathname + e.currentTarget.search);
+              {feed.data.items.map((item) => {
+                const today = usage(item);
+                const last = item.lastTurn && runStatus(item.lastTurn.outcome);
+                // Mark the one field that best explains why this row needs attention.
+                const paused = item.status === "paused" && !last?.level;
+                const limited = today.atLimit && !paused && !last?.level;
+                return (
+                  <a
+                    className="workflow-row"
+                    key={item.id}
+                    href={
+                      base + "/" + item.id + (cursor ? "?" + new URLSearchParams({ cursor }) : "")
                     }
-                  }}
-                >
-                  <span>
-                    <b>{item.name}</b>
-                    <small title={trigger(item, true)}>{trigger(item, true)}</small>
-                    {pauseNotice(item) && <small title={pauseNotice(item)}>{pauseNotice(item)}</small>}
-                  </span>
-                  <span>
-                    <b data-level={item.status === "paused" ? "unsure" : undefined}>
-                      {state(item)}
-                    </b>
-                    {why(item) && <small title={why(item)}>{why(item)}</small>}
-                  </span>
-                  <span>
-                    <b data-level={usage(item).atLimit ? "unsure" : undefined}>
-                      {usage(item).label}
-                    </b>
-                    <small title={usage(item).detail}>{usage(item).detail}</small>
-                  </span>
-                  <span>
-                    <span className="workflow-mobile-label">最近运行</span>
-                    <b>{item.lastTurn ? runStatus(item.lastTurn.outcome).label : "还没有运行"}</b>
-                    {item.lastTurn?.at != null && <small title={dateTime(item.lastTurn.at)}>{dateTime(item.lastTurn.at)}</small>}
-                  </span>
-                </a>
-              ))}
+                    onClick={(e) => {
+                      if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+                        e.preventDefault();
+                        navigate(e.currentTarget.pathname + e.currentTarget.search);
+                      }
+                    }}
+                  >
+                    <span>
+                      <b>{item.name}</b>
+                      <small title={trigger(item, true)}>{trigger(item, true)}</small>
+                      {pauseNotice(item) && <small title={pauseNotice(item)}>{pauseNotice(item)}</small>}
+                    </span>
+                    <span>
+                      <b><StatusWord level={paused ? "unsure" : undefined}>{state(item)}</StatusWord></b>
+                      {why(item) && <small title={why(item)}>{why(item)}</small>}
+                    </span>
+                    <span>
+                      <b><StatusWord level={limited ? "unsure" : undefined}>{today.label}</StatusWord></b>
+                      <small title={today.detail}>{today.detail}</small>
+                    </span>
+                    <span>
+                      <span className="workflow-mobile-label">最近运行</span>
+                      <b><StatusWord level={last?.level}>{last?.label ?? "还没有运行"}</StatusWord></b>
+                      {item.lastTurn?.at != null && <small title={dateTime(item.lastTurn.at)}>{dateTime(item.lastTurn.at)}</small>}
+                    </span>
+                  </a>
+                );
+              })}
             </div>
           )}
           {feed.data.incomplete && (
@@ -271,8 +274,8 @@ function WorkflowView({ agent, id, params, navigate, onExpired, works }: Props &
                   运行身份: identity(item),
                   创建人: item.createdBy.name,
                   今日用量: (
-                    <span data-level={usage(item).atLimit ? "unsure" : undefined}>
-                      {usage(item).label}
+                    <span>
+                      <StatusWord level={usage(item).atLimit ? "unsure" : undefined}>{usage(item).label}</StatusWord>
                       <small>{usage(item).detail}</small>
                     </span>
                   ),
@@ -287,7 +290,7 @@ function WorkflowView({ agent, id, params, navigate, onExpired, works }: Props &
                 turns.map((t, i) => (
                   <div className="aoa-panel__row" key={i}>
                     <div className="aoa-panel__main">
-                      <b data-level={runStatus(t.outcome).level}>{runStatus(t.outcome).label}</b>
+                      <b><StatusWord level={runStatus(t.outcome).level}>{runStatus(t.outcome).label}</StatusWord></b>
                       <small>
                         {[
                           t.at === null ? null : dateTime(t.at),

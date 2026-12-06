@@ -306,6 +306,8 @@
   object-fit: cover;
 }
 .aoa-bubble {
+  min-width: 0;
+  box-sizing: border-box;
   max-width: min(var(--aoa-layout-measure), 100%);
   padding: var(--aoa-space-2) var(--aoa-space-3);
   border-radius: var(--aoa-radius-tag) var(--aoa-radius-panel) var(--aoa-radius-panel)
@@ -336,6 +338,9 @@
   padding-left: 20px;
 }
 .aoa-bubble pre {
+  max-inline-size: 100%;
+  scrollbar-color: var(--aoa-control) var(--aoa-hover);
+  overscroll-behavior-inline: contain;
   margin: 0;
   padding: var(--aoa-space-2) var(--aoa-space-3);
   border-radius: var(--aoa-radius-row);

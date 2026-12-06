@@ -1,3 +1,4 @@
+import { PageTemplates } from "./PageTemplates";
 import { workspaceRooms } from "../workspace";
 import { MoonGallery } from "./MoonGallery";
 import { useState } from "react";
@@ -189,7 +190,7 @@ function Examples() {
   );
 }
 createRoot(document.getElementById("root")!).render(
-  new URLSearchParams(location.search).has("legacy") || location.hash === "#trace-example" ? (
+  new URLSearchParams(location.search).has("templates") ? <PageTemplates/> : new URLSearchParams(location.search).has("legacy") || location.hash === "#trace-example" ? (
     <Examples />
   ) : (
     <MoonGallery />

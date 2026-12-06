@@ -12,6 +12,7 @@ import {
 import { ChatIdentityPanel } from "./ChatIdentityPanel";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Dialog } from "radix-ui";
+import { ConversationPage } from "./ui/templates";
 import { WorkbenchIcon } from "./components/WorkbenchIcon";
 import avatar from "../../../brand/avatars-blob/png/manbo.png";
 import "../../../brand/spec/moon.css";
@@ -625,15 +626,17 @@ export function App() {
             <section className="page"><MissingPage workspace={agent.id} /></section>
           ) : agent && directoryRoute ? (
             placeId !== null ? (
-              <PlaceView
-                key={viewer.email + "/" + agent.id + "/" + placeId}
-                viewer={viewer.email}
-                agent={agent.id}
-                placeId={placeId}
-                navigation={navigation}
-                expired={refreshIdentity}
-                unavailable={() => openDirectory()}
-              />
+              <ConversationPage>
+                <PlaceView
+                  key={viewer.email + "/" + agent.id + "/" + placeId}
+                  viewer={viewer.email}
+                  agent={agent.id}
+                  placeId={placeId}
+                  navigation={navigation}
+                  expired={refreshIdentity}
+                  unavailable={() => openDirectory()}
+                />
+              </ConversationPage>
             ) : (
               <section className="aoa place-page">
                 <Panel title="会话">
@@ -829,7 +832,7 @@ export function App() {
             </section>
           )}
           {agent && !missingAgent && (
-            <div className="conversation-pane" hidden={!privateChat}>
+            <ConversationPage hidden={!privateChat}>
               <Conversation
                 key={viewer.email + "/" + agent.id}
                 agent={agent}
@@ -865,7 +868,7 @@ export function App() {
                 works={works}
                 openWork={openWork}
               />
-            </div>
+            </ConversationPage>
           )}
         </main>
       </div>

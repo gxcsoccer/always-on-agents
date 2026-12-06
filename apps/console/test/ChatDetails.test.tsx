@@ -33,14 +33,14 @@ it("opens the run panel once even when the reply also has a work result, and pre
   };
   const openRun = vi.fn(),
     openWork = vi.fn();
-  const render = (message: Message) =>
+  const render = (...messages: Message[]) =>
     act(async () =>
       root.render(
         <Chat
           active={false}
           name="工作伙伴"
           avatar=""
-          messages={[message]}
+          messages={messages}
           pending={[]}
           works={[work]}
           openWork={openWork}
@@ -50,8 +50,13 @@ it("opens the run panel once even when the reply also has a work result, and pre
       ),
     );
   try {
-    await render(reply);
-    const row = host.querySelector("article")!;
+    const request: Message = { ...reply, author: "person", id: "input", seq: 0 };
+    await render(request);
+    expect(host.querySelector(".aoa-statusline")?.textContent).toContain("已提交");
+    await render(request, reply);
+    expect(host.querySelectorAll(".aoa-statusline")).toHaveLength(1);
+    expect(host.querySelector("article.aoa-msg--mine .aoa-statusline")).toBeNull();
+    const row = host.querySelector("article.aoa-msg--agent")!;
     const actions = Array.from(row.querySelectorAll("button")).filter(
       (b) => b.getAttribute("aria-label") !== "引用回复",
     );
@@ -59,6 +64,19 @@ it("opens the run panel once even when the reply also has a work result, and pre
     await act(async () => actions[0].click());
     expect(openRun.mock.calls[0][0]).toEqual(run);
     expect(openWork).not.toHaveBeenCalled();
+    const failed = { ...run, outcome: "send_failed", reason_code: "channel_refused" } as const;
+    await render(
+      { ...request, run: failed },
+      { ...reply, run: failed },
+      { ...reply, id: "last", seq: 2, run: failed },
+    );
+    expect(host.querySelectorAll(".aoa-statusline")).toHaveLength(1);
+    expect(
+      Array.from(host.querySelectorAll("article"))
+        .at(-1)
+        ?.querySelector(".status-word")
+        ?.getAttribute("data-attention"),
+    ).toBe("fail");
     await render({ ...reply, run: null });
     await act(async () =>
       host.querySelector<HTMLButtonElement>('button[aria-label="查看工作结果，回归摘要"]')!.click(),

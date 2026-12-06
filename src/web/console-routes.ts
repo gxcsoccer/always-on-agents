@@ -24,6 +24,20 @@ export function workspacePageAgent(path: string): string | undefined {
   if (match?.[2] && /^(?:\/[a-zA-Z0-9_-]+)+\/?$/.test(match[2])) return match[1];
 }
 
+// Pages that expose both an index and a detail may use either template at that route.
+export const consoleRouteTemplates = {
+  chat: ["ConversationPage", "ListPage"],
+  members: ["FormPage"],
+  settings: ["FormPage"],
+  github: ["FormPage"],
+  authorizations: ["FormPage"],
+  "account-settings": ["FormPage"],
+  workflows: ["ListPage", "DetailPanel"],
+  works: ["ListPage", "DetailPanel"],
+  home: ["ListPage"],
+  agents: ["ListPage"],
+} as const satisfies Record<ConsoleRoute["page"], readonly string[]>;
+
 export function matchConsoleRoute(pathname: string): ConsoleRoute | undefined {
   if (pathname === "/") return { page: "home" };
   if (pathname === "/settings") return { page: "settings" };

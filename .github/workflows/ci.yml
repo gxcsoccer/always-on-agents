@@ -5,6 +5,11 @@ on:
     branches: [main, github-integration]
   pull_request:
 
+# A PR run checks GitHub's synthetic merge. Its first parent is the exact
+# integration snapshot in that checkout, even if the PR event payload is older.
+env:
+  AOA_STYLE_BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event.before }}
+
 permissions:
   contents: read
 
@@ -14,6 +19,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         id: node
@@ -126,6 +133,8 @@ jobs:
       - name: Record the local reproduction command
         run: echo "Re-run with \`${CONNECTOR_DECLARATIONS:+CONNECTOR_DECLARATIONS=$CONNECTOR_DECLARATIONS }${TEAM_WORKFLOWS:+TEAM_WORKFLOWS=$TEAM_WORKFLOWS }${RUN_OUTCOMES:+RUN_OUTCOMES=$RUN_OUTCOMES }pnpm check\`." >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
