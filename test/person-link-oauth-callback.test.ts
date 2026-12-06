@@ -251,6 +251,9 @@ it("refuses a foreign organization and quarantines conflicting verified events u
 it("preserves a conflicting link and upgrades only the same proven pair", async () => {
   const f = await flow("identity-race");
   await f.verify(f.org);
+  // A current member holds this chat identity. Historical nonmembers are cleaned separately.
+  await dbRows("INSERT INTO web_accounts(sub,person,email) VALUES ('conflicting-sub','another-member','member@example.test')");
+  await dbRows("INSERT INTO web_members(tenant,sub,role) VALUES (?,'conflicting-sub','member')",f.tenant);
   // Persist the pre-OAuth schema shape of a confirmed code link; only its generation is replaced.
   await request("web/agents/" + f.tenant + "/identity", undefined, f.me.cookie);
   const chat = JSON.stringify([f.app, f.org, "ou_test"]);
