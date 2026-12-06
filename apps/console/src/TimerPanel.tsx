@@ -4,7 +4,7 @@ import { WorkspaceChannels } from "./workspace";
 import { ApiError } from "./api";
 import { placePath } from "./PlaceDirectory";
 import { RunDetails } from "./RunDetails";
-import { useWorkflowRun } from "./use-workflow-run";
+import { useWorkflowRun, workflowRunQuery } from "./use-workflow-run";
 import { dateTime, sameRun, type RunTarget } from "./run-status";
 import {
   day,
@@ -185,7 +185,7 @@ export function TimerPanel(props: Props) {
     (timer.place.channel === "web" ? base : placePath(base, undefined, timer.place.id));
   const turn = params.get("turn"),
     scope = params.get("scope");
-  const { target, rememberMerge } = useWorkflowRun(params, recentRuns);
+  const { target, verifying, via, onRead } = useWorkflowRun(params, recentRuns);
   const returnRun = useRef<RunTarget | undefined>(undefined);
   const runLink = () => {
     const record = recentRuns.findIndex((run) => sameRun(run.run, returnRun.current));
@@ -197,18 +197,11 @@ export function TimerPanel(props: Props) {
       returnRun.current = undefined;
     }
   }, [turn, scope]);
-  const runPath = (run?: RunTarget) => {
-    const q = new URLSearchParams(params);
-    if (run) {
-      q.set("turn", run.turn_id);
-      q.set("scope", run.scope);
-    } else {
-      q.delete("turn");
-      q.delete("scope");
-    }
+  const runPath = (run?: RunTarget, ancestors?: string[]) => {
+    const q = workflowRunQuery(params, run, ancestors);
     return path + (q.size ? "?" + q : "");
   };
-  const invalidPath = (params.has("turn") || params.has("scope")) && !target ? runPath() : undefined;
+  const invalidPath = (params.has("turn") || params.has("scope") || params.has("via")) && !target ? runPath() : undefined;
   useEffect(() => {
     if (invalidPath) navigate(invalidPath, true);
   }, [invalidPath, navigate]);
@@ -230,12 +223,10 @@ export function TimerPanel(props: Props) {
         onExpired={props.onExpired}
         returnTarget={runLink}
         escapeScope={row}
-        close={() => navigate(runPath(), true)}
-        openMerged={(run) => {
-          // RunDetails passes the merged target from the currently visible server response.
-          rememberMerge(run);
-          navigate(runPath(run), true);
-        }}
+        close={() => navigate(runPath())}
+        verifyingMerge={verifying}
+        onRead={onRead}
+        openMerged={run => navigate(runPath(run, [...via, target.turn_id]), true)}
       />
     );
   return (

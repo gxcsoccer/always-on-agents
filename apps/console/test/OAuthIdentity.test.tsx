@@ -213,9 +213,18 @@ it.each(["timeout", "pageshow"])("unlocks the start after %s", async reason => {
     reply({ ok: true, authorize_url: "https://example.invalid/consent" });
     await click("关联飞书账号");
     expect(host.querySelector("button")?.disabled).toBe(true);
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(host.querySelector("button")?.disabled).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
     if (reason === "timeout") {
       await act(async () => vi.advanceTimersByTimeAsync(12_000));
       expect(document.activeElement?.textContent).toContain("授权页没有打开，可以再点一次关联。");
+      reply(account);
+      await act(async () => window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true })));
+      expect(fetchMock).toHaveBeenCalledTimes(3);
     } else {
       reply(account);
       await act(async () => window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true })));

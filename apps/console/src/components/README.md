@@ -42,3 +42,4 @@ Export plain SVG paths with `fill="none"` and `stroke="currentColor"` on the roo
 - Inspect the gallery at actual size. The work folder and receipt use Tabler Folder and Check. A question, failure and disconnected work each have a distinct shape in monochrome.
 - Open the workspace menu with ArrowDown. Arrow keys move the outline, pointer hover uses a fill, and Escape returns focus to the trigger. The desktop toggle uses the same outline with a circular shape.
 - Open a completed work. The timeline excerpts its delivered final reply, falling back to the worker report. Open the full result to read the original evidence, including in the workbench tab at narrow widths.
+- From a workflow run, open its merged result, reload, close the panel and use the browser Back button. Both timer and event workflows restore the result after checking the links from the visible run history.

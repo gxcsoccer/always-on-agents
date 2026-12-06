@@ -37,7 +37,7 @@ import {
   type RunPanel,
 } from "./run-status";
 import { GitHubSettings, MyAuthorizations } from "./ChannelAccess";
-import { Workflows } from "./Workflows";
+import { LinkedWorkPolling, Workflows } from "./Workflows";
 import { workflowPageTitle } from "./workflow-display";
 import { Members } from "./Members";
 import { canManageAgent, roleName, sessionViewer, workspaceRooms, type SessionResponse, type Agent, type Viewer } from "./workspace";
@@ -354,6 +354,7 @@ export function App() {
   const [collapsed, collapse] = useState(false);
   const [drawer, openDrawer] = useState(false);
   const [webPlaceId, setWebPlaceId] = useState<string | null>(null);
+  const [workflowReadsWorks, setWorkflowReadsWorks] = useState(false);
   const navigate = (to: string, replace = false, state: object | null = null) => {
     if (location.pathname + location.search !== to) {
       const origin = viewer && settingsOrigin(location.pathname + location.search, to, viewer.navigationScope, history.state?.settingsOrigin);
@@ -475,6 +476,8 @@ export function App() {
   const workBadge = useWorkBadge(agent?.id, viewer?.email, refreshIdentity, !inSettings);
   const privateChat = !!agent && !missingAgent && !inSettings && !worksPage && !workflowsPage && !directoryRoute;
   const workId = worksPage ? route.id : undefined;
+  const globalWorkList = !!agent && !missingAgent && worksPage && !workId && !scopedList;
+  const foregroundWorks = privateChat || globalWorkList || workflowReadsWorks;
   const feed = useWorkFeed<{ works: WorkSummary[] }>(
     agent
       ? "agents/" +
@@ -482,9 +485,9 @@ export function App() {
           "/works" +
           (worksPage && !workId && listPage ? "?page=" + listPage : "")
       : null,
-    refreshIdentity,
+    refreshIdentity, undefined, foregroundWorks ? 5_000 : 60_000,
   );
-  const workList = useWorkList({ agent: worksPage && !scopedList && !workId ? agent?.id : undefined,
+  const workList = useWorkList({ agent: globalWorkList ? agent.id : undefined,
     capability: !workBadge ? "pending" : workBadge.unavailable ? "missing" : "available",
     viewer: viewer?.email, channels: agent?.chat_channels ?? [], params, page: listPage, legacy: feed, navigate, expired: refreshIdentity });
   const works = feed.data?.works ?? [];
@@ -650,11 +653,11 @@ export function App() {
             : path.startsWith("/a/")
               ? "无法打开此 agent"
               : "我的 agent";
-  const globalWorkList = !!agent && !missingAgent && worksPage && !workId && !scopedList;
   return (
     <Dialog.Root open={drawer} onOpenChange={openDrawer}>
       <div className={"shell" + (collapsed ? " collapsed" : "")}>
         <WorkspaceNavigation.Provider value={navigation}>
+        <LinkedWorkPolling.Provider value={setWorkflowReadsWorks}>
         <WorkspaceChannels.Provider value={agent?.chat_channels ?? []}>
         <aside
           id="workspace-sidebar"
@@ -964,6 +967,7 @@ export function App() {
           )}
         </main>
         </WorkspaceChannels.Provider>
+        </LinkedWorkPolling.Provider>
         </WorkspaceNavigation.Provider>
       </div>
     </Dialog.Root>

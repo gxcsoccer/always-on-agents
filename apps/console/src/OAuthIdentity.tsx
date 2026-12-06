@@ -90,16 +90,16 @@ export function OAuthIdentity({ agent, channel, attempt, navigate, onExpired }: 
   const [busy, setBusy] = useState(false);
   const [revision, refresh] = useState(0);
   const request = useRef<AbortController | null>(null);
-  const departing = useRef(false);
+  const retryStartAt = useRef<number | null>(null);
   const navigationTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const [notice, setNotice] = useState("");
   const result = useRef<HTMLParagraphElement>(null);
   const errorMessage = view.state === "error" ? view.message : notice;
   useEffect(() => { if (errorMessage) result.current?.focus(); }, [errorMessage]);
   function resumeStart() {
-    if (!departing.current || document.hidden) return;
+    if (retryStartAt.current === null || document.hidden || Date.now() < retryStartAt.current) return;
     clearTimeout(navigationTimer.current);
-    departing.current = false;
+    retryStartAt.current = null;
     setBusy(false);
     setNotice("授权页没有打开，可以再点一次关联。");
   }
@@ -110,7 +110,7 @@ export function OAuthIdentity({ agent, channel, attempt, navigate, onExpired }: 
   useEffect(() => {
     const controller = new AbortController();
     request.current = controller;
-    departing.current = false;
+    retryStartAt.current = null;
     setBusy(false);
     setNotice("");
     setView({ state: "loading" });
@@ -149,7 +149,7 @@ export function OAuthIdentity({ agent, channel, attempt, navigate, onExpired }: 
       });
     }
     function onPageShow(event: PageTransitionEvent) {
-      if (event.persisted && departing.current) refresh(value => value + 1);
+      if (event.persisted) refresh(value => value + 1);
     }
     check();
     window.addEventListener("pageshow", onPageShow);
@@ -166,7 +166,7 @@ export function OAuthIdentity({ agent, channel, attempt, navigate, onExpired }: 
     };
   }, [oauth, identity, channel.id, title, attempt, revision, onExpired]);
   async function act(action: "start" | "confirm" | "cancel" | "unlink") {
-    if (busy || departing.current) return;
+    if (busy || retryStartAt.current !== null) return;
     setNotice("");
     setBusy(true);
     const controller = new AbortController();
@@ -180,8 +180,9 @@ export function OAuthIdentity({ agent, channel, attempt, navigate, onExpired }: 
         if (!result.ok || url.username || url.password || (url.protocol !== "https:" && !local)) throw new Error("Invalid authorization destination");
         if (!controller.signal.aborted) {
           window.location.assign(url.href);
-          departing.current = true;
-          navigationTimer.current = setTimeout(resumeStart, 12_000);
+          const timeout = 12_000;
+          retryStartAt.current = Date.now() + timeout;
+          navigationTimer.current = setTimeout(resumeStart, timeout);
         }
       } else if (action === "unlink" && view.state === "linked" && view.generation) {
         await api(identity + "/unlink", { generation: view.generation }, controller.signal);
@@ -199,7 +200,7 @@ export function OAuthIdentity({ agent, channel, attempt, navigate, onExpired }: 
           setNotice("不确定有没有解除成功，请稍后刷新看看。");
         } else setView({ state: "error", message: accountError(error) });
       }
-    } finally { if (!controller.signal.aborted && !departing.current) setBusy(false); }
+    } finally { if (!controller.signal.aborted && retryStartAt.current === null) setBusy(false); }
   }
   const hasStoredLink = view.state === "linked" || (view.state === "temporarily_unconfirmed" && (view.name || typeof view.time === "number"));
   return <Panel inset title="账号关联">

@@ -1,11 +1,11 @@
 import { Action } from "./ui/controls";
-import { useContext, useEffect, useRef, useState } from "react";
+import { createContext, useContext, useEffect, useRef, useState } from "react";
 import type { WorkflowDetailResponse, WorkflowFeedDetail } from "../../../src/workflow-types";
 import { WorkspaceNavigation, WorkspaceToolbar } from "./components/WorkspaceToolbar";
 import { TimerPanel, type TimerFeedback } from "./TimerPanel";
 import { api, ApiError } from "./api";
 import { useWorkFeed } from "./WorkFeed";
-import { useWorkflowRun } from "./use-workflow-run";
+import { useWorkflowRun, workflowRunQuery } from "./use-workflow-run";
 import { WorkflowIndex } from "./WorkflowList";
 import { RunDetails } from "./RunDetails";
 import { dateTime, runStatus, sameRun, type RunTarget } from "./run-status";
@@ -23,6 +23,8 @@ import {
   why,
   workflowPageTitle,
 } from "./workflow-display";
+export const LinkedWorkPolling = createContext<((active: boolean) => void) | null>(null);
+
 type Props = {
   agent: string;
   id?: string;
@@ -40,9 +42,7 @@ export function Workflows(props: Props) {
   const toolbar = <WorkspaceToolbar navigation={navigation} title={workflowPageTitle} locationOnly />;
   const base = "/a/" + encodeURIComponent(agent) + "/workflows";
   const feed = useWorkFeed<WorkflowFeedDetail>(id ? "agents/" + agent + "/workflows/" + id : null, onExpired);
-  const query = new URLSearchParams(params);
-  query.delete("turn");
-  query.delete("scope");
+  const query = workflowRunQuery(params);
   const close = () => navigate(base + (query.size ? "?" + query : ""));
   const row = () => document.querySelector<HTMLElement>('main .workflow-index .template-list-row[aria-current="true"]');
   if (id && feed.data && feed.data.kind !== "timer" && !feed.error)
@@ -74,7 +74,14 @@ function WorkflowView({ agent, id, params, navigate, onExpired, works, detail, r
   const controller = useRef<AbortController | null>(null);
   useEffect(() => () => controller.current?.abort(), []);
   const turns = item?.recentTurns ?? [];
-  const { target: run, rememberMerge } = useWorkflowRun(params, turns);
+  const { target: run, verifying, via, onRead } = useWorkflowRun(params, turns);
+  const onLinkedWorksChange = useContext(LinkedWorkPolling);
+  const showingLinkedWorks = Boolean(run && item);
+  useEffect(() => {
+    if (!showingLinkedWorks) return;
+    onLinkedWorksChange?.(true);
+    return () => onLinkedWorksChange?.(false);
+  }, [showingLinkedWorks, onLinkedWorksChange]);
   const baseline = params.get("cursor")
     ? new URLSearchParams({ cursor: params.get("cursor")! })
     : new URLSearchParams();
@@ -87,7 +94,7 @@ function WorkflowView({ agent, id, params, navigate, onExpired, works, detail, r
     }
   }
   const baseQuery = baseline.size ? "?" + baseline : "";
-  const invalidPath = (params.has("turn") || params.has("scope")) && !run ? base + "/" + id + baseQuery : undefined;
+  const invalidPath = (params.has("turn") || params.has("scope") || params.has("via")) && !run ? base + "/" + id + baseQuery : undefined;
   useEffect(() => {
     if (invalidPath) navigate(invalidPath, true);
   }, [invalidPath, navigate]);
@@ -103,10 +110,8 @@ function WorkflowView({ agent, id, params, navigate, onExpired, works, detail, r
     const timer = setInterval(() => tick(Date.now()), 1000);
     return () => clearInterval(timer);
   }, [!!run]);
-  function openRun(ref: RunTarget, replace = false) {
-    baseline.set("turn", ref.turn_id);
-    baseline.set("scope", ref.scope);
-    navigate(base + "/" + id + "?" + baseline, replace);
+  function openRun(ref: RunTarget, ancestors?: string[]) {
+    navigate(base + "/" + id + "?" + workflowRunQuery(baseline, ref, ancestors), !!ancestors);
   }
   async function stop() {
     if (!detail.can.stop || !attempt.current || controller.current) return;
@@ -188,27 +193,17 @@ function WorkflowView({ agent, id, params, navigate, onExpired, works, detail, r
       returnTarget={() => triggerRef.current}
       escapeScope={() => triggerRef.current}
       works={works.filter((w) => linked.has(w.id))}
-      openMerged={(r) => {
-        rememberMerge(r);
-        openRun(r, true);
-      }}
-      close={() => navigate(base + "/" + id + baseQuery, true)}
+      verifyingMerge={verifying}
+      openMerged={next => openRun(next, [...via, run.turn_id])}
+      close={() => navigate(base + "/" + id + baseQuery)}
       context={item.name}
-      openRepository={(repository) =>
-        navigate(
-          "/a/" +
-            agent +
-            "/settings/github?" +
-            new URLSearchParams({
-              repository,
-              workflow: id,
-              turn: run.turn_id,
-              scope: run.scope,
-              ...(params.has("cursor") ? { cursor: params.get("cursor")! } : {}),
-            }),
-        )
-      }
-      onRead={ignoreRead}
+      openRepository={repository => {
+        const query = workflowRunQuery(baseline, run, via);
+        query.set("workflow", id!);
+        query.set("repository", repository);
+        navigate("/a/" + agent + "/settings/github?" + query);
+      }}
+      onRead={onRead}
       onExpired={onExpired}
       now={now}
     />
@@ -286,4 +281,3 @@ function WorkflowView({ agent, id, params, navigate, onExpired, works, detail, r
     </ListPage>
   );
 }
-const ignoreRead = () => {};
