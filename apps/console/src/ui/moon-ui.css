@@ -1025,13 +1025,14 @@
 :is(.aoa-nav, .aoa-row, .template-list-row):focus-visible {
   outline-offset: calc(0px - var(--aoa-focus-ring));
 }
+.aoa-field-target { display: inline-grid; align-items: center; min-width: 0; }
 @media (pointer: coarse) {
   :is(.aoa-action, .aoa-btn, .aoa-iconbtn, .aoa-segment) { position:relative; }
   :is(.aoa-action, .aoa-btn, .aoa-iconbtn, .aoa-segment)::after {
     content:""; position:absolute; top:50%; left:50%; transform:translate(-50%, -50%);
     width:max(100%, 44px); height:max(100%, 44px);
   }
-  .aoa-input { min-height:44px; }
+  .aoa-field-target { min-height: 44px; }
 }
 @media (forced-colors: active) {
   :is(.aoa-action,.aoa-btn,.aoa-iconbtn,.aoa-field):disabled { color:GrayText; border-color:GrayText; }

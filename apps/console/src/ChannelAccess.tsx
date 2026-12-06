@@ -496,9 +496,10 @@ function Readiness({ agent, onExpired, navigate, params }: Props & { params: URL
           else navigate("/a/" + agent + "/settings/github" + (next.size ? "?" + next : ""));
         }}
       >
-        <label>
+        <label className="aoa-field-target">
           仓库
           <Input
+            insideLabel
             aria-label="仓库"
             className="aoa-input"
             placeholder="owner/name"

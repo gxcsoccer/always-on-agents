@@ -62,8 +62,13 @@ export function IconButton({
   );
 }
 
-export function Input({ className = "", ...props }: ComponentPropsWithRef<"input">) {
-  return <input {...props} className={("aoa-field " + className).trim()} />;
+export function Input({
+  className = "",
+  insideLabel = false,
+  ...props
+}: ComponentPropsWithRef<"input"> & { insideLabel?: boolean }) {
+  const field = <input {...props} className={("aoa-field " + className).trim()} />;
+  return insideLabel ? field : <label className="aoa-field-target">{field}</label>;
 }
 export function Badge({
   count,

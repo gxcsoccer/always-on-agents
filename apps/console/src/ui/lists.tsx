@@ -111,15 +111,18 @@ export function SearchField({
   onChange: (value: string) => void;
 }) {
   return (
-    <label className="aoa-input">
-      <Glyph icon={IconSearch} inline />
-      <Input
-        type="search"
-        aria-label={label}
-        placeholder={label}
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-      />
+    <label className="aoa-field-target">
+      <span className="aoa-input">
+        <Glyph icon={IconSearch} inline />
+        <Input
+          insideLabel
+          type="search"
+          aria-label={label}
+          placeholder={label}
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+        />
+      </span>
     </label>
   );
 }

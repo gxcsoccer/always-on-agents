@@ -637,7 +637,7 @@ blockquote {
   gap: 8px;
   align-items: center;
 }
-.invite-controls > input {
+.invite-controls .aoa-field {
   width: 100%;
   min-width: 0;
   height: 32px;
@@ -682,7 +682,7 @@ blockquote {
   box-shadow: var(--aoa-shadow-raise);
 }
 .invite-roles input:focus-visible + span,
-.invite-controls > input:focus-visible {
+.invite-controls .aoa-field:focus-visible {
   outline: 2px solid var(--aoa-focus);
   outline-offset: 2px;
 }
@@ -1405,7 +1405,7 @@ blockquote {
   .invite-controls {
     grid-template-columns: auto 1fr;
   }
-  .invite-controls > input,
+  .invite-controls > .aoa-field-target,
   .invite-roles {
     grid-column: 1 / -1;
   }

@@ -85,6 +85,23 @@ async function walk(origin, captures, baseline) {
       assert(enabled.height===28 && enabled.icon===16, "send graphic must remain 28 with a 16 icon");
       if(phone) assert(enabled.hit>=44, "coarse pointer target must reach 44");
       await snapshot("send-link", width, theme);
+      if (phone && !baseline) {
+        await page.click('button[aria-label="打开导航"]');
+        await page.click('[role="dialog"] button[aria-label="搜索会话和工作"]');
+        const selector = '[role="dialog"] input.directory-search';
+        await page.waitForSelector(selector);
+        const target = await page.evaluate(s => {
+          const input = document.querySelector(s);
+          const label = input.closest("label");
+          const field = input.getBoundingClientRect(), box = label.getBoundingClientRect();
+          input.blur();
+          return { graphic: field.height, hit: box.height, x: field.left + 12, y: box.top + 1 };
+        }, selector);
+        assert(target.graphic === 32 && target.hit >= 44, "search input must stay 32 inside a 44px label");
+        await page.cdp("Input.dispatchTouchEvent", {type: "touchStart", touchPoints: [{x:target.x, y:target.y}]});
+        await page.cdp("Input.dispatchTouchEvent", {type: "touchEnd", touchPoints: []});
+        await page.waitForFunction(s => document.activeElement === document.querySelector(s), selector);
+      }
       if(!phone) {
         const current=".aoa-nav[aria-current]", picker=".workspace-picker", toggle=".aoa-sidebar__head .sidebar-toggle";
         const resting=await style(current);
