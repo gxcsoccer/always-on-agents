@@ -33,7 +33,7 @@ export class GroupSenderNames {
           open_id?: string; tenant_key?: string; user_id?: string; union_id?: string; name?: string;
         }}}>();
         const user = data?.user, name = user?.name?.trim();
-        if (code !== 0 || !user || user.open_id !== id || (user.tenant_key && user.tenant_key !== org) ||
+        if (code !== 0 || !user || user.open_id !== id || user.tenant_key !== org ||
             !name || name.length > 120 || /[\p{Cc}\p{Cf}@]/u.test(name) || /(?:ou_|on_|oc_|cli_)[a-z0-9_-]+/i.test(name) ||
             [tenant, app, org, id, user.user_id, user.union_id].includes(name)) return;
         if (this.names.size >= 512) this.names.delete(this.names.keys().next().value!);

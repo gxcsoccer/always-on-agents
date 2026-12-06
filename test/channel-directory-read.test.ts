@@ -310,9 +310,11 @@ it("caches only positive sender names for five minutes within the installation a
   expect((await read(realm, false)).size).toBe(0);
   expect(contact).not.toHaveBeenCalled();
   expect((await read()).size).toBe(0);
-  answer = yes({user: {open_id: id, name: "成员 (" + id + ")"}});
+  answer = yes({user: {open_id: id, tenant_key: org, name: "成员 (" + id + ")"}});
   expect((await read()).size).toBe(0);
-  answer = yes({user: {open_id: "ou_other", name: "Wrong"}});
+  answer = yes({user: {open_id: "ou_other", tenant_key: org, name: "Wrong"}});
+  expect((await read()).size).toBe(0);
+  answer = yes({user: {open_id: id, name: "缺少组织证明"}});
   expect((await read()).size).toBe(0);
   answer = yes({user: {open_id: id, tenant_key: org, name: "林青"}});
   const now = Date.now(), clock = vi.spyOn(Date, "now").mockReturnValue(now);
@@ -320,7 +322,7 @@ it("caches only positive sender names for five minutes within the installation a
     expect((await read()).get(id)).toBe("林青");
     expect((await read(JSON.stringify([app, "other-org"]))).size).toBe(0);
     expect((await read(realm, false)).get(id)).toBe("林青");
-    expect(contact).toHaveBeenCalledTimes(5);
+    expect(contact).toHaveBeenCalledTimes(6);
     clock.mockReturnValue(now + 300_000);
     expect((await read(realm, false)).size).toBe(0);
   } finally { clock.mockRestore(); }
