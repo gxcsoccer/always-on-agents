@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Popover } from "radix-ui";
+import type { WebIdentityResponse } from "../../../src/person-identity";
 import { identityGeneration } from "./chat-identity";
 import { api, apiResponse, ApiError } from "./api";
 import { Action, Button, IconButton, Panel, PanelRow, PanelValue, StatusWord } from "./ui";
@@ -17,7 +18,6 @@ type Confirmation = {
   ok: true; state: "confirmation"; channel: string; web_account: string; chat_account: string;
   chat_avatar_url?: string | null; chat_second_name?: string | null; private_history: boolean; scope: string[];
 };
-type Link = { state: "none" | "linked" | "suspended"; display_name?: string; linked_at?: number | null };
 const refusal = {
   expired: "这次关联请求已过期。",
   session: "请在发起关联的浏览器会话中打开账号设置。",
@@ -26,7 +26,7 @@ const refusal = {
   limited: "关联请求过于频繁，请稍后再试。",
   not_ready: "这个工作台的聊天渠道还没准备好，请稍后再试。",
 } as const;
-type View = { state: "loading" | "none" | "suspended" } |
+type View = { state: "loading" | "none" | "suspended" | "temporarily_unconfirmed" } |
   { state: "linked"; name: string; time?: number | null; generation?: number } |
   { state: "confirmation"; record: Confirmation } | { state: "error"; message: string };
 
@@ -38,8 +38,8 @@ function accountError(error: unknown) {
 function channelAvatar(value: string | null | undefined) {
   if (!value) return undefined;
   try {
-    const url = new URL(value, location.origin);
-    return url.protocol === "https:" || url.origin === location.origin ? url.href : undefined;
+    const url = new URL(value);
+    return url.protocol === "https:" && !url.port && !url.username && !url.password ? url.href : undefined;
   } catch { return undefined; }
 }
 
@@ -83,6 +83,7 @@ export function OAuthIdentity({ agent, channel, attempt, navigate, onExpired }: 
   const [busy, setBusy] = useState(false);
   const [revision, refresh] = useState(0);
   const request = useRef<AbortController | null>(null);
+  const departing = useRef(false);
   const accountPage = "/a/" + encodeURIComponent(agent) + "/settings/account";
   const identity = "agents/" + encodeURIComponent(agent) + "/identity";
   const oauth = identity + "/oauth/" + encodeURIComponent(channel.id) + "/";
@@ -90,8 +91,10 @@ export function OAuthIdentity({ agent, channel, attempt, navigate, onExpired }: 
   useEffect(() => {
     const controller = new AbortController();
     request.current = controller;
+    departing.current = false;
     setBusy(false);
     setView({ state: "loading" });
+    let retry: ReturnType<typeof setTimeout> | undefined;
     async function read() {
       if (attempt) {
         const record = await api<Confirmation>(oauth + "confirmation?" + new URLSearchParams({ attempt }), undefined, controller.signal);
@@ -101,7 +104,7 @@ export function OAuthIdentity({ agent, channel, attempt, navigate, onExpired }: 
           !record.scope.includes("authorizations") || !record.scope.includes("workflows")) throw new Error("Unexpected confirmation");
         setView({ state: "confirmation", record });
       } else {
-        const { data, headers } = await apiResponse<{ linking: string; link: Link | null }>(identity, undefined, controller.signal);
+        const { data, headers } = await apiResponse<WebIdentityResponse>(identity, undefined, controller.signal);
         if (controller.signal.aborted) return;
         if (data.linking !== "available") throw new Error("Identity unavailable");
         const link = data.link;
@@ -109,19 +112,36 @@ export function OAuthIdentity({ agent, channel, attempt, navigate, onExpired }: 
           const generation = identityGeneration(headers.get("ETag"));
           setView({ state: "linked", name: link.display_name || title, time: link.linked_at,
             generation });
-        } else if (link?.state === "suspended" || link?.state === "none") setView({ state: link.state });
+        } else if (link?.state === "temporarily_unconfirmed") {
+          setView({ state: link.state });
+          retry = setTimeout(check, 30_000);
+        } else if (link?.state === "pending" || link?.state === "none") {
+          setView({ state: "none" });
+        } else if (link?.state === "suspended") setView({ state: link.state });
         else throw new Error("Unknown identity state");
       }
     }
-    void read().catch(error => {
-      if (controller.signal.aborted) return;
-      if (error instanceof ApiError && error.status === 401) onExpired?.();
-      setView({ state: "error", message: accountError(error) });
-    });
-    return () => { controller.abort(); request.current?.abort(); };
+    function check() {
+      void read().catch(error => {
+        if (controller.signal.aborted) return;
+        if (error instanceof ApiError && error.status === 401) onExpired?.();
+        setView({ state: "error", message: accountError(error) });
+      });
+    }
+    function onPageShow(event: PageTransitionEvent) {
+      if (event.persisted && departing.current) refresh(value => value + 1);
+    }
+    check();
+    window.addEventListener("pageshow", onPageShow);
+    return () => {
+      clearTimeout(retry);
+      window.removeEventListener("pageshow", onPageShow);
+      controller.abort();
+      request.current?.abort();
+    };
   }, [oauth, identity, channel.id, title, attempt, revision, onExpired]);
   async function act(action: "start" | "confirm" | "cancel" | "unlink") {
-    if (busy) return;
+    if (busy || departing.current) return;
     setBusy(true);
     const controller = new AbortController();
     request.current?.abort();
@@ -131,8 +151,11 @@ export function OAuthIdentity({ agent, channel, attempt, navigate, onExpired }: 
         const result = await api<{ok: boolean; authorize_url: string}>(oauth + action, {}, controller.signal);
         const url = new URL(result.authorize_url);
         const local = url.origin === location.origin && ["127.0.0.1", "localhost"].includes(url.hostname);
-        if (!result.ok || (url.protocol !== "https:" && !local)) throw new Error("Invalid authorization destination");
-        if (!controller.signal.aborted) window.location.assign(url.href);
+        if (!result.ok || url.username || url.password || (url.protocol !== "https:" && !local)) throw new Error("Invalid authorization destination");
+        if (!controller.signal.aborted) {
+          window.location.assign(url.href);
+          departing.current = true;
+        }
       } else if (action === "unlink" && view.state === "linked" && view.generation) {
         await api(identity + "/unlink", { generation: view.generation }, controller.signal);
         if (!controller.signal.aborted) refresh(value => value + 1);
@@ -147,11 +170,13 @@ export function OAuthIdentity({ agent, channel, attempt, navigate, onExpired }: 
         if (action === "unlink" && error instanceof ApiError && error.status === 412) refresh(value => value + 1);
         else setView({ state: "error", message: accountError(error) });
       }
-    } finally { if (!controller.signal.aborted) setBusy(false); }
+    } finally { if (!controller.signal.aborted && !departing.current) setBusy(false); }
   }
   return <Panel inset title="账号关联">
     {view.state === "loading" && <p className="identity-step" role="status">正在核对账号…</p>}
     {view.state === "none" && <PanelRow title={title} description="尚未关联" action={<Button disabled={busy} onClick={() => void act("start")}>关联{title}</Button>} />}
+    {view.state === "temporarily_unconfirmed" && <PanelRow title={title}
+      description={"暂时无法确认你的" + channel.display_name + "账号，系统会自动重试，无需操作。"} />}
     {view.state === "suspended" && <PanelRow title="需要重新关联" description={channel.display_name + "那边的授权已失效。重新关联后，这里会恢复显示你的授权和工作流。"}
       action={<Button disabled={busy} onClick={() => void act("start")}>重新关联</Button>} />}
     {view.state === "linked" && <PanelRow title={view.name} description={<>已关联{title}{typeof view.time === "number" && Number.isFinite(view.time) &&
@@ -189,6 +214,7 @@ export function OAuthChannelSettings({ channel, config }: { channel: LinkingChan
             try { await navigator.clipboard.writeText(config.redirect_uri); setCopy("copied"); }
             catch { setCopy("manual"); }
           }} /></div>
+        <span className="sr-only" role="status">{copy === "copied" ? "已复制回调地址" : ""}</span>
         {copy === "manual" && <p role="status">请选中上方地址复制。</p>}
       </div>
     </Panel>

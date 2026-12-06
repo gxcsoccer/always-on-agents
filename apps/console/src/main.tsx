@@ -592,7 +592,10 @@ export function App() {
       </Dialog.Trigger>
     </>
   );
-  const pageHasHeading = Boolean(worksPage || (inSettings && !channelSettings && !(accountSettings && oauthChannel)) || workflowsPage);
+  const validChannel = !!(canManage && oauthChannel && oauthChannel.id === route?.id);
+  const channelMissing = channelSettings && (!validChannel || configuration.status === 403 || configuration.status === 404 ||
+    (!configuration.error && !!configuration.data && !managedChannel));
+  const pageHasHeading = Boolean(channelMissing || worksPage || (inSettings && !channelSettings && !(accountSettings && oauthChannel)) || workflowsPage);
   const pageTitle = directoryRoute
     ? "会话目录"
     : workflowsPage
@@ -725,7 +728,9 @@ export function App() {
           ) : agent && channelSettings ? (
             <FormPage headlineInToolbar headline={pageTitle} contentClassName="workspace-settings-page">
               {managedChannel && managedChannel.id === route.id && configuration.data ? <OAuthChannelSettings channel={managedChannel} config={configuration.data} /> :
-                canManage && oauthChannel && !configuration.error && !configuration.data ? <p role="status">正在读取渠道设置…</p> : <MissingPage workspace={agent.id} />}
+                channelMissing ? <MissingPage workspace={agent.id} /> :
+                configuration.error ? <PanelRow title="现在查不了，请稍后再试。" action={<Button onClick={configuration.refresh}>再查一次</Button>} /> :
+                <p role="status">正在读取渠道设置…</p>}
             </FormPage>
           ) : agent && githubSettings ? (
             <GitHubSettings
@@ -750,6 +755,8 @@ export function App() {
             <FormPage headlineInToolbar={!!(accountSettings && oauthChannel)} headline={accountSettings || !agent ? "账号" : "设置"} contentClassName="workspace-settings-page">
               {agent && !accountSettings && (
                 <Panel title="渠道与授权">
+                  {managedChannel && <PanelRow title={managedChannel.display_name}
+                    action={<Button onClick={() => navigate("/a/" + agent.id + "/settings/channels/" + managedChannel.id)}>查看渠道设置</Button>} />}
                   <PanelRow
                     title="GitHub"
                     description="查看仓库里可用的操作"

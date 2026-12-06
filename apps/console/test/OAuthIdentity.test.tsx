@@ -113,3 +113,61 @@ it("explains a rate-limited start and returns to the account without another POS
   expect(fetchMock.mock.calls.filter(([, opts]) => opts?.method === "POST")).toHaveLength(1);
   expect(navigate).not.toHaveBeenCalled();
 });
+
+it("shows only the channel-specific temporary state and rereads the identity after the retry interval", async () => {
+  vi.useFakeTimers();
+  try {
+    reply({ linking: "available", link: { state: "temporarily_unconfirmed" }, linked_entry_kinds: [] });
+    await act(async () => root.render(<OAuthIdentity agent="w" attempt={null}
+      channel={{ ...channel, display_name: "团队聊天" }} navigate={navigate} />));
+    expect(host.textContent).toContain("暂时无法确认你的团队聊天账号，系统会自动重试，无需操作。");
+    expect(host.querySelector("button")).toBeNull();
+    reply({ linking: "available", link: { state: "linked", display_name: "阿澄", linked_at: 1 }, linked_entry_kinds: ["feishu"] });
+    await act(async () => vi.advanceTimersByTimeAsync(30_000));
+    expect(host.textContent).toContain("阿澄");
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual(Array(2).fill("/v1/web/agents/w/identity"));
+  } finally { vi.useRealTimers(); }
+});
+
+it.each([["pending", "关联飞书账号"], ["suspended", "重新关联"]])(
+  "lets a %s member start OAuth and leaves the start button locked during navigation", async (state, button) => {
+    const assign = vi.spyOn(window.location, "assign").mockImplementation(() => {});
+    try {
+      reply({ linking: "available", link: { state, expires_at: Date.now() + 30_000 }, linked_entry_kinds: [] });
+      await mount(null);
+      reply({ ok: true, authorize_url: "https://example.invalid/consent" });
+      await click(button);
+      await click(button);
+      expect(assign).toHaveBeenCalledOnce();
+      expect(fetchMock.mock.calls.filter(([url]) => url === base + "start")).toHaveLength(1);
+      expect(host.querySelector("button")?.disabled).toBe(true);
+    } finally { assign.mockRestore(); }
+  },
+);
+
+it("rereads a changed account after an unlink precondition fails", async () => {
+  fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({
+    linking: "available", link: { state: "linked", display_name: "阿澄", linked_at: 1 }, linked_entry_kinds: ["feishu"],
+  }), { headers: { ETag: '"12"' } }));
+  await mount(null);
+  await click("解除关联");
+  const confirm = [...document.querySelectorAll("button")].find(el => el.textContent === "确认解除关联");
+  expect(confirm).toBeDefined();
+  reply({ error: "precondition" }, 412);
+  reply({ linking: "available", link: { state: "suspended", reason: "reconnect_required" }, linked_entry_kinds: [] });
+  await act(async () => confirm!.click());
+  expect(host.textContent).toContain("需要重新关联");
+  expect(fetchMock.mock.calls[1][0]).toBe("/v1/web/agents/w/identity/unlink");
+  expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toEqual({ generation: 12 });
+});
+
+it("declines a non-HTTPS authorization destination and a path masquerading as a provider avatar", async () => {
+  reply({ ...record, chat_avatar_url: "/not-a-provider-image" });
+  await mount();
+  expect(host.querySelector("img")).toBeNull();
+  reply({ linking: "available", link: { state: "none" }, linked_entry_kinds: [] });
+  await mount(null);
+  reply({ ok: true, authorize_url: "ftp://example.invalid/" });
+  await click("关联飞书账号");
+  expect(host.textContent).toContain("暂时无法读取账号关联。");
+});
