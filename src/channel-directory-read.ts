@@ -1,4 +1,4 @@
-import { liveViewerAdmin, viewerChatEntry, webEntryViewer, type ConnectorViewer } from "./connector-viewer";
+import { liveViewerAdmin, viewerChatEntry, webEntryViewer, workflowViewer, type ConnectorViewer } from "./connector-viewer";
 import { githubEntry, type PlaceVisibility } from "./connectors/github-viewer";
 import { chatFactsFor } from "./connectors/feishu-api";
 import { chatIs, standsInChat } from "./connectors/feishu-docs";
@@ -27,9 +27,10 @@ import { registry } from "./registry";
 import { worksMode } from "./channel-directory-config";
 import type { Badge, WorkSummary } from "./channel-directory-types";
 import type { SortKey } from "./channel-directory-works";
+import type { WorkflowItem } from "./workflow-types";
 
 type PageReply =
-  | { status: 200; body: Page<Place | BindingSummary> | PlacesPage | BindingsPage | RecentPlaces | PlaceSearch | MessagesPage | Page<WorkSummary> | Badge }
+  | { status: 200; body: Page<Place | BindingSummary> | PlacesPage | BindingsPage | RecentPlaces | PlaceSearch | MessagesPage | Page<WorkflowItem> | Page<WorkSummary> | Badge }
   | { status: 404 | 429 | 503; body: { error: string } };
 const miss = (): PageReply => ({ status: 404, body: { error: "unavailable" } });
 const limited = (error: "directory_viewer_quota" | "directory_proof_limited"): PageReply => ({ status: 429, body: { error } });
@@ -146,7 +147,7 @@ export class DirectoryReads {
               prove: (a) => this.proof(a, viewer, admin && !pilot.groupMessages, budget, true),
               current: async () => !budget.exhausted && (await stillCurrent()),
             })
-          : await this.collect(viewer, admin && !pilot.groupMessages, q, snapshot, handle, budget, stillCurrent, person, gen, pilot.groupMessages === true || (!admin && worksMode(this.env,tenant)==="read"));
+          : await this.collect(viewer, admin && !pilot.groupMessages && q.route !== "workflows", q, snapshot, handle, budget, stillCurrent, person, gen, pilot.groupMessages === true || (!admin && worksMode(this.env,tenant)==="read"));
         return budget.exhausted ? q.route === "badge" ? {status:200,body:{pending:true}} : limited("directory_proof_limited") : answer;
       } catch {
         return budget.exhausted ? limited("directory_proof_limited") : unavailable();
@@ -434,6 +435,34 @@ export class DirectoryReads {
     const current = handle?.parent || (p.inside ? p.parent : null);
     const window = current ? eligible("", 1, current) : [];
     if (current && !window.length) return miss();
+    if (q.route === "workflows") {
+      const a = window[0];
+      if (!handle || !a || !q.place) return miss();
+      const proof = await this.proof(a, viewer, false, budget);
+      if (proof.visibility !== true) return miss();
+      // Source handles have their own lifecycle. A parent group's definitions do not belong to a repository.
+      const currentSource = () =>
+        !handle.child || this.index.sources(tenant, parseScope(a.owner).id, a.realm, snapshot.at)
+          .some((source) => source.version === handle.child);
+      if (!currentSource()) return miss();
+      const page = handle.child
+        ? { rows: [], incomplete: false }
+        : await this.env.BRAIN.getByName(a.owner).consoleWorkflows(
+            await workflowViewer(this.env, viewer), undefined, p.key ?? "", q.limit + 1,
+            { origin: a.origin, name: proof.name },
+          );
+      if (!(await stillCurrent()) || !this.pages.resolve(tenant, person, gen, q.place) ||
+          eligible("", 1, a.place)[0]?.revision !== a.revision || !currentSource()) return miss();
+      const rows = page.rows.filter((row) => "scope" in row);
+      const items = rows.slice(0, q.limit);
+      snapshot.guards[a.place] = a.revision;
+      const nextCursor = rows.length > q.limit
+        ? this.pages.save(tenant, person, gen, q, {
+            ...snapshot, position: { parent: a.place, key: items[items.length - 1].id, inside: true },
+          })
+        : undefined;
+      return { status: 200, body: { items, ...(nextCursor && { nextCursor }), ...(page.incomplete && { incomplete: true }) } };
+    }
     if (q.route === "messages") {
       const a = window[0], chat = viewerChatEntry(viewer);
       if (!handle || handle.child || !a || !chat || a.channel !== "feishu_group" || a.realm !== chat.realm) return miss();

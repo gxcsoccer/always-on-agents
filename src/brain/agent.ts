@@ -79,7 +79,7 @@ import { Watch } from "./watch";
 import type { Dest, Mentioned, Opened, SetterEvent, Update } from "../connectors/github-watch";
 import { type Continuation, HAND_OVER, Requests } from "./requests";
 import { currentRevisionFeishu, deliveredReplyText } from "../connectors/feishu";
-import { workflowPage, stopWorkflow, type StopInput } from "./workflow-console";
+import { workflowPage, stopWorkflow, type ProvenWorkflowPlace, type StopInput } from "./workflow-console";
 import { grantImpact, legacyWorkflowIndex, pauseGrantDependents, restoreAccountTimers } from "./workflow-grant-impact";
 import type { GrantImpact, RevokedGrant } from "../workflow-types";
 import { WorkflowChat } from "./workflow-chat";
@@ -1084,8 +1084,8 @@ export class BrainAgent extends DurableObject<Env> {
   async legacyWorkflowIndex() {
     return legacyWorkflowIndex(this.#store);
   }
-  async consoleWorkflows(viewer: WorkflowViewer, id?: string, after?: string, limit?: number) {
-    return workflowPage(this.env,this.#store,viewer,id,after,limit);
+  async consoleWorkflows(viewer: WorkflowViewer, id?: string, after?: string, limit?: number, place?: ProvenWorkflowPlace) {
+    return workflowPage(this.env,this.#store,viewer,id,after,limit,place);
   }
   async consoleStop(viewer: WorkflowViewer, input: StopInput) {
     return stopWorkflow(this.env,this.#store,this.ctx.storage,viewer,input,id => this.#workflows.runtime.remove(id));

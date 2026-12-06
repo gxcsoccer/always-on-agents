@@ -22,6 +22,7 @@ export async function directoryRoute(
   const view = params.get("view");
   const allowed =
     route === "badge" ? [] : route === "works" ? ["view", "channel", "status", "place", "cursor", "limit"] :
+    route === "workflows" ? ["place", "cursor", "limit"] :
     route === "bindings"
       ? ["kind", "place", "cursor", "limit"]
       : route === "places" && view === "search"
@@ -41,7 +42,7 @@ export async function directoryRoute(
     (place !== null && (place.length > 128 || !place))
   )
     return apiJson({ error: "unavailable" }, 404);
-  const limit = Number(params.get("limit") ?? (view === "recent" ? 2 : 8));
+  const limit = Number(params.get("limit") ?? (view === "recent" ? 2 : route === "workflows" ? 20 : 8));
   const channel = params.get("channel"),
     term = (params.get("q") ?? "").trim().normalize("NFC").toLowerCase(),
     advance = params.get("continue");

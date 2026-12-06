@@ -16,6 +16,7 @@ import { call, model, say } from "./helpers";
 import type { Page, Place, BindingSummary, PlaceSearch, RecentPlaces, MessagesPage } from "../src/channel-directory-types";
 import { digest } from "../src/web/accounts";
 import { TurnRuns } from "../src/brain/turn-runs";
+import type { WorkflowItem } from "../src/workflow-types";
 import type { WorkSummary, Badge } from "../src/channel-directory-types";
 
 const tenant = "directory-read",
@@ -117,20 +118,20 @@ beforeEach(async () => {
 });
 afterEach(() => vi.unstubAllGlobals());
 
-async function directoryWebSession(linked: boolean) {
+async function directoryWebSession(linked: boolean, agent = tenant) {
   const hash = await digest(token);
   await runInDurableObject(reg, (_i, s) => {
     s.storage.sql.exec(
       "INSERT OR REPLACE INTO web_accounts VALUES('sub',?,'pilot@example.test')",
       web.subject,
     );
-    s.storage.sql.exec("INSERT INTO web_members(tenant,sub,role) VALUES(?,'sub','member')", tenant);
+    s.storage.sql.exec("INSERT INTO web_members(tenant,sub,role) VALUES(?,'sub','member')", agent);
     s.storage.sql.exec("INSERT OR REPLACE INTO web_sessions VALUES(?,'sub',?)", hash, Date.now() + 60_000);
     if (!linked) return;
     new PersonLinks(s.storage);
     s.storage.sql.exec(
       "INSERT INTO person_links(tenant,web,chat,generation,person_key,created) VALUES(?,?,?,1,'fixture-person',0)",
-      tenant,
+      agent,
       web.subject,
       JSON.stringify([app, org, member.subject]),
     );
@@ -307,6 +308,95 @@ async function pilotRequest() {
       }),
     );
 }
+
+
+it.each(["workflows?place=", "works?view=all&place="])(
+  "%s returns an empty admitted group and the same neutral miss for foreign, invented and revoked handles",
+  async (route) => {
+    const request = await pilotRequest(), room = "filter-proof";
+    await reg.directoryMembership(pilotTenant + ":chat:" + room, pilotPerson.realm, "joined", [pilotPerson.subject], Date.now());
+    const calls: string[] = [];
+    provider(() => members(1), calls);
+    const [place] = (await (await request("places")).json<Page<Place>>()).items;
+    const allowed = await request(route + place.id);
+    expect(allowed.status).toBe(200);
+    expect(await allowed.json()).toEqual({ items: [] });
+
+    const cookie = await directoryWebSession(false, pilotTenant);
+    const webRead = (id: string) => exports.default.fetch(new Request(
+      "https://agent.test/v1/web/agents/" + pilotTenant + "/" + route + id, { headers: cookie },
+    ));
+    async function reply(res: Response) {
+      return { status: res.status, headers: [...res.headers], body: await res.text() };
+    }
+    calls.length = 0;
+    const hidden = await reply(await webRead(place.id));
+    const invented = await reply(await webRead(crypto.randomUUID()));
+    expect(hidden).toEqual(invented);
+    expect(hidden.status).toBe(404);
+    expect(hidden.body).toBe(JSON.stringify({ error: "unavailable" }));
+    expect(calls).toEqual([]);
+    provider(() => members(0));
+    expect(await reply(await request(route + place.id))).toEqual(hidden);
+  },
+);
+
+it("opens a linked web member's scoped workflow list and rejects the same handle after unlinking", async () => {
+  await seen("oc_linked_filter");
+  provider(() => members(1));
+  const cookie = await directoryWebSession(true);
+  const places = await get("places", cookie, true);
+  const group = (await places.json<Page<Place>>()).items.find((p) => p.channel === "feishu_group")!;
+  const path = "workflows?place=" + group.id;
+  const allowed = await get(path, cookie, true);
+  expect(allowed.status).toBe(200);
+  expect(await allowed.json()).toEqual({ items: [] });
+  await runInDurableObject(reg, (_i, state) =>
+    void state.storage.sql.exec("DELETE FROM person_links WHERE tenant=? AND web=?", tenant, web.subject));
+  const revoked = await get(path, cookie, true);
+  expect(revoked.status).toBe(404);
+  expect(await revoked.json()).toEqual({ error: "unavailable" });
+});
+
+it("filters native workflow rows and cursors to the member's verified place and origin", async () => {
+  const request = await pilotRequest(), room = "filter-workflows", other = "filter-other";
+  for (const id of [room, other]) {
+    const owner = pilotTenant + ":chat:" + id;
+    await reg.directoryMembership(owner, pilotPerson.realm, "joined", [pilotPerson.subject], Date.now());
+    await runInDurableObject(env.BRAIN.getByName(owner), (_brain, state) => {
+      for (const key of id === room ? ["a", "b", "c"] : ["d"]) {
+        const entry = key === "b" ? { ...pilotPerson, realm: JSON.stringify([pilotApp, "different-org"]) } : pilotPerson;
+        const spec = {
+          setter: { tenant: pilotTenant, entry, place: JSON.stringify([owner, "chat"]) },
+          revision: { playbook: "review", limits: { dailyTokens: 25, hops: 2, windowMs: 1000 } },
+          grants: [{ kind: "anonymous", basisRevision: "[]", resource: "public" }],
+        };
+        state.storage.sql.exec("INSERT INTO team_workflows VALUES(?,'definition',?,?)", pilotTenant, key.repeat(64),
+          JSON.stringify({ active: { state: "active", generation: 1, spec } }));
+      }
+    });
+  }
+  await reg.saveFeishuToken(pilotApp, "token", Date.now() + 3_600_000);
+  provider(() => members(1), [], (url) => url.pathname.endsWith("/is_in_chat")
+    ? yes({ is_in_chat: true }) : yes({ external: false, tenant_key: org, name: url.pathname.split("/").pop() }));
+  const directory = await request("places");
+  expect(directory.status, await directory.clone().text()).toBe(200);
+  const places = (await directory.json<Page<Place>>()).items;
+  const place = places.find((p) => p.name === room)!, otherPlace = places.find((p) => p.name === other)!;
+  const path = "workflows?limit=1&place=" + place.id;
+  const first = await request(path);
+  expect(first.status).toBe(200);
+  const page = await first.json<Page<WorkflowItem>>();
+  expect(page.items).toHaveLength(1);
+  expect(page.items[0]).toMatchObject({ id: "a".repeat(64), status: "active", scope: { id: room, name: room },
+    usageToday: { tokens: 0 }, trigger: { kind: "unknown" } });
+  expect(page.nextCursor).toEqual(expect.any(String));
+  const cursor = "&cursor=" + page.nextCursor;
+  expect((await request("workflows?limit=1&place=" + otherPlace.id + cursor)).status).toBe(404);
+  const second = await (await request(path + cursor)).json<Page<WorkflowItem>>();
+  expect(second.items.map((row) => row.id)).toEqual(["c".repeat(64)]);
+  expect(second.nextCursor).toBeUndefined();
+}, 15000);
 
 it("serves delivered bound reports only while the original audience and current source admit their text", async () => {
   const request = await pilotRequest(),
@@ -559,7 +649,7 @@ it("reads two authorized places, pages by logical work and counts only decisions
     0,
   );
   provider(() => members(2));
-  expect((await request("places")).status).toBe(200);
+  const [groupPlace] = (await (await request("places")).json<Page<Place>>()).items;
   const now = Date.now();
   for (const [owner, group] of [
     [groupOwner, true],
@@ -643,6 +733,11 @@ it("reads two authorized places, pages by logical work and counts only decisions
   expect(list.items.filter((w) => w.needsMe).map((w) => w.id)).toEqual(["work-1"]);
   expect(new Set(list.items.map((w) => w.place.channel)).size).toBe(2);
   expect(list.nextCursor).toEqual(expect.any(String));
+  const scoped = await request("works?view=all&place=" + groupPlace.id);
+  expect(scoped.status).toBe(200);
+  const scopedWorks = await scoped.json<Page<WorkSummary>>();
+  expect(scopedWorks.items.map((row) => row.id)).toEqual(["work-1", "work-5", "work-4", "work-3"]);
+  expect(scopedWorks.items.every((row) => row.place.id === groupPlace.id)).toBe(true);
   const badge = await request("works/badge");
   expect(await badge.json<Badge>()).toEqual({ count: 1 });
   await runInDurableObject(groupOwner, (_i, s) =>
@@ -1327,6 +1422,10 @@ it("a verified admin discovers group-owned sources but cannot discover another p
   await reg.setConnectorAdmins(tenant, [member]);
   const admin = await (await get("places", backend(member, "agentAdmin"))).json<any>();
   expect(admin.items.map((p: any) => p.channel).sort()).toEqual(["feishu_dm", "feishu_group"]);
+  const discovered = admin.items.find((p: Place) => p.channel === "feishu_group");
+  const scoped = await get("workflows?place=" + discovered.id, backend(member, "agentAdmin"));
+  expect(scoped.status).toBe(404);
+  expect(await scoped.json()).toEqual({ error: "unavailable" });
   expect((await get("bindings?place=" + previous.items[0].id, backend(member, "agentAdmin"))).status).toBe(
     404,
   );

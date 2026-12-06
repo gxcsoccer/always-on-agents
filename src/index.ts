@@ -62,6 +62,11 @@ export default {
           catch { return apiJson({error:"temporarily_unavailable"},503); }
         }
       }
+      if (directoryBase > 0 && collection === "workflows" && path.length === directoryBase + 2 && url.searchParams.has("place")) {
+        if (directoryPilot(env, path[directoryBase])?.mode !== "read") return apiJson({ error: "unavailable" }, 404);
+        try { return await directoryRoute(request, env, path[directoryBase], "workflows"); }
+        catch { return apiJson({ error: "temporarily_unavailable" }, 503); }
+      }
       if (directoryBase>0 && collection==="works" && ((path.length===directoryBase+2 && url.searchParams.get("view")==="all") ||
           (path.length===directoryBase+3 && path[directoryBase+2]==="badge"))) {
         if (directoryPilot(env,path[directoryBase])?.mode!=="read" || worksMode(env,path[directoryBase])!=="read")

@@ -4,7 +4,7 @@ import type { ChannelDirectoryIndex } from "./channel-directory-index";
 
 export type Audience = ReturnType<ChannelDirectoryIndex["audiences"]>[number];
 export type DirectoryQuery = {
-  route: "places" | "bindings" | "messages" | "works" | "badge";
+  route: "places" | "bindings" | "messages" | "works" | "workflows" | "badge";
   status?:string|null;
   kind: BindingKey["kind"] | null;
   place: string | null;
