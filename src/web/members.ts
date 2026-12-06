@@ -56,7 +56,7 @@ export function applyInvitations(storage: DurableObjectStorage, sub: string, ver
       .toArray().length;
     if (!existing) {
       // An invitation can revive membership removed by an older deployment, when identity was not yet detached.
-      if (PersonLinks.forgetMembership(storage,invite.tenant,sub,"membership")) notify=true;
+      if (PersonLinks.forgetMembership(storage,invite.tenant,sub,{kind:"system",id:"membership"})) notify=true;
       sql.exec(
         "INSERT INTO web_members (tenant,sub,role,grant_id) VALUES (?,?,?,?)",
         invite.tenant,
@@ -146,7 +146,7 @@ export function manageMembers(
       if (target.role === "owner" || (target.role === "admin" && role !== "owner"))
         return { status: 403, error: "当前账号不能更改这位成员。" };
       if (change.action === "remove") {
-        PersonLinks.forgetMembership(storage,tenant,target.sub,by);
+        PersonLinks.forgetMembership(storage,tenant,target.sub,viewer ? {kind:"web",id:viewer.person} : {kind:"system",id:"platform"});
         sql.exec("DELETE FROM web_members WHERE tenant=? AND sub=?", tenant, target.sub);
         audit(sql, tenant, by, target.email, "removed", target.role);
       } else if (change.action === "role" && target.role !== change.role) {

@@ -258,6 +258,7 @@ export class Registry extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     ctx.storage.sql.exec(WEB_SCHEMA);
+    PersonLinks.migrateMembership(ctx.storage);
     if (!ctx.storage.sql.exec("SELECT 1 FROM pragma_table_info('web_members') WHERE name='grant_id'").toArray().length)
       ctx.storage.sql.exec("ALTER TABLE web_members ADD COLUMN grant_id TEXT");
     ctx.storage.sql.exec(`

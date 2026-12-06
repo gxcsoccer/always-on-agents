@@ -1,3 +1,8 @@
+import { env } from "cloudflare:workers";
+import { runInDurableObject } from "cloudflare:test";
+import { Registry } from "../src/registry";
+import type { Env } from "../src/env";
+import { PersonLinks } from "../src/person-links/store";
 import { afterEach, expect, it, vi } from "vitest";
 import { browser, dbRows, identityPath, oauthFixture } from "./person-link-fixture";
 import { member, reg, request } from "./web-session";
@@ -46,6 +51,8 @@ it("removes only the departed member's credentials and pending attempts, includi
     await request("web/agents/" + tenant + "/members", undefined, owner.cookie)
   ).json<any>();
   const current = directory.entries.find((item: any) => item.email === email).id;
+  await dbRows("CREATE TABLE IF NOT EXISTS person_oauth_relink(tenant TEXT NOT NULL,web TEXT NOT NULL,PRIMARY KEY(tenant,web))");
+  await dbRows("INSERT INTO person_oauth_relink VALUES (?,?)",tenant,me);
   const removed = await request(
     "web/agents/" + tenant + "/members",
     { action: "remove", id: current },
@@ -57,8 +64,11 @@ it("removes only the departed member's credentials and pending attempts, includi
     "person_link_attempts",
     "person_oauth_attempts",
     "person_oauth_credentials",
+    "person_oauth_relink",
   ])
     expect(await dbRows(`SELECT 1 FROM ${table} WHERE tenant=? AND web=?`, tenant, me)).toEqual([]);
+  expect(await dbRows("SELECT actor_kind,actor_ref FROM person_link_audit WHERE tenant=? AND action='removed'",tenant))
+    .toEqual([{actor_kind:"web",actor_ref:owner.entry.subject}]);
   const notices = await dbRows<{ target: string }>(
     "SELECT target FROM person_link_notices WHERE tenant=? AND text LIKE '%管理员已解除%'",
     tenant,
@@ -115,4 +125,37 @@ it("cancels a member's pending code and unconfirmed OAuth proof even before thei
   );
   for (const table of ["person_link_attempts", "person_oauth_attempts", "person_oauth_credentials"])
     expect(await dbRows(`SELECT 1 FROM ${table} WHERE tenant=?`, tenant)).toEqual([]);
+});
+
+
+it("hides historical orphans immediately and erases their credentials and attempts on upgrade with the pilot off",async()=>{
+  const tenant="identity-orphans", other="identity-survivor";
+  const owner=await browser(tenant), survivor=await browser(other);
+  const who={app:"cli_migration",org:"fixture",subject:"ou_member"};
+  await reg().setFeishuApp(tenant,{app_id:who.app,app_secret:"fixture",transport:"long_connection"});
+  await oauthFixture(tenant,owner.cookie,who);
+  const otherWho={...who,app:"cli_survivor"};
+  await reg().setFeishuApp(other,{app_id:otherWho.app,app_secret:"fixture",transport:"long_connection"});
+  await oauthFixture(other,survivor.cookie,otherWho);
+  await request(identityPath(tenant)+"/oauth/feishu/start",{},owner.cookie);
+  await dbRows("CREATE TABLE IF NOT EXISTS person_oauth_relink(tenant TEXT NOT NULL,web TEXT NOT NULL,PRIMARY KEY(tenant,web))");
+  await dbRows("INSERT INTO person_oauth_relink VALUES (?,?)",tenant,owner.entry.subject);
+  // This attempt belongs to an account that never finished linking.
+  await dbRows("INSERT INTO person_link_attempts(id,tenant,web,session,state,expires) VALUES ('orphan',?,'never-linked','session','issued',?)",tenant,Date.now()+60000);
+  await dbRows("DELETE FROM web_members WHERE tenant=? AND sub=?",tenant,owner.sub);
+  await runInDurableObject(reg(),(_,ctx)=>{
+    const sql=ctx.storage.sql;
+    const links=new PersonLinks(ctx.storage);
+    expect(links.list(tenant,0).body).toMatchObject({links:[]});
+    expect(links.list(other,0).body).toMatchObject({links:[{chat_label:"Test colleague"}]});
+    expect(sql.exec("SELECT 1 FROM person_oauth_credentials WHERE tenant=? AND sealed<>''",tenant).toArray()).toHaveLength(1);
+    expect(sql.exec("SELECT 1 FROM person_oauth_attempts WHERE tenant=?",tenant).toArray()).toHaveLength(1);
+    sql.exec("DELETE FROM registry_migrations WHERE name='person_link_membership'");
+    const off={...env,PERSON_IDENTITY_LINKING:""} as unknown as Env;
+    new Registry(ctx,off);
+    for(const table of ["person_links","person_link_attempts","person_oauth_attempts","person_oauth_credentials","person_oauth_relink"])
+      expect(sql.exec(`SELECT 1 FROM ${table} WHERE tenant=?`,tenant).toArray()).toEqual([]);
+    new Registry(ctx,off);
+    expect(sql.exec("SELECT 1 FROM person_oauth_credentials WHERE tenant=? AND sealed<>''",other).toArray()).toHaveLength(1);
+  });
 });

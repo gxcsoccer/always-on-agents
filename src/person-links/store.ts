@@ -443,15 +443,32 @@ export class PersonLinks {
     this.unlink(link,"system","identity","suspended");
   }
 
+  /** Remove historical rows once, including unfinished proofs belonging to a person with no link. */
+  static migrateMembership(storage: DurableObjectStorage) {
+    const sql = storage.sql;
+    sql.exec("CREATE TABLE IF NOT EXISTS registry_migrations (name TEXT PRIMARY KEY)");
+    const migrated = sql.exec("SELECT 1 FROM registry_migrations WHERE name='person_link_membership'").toArray().length;
+    if (migrated) return;
+    storage.transactionSync(() => {
+      for (const table of ["person_links","person_link_attempts","person_oauth_attempts","person_oauth_credentials","person_oauth_relink"]) {
+        if (!sql.exec("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",table).toArray().length) continue;
+        sql.exec(`DELETE FROM ${table} WHERE NOT EXISTS (
+          SELECT 1 FROM web_accounts a JOIN web_members m ON m.sub=a.sub
+          WHERE a.person=${table}.web AND m.tenant=${table}.tenant)`);
+      }
+      sql.exec("INSERT INTO registry_migrations VALUES ('person_link_membership')");
+    });
+  }
+
   /** The caller holds the Registry membership transaction. Check existing schema even when the pilot is disabled. */
-  static forgetMembership(storage: DurableObjectStorage, tenant: string, sub: string, actor: string) {
+  static forgetMembership(storage: DurableObjectStorage, tenant: string, sub: string, actor: {kind:"web"|"system"; id:string}) {
     const sql=storage.sql;
     if (!sql.exec("SELECT 1 FROM sqlite_master WHERE name='person_links'").toArray().length) return false;
     const web=sql.exec<{person:string}>("SELECT person FROM web_accounts WHERE sub=?",sub).toArray()[0]?.person;
     if (!web) return false;
     const links=new PersonLinks(storage);
     const link=links.byWeb(tenant,web);
-    if (link) links.unlink(link,"system",actor,"removed");
+    if (link) links.unlink(link,actor.kind,actor.id,"removed");
     sql.exec("DELETE FROM person_link_attempts WHERE tenant=? AND web=?",tenant,web);
     sql.exec("DELETE FROM person_links WHERE tenant=? AND web=?",tenant,web);
     for (const table of ["person_oauth_attempts","person_oauth_credentials","person_oauth_relink"]) {
@@ -521,7 +538,8 @@ export class PersonLinks {
     const rows = this.sql
       .exec<{ handle: string; generation: number; created: number; email: string; name: string }>(
         `SELECT l.handle,l.generation,l.created,a.email,l.name FROM person_links l
-      JOIN web_accounts a ON a.person=l.web WHERE tenant=? AND chat IS NOT NULL AND generation>? ORDER BY generation LIMIT 51`,
+      JOIN web_accounts a ON a.person=l.web JOIN web_members m ON m.sub=a.sub AND m.tenant=l.tenant
+      WHERE l.tenant=? AND l.chat IS NOT NULL AND l.generation>? ORDER BY l.generation LIMIT 51`,
         tenant,
         after,
       )
