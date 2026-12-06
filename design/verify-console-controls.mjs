@@ -1,6 +1,6 @@
 // Build with pnpm console:build, then run node design/verify-console-controls.mjs.
 // Optional arguments: a console dist directory, screenshot directory and "baseline".
-import { fidelitySample } from "./console-fidelity-sample.mjs";
+import { fidelitySample, detailNames } from "./console-fidelity-sample.mjs";
 import { workListSample } from "./console-work-list-sample.mjs";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
@@ -21,6 +21,7 @@ const works = [work, ...["待确认", "失败", "失去联系"].map((state, i) =
 }))];
 const sample = {
   ...Object.fromEntries(works.map(item => [item.id, item])),
+  "00000000-0000-4000-8000-000000000048": { ...work, id: "00000000-0000-4000-8000-000000000048", title: detailNames.task },
   session: { email: "review@example.invalid", agents: [{ id: "acme", name: "Acme", role: "owner", chat_channels: [{id:"feishu",display_name:"飞书"}] }] },
   messages: { more: false, messages: [
     { id: "p:1", seq: 1, at: start, author: "person", text: "请把回归报告发给我。" },
@@ -52,7 +53,7 @@ const server = createServer(async (req, res) => {
 });
 await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
 
-async function walk(origin, captures, baseline) {
+async function walk(origin, captures, baseline, names) {
   const task = await taskSpace((baseline ? "旧版控件对照 " : "工作台控件验收 ") + origin.split(":").at(-1)), page = task.page("p1");
   const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
   const assert = (ok, label) => { if (!baseline && !ok) throw Error(label); };
@@ -303,6 +304,46 @@ async function walk(origin, captures, baseline) {
     await page.waitForSelector('main .template-list-row:has-text("部分状态待核实")');
     assert((await page.url()).includes("place=repo"), "Open the repository from the conversation directory");
   }
+  async function checkDetailHeaders(width, theme) {
+    const root = origin + "/a/acme";
+    const panelTitle = ".template-detail-bar .detail-context";
+    const toolbarTitle = ".workspace-toolbar #workspace-title";
+    const cases = [
+      ["/workflows?cursor=layout", names.task, panelTitle, "部分状态待核实"],
+      ["/works?place=release", names.task, panelTitle, "送达未确认"],
+      ["/works/00000000-0000-4000-8000-000000000048", names.task, toolbarTitle],
+      ["?place=header-group", names.group, toolbarTitle],
+      ["?place=header-repo", names.repo, toolbarTitle],
+    ];
+    for (const [route, expected, selector, rowStatus] of cases) {
+      await page.goto(root + route);
+      if (rowStatus) {
+        const row = 'main .template-list-row:has-text("' + rowStatus + '")';
+        await page.waitForSelector(row);
+        await page.click(row);
+      }
+      await page.waitForFunction(({ selector, expected }) =>
+        document.querySelector(selector)?.textContent === expected, { selector, expected });
+      await page.evaluate(() => document.fonts.ready.then(() => true));
+      const metrics = await page.evaluate(selector => {
+        const label = document.querySelector(selector);
+        const bar = label.closest("header, .template-detail-bar");
+        const bounds = bar.getBoundingClientRect(), box = label.getBoundingClientRect();
+        const range = document.createRange();
+        range.selectNodeContents(label);
+        const lines = [...range.getClientRects()].filter(r => r.width && r.height);
+        const close = bar.querySelector('button[aria-label="关闭详情"]')?.getBoundingClientRect();
+        const visible = lines.every(r => r.top >= box.top - 1 && r.bottom <= box.bottom + 1 &&
+          r.left >= box.left - 1 && r.right <= box.right + 1 && (!close || r.right <= close.left + 1));
+        return { lines: new Set(lines.map(r => Math.round(r.top))).size, headerHeight: bounds.height,
+          fits: visible && box.top >= bounds.top - 1 && box.bottom <= bounds.bottom + 1 &&
+            box.left >= bounds.left - 1 && box.right <= bounds.right + 1 && bar.scrollWidth <= bar.clientWidth + 1 };
+      }, selector);
+      assert(metrics.fits && metrics.lines >= (width === 390 ? 2 : 1),
+        "Detail title clipped at " + width + " on " + route + ": " + JSON.stringify(metrics));
+      if (route.startsWith("/workflows")) await snapshot("timer-detail-full-title", width, theme);
+    }
+  }
   async function checkMainColors() {
     const defaultBlue = await page.evaluate(() => {
       const probe = document.createElement("a");
@@ -358,6 +399,7 @@ async function walk(origin, captures, baseline) {
       await page.cdp("Emulation.setDeviceMetricsOverride",{width,height:phone?844:900,deviceScaleFactor:1,mobile:false});
       await page.cdp("Emulation.setTouchEmulationEnabled",{enabled:phone});
       await page.cdp("Emulation.setEmulatedMedia",{features:[{name:"prefers-color-scheme",value:theme}]});
+      if (!baseline) await checkDetailHeaders(width, theme);
       if (!baseline && phone) await checkCompactListTracks(theme);
       await page.goto(origin + "/a/acme");
       await page.waitForSelector(".report-prose a");
@@ -568,6 +610,6 @@ async function walk(origin, captures, baseline) {
 try {
   const origin="http://127.0.0.1:"+server.address().port;
   const child=spawn("ego-browser",["nodejs"],{stdio:["pipe","inherit","inherit"]});
-  child.stdin.end(walk.toString()+"\nawait walk("+[origin,captures??null,process.argv[4]==="baseline"].map(value=>JSON.stringify(value)).join(",")+");");
+  child.stdin.end(walk.toString()+"\nawait walk("+[origin,captures??null,process.argv[4]==="baseline",detailNames].map(value=>JSON.stringify(value)).join(",")+");");
   process.exitCode=await new Promise((resolve,reject)=>{child.on("error",reject);child.on("exit",code=>resolve(code??1));});
 } finally { server.closeAllConnections();server.close(); }

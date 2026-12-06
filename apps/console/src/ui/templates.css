@@ -15,6 +15,7 @@
 .template-head h2 {
   margin: 0;
   color: var(--aoa-ink);
+  overflow-wrap: anywhere;
   font: var(--aoa-type-decision);
   letter-spacing: normal;
 }
@@ -96,22 +97,21 @@
   min-height: var(--aoa-layout-toolbar);
 }
 .template-detail-bar {
-  border-bottom: 1px solid var(--aoa-line);
-}
-.template-detail-bar[data-truncate-context] {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   gap: var(--aoa-space-2);
-  flex: 0 0 var(--aoa-layout-toolbar);
+  flex: none;
+  padding-block: var(--aoa-space-2);
+  border-bottom: 1px solid var(--aoa-line);
 }
-.template-detail-bar[data-truncate-context] > span {
-  justify-self: start;
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.template-detail-bar > span {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  align-items: baseline;
+  overflow-wrap: anywhere;
 }
 .template-detail-bar button {
+  align-self: start;
   width: var(--aoa-space-8);
   height: var(--aoa-space-8);
   display: grid;

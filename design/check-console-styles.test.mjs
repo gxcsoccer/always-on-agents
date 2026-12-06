@@ -276,8 +276,8 @@ test("CLI compares budgets and unmigrated routes with git, including when the re
     save();
     assert.match(run().stderr, /exceeds merge-base/);
     config.sharedControls["ui/templates.css"] = [{ component: "DetailPanel", gallery: "detail-panel" }];
-    write("apps/console/src/preview/MoonGallery.tsx", 'const demo = <DetailPanel data-control-case="detail-panel" truncateContext />;');
-    write("apps/console/src/ui/templates.css", ".one{} .aoa-field:focus-visible{} .template-detail-bar[data-truncate-context] > span{}");
+    write("apps/console/src/preview/MoonGallery.tsx", 'const demo = <DetailPanel data-control-case="detail-panel" />;');
+    write("apps/console/src/ui/templates.css", ".one{} .aoa-field:focus-visible{} .template-detail-bar > span{}");
     save();
     assert.equal(run().status, 0);
     write("apps/console/src/ui/templates.css", ".one{} .aoa-field:focus-visible{} .template-detail-bar .unrelated{}");

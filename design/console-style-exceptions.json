@@ -83,13 +83,13 @@
   },
   "selectorCounts": {
     "ChatIdentityPanel.css": 16,
-    "components/components.css": 107,
+    "components/components.css": 106,
     "preview/gallery.css": 20,
     "preview/preview.css": 15,
     "style.css": 474,
     "ui/moon-ui.css": 281,
     "ui/status.css": 11,
-    "ui/templates.css": 51
+    "ui/templates.css": 50
   },
   "routeChrome": {
     "Dialog.Portal": "Hosts the mobile navigation drawer outside the route content.",

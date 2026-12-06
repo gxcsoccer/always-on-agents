@@ -71,7 +71,6 @@ export function ConversationPage({ children, hidden }: { children: ReactNode; hi
 type DetailProps = PageProps & {
   onClose: () => void;
   context?: ReactNode;
-  truncateContext?: boolean;
   focusTitle?: boolean;
   footer?: ReactNode;
   accountability?: ReactNode;
@@ -97,7 +96,6 @@ export function DetailPanel({
   footer,
   accountability,
   context,
-  truncateContext,
   focusTitle,
   onClose,
   returnTarget,
@@ -172,14 +170,10 @@ export function DetailPanel({
   });
   const content = (
     <>
-      <div className="template-detail-bar" data-truncate-context={truncateContext || undefined}>
+      <div className="template-detail-bar">
         <span id={id + "-label"} ref={titleElement} tabIndex={focusTitle ? -1 : undefined}>
           详情
-          {context && (
-            <small className="detail-context" title={truncateContext && typeof context === "string" ? context : undefined}>
-              {context}
-            </small>
-          )}
+          {context && <small className="detail-context">{context}</small>}
         </span>
         <IconButton onClick={close} label="关闭详情" onKeyDownCapture={(event) => {
           if (focusTitle && event.key === "Escape") {

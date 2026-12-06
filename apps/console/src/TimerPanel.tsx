@@ -231,7 +231,6 @@ export function TimerPanel(props: Props) {
     );
   return (
     <DetailPanel
-      truncateContext
       focusTitle
       onClose={close}
       returnTarget={row}

@@ -565,7 +565,6 @@ function DetailPanelExample() {
       {open && (
         <DetailPanel data-control-case="detail-panel"
           context="每周核对 always-on-agents、release-tooling 和 client-integration 的发布候选版本，检查默认分支的合并队列、各端回归测试与预发环境的部署回执，再按服务列出生产环境灰度结果、待处理的回滚和未关闭的问题，将报告发回发布协作群并提醒对应仓库的维护者复核"
-          truncateContext
           focusTitle
           headline="正在运行"
           onClose={() => setOpen(false)}

@@ -31,7 +31,7 @@ export function WorkspaceToolbar({
         {navigation}
         {leading}
       </div>
-      <Title id="workspace-title" title={title}>
+      <Title id="workspace-title">
         {title}
       </Title>
       {context && <span className="toolbar-context">{context}</span>}
