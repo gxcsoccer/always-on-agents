@@ -1423,7 +1423,20 @@ it("lists existing timers, verifies the original place, and resumes just the set
   expect((await requestPrompt()).status).toBe(202);
   expect((await requestPrompt()).status).toBe(202);
   const pendingView=await (await get(path,cookie,true)).json<any>();
-  expect((await requestPrompt(pendingView.etag,"another-key")).status).toBe(429);
+  const perItem=await requestPrompt(pendingView.etag,"another-key");
+  expect(perItem.status).toBe(429);
+  expect(Number(perItem.headers.get("Retry-After"))).toBeGreaterThan(55);
+  expect(Number(perItem.headers.get("Retry-After"))).toBeLessThanOrEqual(60);
+  await runInDurableObject(brain,(_i,state)=>{
+    const store=new BrainStore(state), rateKey="timer_prompt_rate:session-"+id;
+    const recent=JSON.parse(store.meta(rateKey)!);
+    const others=[1,2,3,4].map(i=>({timer:"prior",repo:"private-fixture-"+i,at:Date.now()-120_000}));
+    store.setMeta(rateKey,JSON.stringify([...others,...recent]));
+  });
+  const perConversation=await requestPrompt(pendingView.etag,"hourly-limit");
+  expect(perConversation.status).toBe(429);
+  expect(Number(perConversation.headers.get("Retry-After"))).toBeGreaterThan(3475);
+  expect(Number(perConversation.headers.get("Retry-After"))).toBeLessThanOrEqual(3480);
   const notice=await runInDurableObject(brain,(_i,state)=>{
     const store=new BrainStore(state);
     expect(JSON.parse(store.rows<{delegation:string}>("SELECT delegation FROM timers WHERE id=?",id)[0].delegation).grants).toBeUndefined();
@@ -1510,4 +1523,31 @@ it("checks two timer candidates per list request and pages past groups the viewe
   expect(next.items).toHaveLength(2);
   expect(next.nextCursor).toBeUndefined();
   expect(calls.filter(path=>path.endsWith("/members"))).toHaveLength(4);
+});
+
+it("finishes the legacy backfill after three failures from one owner and clears the timer feed flag", async () => {
+  const isolated=tenant+"-failed-scan", scope=isolated+":user:old", id="tmr_fixture_failed_scan";
+  const key=(await reg.createTenant(isolated,"Scan fixture")).api_key;
+  const read=async(kind:string)=> (await exports.default.fetch(new Request("https://agent.test/v1/agents/"+isolated+"/workflows?kind="+kind,
+    {headers:{Authorization:"Bearer "+key,"X-Aoa-Viewer":JSON.stringify({entry:{issuer:"web",realm:isolated,subject:"web/test"}})}}))).json<any>();
+  expect(await read("timer")).toEqual({items:[]});
+  await reg.noteScope(scope);
+  await runInDurableObject(env.BRAIN.getByName(scope),(_,state)=>state.storage.sql.exec(
+    "INSERT INTO timers(id,due_at,note,created_at,session_key) VALUES(?,1,'test',1,'session')",id).toArray());
+  await runInDurableObject(reg,(_,s)=>s.storage.sql.exec(
+    "CREATE TRIGGER unavailable_timer_fixture BEFORE INSERT ON console_timer_refs WHEN NEW.timer='tmr_fixture_failed_scan' BEGIN SELECT RAISE(ABORT,'fixture temporarily unavailable'); END;").toArray());
+  try {
+    expect(await read("timer")).toEqual({items:[],incomplete:true});
+    expect(await read("workflow")).toEqual({items:[]});
+    for(let i=0;i<3;i++) await runInDurableObject(reg,async(instance,s)=>{
+      s.storage.sql.exec("UPDATE console_timer_backfill SET due=0 WHERE tenant=?",isolated);
+      s.storage.sql.exec("UPDATE console_timer_scan_progress SET retry=0 WHERE scope=?",scope);
+      await instance.alarm();
+    });
+    expect(await read("timer")).toEqual({items:[]});
+    expect(await runInDurableObject(reg,(_,s)=>s.storage.sql.exec<{attempts:number}>(
+      "SELECT attempts FROM console_timer_scan_failures WHERE scope=?",scope).one().attempts)).toBe(3);
+  } finally {
+    await runInDurableObject(reg,(_,s)=>s.storage.sql.exec("DROP TRIGGER unavailable_timer_fixture").toArray());
+  }
 });

@@ -881,7 +881,7 @@ export class RunTools {
           sql.exec("INSERT INTO timers (id, due_at, every_s, session_key, note, data, created_at, delegation) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", id, Date.now() + delaySeconds * 1_000, repeat, session.session_key, note, kept, Date.now(), made ? JSON.stringify(made) : null);
           if (this.#s.scope().kind === "user" || this.#s.scope().kind === "chat") {
             this.#s.setMeta("timer_index_pending:" + id, id);
-            this.#s.setMeta("timer_index_retry", "1");
+            if (!this.#s.meta("timer_index_retry")) this.#s.setMeta("timer_index_retry", "1");
           }
           if (probe) sql.exec("INSERT INTO timer_probes(timer,resource) VALUES (?,?)", id, JSON.stringify(probe));
           // (Where word of those messages being taken back is to reach this conversation: told to the registry, owed until it has it.)
@@ -894,9 +894,10 @@ export class RunTools {
           const place = placeOf(target);
           const inputs = this.#b.requests.basis(run.id);
           const people = inputs.map(event => {
+            if (event.kind !== "message" || !event.principal) return null;
             const principal = JSON.parse(event.principal);
             const samePlace = target && (event.reply_to === target || (place && placeOf(event.reply_to) === place));
-            if (event.kind !== "message" || principal.kind !== "human" || !principal.id || !samePlace) return null;
+            if (principal.kind !== "human" || !principal.id || !samePlace) return null;
             const data = JSON.parse(event.data ?? "{}");
             if (data.card) return null;
             return {
@@ -1625,7 +1626,7 @@ export class RunTools {
         if (timers.length !== 1) return {state:timers.length ? "ambiguous_timer" : "unavailable"};
         const state = await requestTimerPrompt(this.#b.env,this.#s,this.#b.outbox,viewer,timers[0].id,
           {session:run.session_id, place, repository:repo, key:"chat:"+run.id+":"+call, requestedBy:inputs.map(e=>e.source_id)});
-        return {state};
+        return typeof state === "object" ? {state:"rate_limited",retryAfter:state.retryAfter} : {state};
       },
       confirmReminder: async (notice) => this.#confirmReminder(run, notice),
 

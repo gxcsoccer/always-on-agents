@@ -174,7 +174,11 @@ export async function workflowsApi(
         };
         const result = verb === "request-prompt" ? await brain.consoleRequestTimerPrompt(viewer,input) : await brain.consoleResumeTimer(viewer,input);
         if (result === "queued") return apiJson({state:"queued"},202);
-        if (result === "limited") return apiError(429,"rate_limited","Please wait before requesting another confirmation.");
+        if (typeof result === "object") {
+          const response = apiError(429,"rate_limited","Please wait before requesting another confirmation.");
+          response.headers.set("Retry-After",String(result.retryAfter));
+          return response;
+        }
         if (result === "unavailable") return apiError(503, "temporarily_unavailable", "Group membership could not be verified.");
         if (result === "missing") return invisible();
         if (result === "forbidden")

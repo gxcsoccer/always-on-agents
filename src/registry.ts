@@ -252,6 +252,7 @@ export class Registry extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS workflow_scanned_places (scope TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS console_timer_refs(tenant TEXT, ref TEXT, scope TEXT, timer TEXT, PRIMARY KEY(tenant,ref));
       CREATE TABLE IF NOT EXISTS console_timer_scanned(scope TEXT PRIMARY KEY);
+      CREATE TABLE IF NOT EXISTS console_timer_scan_failures(scope TEXT PRIMARY KEY, attempts INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS console_timer_backfill(tenant TEXT PRIMARY KEY, due INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS console_timer_scan_progress(scope TEXT PRIMARY KEY, after_id TEXT NOT NULL, retry INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS workflow_stop_keys (tenant TEXT, actor TEXT, key TEXT, target TEXT NOT NULL, PRIMARY KEY(tenant,actor,key));
@@ -659,9 +660,19 @@ export class Registry extends DurableObject<Env> {
         try {
           const ids = await this.env.BRAIN.getByName(row.name).consoleTimerIds(row.pos);
           await this.indexConsoleTimers(row.name,ids,ids.length < 64);
+          sql.exec("DELETE FROM console_timer_scan_failures WHERE scope=?",row.name);
           if (ids.length < 64) sql.exec("DELETE FROM console_timer_scan_progress WHERE scope=?",row.name);
           else sql.exec("UPDATE console_timer_scan_progress SET after_id=?, retry=? WHERE scope=?",ids[ids.length-1],now+1000,row.name);
-        } catch { /* Retry this owner at its recorded time; other owners can proceed. */ }
+        } catch {
+          const {attempts} = sql.exec<{attempts:number}>(
+            "INSERT INTO console_timer_scan_failures VALUES(?,1) ON CONFLICT(scope) DO UPDATE SET attempts=attempts+1 RETURNING attempts",row.name,
+          ).one();
+          if (attempts >= 3) {
+            // Keep the failure count for inspection. A future native publication can still register any of its timers.
+            sql.exec("INSERT OR IGNORE INTO console_timer_scanned VALUES(?)",row.name);
+            sql.exec("DELETE FROM console_timer_scan_progress WHERE scope=?",row.name);
+          }
+        }
       }
       const next = pending()[0];
       if (next) sql.exec("UPDATE console_timer_backfill SET due=? WHERE tenant=?", Math.max(now+1000,next.retry), tenant);

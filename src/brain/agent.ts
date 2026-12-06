@@ -418,16 +418,38 @@ export class BrainAgent extends DurableObject<Env> {
    * registry cannot be told, it is tried again no sooner than a minute later. Beside whatever else
    * is done, and never in its way.
    */
+  #publishingTimers = false;
+  async #publishTimers(scope:string) {
+    const pending = this.#store.rows<{key:string;value:string}>(
+      "SELECT key,value FROM meta WHERE key >= 'timer_index_pending:' AND key < 'timer_index_pending;' LIMIT 64",
+    );
+    if (pending.length) {
+      const retry = Date.now()+60_000;
+      this.#store.setMeta("timer_index_retry",String(retry));
+      // Persist the wake before crossing the Registry RPC boundary.
+      await this.#wakeBy(retry);
+      try {
+        await registry(this.env).indexConsoleTimers(scope,pending.map(row=>row.value));
+      } catch {
+        return;
+      }
+      for (const row of pending) this.#store.sql.exec("DELETE FROM meta WHERE key=?",row.key);
+    }
+    if (this.#store.rows("SELECT 1 FROM meta WHERE key >= 'timer_index_pending:' AND key < 'timer_index_pending;' LIMIT 1").length) {
+      const next = Date.now()+1000;
+      this.#store.setMeta("timer_index_retry",String(next));
+      await this.#wakeBy(next);
+    } else this.#store.sql.exec("DELETE FROM meta WHERE key='timer_index_retry'");
+  }
+
   #listed(): void {
     // Whatever goes wrong in this, also in getting ready to ask, the waking it stands beside goes on as if this were not here.
     try {
       const scope = this.ctx.id.name;
-      if (scope && this.#store.meta("timer_index_retry")) {
-        const pending = this.#store.rows<{key:string;value:string}>("SELECT key,value FROM meta WHERE key >= 'timer_index_pending:' AND key < 'timer_index_pending;' LIMIT 64");
-        if (!pending.length) this.#store.sql.exec("DELETE FROM meta WHERE key='timer_index_retry'");
-        else this.ctx.waitUntil(registry(this.env).indexConsoleTimers(scope, pending.map(row => row.value)).then(() => {
-          for (const row of pending) this.#store.sql.exec("DELETE FROM meta WHERE key=?", row.key);
-        }).catch(() => undefined));
+      const retry = Number(this.#store.meta("timer_index_retry"));
+      if (scope && retry > 0 && retry <= Date.now() && !this.#publishingTimers) {
+        this.#publishingTimers = true;
+        this.ctx.waitUntil(this.#publishTimers(scope).finally(() => { this.#publishingTimers = false; }));
       }
       const now = Date.now();
       // (Woken without a name to say: nothing to tell.)
@@ -1174,6 +1196,8 @@ export class BrainAgent extends DurableObject<Env> {
   async #rearm(): Promise<void> {
     const now = Date.now();
     const candidates: number[] = [];
+    const timerIndexAt = Number(this.#store.meta("timer_index_retry"));
+    if (timerIndexAt > 0) candidates.push(Math.max(now,timerIndexAt));
     const directoryAt = this.#directory?.nextWake(now);
     if (directoryAt != null) candidates.push(directoryAt);
     const cancellation = this.#store.stops.nextWakeAt();

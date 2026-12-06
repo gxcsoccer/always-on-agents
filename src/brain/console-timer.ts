@@ -495,13 +495,10 @@ export async function requestTimerPrompt(
       s.meta(rateKey) ?? "[]",
     );
     const window = recent.filter((event) => event.at > now - 3_600_000);
-    if (
-      window.length >= 5 ||
-      window.some(
-        (event) => event.timer === id && event.repo === item.repo && event.at > now - 60_000,
-      )
-    )
-      return "limited";
+    const sameItemAt = Math.max(0, ...window.filter(event => event.timer === id && event.repo === item.repo).map(event => event.at));
+    const oldestOfLastFive = window.map(event => event.at).sort((a,b) => b-a)[4];
+    const nextAllowed = Math.max(sameItemAt + 60_000, oldestOfLastFive === undefined ? 0 : oldestOfLastFive + 3_600_000);
+    if (nextAllowed > now) return {retryAfter: Math.ceil((nextAllowed-now)/1000)};
     const reason = view.detail.read.repositories.find((row) => row.repo === item.repo)?.reason;
     queueNotice(
       s,

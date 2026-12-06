@@ -109,9 +109,10 @@ export function queuePausedStatus(store:BrainStore,outbox:Pick<Outbox,"notice"|"
   const old = JSON.parse(mark);
   const prefix = pauseKey(timer,"");
   const previous = store.rows<{notice:string}>(
-    "SELECT json_extract(value,'$.notice') AS notice FROM meta WHERE key>=? AND key<? AND json_type(value,'$.notice')='text' ORDER BY key LIMIT 1", prefix, prefix+"￿",
+    `SELECT o.idem AS notice FROM meta m JOIN outbox o ON o.idem=json_extract(m.value,'$.notice')
+      WHERE m.key>=? AND m.key<? AND o.status<>'void' ORDER BY m.key LIMIT 1`,prefix,prefix+"￿",
   )[0]?.notice;
-  const idem = old.notice ?? previous ?? "timer-read-paused:"+crypto.randomUUID();
+  const idem = previous ?? "timer-read-paused:"+crypto.randomUUID();
   store.setMeta(key,JSON.stringify({...old,notice:idem}));
   store.setMeta("timer_status_notice:"+idem,JSON.stringify({timer,session,place}));
   outbox.notify(idem,session,null,outbox.notice("timerReadPaused",session),undefined,{target:place});

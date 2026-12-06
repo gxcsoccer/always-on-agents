@@ -7514,6 +7514,26 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       expect(notices()).toHaveLength(1);
     });
 
+    it("sends a fresh timer status after a previous shared notice was voided before delivery", async () => {
+      const {group}=await member("reminder-void-status");
+      model.replies([sets("每周状态")],[say("")]);
+      await group.says(`每天检查 ${PRIVATE} 的 issue`);
+      await rowsOf(group.stub,"UPDATE timers SET delegation=json_remove(delegation,'$.grants')");
+      world.repos.delete(PRIVATE);
+      world.messagesHeld=true;
+      const attempt=async()=>{
+        model.replies([reads({repo:PRIVATE,what:"issue",number:7})],[say("")]);
+        await fire(group.stub);
+      };
+      await attempt();
+      expect(await rowsOf(group.stub,"SELECT idem FROM outbox WHERE idem LIKE 'timer-read-paused:%'")).toHaveLength(1);
+      await rowsOf(group.stub,"UPDATE outbox SET status='void' WHERE idem LIKE 'timer-read-paused:%'");
+      world.messagesHeld=false;
+      await attempt();
+      expect(await rowsOf(group.stub,"SELECT status FROM outbox WHERE idem LIKE 'timer-read-paused:%' ORDER BY id")).toEqual([{status:"void"},{status:"sent"}]);
+      expect(group.heard().filter(line=>line.includes("等权限可用后确认恢复"))).toHaveLength(1);
+    });
+
     it("combines three unavailable reads into one timer status and names only repositories visible on delivery", async () => {
       const { ann, group } = await member("reminder-status-episode");
       const third = "acme/episode-third";
