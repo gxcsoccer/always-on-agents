@@ -31,6 +31,8 @@ export function Members({
 }) {
   const url = "agents/" + encodeURIComponent(agent) + "/members";
   const [directory, setDirectory] = useState<MemberDirectory>();
+  // A denied read stays local until the viewer explicitly retries.
+  const [readAttempt, setReadAttempt] = useState<number | null>(0);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [form, setForm] = useState<Form>();
@@ -54,7 +56,13 @@ export function Members({
   const failure = useCallback(
     (e: unknown) => {
       if (e instanceof ApiError && [401, 403, 404].includes(e.status)) {
-        onExpired();
+        setDirectory(undefined);
+        setEmail("");
+        setForm(undefined);
+        setNotice("");
+        setReadAttempt(null);
+        setError("暂时无法查看成员名单。");
+        if (e.status === 401) onExpired();
         return;
       }
       setError(e instanceof Error ? e.message : "暂时无法访问工作台，请重试。");
@@ -77,7 +85,7 @@ export function Members({
   );
   useEffect(() => {
     // Someone can join in a different browser while the manager has this page open.
-    if (form) return;
+    if (form || readAttempt === null) return;
     let controller: AbortController | undefined;
     const refresh = () => {
       if (document.hidden) return;
@@ -93,7 +101,7 @@ export function Members({
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", refresh);
     };
-  }, [load, form]);
+  }, [load, form, readAttempt]);
   const show = (value: Form) => {
     trigger.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     setError("");
@@ -147,7 +155,7 @@ export function Members({
         onValueChange={() => {
           setForm(undefined);
           setNotice("");
-          setError("");
+          if (form) setError("");
         }}
       >
         <TabList
@@ -155,7 +163,7 @@ export function Members({
           disabled={busy}
           items={[
             { value: "members", label: "成员" },
-            { value: "requests", label: "申请", unavailable: "群聊和仓库的加入申请尚未开放" },
+            { value: "requests", label: "申请" },
           ]}
         />
         <Tabs.Content value="members" className="member-sections">
@@ -260,7 +268,7 @@ export function Members({
                 <Button
                   onClick={() => {
                     setError("");
-                    void load();
+                    setReadAttempt(previous => (previous ?? 0) + 1);
                   }}
                 >
                   刷新列表
@@ -273,7 +281,7 @@ export function Members({
               </p>
             )}
             {!directory ? (
-              <p role="status">正在读取成员…</p>
+              !error && <p role="status">正在读取成员…</p>
             ) : (
               <>
                 <div className="member-table-box" role="region" aria-label="成员名单" tabIndex={0}>
@@ -380,6 +388,12 @@ export function Members({
                 </div>
               </>
             )}
+          </section>
+        </Tabs.Content>
+        <Tabs.Content value="requests" className="member-sections">
+          <section className="member-section">
+            <h2>加入申请</h2>
+            <p className="member-note">群聊和仓库的加入申请尚未开放。</p>
           </section>
         </Tabs.Content>
       </Tabs.Root>
