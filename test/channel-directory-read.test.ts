@@ -1,5 +1,6 @@
 import { consoleTimer } from "../src/brain/console-timer";
 import {delivered, noticeIdem, pendings, CONFIRM_FOR_MS} from "../src/brain/reminder-confirm";
+import { oauthFixture } from "./person-link-fixture";
 import { env, exports } from "cloudflare:workers";
 import { createExecutionContext, runInDurableObject, waitOnExecutionContext } from "cloudflare:test";
 import worker from "../src/index";
@@ -109,6 +110,9 @@ beforeEach(async () => {
       "chat_repo_links",
       "github_installations",
       "person_links",
+      "person_link_notices",
+      "person_oauth_attempts",
+      "person_oauth_relink",
       "web_members",
     ]) {
       if (db.exec("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", table).toArray().length)
@@ -1200,6 +1204,20 @@ it("uses an opaque server cursor, hides counterpart-private IDs and invalidates 
   expect([old.status, await old.text()]).toEqual([404, '{"error":"unavailable"}']);
 }, 15000);
 
+it("invalidates borrowed directory handles and cursors when the provider suspends the link",async()=>{
+  await dm(web);
+  await dm();
+  await seen("oc_suspended");
+  const cookie=await directoryWebSession(false);
+  provider(()=>members(100));
+  const revoke=await oauthFixture(tenant,cookie.Cookie,{app,org,subject:member.subject});
+  const first=await (await get("places?limit=1",cookie,true)).json<any>();
+  expect(first.items).toHaveLength(1);
+  expect(first.nextCursor).toBeTruthy();
+  await revoke();
+  for(const path of ["places?limit=1&cursor="+first.nextCursor,"bindings?place="+first.items[0].id])
+    expect((await get(path,cookie,true)).status).toBe(404);
+});
 it("drops the group if its signed leave arrives during the final live check; the next request spends no provider calls", async () => {
   await seen("oc_race");
   const log: string[] = [];

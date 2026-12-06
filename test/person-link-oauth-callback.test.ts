@@ -1,3 +1,4 @@
+import { Registry } from "../src/registry";
 import { afterEach, expect, it, vi } from "vitest";
 import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { handleWeb } from "../src/web/http";
@@ -24,6 +25,7 @@ async function flow(tenant: string) {
     transport: "long_connection",
   });
   await reg().saveFeishuToken(app, "app-fixture", Date.now() + 3600000);
+  const provider = { refreshes: 0, unavailable: false, uncertain: false };
   let providerOrg = org,
     exchangeCount = 0,
     failed = false,
@@ -33,6 +35,22 @@ async function flow(tenant: string) {
     if (url.origin === "https://accounts.feishu.cn" && url.pathname === "/oauth/v3/token") {
       const payload = JSON.parse(String(init?.body));
       expect(payload.scope).toBe("offline_access");
+      if (payload.grant_type === "refresh_token") {
+        if (provider.unavailable) return Response.json({ code: 99991400 }, { status: 429 });
+        provider.refreshes++;
+        if (provider.uncertain) throw Error("unavailable after send");
+        expect(payload.refresh_token).toBe(
+          provider.refreshes === 1 ? "refresh-fixture" : "rotation-" + (provider.refreshes - 1),
+        );
+        return Response.json({
+          code: 0,
+          access_token: "renewed",
+          refresh_token: "rotation-" + provider.refreshes,
+          expires_in: 120,
+          refresh_token_expires_in: 840,
+          scope: "offline_access",
+        });
+      }
       expect(payload.redirect_uri).toBe(origin + "/v1/identity/feishu/oauth/callback");
       expect(payload.code_verifier).toBeTruthy();
       exchangeCount++;
@@ -57,6 +75,8 @@ async function flow(tenant: string) {
           avatar_url: avatar,
         },
       });
+    if (provider.unavailable && url.pathname.startsWith("/open-apis/contact/"))
+      return new Response(null, { status: 503 });
     if (url.pathname === "/open-apis/contact/v3/users/ou_test")
       return Response.json({
         code: 0,
@@ -94,6 +114,7 @@ async function flow(tenant: string) {
     start,
     verify,
     url,
+    provider,
     exchangeCount: () => exchangeCount,
     avatar: (url: string) => {
       avatar = url;
@@ -271,6 +292,66 @@ it("preserves a conflicting link and upgrades only the same proven pair", async 
   expect(rows[0].generation).not.toBe(400);
 });
 
+async function active(tenant: string) {
+  const f = await flow(tenant);
+  await f.verify(f.org);
+  const response = await callback(await f.url(), f.me.cookie);
+  const attempt = new URL(response.headers.get("location")!).searchParams.get("identity_attempt");
+  expect((await request(f.base + "/confirm", { attempt }, f.me.cookie)).status).toBe(200);
+  return f;
+}
+it("rotates once across concurrent reads, renews idle links at half-life, and suspends after an uncertain send", async () => {
+  const f = await active("identity-refusal");
+  const due = () => dbRows("UPDATE person_oauth_credentials SET due=0 WHERE tenant=?", f.tenant);
+  const read = () => reg().lookupViewerLink(f.tenant, f.me.entry);
+  const inspect = async () =>
+    (
+      await dbRows<{ due: number; expires: number; issued: number; status: string }>(
+        "SELECT due,expires,issued,status FROM person_oauth_credentials WHERE tenant=?",
+        f.tenant,
+      )
+    )[0];
+  let r = await inspect();
+  expect(r.due - r.issued).toBe(1800000);
+  await due();
+  expect((await Promise.all([read(), read()])).every((x) => x !== null)).toBe(true);
+  expect(f.provider.refreshes).toBe(1);
+  r = await inspect();
+  expect(r.due - r.issued).toBe(420000);
+  await due();
+  await runInDurableObject(reg(), (registry) => registry.alarm());
+  expect(f.provider.refreshes).toBe(2);
+  f.provider.uncertain = true;
+  await due();
+  expect(await read()).toBeNull();
+  expect(await read()).toBeNull();
+  expect(f.provider.refreshes).toBe(3);
+  expect(await inspect()).toBeUndefined();
+  const status = await request("web/agents/" + f.tenant + "/identity", undefined, f.me.cookie);
+  expect(await status.json()).toMatchObject({
+    link: { state: "suspended", reason: "reconnect_required" },
+    linked_entry_kinds: [],
+  });
+});
+it("withholds linked reads while retrying a provider rate-limit refusal before token rotation, with a three-retry limit", async () => {
+  const f = await active("identity-limits");
+  f.provider.unavailable = true;
+  for (let n = 0; n < 4; n++) {
+    await dbRows("UPDATE person_oauth_credentials SET due=0 WHERE tenant=?", f.tenant);
+    expect(await reg().lookupViewerLink(f.tenant, f.me.entry)).toBeNull();
+    if (n < 3) {
+      expect(
+        await dbRows("SELECT status,tries FROM person_oauth_credentials WHERE tenant=?", f.tenant),
+      ).toEqual([{ status: "retry", tries: n + 1 }]);
+      expect(await reg().lookupViewerLink(f.tenant, f.me.entry)).toBeNull();
+    }
+  }
+  expect(f.provider.refreshes).toBe(0);
+  expect(await dbRows("SELECT 1 FROM person_oauth_credentials WHERE tenant=?", f.tenant)).toEqual(
+    [],
+  );
+});
+
 it("forgets unconfirmed credentials on restart, cancel, alarm and late confirmation", async () => {
   const f = await flow("identity-privacy");
   await f.verify(f.org);
@@ -422,8 +503,59 @@ it("bounds repeated starts and callbacks before the provider is contacted", asyn
   expect(f.exchangeCount()).toBe(0);
 });
 
+it("honors only current provider withdrawals and emits one private suspension notice", async () => {
+  const f = await active("identity-revoked");
+  const app = (await reg().feishuApp(f.app))!;
+  const sent = (at: number, types: string) =>
+    receiveFeishu(env as unknown as Env, app, {
+      header: {
+        app_id: f.app,
+        tenant_key: f.org,
+        event_type: "auth.user_access_token.revoked_v4",
+        create_time: String(at),
+      },
+      event: { open_id: "ou_test", revoke_token_type: types },
+    });
+  const [proof] = await dbRows<{ authorized: number }>(
+    "SELECT authorized FROM person_oauth_credentials WHERE tenant=?",
+    f.tenant,
+  );
+  await sent(proof.authorized - 1, "refresh_token");
+  expect(await reg().lookupViewerLink(f.tenant, f.me.entry)).not.toBeNull();
+  await sent(Date.now(), "user_access_token");
+  expect(await reg().lookupViewerLink(f.tenant, f.me.entry)).not.toBeNull();
+  expect(f.provider.refreshes).toBe(1);
+  const now = Date.now();
+  await sent(now, "refresh_token");
+  await sent(now, "refresh_token");
+  expect(await reg().lookupViewerLink(f.tenant, f.me.entry)).toBeNull();
+  const events = await dbRows(
+    "SELECT action FROM person_link_audit WHERE tenant=? AND action='suspended'",
+    f.tenant,
+  );
+  expect(events).toHaveLength(1);
+  const notices = await dbRows(
+    "SELECT target FROM person_link_notices WHERE tenant=? AND text LIKE '%身份关联已暂停%'",
+    f.tenant,
+  );
+  expect(notices).toEqual([{ target: f.me.entry.subject }]);
+});
+it("recovers a lost in-flight refresh without reusing its token", async () => {
+  const f = await active("identity-normal-text");
+  await dbRows(
+    "UPDATE person_oauth_credentials SET status='refreshing',due=0 WHERE tenant=?",
+    f.tenant,
+  );
+  await runDurableObjectAlarm(reg());
+  expect(await reg().lookupViewerLink(f.tenant, f.me.entry)).toBeNull();
+  expect(f.provider.refreshes).toBe(0);
+  expect(await dbRows("SELECT 1 FROM person_oauth_credentials WHERE tenant=?", f.tenant)).toEqual(
+    [],
+  );
+});
+
 it("applies the same expiry and quarantine to link resolution and account status", async () => {
-  const f = await flow("identity-revoked");
+  const f = await flow("identity-later-message");
   await f.verify(f.org);
   f.avatar("https://image.feishucdn.com.example.test/a");
   const cb = await f.url();
@@ -479,4 +611,15 @@ it("applies the same expiry and quarantine to link resolution and account status
     ["agents", f.tenant, "identity", "oauth", "feishu", "config"],
   );
   expect(denied.status).toBe(404);
+});
+
+it("can service the alarm after upgrading an existing pilot with the switch now off",async()=>{
+  const f=await active("identity-upgrade");
+  await runInDurableObject(reg(),async(_,ctx)=>{
+    ctx.storage.sql.exec("DROP TABLE person_oauth_withdrawals");
+    const upgraded=new Registry(ctx,{...env,PERSON_IDENTITY_LINKING:""} as unknown as Env);
+    await upgraded.alarm();
+    expect(ctx.storage.sql.exec("SELECT 1 FROM sqlite_master WHERE name='person_oauth_withdrawals'").toArray()).toHaveLength(1);
+  });
+  expect(f.provider.refreshes).toBe(0);
 });

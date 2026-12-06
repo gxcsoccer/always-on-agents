@@ -35,6 +35,7 @@ export async function identify(
           redirect_uri: grant.redirect,
         }
       : { grant_type: "refresh_token", refresh_token: grant.refresh };
+  const issued = Date.now();
   let token, response;
   try {
     response = await fetch(TOKEN_V3, {
@@ -53,8 +54,15 @@ export async function identify(
   } catch {
     throw new ProviderFailure("uncertain");
   }
+  // The provider explicitly rejected admission. An ambiguous timeout or a lost response must never replay a single-use refresh.
+  if (
+    response.status === 429 &&
+    token?.code === 99991400 &&
+    !token.access_token &&
+    !token.refresh_token
+  )
+    throw new ProviderFailure("retry");
   const lifetime = token?.refresh_token_expires_in;
-  const issued = Date.now();
   if (
     !response.ok ||
     token?.code !== 0 ||

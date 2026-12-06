@@ -71,6 +71,11 @@ export class PersonLinks {
       CREATE TABLE IF NOT EXISTS person_link_notices (id TEXT PRIMARY KEY, tenant TEXT NOT NULL, target TEXT NOT NULL,
         text TEXT NOT NULL, attempt TEXT, tries INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS person_link_notice_due ON person_link_notices(next_at);`);
+    if (!this.sql.exec("SELECT 1 FROM pragma_table_info('person_links') WHERE name='oauth'").toArray().length) {
+      this.sql.exec("ALTER TABLE person_links ADD COLUMN oauth INTEGER NOT NULL DEFAULT 0");
+      if (this.sql.exec("SELECT 1 FROM sqlite_master WHERE type='table' AND name='person_oauth_credentials'").toArray().length)
+        this.sql.exec("UPDATE person_links SET oauth=1 WHERE generation IN (SELECT generation FROM person_oauth_credentials WHERE status!='pending')");
+    }
   }
   private first<T extends Record<string, SqlStorageValue>>(q: string, ...args: SqlStorageValue[]): T | undefined {
     return this.sql.exec<T>(q, ...args).toArray()[0];
@@ -207,6 +212,9 @@ export class PersonLinks {
           linked_entry_kinds: ["feishu"],
         } satisfies WebIdentityResponse,
       };
+    if (this.sql.exec("SELECT 1 FROM sqlite_master WHERE type='table' AND name='person_oauth_relink'").toArray().length &&
+        this.first("SELECT 1 FROM person_oauth_relink WHERE tenant=? AND web=?",tenant,who.person))
+      return {status:200,body:{linking:"available",link:{state:"suspended",reason:"reconnect_required"},linked_entry_kinds:[]}};
     const attempt = this.attempt(tenant, who);
     const pending =
       attempt && attempt.expires > Date.now() && ["issued", "claimed_dm", "confirmed_dm"].includes(attempt.state);
@@ -326,7 +334,11 @@ export class PersonLinks {
         this.notice(crypto.randomUUID(), tenant, target, text);
     }
   }
-  private notifyBoth(link: Link, seq: number, action: "linked" | "unlinked" | "removed", oauth = false) {
+  private notifyBoth(link: Link, seq: number, action: "linked" | "unlinked" | "removed" | "suspended", oauth = false) {
+    if(action==="suspended") {
+      this.notice("identity:"+seq+":web",link.tenant,link.web,"身份关联已暂停。请在账号设置中点「重新关联」。");
+      return;
+    }
     const what =
       action === "linked"
         ? "网页与飞书身份已关联。"
@@ -389,11 +401,13 @@ export class PersonLinks {
     return this.first<{person_key:string}>("SELECT person_key FROM person_links WHERE tenant=? AND web=?",tenant,web)?.person_key ?? crypto.randomUUID();
   }
 
-  private writeLink(tenant:string, web:string, key:string, chat:string, name:string, generation:number, audit:number, oauth = false) {
+  private writeLink(tenant:string, web:string, key:string, chat:string, name:string, generation:number, audit:number, oauth=false) {
+    if(this.sql.exec("SELECT 1 FROM sqlite_master WHERE type='table' AND name='person_oauth_relink'").toArray().length)
+      this.sql.exec("DELETE FROM person_oauth_relink WHERE tenant=? AND web=?",tenant,web);
     const now=Date.now();
-    this.sql.exec(`INSERT INTO person_links(tenant,web,person_key,chat,name,generation,created,handle) VALUES(?,?,?,?,?,?,?,?)
-      ON CONFLICT(tenant,web) DO UPDATE SET handle=excluded.handle,chat=excluded.chat,name=excluded.name,generation=excluded.generation,created=excluded.created`,
-      tenant,web,key,chat,name,generation,now,crypto.randomUUID());
+    this.sql.exec(`INSERT INTO person_links(tenant,web,person_key,chat,name,generation,created,handle,oauth) VALUES(?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(tenant,web) DO UPDATE SET handle=excluded.handle,chat=excluded.chat,name=excluded.name,generation=excluded.generation,created=excluded.created,oauth=excluded.oauth`,
+      tenant,web,key,chat,name,generation,now,crypto.randomUUID(),Number(oauth));
     this.notifyBoth({tenant,web,person_key:key,chat,name,generation,created:now},audit,"linked",oauth);
   }
 
@@ -414,7 +428,18 @@ export class PersonLinks {
     this.writeLink(tenant,web,key,chat,name,generation,seq,true);
   }
 
-  private unlink(link: Link, actorKind: "web" | "feishu", actor: string, action: "unlinked" | "removed") {
+  suspendOAuth(tenant:string,web:string,generation:number) {
+    const link=this.byWeb(tenant,web);
+    if(!link || link.generation!==generation) {
+      this.sql.exec("DELETE FROM person_oauth_credentials WHERE tenant=? AND generation=?",tenant,generation);
+      return;
+    }
+    this.sql.exec("CREATE TABLE IF NOT EXISTS person_oauth_relink(tenant TEXT NOT NULL,web TEXT NOT NULL,PRIMARY KEY(tenant,web))");
+    this.sql.exec("INSERT OR IGNORE INTO person_oauth_relink(tenant,web) VALUES(?,?)",tenant,web);
+    this.unlink(link,"system","identity","suspended");
+  }
+
+  private unlink(link: Link, actorKind: "web" | "feishu" | "system", actor: string, action: "unlinked" | "removed" | "suspended") {
     const next = this.audit(link.tenant, link.person_key, actorKind, actor, action, link.generation);
     this.sql.exec(
       "UPDATE person_links SET handle=NULL,chat=NULL,name=NULL,generation=? WHERE tenant=? AND generation=?",

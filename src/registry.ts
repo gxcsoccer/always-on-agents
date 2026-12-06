@@ -1,4 +1,5 @@
 import { timerDetailRef } from "./timer-console-index";
+import { IdentityRenewal } from "./person-links/oauth-refresh";
 import { canManageRole } from "./web/member-types";
 import { recordVerifiedOrganization } from "./person-links/oauth-installation";
 import { expireOAuthAttempts } from "./person-links/oauth-state";
@@ -412,6 +413,10 @@ export class Registry extends DurableObject<Env> {
     // Takings that were given back, by their lease: so that an asking for one of them that arrives late takes nothing.
     this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS leases_returned (lease TEXT PRIMARY KEY, at INTEGER NOT NULL)");
     this.#addColumn("feishu_apps", "transport TEXT NOT NULL DEFAULT 'webhook'");
+    // Pre-renewal credentials used issued for their original consent time; preserve that fence across rotations.
+    if (ctx.storage.sql.exec("SELECT 1 FROM sqlite_master WHERE type='table' AND name='person_oauth_credentials'").toArray().length &&
+        this.#addColumn("person_oauth_credentials","authorized INTEGER"))
+      ctx.storage.sql.exec("UPDATE person_oauth_credentials SET authorized=issued WHERE authorized IS NULL");
     this.#addColumn("feishu_apps", "identity_org TEXT");
     this.#addColumn("feishu_apps", "identity_org_checked INTEGER NOT NULL DEFAULT 0");
     if (env.PERSON_IDENTITY_LINKING?.trim()) ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS person_oauth_attempts (
@@ -420,6 +425,7 @@ export class Registry extends DurableObject<Env> {
       UNIQUE(tenant,web));
       CREATE INDEX IF NOT EXISTS person_oauth_attempt_expiry ON person_oauth_attempts(expires)`);
     if (ctx.storage.sql.exec("SELECT 1 FROM sqlite_master WHERE name='person_oauth_attempts'").toArray().length) {
+      ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS person_oauth_withdrawals(tenant TEXT NOT NULL, chat TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(tenant,chat))");
       this.#addColumn("person_oauth_attempts", "avatar TEXT");
       this.#addColumn("person_oauth_attempts", "second_name TEXT");
       const next=expireOAuthAttempts(ctx.storage.sql,Date.now());
@@ -586,7 +592,7 @@ export class Registry extends DurableObject<Env> {
   async readDirectory(viewer:ConnectorViewer, web:boolean, query:DirectoryQuery) {
     const pilot=directoryPilot(this.env,viewer.tenant);
     if (!pilot || pilot.mode!=="read" || !this.#directory) return {status:404 as const,body:{error:"unavailable"}};
-    this.#directoryReads ??= new DirectoryReads(this.env,this.#directory);
+    this.#directoryReads ??= new DirectoryReads(this.env,this.#directory,(t,g)=>this.#renew.current(t,g));
     return this.#directoryReads.read(viewer,web,query,pilot);
   }
 
@@ -831,10 +837,17 @@ export class Registry extends DurableObject<Env> {
     return (this.#identityStore ??= new PersonLinks(this.ctx.storage));
   }
 
-  async noteIdentityOrganization(tenant:string, app:string, org:string) {
-    if (!linkingEnabled(this.env,tenant)) return;
-    if (recordVerifiedOrganization(this.ctx.storage.sql,tenant,app,org)) await this.#seeTo(Date.now());
+  async identityWithdrawal(tenant:string,app:string,org:string,subject:string,at:number,refresh:boolean) {
+    if (!linkingEnabled(this.env,tenant) || !Number.isSafeInteger(at) || at<=0 || at>Date.now()+60_000 ||
+        !this.ctx.storage.sql.exec("SELECT 1 FROM feishu_apps WHERE tenant=? AND app_id=? AND identity_org=?",tenant,app,org).toArray().length) return;
+    await this.#renew.withdraw(tenant,JSON.stringify([app,org,subject]),Math.min(at,Date.now()),refresh);
   }
+  async noteIdentityOrganization(tenant:string, app:string, org:string) {
+    if (linkingEnabled(this.env,tenant) && recordVerifiedOrganization(this.ctx.storage.sql,tenant,app,org))
+      await this.#seeTo(Date.now());
+  }
+  #renewal?: IdentityRenewal;
+  get #renew() {return this.#renewal ??= new IdentityRenewal(this.ctx.storage,this.env,this.#links,at=>this.#seeTo(at));}
   get #oauth() { return new IdentityOAuth(this.ctx.storage,this.env,this.#links); }
   async identityOAuthConfig(tenant:string,session:string) {
     const viewer=await this.webViewer(session);
@@ -1031,7 +1044,7 @@ export class Registry extends DurableObject<Env> {
     if (!linkingEnabled(this.env, tenant)) return null;
     const sql = this.ctx.storage.sql;
     const before = lookupRecord(sql, tenant, authenticated);
-    if (!before) return null;
+    if (!before || !await this.#renew.current(tenant,before.counterpart.generation)) return null;
     const credential=credentialCurrent(sql,tenant,before.counterpart.generation);
     if (!credential || (credential==="code" && !await liveChatName(this.env, before.chat))) return null;
     const current = lookupRecord(sql, tenant, authenticated);
@@ -1957,11 +1970,13 @@ export class Registry extends DurableObject<Env> {
     if (guidanceEnabled(this.env)) await this.#setup.due();
     const next = sql.exec<{ at: number | null }>("SELECT MIN(at) AS at FROM (SELECT MIN(give_back_at) AS at FROM chat_link_tokens UNION ALL SELECT MIN(created_at) + ? FROM chat_link_visits UNION ALL SELECT MIN(tell_at) FROM chat_link_invitations UNION ALL SELECT MIN(next_at) FROM watch_handoffs UNION ALL SELECT MIN(received_at) FROM watch_intake WHERE done = 0)", CHAT_LINK_VISIT_MS).one().at;
     // (And the waiting watches' own times, apart: SQLite takes only so many parts in one compound SELECT.)
+    const oauthNext = sql.exec("SELECT 1 FROM sqlite_master WHERE type='table' AND name='person_oauth_credentials'").toArray().length ? await this.#renew.due() : null;
     const identityNext = await this.#deliverLinkNotices(now);
     const waits = [
       this.#directory ? await this.#backfillDirectory() : null,
       await this.#backfillTimers(),
       identityNext,
+      oauthNext,
       expireOAuthAttempts(sql, now),
       guidanceEnabled(this.env) ? this.#setup.next() : null,
       sql.exec<{ at: number | null }>("SELECT MIN(next_at) AS at FROM installation_checks").one().at,

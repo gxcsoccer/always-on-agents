@@ -1,9 +1,9 @@
-import { env } from "cloudflare:workers";
+import { env, exports } from "cloudflare:workers";
 import { runInDurableObject } from "cloudflare:test";
 import { expect, vi } from "vitest";
 import type { Env } from "../src/env";
 import { receiveFeishu } from "../src/connectors/feishu";
-import { reg, invite, member, request } from "./web-session";
+import { reg, invite, member, request, origin } from "./web-session";
 
 const bindings = env as unknown as Env;
 
@@ -113,4 +113,37 @@ export async function setup(tenant: string) {
     base: (t = tenant) => identityPath(t),
     issue: (cookie: string) => issueCode(tenant, cookie),
   };
+}
+
+/** Real registry and browser link, with only Feishu's token and identity responses simulated. */
+export async function oauthFixture(tenant:string,cookie:string,who:{app:string;org:string;subject:string}) {
+  const app=(await reg().feishuApp(who.app))!;
+  const event=(event_type:string,data:object,at=Date.now())=>receiveFeishu(bindings,app,{
+    header:{app_id:who.app,tenant_key:who.org,event_type,create_time:String(at)},event:data
+  });
+  await event("fixture.verified",{});
+  const base=identityPath(tenant)+"/oauth/feishu";
+  const start=await request(base+"/start",{installation:who.app},cookie);
+  expect(start.status).toBe(200);
+  const state=new URL((await start.json<{authorize_url:string}>()).authorize_url).searchParams.get("state")!;
+  const original=globalThis.fetch.bind(globalThis);
+  const provider=vi.spyOn(globalThis,"fetch").mockImplementation(async(input,init)=>{
+    const url=new URL(input instanceof Request?input.url:input.toString());
+    if(url.host==="accounts.feishu.cn" && url.pathname==="/oauth/v3/token") return Response.json({
+      code:0,scope:"offline_access",access_token:"fixture",refresh_token:"fixture",refresh_token_expires_in:3600
+    });
+    if(url.host==="open.feishu.cn" && url.pathname.endsWith("/authen/v1/user_info")) return Response.json({
+      code:0,data:{open_id:who.subject,tenant_key:who.org,name:"Test colleague"}
+    });
+    return original(input,init);
+  });
+  try {
+    const callback=await exports.default.fetch(new Request(origin+"/v1/identity/feishu/oauth/callback?code=fixture&state="+state,{headers:{Cookie:cookie},redirect:"manual"}));
+    expect(callback.status).toBe(303);
+    const attempt=new URL(callback.headers.get("location")!).searchParams.get("identity_attempt");
+    expect((await request(base+"/confirm",{attempt},cookie)).status).toBe(200);
+  } finally {
+    provider.mockRestore();
+  }
+  return (at=Date.now(),type="refresh_token")=>event("auth.user_access_token.revoked_v4",{open_id:who.subject,revoke_token_type:type},at);
 }

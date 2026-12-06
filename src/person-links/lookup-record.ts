@@ -33,5 +33,6 @@ export function credentialCurrent(sql:SqlStorage,tenant:string,generation:number
     const row=sql.exec<{status:string;expires:number;org:string;pin:string|null}>(`SELECT c.status,c.expires,c.org,f.identity_org AS pin
       FROM person_oauth_credentials c LEFT JOIN feishu_apps f ON f.app_id=c.app AND f.tenant=c.tenant
       WHERE c.tenant=? AND c.generation=?`,tenant,generation).toArray()[0];
-    return !row ? "code" : (row.status==="active" && row.org===row.pin && row.expires>Date.now());
+    if (!row) return sql.exec("SELECT 1 FROM person_links WHERE tenant=? AND generation=? AND oauth=0",tenant,generation).toArray().length ? "code" : false;
+    return (row.status==="active" && row.org===row.pin && row.expires>Date.now());
   }

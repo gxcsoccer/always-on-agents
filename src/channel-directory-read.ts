@@ -65,6 +65,7 @@ export class DirectoryReads {
   constructor(
     private env: Env,
     private index: ChannelDirectoryIndex,
+    private refresh?: (tenant:string,generation:number)=>Promise<boolean>,
   ) {
     this.pages = new DirectoryPages(index.sql);
     this.quota = new DirectoryQuota(index.sql);
@@ -123,7 +124,7 @@ export class DirectoryReads {
       try {
         const viewer = web
           ? await webEntryViewer(registry(this.env), tenant, primary.entry!, async () => {
-              if (!before) return null;
+              if (!before || (this.refresh && !await this.refresh(tenant,before.counterpart.generation))) return null;
               const proof=credentialCurrent(this.index.sql,tenant,before.counterpart.generation);
               if(!proof || (proof==="code" && !(await liveChatName(this.env,before.chat,budget.group())))) return null;
               const current = stored();

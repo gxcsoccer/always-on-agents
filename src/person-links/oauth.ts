@@ -67,7 +67,7 @@ export class IdentityOAuth {
     this.sql.exec(`CREATE TABLE IF NOT EXISTS person_oauth_credentials(
       generation INTEGER PRIMARY KEY,person_key TEXT NOT NULL,tenant TEXT NOT NULL,web TEXT NOT NULL,session TEXT NOT NULL,
       app TEXT NOT NULL,org TEXT NOT NULL,chat TEXT NOT NULL,name TEXT NOT NULL,attempt TEXT UNIQUE NOT NULL,
-      kid TEXT NOT NULL,sealed TEXT NOT NULL,issued INTEGER NOT NULL,expires INTEGER NOT NULL,due INTEGER NOT NULL,
+      kid TEXT NOT NULL,sealed TEXT NOT NULL,authorized INTEGER NOT NULL,issued INTEGER NOT NULL,expires INTEGER NOT NULL,due INTEGER NOT NULL,
       status TEXT NOT NULL, tries INTEGER NOT NULL DEFAULT 0);
       CREATE INDEX IF NOT EXISTS person_oauth_due ON person_oauth_credentials(status,due);
       CREATE TRIGGER IF NOT EXISTS person_oauth_superseded AFTER UPDATE OF id ON person_oauth_attempts BEGIN
@@ -182,9 +182,20 @@ export class IdentityOAuth {
       });
       if (!this.current(a)) return refuse("expired");
       if (this.links.oauthConflict(a.tenant, a.web, chat)) return refuse("conflict");
+      if (
+        this.sql
+          .exec(
+            "SELECT 1 FROM person_oauth_withdrawals WHERE tenant=? AND chat=? AND at>=?",
+            a.tenant,
+            chat,
+            token.issued,
+          )
+          .toArray().length
+      )
+        return refuse("expired");
       this.sql.exec(
-        `INSERT INTO person_oauth_credentials(generation,person_key,tenant,web,session,app,org,chat,name,attempt,kid,sealed,issued,expires,due,status)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending')`,
+        `INSERT INTO person_oauth_credentials(generation,person_key,tenant,web,session,app,org,chat,name,attempt,kid,sealed,issued,expires,due,authorized,status)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending')`,
         generation,
         key,
         a.tenant,
@@ -200,6 +211,7 @@ export class IdentityOAuth {
         token.issued,
         token.expires,
         Math.floor((token.issued + token.expires) / 2),
+        token.issued,
       );
       this.sql.exec(
         "UPDATE person_oauth_attempts SET avatar=?,second_name=? WHERE id=?",
