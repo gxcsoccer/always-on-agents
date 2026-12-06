@@ -135,6 +135,14 @@ for (const [i, t] of [paused, partial, normal].entries()) {
   }));
   t.lastRun = t.recentRuns[0] ?? null;
 }
+// Simulate a projection with missing repository facts and a page the service marks incomplete.
+const incomplete = {
+  ...partial,
+  id: "limited",
+  detailRef: demo("9"),
+  name: "检查当前可见的仓库",
+  read: { ...partial.read, incomplete: true },
+};
 const flows = [paused, partial, event, normal, stopped];
 let queued = false;
 const panel = {
@@ -185,14 +193,18 @@ createServer(async (q, r) => {
       p = p.substring("/v1/web/agents/acme/".length);
       if (p === "workflows")
         return payload(r, {
-          items: flows.map(({ recentRuns, recentTurns, etag, ...t }) => {
+          ...(url.searchParams.get("cursor") === "sample-incomplete" && { incomplete: true }),
+          items: (url.searchParams.get("cursor") === "sample-incomplete"
+            ? [incomplete, ...flows]
+            : flows
+          ).map(({ recentRuns, recentTurns, etag, ...t }) => {
             if (t.kind !== "timer") return t;
             const { repositories, ...read } = t.read;
             return { ...t, read };
           }),
         });
       if (p.startsWith("workflows/")) {
-        let item = flows.find((t) => (t.detailRef ?? t.id) === p.split("/")[1]);
+        let item = [incomplete, ...flows].find((t) => (t.detailRef ?? t.id) === p.split("/")[1]);
         if (!item) return payload(r, {}, 404);
         if (q.method === "POST") {
           if (

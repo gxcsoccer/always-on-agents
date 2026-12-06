@@ -85,6 +85,10 @@ it.each([true, false])(
       expect(panel.querySelector("h2")?.textContent).toContain(
         visible ? "待确认，未检查" : "仓库读取已暂停",
       );
+      expect(document.activeElement).toBe(panel.querySelector('[aria-label="关闭详情"]'));
+      expect(panel.querySelector("section .detail-note")?.textContent?.trim()).toBe("1 个");
+      expect(panel.textContent).toContain("这次运行的回复已送达。");
+      expect(panel.textContent).not.toContain("没有写入");
       expect(panel.querySelectorAll("[data-timer-run]")).toHaveLength(2);
       expect(panel.querySelectorAll("[data-timer-run] a")).toHaveLength(1);
       expect(panel.querySelector("[data-timer-run] a")?.getAttribute("href")).toContain(

@@ -71,6 +71,7 @@ export function ConversationPage({ children, hidden }: { children: ReactNode; hi
 type DetailProps = PageProps & {
   onClose: () => void;
   context?: ReactNode;
+  focusClose?: boolean;
   footer?: ReactNode;
   accountability?: ReactNode;
   returnTarget?: () => HTMLElement | null;
@@ -95,6 +96,7 @@ export function DetailPanel({
   footer,
   accountability,
   context,
+  focusClose,
   onClose,
   returnTarget,
   escapeScope,
@@ -120,13 +122,15 @@ export function DetailPanel({
   }, []);
   const sideSheet = fitsSheet ?? false;
   const panelBody = useRef<HTMLDivElement>(null);
+  const closeButton = useRef<HTMLButtonElement>(null);
+  const initialFocus = focusClose ? closeButton : panelBody;
   const lastTarget = useRef<HTMLElement | null>(null);
   useEffect(() => {
     lastTarget.current = returnTarget?.() ?? lastTarget.current;
   });
   useEffect(() => {
-    if (sideSheet) panelBody.current?.focus({ preventScroll: true });
-  }, [sideSheet]);
+    if (sideSheet) initialFocus.current?.focus({ preventScroll: true });
+  }, [sideSheet, initialFocus]);
   const restoreFocus = () => {
     const target = returnTarget?.() ?? lastTarget.current;
     if (target?.isConnected) {
@@ -168,7 +172,7 @@ export function DetailPanel({
     <>
       <div className="template-detail-bar">
         <span id={id + "-label"}>详情{context && <small className="detail-context">{context}</small>}</span>
-        <IconButton onClick={close} label="关闭详情">
+        <IconButton ref={closeButton} onClick={close} label="关闭详情">
           <WorkbenchIcon name="close" />
         </IconButton>
       </div>
@@ -216,7 +220,7 @@ export function DetailPanel({
             aria-describedby={undefined}
             onOpenAutoFocus={(event) => {
               event.preventDefault();
-              panelBody.current?.focus({ preventScroll: true });
+              initialFocus.current?.focus({ preventScroll: true });
             }}
             onCloseAutoFocus={(event) => {
               event.preventDefault();
@@ -301,13 +305,16 @@ export function RecordRow({
   level,
   href,
   onOpen,
+  fitTime,
 }: {
   children: ReactNode;
   time?: ReactNode;
   level?: Attention;
   href?: string;
   onOpen?: () => void;
+  fitTime?: boolean;
 }) {
+  const layout = fitTime ? { gridTemplateColumns: "minmax(0, 1fr) auto" } : undefined;
   const content = (
     <>
       <span>{children}</span>
@@ -315,13 +322,13 @@ export function RecordRow({
     </>
   );
   return href ? (
-    <TextLink className="template-record" href={href} onClick={e => {
+    <TextLink className="template-record" style={layout} href={href} onClick={e => {
       if (onOpen && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) { e.preventDefault(); onOpen(); }
     }}>
       {content}
     </TextLink>
   ) : (
-    <div className="template-record" data-attention={level}>{level && <StatusMark level={level} />}{content}</div>
+    <div className="template-record" style={layout} data-attention={level}>{level && <StatusMark level={level} />}{content}</div>
   );
 }
 export function AccountabilityLine({

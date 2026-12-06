@@ -1,11 +1,15 @@
-import { useEffect, useRef, useState } from "react";
+import { useContext, useEffect, useRef, useState } from "react";
 import type { TimerDetail, TimerRepository } from "../../../src/workflow-types";
+import { WorkspaceChannels } from "./workspace";
 import { ApiError } from "./api";
 import { placePath } from "./PlaceDirectory";
 import { RunDetails } from "./RunDetails";
-import { dateTime, runStatus, sameRun, type RunTarget } from "./run-status";
+import { dateTime, sameRun, type RunTarget } from "./run-status";
 import {
   day,
+  runDate,
+  runSentence,
+  timerPlace,
   repositoryExplanation,
   timerExplanation,
   timerHeadline,
@@ -139,6 +143,18 @@ function RepositoryAction({
 export function TimerPanel(props: Props) {
   const { agent, timer, params, navigate, close, row } = props;
   const { read, recentRuns } = timer;
+  const channels = useContext(WorkspaceChannels);
+  const place = timerPlace(
+    timer.place,
+    channels.find((channel) => channel.id === "feishu")?.display_name,
+  );
+  const account = [
+    timer.isSetter ? "你设定" : timer.setter?.name && timer.setter.name + "设定",
+    read.repositories.length > 0 &&
+      "读取范围：" + read.repositories.map((repo) => repo.repo).join("、"),
+  ]
+    .filter(Boolean)
+    .join(" · ");
   const activeRead = timer.status === "active" && read.state !== "normal";
   const mayAct = read.repositories.filter((repo) => timerRepositoryAction(repo));
   const [notice, setNotice] = useState("");
@@ -204,6 +220,7 @@ export function TimerPanel(props: Props) {
     );
   return (
     <DetailPanel
+      focusClose
       onClose={close}
       returnTarget={row}
       escapeScope={row}
@@ -220,7 +237,7 @@ export function TimerPanel(props: Props) {
           )}
         </span>
       }
-      summary={timerExplanation(timer)}
+      summary={timerExplanation(timer, place)}
       actions={
         mayAct.length === 1 && (
           <>
@@ -232,9 +249,7 @@ export function TimerPanel(props: Props) {
       footer={
         source && (
           <div className="access-pager">
-            <TextLink standalone href={source}>
-              回到原会话
-            </TextLink>
+            <TextLink href={source}>回到原会话</TextLink>
             {timer.status !== "stopped" && (
               <span className="detail-note">可在原会话中请求停止这个定时。</span>
             )}
@@ -247,30 +262,33 @@ export function TimerPanel(props: Props) {
         <div className="aoa-section">
           <h2>它读的仓库</h2>{" "}
           <small className="detail-note">
-            {read.totalCount} 个{read.pausedCount > 0 && " · " + read.pausedCount + " 个暂停"}
+            {read.totalCount} 个
+            {read.pausedCount > 0 &&
+              read.pausedCount < read.totalCount &&
+              " · " + read.pausedCount + " 个暂停"}
           </small>
         </div>
-        {read.repositories.map((repo) => (
-          <div key={repo.repo} style={{ paddingBlock: "var(--aoa-space-2)" }}>
-            <RecordRow
-              time={
-                repo.state === "normal"
-                  ? "正常"
-                  : repo.state === "pending_confirmation" ||
-                      repo.next === "reply_to_prompt" ||
-                      repo.next === "request_prompt"
-                    ? "待确认"
-                    : "已暂停"
-              }
-            >
-              <code>{repo.repo}</code>
-              {repositoryExplanation(repo) && (
-                <small className="detail-reason">{repositoryExplanation(repo)}</small>
-              )}
-            </RecordRow>
-            {mayAct.length > 1 && repoAction(repo)}
-          </div>
-        ))}
+        {read.repositories.map((repo) => {
+          const note = repositoryExplanation(repo, place);
+          const state =
+            repo.state === "normal"
+              ? "正常"
+              : repo.state === "pending_confirmation" ||
+                  repo.next === "reply_to_prompt" ||
+                  repo.next === "request_prompt"
+                ? "待确认"
+                : "已暂停";
+          return (
+            <div key={repo.repo} style={{ paddingBlock: "var(--aoa-space-2)" }}>
+              <div className="aoa-panel__title" style={{ justifyContent: "space-between" }}>
+                <code style={{ font: "var(--aoa-type-code)" }}>{repo.repo}</code>
+                <strong style={{ font: "var(--aoa-type-body-strong)" }}>{state}</strong>
+              </div>
+              {note && <p className="aoa-panel__note">{note}</p>}
+              {mayAct.length > 1 && repoAction(repo)}
+            </div>
+          );
+        })}
         {!read.repositories.length && (
           <p>{read.incomplete ? "暂无可显示的仓库。" : "这个定时没有读取仓库。"}</p>
         )}
@@ -288,6 +306,7 @@ export function TimerPanel(props: Props) {
               style={{ borderBlockEnd: "1px solid var(--aoa-line)" }}
             >
               <RecordRow
+                fitTime
                 href={entry.run ? runPath(entry.run) : undefined}
                 onOpen={
                   entry.run
@@ -297,9 +316,9 @@ export function TimerPanel(props: Props) {
                       }
                     : undefined
                 }
-                time={dateTime(entry.at)}
+                time={<span style={{ whiteSpace: "nowrap" }}>{runDate(entry.at)}</span>}
               >
-                {runStatus(entry.outcome).label}
+                {runSentence(entry.outcome)}
               </RecordRow>
             </div>
           ))
@@ -314,10 +333,8 @@ export function TimerPanel(props: Props) {
           paddingTop: "var(--aoa-space-4)",
         }}
       >
-        <p className="detail-note">{timerSchedule(timer)}</p>
-        {(timer.isSetter || timer.setter) && (
-          <p className="detail-note">{timer.isSetter ? "你" : timer.setter?.name}设定</p>
-        )}
+        <p className="detail-note">{timerSchedule(timer, place)}</p>
+        {account && <p>{account}</p>}
       </div>
     </DetailPanel>
   );
