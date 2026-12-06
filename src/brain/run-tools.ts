@@ -33,7 +33,7 @@ import { type PlatformStanding, UNVERIFIABLE_REQUEST, basisHolds, basisOf, freez
 import { AS_HEARD, type Delegation, type Mark, delegationOf, delegationStands, firingOf, firingStands, markNow, markNowOf, markOf, noteMarks, sayLapsed, sayOnScope, tellOnce, toSync, usedWell, writesStand, keptAnchorsHold } from "./delegation";
 import { standingOfMark } from "./revisions";
 import { type WorkEnd, workIs } from "./work";
-import { connector, isOn, type ConnectorTool, type Waiting, isSettled, isWaiting } from "../connectors";
+import { connector, connectorForTool, isOn, type ConnectorTool, type Waiting, isSettled, isWaiting } from "../connectors";
 import type { ReminderGrant, WriteTuple } from "../connectors/types";
 
 import type { Env } from "../env";
@@ -1168,7 +1168,7 @@ export class RunTools {
               // (Noted with the firing's acting basis, as granted: what carries the proposal goes out only while it stands.)
               if (!("error" in made)) noteFiringItem(this.#s, `firing:${run.id}`, acting.delegated.timer, acting.delegated.made, firingItemOf(granted));
               return made;
-            } }), callId: key, sessionKey: String(session.session_key), run: run.id, turnId: this.#s.turns?.from("run", run.id), waits: (interaction) => this.#b.requests.waitsOn(interaction), stillWaits: (request) => this.#b.requests.isWaiting(run.session_id, request), relied: (from, index) => void (from === "said" ? named : relied).add(index), protectRead: under => this.#b.requests.noteSource(run.id, { connector: acting.connector, ...under }), identified: (request, identity, under) => void (identified = { request, identity, under }), outcome: (word) => void (outcome = word), ...(carried ? { resuming: { generation: carried.generation, notAfter, githubOperation } } : {}), ...(after ? { after: { work: after.task, until: after.until, ...(after.on ? { on: after.on } : {}), ...(after.seen ? { seen: after.seen } : {}), ...(after.conditions[name] ? { only_if: after.conditions[name] } : {}), ...(held?.result != null ? { done: true as const } : {}) } } : {}) }, given);
+            } }), callId: key, sessionKey: String(session.session_key), run: run.id, turnId: this.#s.turns?.from("run", run.id), waits: (interaction) => this.#b.requests.waitsOn(interaction), stillWaits: (request) => this.#b.requests.isWaiting(run.session_id, request), relied: (from, index) => void (from === "said" ? named : relied).add(index), protectRead: under => this.#b.requests.noteSource(run.id, { connector: connectorForTool(name), ...under }), identified: (request, identity, under) => void (identified = { request, identity, under }), outcome: (word) => void (outcome = word), ...(carried ? { resuming: { generation: carried.generation, notAfter, githubOperation } } : {}), ...(after ? { after: { work: after.task, until: after.until, ...(after.on ? { on: after.on } : {}), ...(after.seen ? { seen: after.seen } : {}), ...(after.conditions[name] ? { only_if: after.conditions[name] } : {}), ...(held?.result != null ? { done: true as const } : {}) } } : {}) }, given);
           } catch (err) {
             ended("exception");
             throw err;
@@ -1282,7 +1282,7 @@ export class RunTools {
             const byItem = acting.delegated && read ? acting.delegated.grants?.find((each) => `github:${each.repo_id}` === read.identity) : undefined;
             if (byItem && typeof result === "object" && result !== null && !("error" in result)) noteFiringItem(this.#s, `firing:${run.id}`, acting.delegated!.timer, acting.delegated!.made, firingItemOf(byItem));
             if (read && typeof result === "object" && result !== null && !("error" in result)) {
-              this.#b.requests.noteSource(run.id, { connector: acting.connector, tool: name, args: JSON.stringify(read.request), identity: read.identity, ...read.under });
+              this.#b.requests.noteSource(run.id, { connector: connectorForTool(name), tool: name, args: JSON.stringify(read.request), identity: read.identity, ...read.under });
             }
             // Words for the person alone: sent to them directly by the system, and not given to the model.
             if (typeof result === "object" && result !== null && "direct" in result) {

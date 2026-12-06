@@ -20,13 +20,13 @@ export type * from "./types";
 export { DeliveryDeferred, DeliveryGone, DeliveryRejected, DeliveryVoid, isSettled, isWaiting, markOf } from "./types";
 
 const byName = new Map<string, Connector>();
-const toolNames = new Set<string>();
+const toolOwners = new Map<string, string>();
 for (const connector of config.connectors) {
   if (!isConnectorName(connector.name)) throw new Error(`"${connector.name}" cannot be a connector's name`);
   if (byName.has(connector.name)) throw new Error(`two connectors are named "${connector.name}"`);
   for (const tool of connector.tools ?? []) {
-    if (toolNames.has(tool.name) || TOOLS.some((own) => own.name === tool.name)) throw new Error(`two tools are named "${tool.name}"`);
-    toolNames.add(tool.name);
+    if (toolOwners.has(tool.name) || TOOLS.some((own) => own.name === tool.name)) throw new Error(`two tools are named "${tool.name}"`);
+    toolOwners.set(tool.name, connector.name);
     if (tool.effect !== "read" && tool.effect !== "act") throw new Error(`tool "${tool.name}" must declare what it does: read or act`);
     if (!tool.name.startsWith(`${connector.name.replace(/-/g, "_")}_`) || !/^[a-z][a-z0-9_]{2,63}$/.test(tool.name)) throw new Error(`tool "${tool.name}" must be named ${connector.name}_…`);
   }
@@ -36,6 +36,13 @@ for (const name of config.trusted) if (!byName.has(name)) throw new Error(`trust
 const trusted = new Set<string>(config.trusted);
 
 export const connectors: readonly Connector[] = [...byName.values()];
+
+/** Tool names are unique across the deployment, even when served in another conversation. */
+export function connectorForTool(name: string): string {
+  const owner = toolOwners.get(name);
+  if (!owner) throw new Error(`unknown connector tool "${name}"`);
+  return owner;
+}
 
 export function connector(name: string): Connector | undefined {
   return byName.get(name);

@@ -12,26 +12,51 @@ export type ReviewArgs = {
   sha?: string;
 };
 
-export function reviewSourcesVisible(
-  repo: string,
-  sources: { connector?: string; tool?: string; args?: string }[],
-) {
-  return sources.every((source) => {
-    if (source.connector !== "github" || !source.args) return false;
-    let args: Record<string, unknown>;
-    try {
-      args = JSON.parse(source.args);
-    } catch {
-      return false;
-    }
-    if (!args || typeof args.repo !== "string" || args.repo.toLowerCase() !== repo) return false;
-    if (args.what === "api" && typeof args.path === "string")
-      return restrictedSource(repo, args.path.split("?")[0]) === undefined;
-    return (
-      (args.what === "issue" && Number.isSafeInteger(args.number)) ||
-      (args.what === "file" && typeof args.path === "string")
-    );
+type ReviewSource = {
+  connector?: string; tool?: string; args?: string; identity?: string;
+  condition?: string; generation?: number;
+};
+
+function visibleRead(repo: string, source: ReviewSource) {
+  if (source.connector !== "github" || !source.args) return false;
+  let args: Record<string, unknown>;
+  try {
+    args = JSON.parse(source.args);
+  } catch {
+    return false;
+  }
+  if (!args || typeof args.repo !== "string" || args.repo.toLowerCase() !== repo) return false;
+  if (args.what === "api" && typeof args.path === "string")
+    return restrictedSource(repo, args.path.split("?")[0]) === undefined;
+  return (
+    (args.what === "issue" && Number.isSafeInteger(args.number)) ||
+    (args.what === "file" && typeof args.path === "string")
+  );
+}
+
+function guardKey(source: ReviewSource) {
+  if (source.connector !== "github" || typeof source.condition !== "string" || !source.condition ||
+      typeof source.generation !== "number" || !Number.isSafeInteger(source.generation) || source.generation < 0) return undefined;
+  return JSON.stringify([source.condition, source.generation]);
+}
+
+/** A guard can accompany an identified read. An unmatched guard, including discovery, can protect other content. */
+export function visibleReviewSources(repo: string, sources: ReviewSource[]): boolean[] {
+  const reads = sources.map(source => visibleRead(repo, source));
+  const verified = new Set<string>();
+  for (const [index, source] of sources.entries()) {
+    const key = guardKey(source);
+    if (reads[index] && source.tool && source.identity && key) verified.add(key);
+  }
+  return sources.map((source, index) => {
+    if (reads[index] || "args" in source || "tool" in source || "identity" in source) return reads[index];
+    const key = guardKey(source);
+    return key !== undefined && verified.has(key);
   });
+}
+
+export function reviewSourcesVisible(repo: string, sources: ReviewSource[]): boolean {
+  return visibleReviewSources(repo, sources).every(Boolean);
 }
 
 function matches(value: unknown, r: OperationRequest, op: ReviewRequest, ticket: WriteTicket) {

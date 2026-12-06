@@ -2,10 +2,10 @@ import { bindAuthority } from "../connector-authority";
 import { operationContext } from "./github-authority-shadow";
 import { digest } from "./declarations/content";
 import type { Proof } from "./declarations";
-import { reviewSourcesVisible } from "./github-personal-review";
+import { visibleReviewSources } from "./github-personal-review";
 import type { OperationRequest } from "./github-operation";
 
-type Source = Parameters<typeof reviewSourcesVisible>[1][number];
+type Source = Parameters<typeof visibleReviewSources>[1][number];
 
 /** Origin Brain's stored source record and the frozen PR are the only inputs. */
 export async function reviewDisclosure(r: OperationRequest, stored: Source[]) {
@@ -13,11 +13,12 @@ export async function reviewDisclosure(r: OperationRequest, stored: Source[]) {
   const destination = JSON.stringify(["github", r.repoId, r.number]);
   const run = r.origin.run;
   const revision = await digest(stored);
-  const proofs: Proof[] = stored.map((row, index) => ({
+  const visibility = visibleReviewSources(r.repo, stored);
+  const proofs: Proof[] = visibility.map((visible, index) => ({
     source: JSON.stringify([run, index]),
     resource: ctx.resource,
     revision,
-    audiences: reviewSourcesVisible(r.repo, [row]) ? [destination] : [],
+    audiences: visible ? [destination] : [],
   }));
   const ports = bindAuthority(ctx, "github", "account", {
     disclosure: () => (run ? { destination, sources: proofs } : null),

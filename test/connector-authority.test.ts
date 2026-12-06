@@ -6,6 +6,7 @@ import {
   operationContext,
   personalExecutor,
 } from "../src/connectors/github-authority-shadow";
+import { reviewSourcesVisible } from "../src/connectors/github-personal-review";
 import { reviewDisclosure } from "../src/connectors/github-disclosure-shadow";
 import { githubReminderAuthority } from "../src/connectors/github-reminder-authority";
 import { githubReadinessPort, githubReadinessRows } from "../src/connectors/github-readiness";
@@ -131,6 +132,26 @@ describe("host-owned connector observations", () => {
       expect(await ports.resolve(ctx, "account", ["localLogin"])).toBeNull();
       revoked = true;
       expect(await ports.stands(ctx, chosen!)).toBe(false);
+    }
+  });
+
+  it("accepts a guard backed by the same visible read and keeps standalone discovery private", async () => {
+    const guard = { connector: "github", condition: "repo-access", generation: 3 };
+    const read = { ...guard, ...source("/repos/acme/repo/pulls/2/files"), tool: "github_api", identity: "github:42" };
+    const discovery = { ...guard, condition: "github|discovery|place|repo-access" };
+    for (const [rows, expected] of [
+      [[guard, read], true],
+      [[read, guard], true],
+      [[discovery], false],
+      [[read, discovery], false],
+      [[read, { ...guard, generation: 4 }], false],
+      [[read, { ...guard, connector: "feishu" }], false],
+      [[read, { ...guard, tool: "github_api" }], false],
+    ] as const) {
+      const stored = [...rows];
+      expect(reviewSourcesVisible(request.repo, stored)).toBe(expected);
+      const view = await reviewDisclosure(request, stored);
+      expect(await view.ports.mayDisclose(view.ctx, view.proofs, view.destination)).toBe(expected);
     }
   });
 
