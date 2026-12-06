@@ -1,3 +1,4 @@
+import { consoleTimer, requestTimerPrompt, resumeTimer, type TimerResumeInput } from "./console-timer";
 import { projectBindings, type BindingKey } from "./directory-bindings";
 import { BrainChannelDirectory } from "./channel-directory";
 import { directoryPilot } from "../channel-directory-config";
@@ -44,7 +45,7 @@ import { teamWorkflowsEnabled, type Env } from "../env";
 import { type InboundEvent, type Principal, privateSessionKey, scopeName, isPrivateSession, type Target, type WorkerEventKind } from "../events";
 import { messageText, respond } from "../model/openai";
 import { standsInChat } from "../connectors/feishu-docs";
-import { showableReminderGrant } from "../connectors/github-read";
+import { readingIdentity, showableReminderGrant } from "../connectors/github-read";
 import { collectAnchors, delegationOf, sayOnScope, delegationStands, type Mark, markOf, sayLapsed, syncHolders, timersGone, toSync, usedWell, keptAnchorsHold, keptAnchorsNow } from "./delegation";
 import { timerDelegationSummary, UNDELIVERED_FOR_MS, queueNotice, calledOff as confirmCalledOff, noticeText as confirmText, stranded as strandedOf, strandedWake, delivered as confirmDelivered, pendingOf as confirmPending, redact as confirmRedact, undeliverable as confirmUndeliverable } from "./reminder-confirm";
 import { reposIn } from "../connectors/repos-in";
@@ -274,6 +275,7 @@ export class BrainAgent extends DurableObject<Env> {
       },
     });
     this.#tools = new RunTools(this.#store, {
+      timerIndexChanged: () => this.#listed(),
       workflow: (event, call, words) => this.#workflows.use(event, call, words),
       // Read each time: not the value at construction.
       get env() {
@@ -416,9 +418,39 @@ export class BrainAgent extends DurableObject<Env> {
    * registry cannot be told, it is tried again no sooner than a minute later. Beside whatever else
    * is done, and never in its way.
    */
+  #publishingTimers = false;
+  async #publishTimers(scope:string) {
+    const pending = this.#store.rows<{key:string;value:string}>(
+      "SELECT key,value FROM meta WHERE key >= 'timer_index_pending:' AND key < 'timer_index_pending;' LIMIT 64",
+    );
+    if (pending.length) {
+      const retry = Date.now()+60_000;
+      this.#store.setMeta("timer_index_retry",String(retry));
+      // Persist the wake before crossing the Registry RPC boundary.
+      await this.#wakeBy(retry);
+      try {
+        await registry(this.env).indexConsoleTimers(scope,pending.map(row=>row.value));
+      } catch {
+        return;
+      }
+      for (const row of pending) this.#store.sql.exec("DELETE FROM meta WHERE key=?",row.key);
+    }
+    if (this.#store.rows("SELECT 1 FROM meta WHERE key >= 'timer_index_pending:' AND key < 'timer_index_pending;' LIMIT 1").length) {
+      const next = Date.now()+1000;
+      this.#store.setMeta("timer_index_retry",String(next));
+      await this.#wakeBy(next);
+    } else this.#store.sql.exec("DELETE FROM meta WHERE key='timer_index_retry'");
+  }
+
   #listed(): void {
     // Whatever goes wrong in this, also in getting ready to ask, the waking it stands beside goes on as if this were not here.
     try {
+      const scope = this.ctx.id.name;
+      const retry = Number(this.#store.meta("timer_index_retry"));
+      if (scope && retry > 0 && retry <= Date.now() && !this.#publishingTimers) {
+        this.#publishingTimers = true;
+        this.ctx.waitUntil(this.#publishTimers(scope).finally(() => { this.#publishingTimers = false; }));
+      }
       const now = Date.now();
       // (Woken without a name to say: nothing to tell.)
       const name = this.ctx.id.name;
@@ -1032,6 +1064,25 @@ export class BrainAgent extends DurableObject<Env> {
   async directoryPrepare() { return this.#directory ? {changes:this.#directory.prepare(),lag:this.#directory.lag()} : null; }
   async directoryAck(changes: DirectoryChange[]) { return this.#directory?.ack(changes) ?? false; }
 
+  async consoleTimerIds(after: string) {
+    return this.#store.rows<{id: string}>("SELECT id FROM timers WHERE id>? AND json_extract(data,'$.task_id') IS NULL ORDER BY id LIMIT 64", after).map(row => row.id);
+  }
+
+  async consoleTimerView(viewer: ConnectorViewer, id:string, detail:boolean) {
+    const result = await consoleTimer(this.env,this.#store,viewer,id,detail);
+    return result && (result === "unavailable" ? result : detail ? result.detail : result.item);
+  }
+  async consoleRequestTimerPrompt(viewer:ConnectorViewer,input:TimerResumeInput) {
+    const result = await requestTimerPrompt(this.env,this.#store,this.#outbox,viewer,input.id,input);
+    if (result === "queued") await this.#wakeBy(Date.now());
+    return result;
+  }
+  async consoleResumeTimer(viewer: ConnectorViewer, input:TimerResumeInput) {
+    const result = await resumeTimer(this.env,this.#store,viewer,input);
+    if (result === "resumed") await this.#wakeBy(Date.now());
+    return result;
+  }
+
   async legacyWorkflowIndex() {
     return legacyWorkflowIndex(this.#store);
   }
@@ -1057,8 +1108,11 @@ export class BrainAgent extends DurableObject<Env> {
   async pauseRevokedGrant(tenant: string, grant: GrantImpact, revoked: RevokedGrant) {
     if (!teamWorkflowsEnabled(this.env)) return {timers:[],workflows:[]};
     const affected = pauseGrantDependents(this.#store,this.ctx.storage,tenant,grant,revoked,
-      id => this.#workflows.runtime.remove(id),(id,generation,def) => this.#workflows.recovery.paused(id,generation,def));
-    if (affected.workflows.length) await this.#wakeBy(Date.now());
+      id => this.#workflows.runtime.remove(id),(id,generation,def) => this.#workflows.recovery.paused(id,generation,def), id=>{
+      const session=this.#store.rows<{id:string}>("SELECT s.id FROM timers t JOIN sessions s ON s.session_key=t.session_key WHERE t.id=?",id)[0];
+      if (session) sayLapsed(this.#store,this.#outbox,session.id,id);
+    });
+    if (affected.workflows.length || affected.timers.length) await this.#wakeBy(Date.now());
     return affected;
   }
   async authorizationImpact(tenant: string, grant: GrantImpact, visible = true) {
@@ -1142,6 +1196,8 @@ export class BrainAgent extends DurableObject<Env> {
   async #rearm(): Promise<void> {
     const now = Date.now();
     const candidates: number[] = [];
+    const timerIndexAt = Number(this.#store.meta("timer_index_retry"));
+    if (timerIndexAt > 0) candidates.push(Math.max(now,timerIndexAt));
     const directoryAt = this.#directory?.nextWake(now);
     if (directoryAt != null) candidates.push(directoryAt);
     const cancellation = this.#store.stops.nextWakeAt();
@@ -1524,8 +1580,50 @@ export class BrainAgent extends DurableObject<Env> {
     }
   }
 
+  /** Compose one status line for the original audience immediately before delivery. */
+  async #timerPauseLine(idem: string): Promise<{text:string} | "void"> {
+    const record = this.#store.meta("timer_status_notice:"+idem);
+    if (!record) return "void";
+    const {timer,session,place} = JSON.parse(record);
+    const scope = this.#store.scope();
+    const snapshot = () => {
+      const d = delegationOf(this.#store,timer);
+      const row = this.#store.rows<{note:string;status:string;target:string|null}>(
+        "SELECT t.note,t.status,w.target FROM timers t JOIN timer_where w ON w.timer_id=t.id WHERE t.id=?",timer,
+      )[0];
+      if (!d || d.place !== place || row?.target !== place || row.status === "cancelled" || delegationStands(this.#store,timer,d.created_at) !== "live") return;
+      const prefix = "reminder_pause:"+timer+":";
+      const marked = this.#store.rows<{key:string;value:string}>("SELECT key,value FROM meta WHERE key>=? AND key<? ORDER BY key",prefix,prefix+"￿");
+      if (!marked.some(mark => JSON.parse(mark.value).notice === idem)) return;
+      return {d, note:row.note.slice(0,160) || "定时任务", repos:marked.map(mark => mark.key.slice(prefix.length))};
+    };
+    const state = snapshot();
+    if (!state) return "void";
+    const {d} = state;
+    const names:string[] = [];
+    for (const repo of state.repos) {
+      const previous = d.grants?.find(item => item.repo === repo);
+      try {
+        const identity = await readingIdentity(this.env,scope,repo,undefined,true);
+        const id = identity.kind === "public" ? (identity.id ?? (typeof identity.repository === "object" ? identity.repository.id : undefined)) : undefined;
+        if (id !== undefined && (!previous || previous.repo_id === id)) names.push(repo);
+        else if (previous && (scope.kind === "user" || previous.basis.kind === "chat-bound") &&
+          await showableReminderGrant(this.env,scope,d.origin,d.person,place,previous)) names.push(repo);
+      } catch { /* A name that cannot be verified stays out of this audience's line. */ }
+    }
+    if (scope.kind === "chat" && (d.connector !== "feishu" ||
+      await standsInChat(this.env,d.origin.app_id,scope.id,d.person,d.origin.tenant_key) !== "yes")) return "void";
+    const latest = snapshot();
+    if (!latest || latest.d.created_at !== d.created_at) return "void";
+    const visible = names.filter(repo => latest.repos.includes(repo));
+    const line = this.#outbox.notice("timerReadPaused",session);
+    const repos = visible.length ? (/仓库/.test(line) ? "（"+visible.join("、")+"）" : " ("+visible.join(", ")+")") : "";
+    return {text:line.replace(/\{note\}|\{repos\}/g, key => key === "{note}" ? latest.note : repos)};
+  }
+
   /** See OutboxHost.confirmGate. */
   async #confirmGate(idem: string): Promise<{ text: string } | "plain" | "void"> {
+    if (idem.startsWith("timer-read-paused:")) return this.#timerPauseLine(idem);
     // Whether the reminder and what it was set with still stand, as they are now (read again after any wait).
     const standing = (): ReturnType<typeof confirmPending> | undefined => {
       const pending = confirmPending(this.#store, idem);

@@ -32,7 +32,7 @@ const limited = (error: "directory_viewer_quota" | "directory_proof_limited"): P
 const unavailable = (): PageReply => ({ status: 503, body: { error: "temporarily_unavailable" } });
 type Candidate = { key: string; source?: { version: string; repo: string }; binding?: OwnerSummary };
 type Segment = { a: Audience; candidates: Candidate[]; more: boolean };
-type Proof = { visibility: PlaceVisibility; name: string; unverified?: true; exclude?: "large" | "absent" };
+type Proof = { timerVisible?:boolean; visibility: PlaceVisibility; name: string; unverified?: true; exclude?: "large" | "absent" };
 const ok = (
   items: (Place | BindingSummary)[],
   nextCursor: string | null,
@@ -61,6 +61,18 @@ export class DirectoryReads {
   ) {
     this.pages = new DirectoryPages(index.sql);
     this.quota = new DirectoryQuota(index.sql);
+  }
+
+  /** The owning Brain has just verified this native timer's audience. A place handle alone grants no access. */
+  timerPlace(viewer:ConnectorViewer,owner:string,origin:string,name:string,pilot:DirectoryPilot): Place | undefined {
+    if (!viewer.entry || !pilot.viewers.some(seat=>ownedBy(viewer,seat))) return;
+    const {tenant}=viewer, admin=viewer.role==="agentAdmin";
+    const record=this.index.sql.exec<{place:string}>("SELECT place FROM directory_places WHERE tenant=? AND owner=? AND origin=? AND active=1",tenant,owner,origin).toArray()[0];
+    if (!record) return;
+    const a=this.index.audiences(tenant,viewer.entry,viewer.linked?.entry ?? null,admin,"",1,record.place)[0];
+    if (!a) return;
+    const person=entryKey(viewer.entry), gen=JSON.stringify([person,viewer.linked?.generation ?? null,admin]);
+    return {id:this.pages.issue(tenant,person,gen,a),channel:a.channel as Place["channel"],name};
   }
 
   async read(
@@ -184,6 +196,7 @@ export class DirectoryReads {
       return {
         visibility: requireInternal && unknown && !absent ? "unknown" : state !== "external" && !absent,
         ...(unknown && !absent && { unverified: true as const }),
+        timerVisible: state === "internal" && !absent,
         ...(absent && { exclude: "absent" as const }),
         name: state === "internal" ? named.name || "飞书群" : "飞书群",
       };
@@ -292,7 +305,7 @@ export class DirectoryReads {
     }
     // All Brain projections are collected before the last live group checks. Only one verdict is used per audience.
     const proofs: Proof[] = [];
-    for (const { a } of segments) proofs.push(await this.proof(a, viewer, admin, budget));
+    for (const {a} of segments) proofs.push(await this.proof(a,viewer,admin,budget));
     if (budget.exhausted) return limited("directory_proof_limited");
     if (!(await stillCurrent())) return miss();
     const output: (Place | BindingSummary)[] = [];
@@ -336,7 +349,7 @@ export class DirectoryReads {
         });
         if (q.place !== null) scopedPlace = placeFor(q.place, source?.repo);
         for (const c of candidates) {
-          if (q.route === "bindings" && !c.binding) continue;
+          if (q.route === "bindings" && (!c.binding || c.binding.kind==="timer" && proof.timerVisible===false)) continue;
           if (c.source && !sources.some((s) => s.version === c.source!.version)) continue;
           if (output.length === q.limit) break;
           const place = placeFor(this.pages.issue(tenant, person, gen, a, c.source?.version), c.source?.repo);

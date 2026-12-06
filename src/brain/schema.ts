@@ -687,6 +687,12 @@ export const MIGRATIONS: string[] = [
    CREATE TRIGGER IF NOT EXISTS clear_worker_reply_readings AFTER UPDATE OF closed ON outbox
    WHEN OLD.closed IS NULL AND NEW.closed IS NOT NULL AND OLD.ask IS NOT NULL
    BEGIN DELETE FROM worker_reply_readings WHERE ask=OLD.idem; END;`,
+  // Timer status metadata is only needed to compose a pending delivery. The outbox keeps its delivery receipt.
+  `DELETE FROM meta WHERE key IN (SELECT 'timer_status_notice:' || idem FROM outbox
+     WHERE idem GLOB 'timer-read-paused:*' AND status IN ('void','sent','dead','unverified','withdrawn'));
+   CREATE TRIGGER IF NOT EXISTS clear_timer_status_notice AFTER UPDATE OF status ON outbox
+   WHEN NEW.idem GLOB 'timer-read-paused:*' AND NEW.status IN ('void','sent','dead','unverified','withdrawn')
+   BEGIN DELETE FROM meta WHERE key='timer_status_notice:' || NEW.idem; END;`,
 ];
 
 /** What a timer's kept place says of when it was set (timer_where.before): before places were kept (its place is made out as it first fires), or that none could be made out then, and it is to be set anew. */

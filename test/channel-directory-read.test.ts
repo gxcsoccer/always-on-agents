@@ -1,3 +1,4 @@
+import {delivered, noticeIdem, pendings, CONFIRM_FOR_MS} from "../src/brain/reminder-confirm";
 import { env, exports } from "cloudflare:workers";
 import { createExecutionContext, runInDurableObject, waitOnExecutionContext } from "cloudflare:test";
 import worker from "../src/index";
@@ -94,6 +95,7 @@ beforeEach(async () => {
     // Workers in this test file share one registry. Clear just this pilot's previous fixtures.
     const db = s.storage.sql;
     for (const table of [
+      "console_timer_refs",
       "directory_people",
       "directory_handles",
       "directory_cursors",
@@ -153,9 +155,11 @@ it.runIf(env.RUN_OUTCOMES === "record")("1.1 lists the pilot group and its chat-
     expect(place).toMatchObject({ name: "试点群" });
     const bindings = await get("bindings?place=" + encodeURIComponent(place!.id), cookie, true);
     expect(bindings.status).toBe(200);
-    expect((await bindings.json<Page<BindingSummary>>()).items).toEqual([
-      expect.objectContaining({ kind: "timer", standing: "active", place }),
-    ]);
+    const items=(await bindings.json<Page<BindingSummary>>()).items;
+    expect(items).toEqual([expect.objectContaining({kind:"timer",standing:"active",name:"查看进度",place})]);
+    const detail=await get("workflows/"+items[0].detailRef,cookie,true);
+    expect(detail.status).toBe(200);
+    expect(await detail.json()).toMatchObject({id:items[0].id,name:items[0].name,isSetter:false});
   } finally {
     await reg.setConnectorAdmins(tenant, []);
   }
@@ -566,7 +570,7 @@ it("keeps two concurrent pilot seats separate on initial load and refresh", asyn
   expect(calls).toHaveLength(10);
 }, 10000);
 
-it("pages native bindings, keeps group notes private, and drops unknown, foreign and expired handles", async () => {
+it("pages native bindings with one name per visible timer, and drops unknown, foreign and expired handles", async () => {
   const chat = "oc_timers",
     owner = group(chat),
     brain = env.BRAIN.getByName(owner);
@@ -601,10 +605,10 @@ it("pages native bindings, keeps group notes private, and drops unknown, foreign
   provider(() => members(3));
   const first = await (await get("bindings?kind=timer&limit=2")).json<any>();
   expect(first.items.map((b: any) => [b.id, b.standing, b.name, b.setter])).toEqual([
-    ["a", "active", "定时任务", null],
-    ["b", "paused", "定时任务", null],
+    ["a", "active", "Private note", null],
+    ["b", "paused", "Private note", null],
   ]);
-  expect(JSON.stringify(first)).not.toContain("Private note");
+  expect(first.items[0].detailRef).toMatch(/^[a-f0-9]{64}$/);
   const second = await (await get("bindings?kind=timer&limit=2&cursor=" + first.nextCursor)).json<any>();
   expect(second.items.map((b: any) => b.id)).toEqual(["c"]);
   expect(second).not.toHaveProperty("nextCursor");
@@ -656,7 +660,7 @@ it("projects the native pause reason through the grant owner's policy and includ
   const setter = { ...member, subject: "ou_setter" },
     id = "workflow-grant";
   const brain = env.BRAIN.getByName(owner);
-  await runInDurableObject(brain, (_i, state) => {
+  await runInDurableObject(brain, async (_i, state) => {
     const s = new BrainStore(state, "record"),
       def = {
         active: {
@@ -680,13 +684,13 @@ it("projects the native pause reason through the grant owner's policy and includ
       "deciding",
     );
     const view = { tenant, entry: member, role: "member" } as const;
-    const binding = projectBindings(
+    const binding = (await projectBindings(
       s,
       { ...env, TEAM_WORKFLOWS: "dispatch" },
       view,
       originKey({ channel: "feishu_group", realm }),
       [{ kind: "workflow", id }],
-    )[0];
+    ))[0];
     expect(binding.pauseReason).toEqual({ code: "grant_revoked" });
     expect(binding.lastRun).toEqual({ at: 100, outcome: "deciding", run: { scope: owner, turn_id: turn } });
     s.sql.exec(
@@ -695,13 +699,13 @@ it("projects the native pause reason through the grant owner's policy and includ
       turn,
     );
     expect(
-      projectBindings(
+      (await projectBindings(
         s,
         { ...env, TEAM_WORKFLOWS: "dispatch" },
         view,
         originKey({ channel: "feishu_group", realm }),
         [{ kind: "workflow", id }],
-      )[0].lastRun,
+      ))[0].lastRun,
     ).toBeNull();
   });
   const snap = await brain.directoryPrepare();
@@ -725,7 +729,7 @@ it("projects the native pause reason through the grant owner's policy and includ
 it("keeps an ordinary private timer's verified firing outcome when it has no native panel link", async () => {
   const who = { ...web, subject: "web/timer-outcome" },
     owner = tenant + ":user:" + who.subject;
-  await runInDurableObject(env.BRAIN.getByName(owner), (_i, state) => {
+  await runInDurableObject(env.BRAIN.getByName(owner), async (_i, state) => {
     const s = new BrainStore(state, "record"),
       session = privateSessionKey("web", {});
     s.sql.exec(
@@ -744,9 +748,9 @@ it("keeps an ordinary private timer's verified firing outcome when it has no nat
       principal: { kind: "timer", id: "once", explicit: false },
     });
     const view = { tenant, entry: who, role: "member" } as const;
-    const item = projectBindings(s, env, view, originKey({ channel: "web", entry: who }), [
+    const item = (await projectBindings(s, env, view, originKey({ channel: "web", entry: who }), [
       { kind: "timer", id: "once" },
-    ])[0];
+    ]))[0];
     expect(item.lastRun).toEqual({ at: expect.any(Number), outcome: "queued", run: null });
   });
 });
@@ -1354,5 +1358,252 @@ it("finds a repository beyond one parent's bounded source window and enforces in
     "q=old",
   ]) {
     expect((await get("places?" + query)).status).toBe(400);
+  }
+});
+
+it("lists existing timers, verifies the original place, and resumes just the setter's chosen repository", async () => {
+  const chat="oc_fixture_timer_read", owner=group(chat), brain=env.BRAIN.getByName(owner);
+  const id="tmr_fixture_read", target=JSON.stringify({connector:"feishu",address:{app_id:app,chat_id:chat}});
+  const other={...member,subject:"ou_other"};
+  const repo="fixture/public-timer", hidden="fixture/hidden-timer";
+  const delegation={connector:"feishu",origin:{app_id:app,tenant_key:org},person:member.subject,place:target,
+    repos:[repo,hidden],made_from:[],created_at:10,tools:["github_api"],actions:["read","say"]};
+  await runInDurableObject(brain,(_i,state)=>{
+    const s=new BrainStore(state);
+    s.sql.exec("INSERT OR IGNORE INTO sessions(id,session_key,target,created_at,updated_at) VALUES(?,'chat',?,1,1)","session-"+id,target);
+    s.sql.exec("INSERT INTO timers(id,due_at,every_s,note,status,created_at,session_key,delegation) VALUES(?, ?,3600,'共同看到的任务','active',10,'chat',?)",id,Date.now()+86400000,JSON.stringify(delegation));
+    s.sql.exec("INSERT INTO timer_where(timer_id,target) VALUES(?,?)",id,target);
+    s.setMeta("reminder_pause:"+id+":"+repo,JSON.stringify({why:"set before its items were kept",source:"repository",at:100}));
+  });
+  await reg.noteScope(owner);
+  await reg.indexConsoleTimers(owner,[id],true);
+  let present=true, repoId=79, uncertain=false;
+  const calls:string[]=[];
+  provider(()=>uncertain ? new Response("",{status:503}) : yes({items:present ? [member,other].map(m=>({member_id:m.subject})) : [],has_more:false}),calls);
+  const chatFetch=globalThis.fetch;
+  vi.stubGlobal("fetch",async (input:RequestInfo|URL, init?:RequestInit)=>{
+    const u=new URL(input instanceof Request ? input.url : input.toString());
+    if (u.host==="api.github.com") return u.pathname==="/repos/"+repo ? Response.json({id:repoId,full_name:repo,private:false,visibility:"public"}) : new Response("",{status:404});
+    return chatFetch(input,init);
+  });
+  const listing=await (await get("workflows?kind=timer")).json<any>();
+  const listed=listing.items.find((r:any)=>r.id===id);
+  expect(listed).toMatchObject({kind:"timer",name:"共同看到的任务",isSetter:true,read:{totalCount:1,pausedCount:1,incomplete:true}});
+  const path="workflows/"+listed.detailRef;
+  const read=async(who=member)=>await (await get(path,backend(who))).json<any>();
+  const initial=await read(), peer=await read(other);
+  expect(initial.read).toMatchObject({incomplete:true,repositories:[{repo,resume:{basis:"public",repoId:79}}]});
+  expect(peer).toMatchObject({name:initial.name,isSetter:false,read:{incomplete:true,repositories:[{repo,resume:null}]}});
+  expect(JSON.stringify([initial,peer,listed])).not.toContain(hidden);
+  const post=(actor=member, tag=initial.etag,key="recover-1")=>exports.default.fetch(new Request("https://agent.test/v1/agents/"+tenant+"/"+path+
+    "/timer-reads/"+initial.read.repositories[0].resume.itemRef+"/resume",{method:"POST",headers:{...backend(actor),"If-Match":'"'+tag+'"',"Idempotency-Key":key},body:"{}"}));
+  expect((await post(other)).status).toBe(403);
+  const cookie = await directoryWebSession(true);
+  const linked = await (await get(path,cookie,true)).json<any>();
+  expect(linked).toMatchObject({isSetter:false,read:{repositories:[{repo,resume:null}]}});
+  expect(linked).toMatchObject({attention:"viewer",read:{repositories:[{next:"request_prompt"}]}});
+  expect(initial).toMatchObject({attention:"viewer",read:{repositories:[{next:"resume_here"}]}});
+  expect(peer).toMatchObject({attention:"other",read:{repositories:[{next:"wait_for_other"}]}});
+  const linkedList=await (await get("workflows?kind=timer",cookie,true)).json<any>();
+  expect(linkedList.items.find((row:any)=>row.id===id)).toMatchObject({attention:"viewer",isSetter:false});
+  const linkedPost = await exports.default.fetch(new Request("https://agent.test/v1/web/agents/"+tenant+"/"+path+
+    "/timer-reads/"+initial.read.repositories[0].resume.itemRef+"/resume", {method:"POST",headers:{...cookie,Origin:"https://agent.test",
+      "X-AOA-Web":"1","Content-Type":"application/json","If-Match":'"'+linked.etag+'"',"Idempotency-Key":"linked"},body:"{}"}));
+  expect(linkedPost.status).toBe(403);
+  await runInDurableObject(brain,(_i,state)=>new BrainStore(state).setMeta("reminder_pause:"+id+":"+hidden,
+    JSON.stringify({why:"name moved",at:20})));
+  const afterHiddenChange = await read();
+  expect(afterHiddenChange.etag).toBe(initial.etag);
+  expect(afterHiddenChange.read).toEqual(initial.read);
+  expect(afterHiddenChange.read).not.toHaveProperty("hiddenCount");
+  const requestPrompt=(tag=linked.etag,key="linked-prompt") => exports.default.fetch(new Request(
+    "https://agent.test/v1/web/agents/"+tenant+"/"+path+"/timer-reads/"+linked.read.repositories[0].itemRef+"/request-prompt",
+    {method:"POST",headers:{...cookie,Origin:"https://agent.test","X-AOA-Web":"1","Content-Type":"application/json",
+      "If-Match":'"'+tag+'"',"Idempotency-Key":key},body:"{}"}));
+  expect((await requestPrompt()).status).toBe(202);
+  expect((await requestPrompt()).status).toBe(202);
+  const pendingView=await (await get(path,cookie,true)).json<any>();
+  const perItem=await requestPrompt(pendingView.etag,"another-key");
+  expect(perItem.status).toBe(429);
+  expect(Number(perItem.headers.get("Retry-After"))).toBeGreaterThan(55);
+  expect(Number(perItem.headers.get("Retry-After"))).toBeLessThanOrEqual(60);
+  await runInDurableObject(brain,(_i,state)=>{
+    const store=new BrainStore(state), rateKey="timer_prompt_rate:session-"+id;
+    const recent=JSON.parse(store.meta(rateKey)!);
+    const others=[1,2,3,4].map(i=>({timer:"prior",repo:"private-fixture-"+i,at:Date.now()-120_000}));
+    store.setMeta(rateKey,JSON.stringify([...others,...recent]));
+  });
+  const perConversation=await requestPrompt(pendingView.etag,"hourly-limit");
+  expect(perConversation.status).toBe(429);
+  expect(Number(perConversation.headers.get("Retry-After"))).toBeGreaterThan(3475);
+  expect(Number(perConversation.headers.get("Retry-After"))).toBeLessThanOrEqual(3480);
+  const notice=await runInDurableObject(brain,(_i,state)=>{
+    const store=new BrainStore(state);
+    expect(JSON.parse(store.rows<{delegation:string}>("SELECT delegation FROM timers WHERE id=?",id)[0].delegation).grants).toBeUndefined();
+    const queued=pendings(store).filter(p=>p.timer===id && p.state==="asked");
+    expect(queued).toHaveLength(1);
+    delivered(store,noticeIdem(queued[0].id),"feishu:message:fixture",Date.now());
+    return queued[0].id;
+  });
+  const linkedWithNotice=async ()=>(await (await get(path,cookie,true)).json<any>()).read.repositories[0];
+  expect(await linkedWithNotice()).toMatchObject({next:"reply_to_prompt",promptExpiresAt:expect.any(Number),resume:null});
+  await runInDurableObject(brain,(_i,state)=>state.storage.sql.exec(
+    "UPDATE meta SET value=json_set(value,'$.delivered.at',?) WHERE key=?",Date.now()-CONFIRM_FOR_MS-1,noticeIdem(notice)).toArray());
+  expect(await linkedWithNotice()).toMatchObject({next:"request_prompt"});
+  await runInDurableObject(brain,(_i,state)=>state.storage.sql.exec("DELETE FROM meta WHERE key=?",noticeIdem(notice)).toArray());
+  uncertain=true;
+  const partial=await get("workflows?kind=timer");
+  expect(partial.status).toBe(200);
+  expect(await partial.json()).toMatchObject({items:[],incomplete:true});
+  expect((await get(path)).status).toBe(503);
+  uncertain=false;
+  repoId=80;
+  expect((await post()).status).toBe(412);
+  repoId=79;
+  present=false;
+  expect((await post()).status).toBe(404);
+  expect((await get(path)).status).toBe(404);
+  present=true;
+  expect((await post(member,"0".repeat(64))).status).toBe(412);
+  expect(await (await post()).json()).toEqual({state:"resumed"});
+  expect(await (await post()).json()).toEqual({state:"resumed"});
+  expect((await post(member,"0".repeat(64))).status).toBe(409);
+  expect(await read()).toMatchObject({attention:null,read:{state:"normal",totalCount:1,pausedCount:0,incomplete:true}});
+  const grants=await runInDurableObject(brain,(_i,state)=>JSON.parse(state.storage.sql.exec<{delegation:string}>("SELECT delegation FROM timers WHERE id=?",id).one().delegation));
+  expect(grants.grants.map((g:any)=>g.repo)).toEqual([repo]);
+  expect(grants.legacy).toBe(true);
+},20000);
+
+it("bounds legacy timer indexing to two owner pages per alarm and persists a partial owner's cursor", async () => {
+  const isolated = tenant+"-old-timers";
+  const scopes = ["a","b","c"].map(id => isolated+":user:"+id);
+  for (const scope of scopes) {
+    await reg.noteScope(scope);
+    await runInDurableObject(env.BRAIN.getByName(scope),(_,s)=>{
+      for (let i=0;i<65;i++) s.storage.sql.exec(
+        "INSERT INTO timers(id,due_at,note,created_at,session_key) VALUES(?,1,'fixture',1,'session')", "old-"+String(i).padStart(2,"0"));
+    });
+  }
+  expect(await reg.scheduleTimerBackfill(isolated)).toBe(true);
+  const count = () => runInDurableObject(reg,(_,s)=>s.storage.sql.exec<{n:number}>(
+    "SELECT count(*) AS n FROM console_timer_refs WHERE tenant=?",isolated).one().n);
+  expect(await count()).toBe(0);
+  const tick = () => runInDurableObject(reg,async(instance,s)=>{
+    s.storage.sql.exec("UPDATE console_timer_backfill SET due=0 WHERE tenant=?",isolated);
+    s.storage.sql.exec("UPDATE console_timer_scan_progress SET retry=0 WHERE scope LIKE ?",isolated+":%");
+    await instance.alarm();
+  });
+  await tick();
+  expect(await count()).toBe(128);
+  for(let i=0;i<4;i++) await tick();
+  expect(await count()).toBe(195);
+  expect(await reg.scheduleTimerBackfill(isolated)).toBe(false);
+});
+
+it("checks two timer candidates per list request and pages past groups the viewer has left", async () => {
+  for (let i=0;i<4;i++) {
+    const chat="oc_page_timer_"+i, scope=group(chat), id="tmr_page_"+i;
+    const target=JSON.stringify({connector:"feishu",address:{app_id:app,chat_id:chat}});
+    const d={connector:"feishu",person:member.subject,origin:{app_id:app,tenant_key:org},
+      place:target,created_at:1,repos:[],grants:[],made_from:[]};
+    await runInDurableObject(env.BRAIN.getByName(scope),(_,state)=>{
+      const sql=state.storage.sql;
+      sql.exec("INSERT INTO timers(id,due_at,note,created_at,session_key,delegation) VALUES(?,100,'fixture',1,'chat',?)",id,JSON.stringify(d));
+      sql.exec("INSERT INTO timer_where(timer_id,target) VALUES(?,?)",id,target);
+    });
+    await reg.indexConsoleTimers(scope,[id],true);
+  }
+  const [first]=await reg.consoleTimerCandidates(tenant,"");
+  const calls:string[]=[];
+  provider(url=>members(url.pathname.includes(first.scope.split(":").at(-1)!) ? 0 : 2),calls);
+  const page=await (await get("workflows?kind=timer")).json<any>();
+  expect(page.items).toHaveLength(1);
+  expect(calls.filter(path=>path.endsWith("/members"))).toHaveLength(2);
+  const next=await (await get("workflows?kind=timer&cursor="+encodeURIComponent(page.nextCursor))).json<any>();
+  expect(next.items).toHaveLength(2);
+  expect(next.nextCursor).toBeUndefined();
+  expect(calls.filter(path=>path.endsWith("/members"))).toHaveLength(4);
+});
+
+it.each(["recover","abandon"] as const)("reports the state of a failing legacy timer scan: %s", async (outcome) => {
+  const isolated=tenant+"-failed-"+outcome, scope=isolated+":user:old", id="tmr_fixture_failed_scan";
+  const key=(await reg.createTenant(isolated,"Scan fixture")).api_key;
+  const read=async(kind:string)=> (await exports.default.fetch(new Request("https://agent.test/v1/agents/"+isolated+"/workflows?kind="+kind,
+    {headers:{Authorization:"Bearer "+key,"X-Aoa-Viewer":JSON.stringify({entry:{issuer:"web",realm:isolated,subject:"web/test"}})}}))).json<any>();
+  expect(await read("timer")).toEqual({items:[]});
+  await reg.noteScope(scope);
+  await runInDurableObject(env.BRAIN.getByName(scope),(_,state)=>state.storage.sql.exec(
+    "INSERT INTO timers(id,due_at,note,created_at,session_key) VALUES(?,1,'test',1,'session')",id).toArray());
+  await runInDurableObject(reg,(_,s)=>s.storage.sql.exec(
+    "CREATE TRIGGER unavailable_timer_fixture BEFORE INSERT ON console_timer_refs WHEN NEW.timer='tmr_fixture_failed_scan' BEGIN SELECT RAISE(ABORT,'fixture temporarily unavailable'); END;").toArray());
+  try {
+    expect(await read("timer")).toEqual({items:[],incomplete:true});
+    expect(await read("workflow")).toEqual({items:[]});
+    const tick=()=>runInDurableObject(reg,async(instance,s)=>{
+      s.storage.sql.exec("UPDATE console_timer_backfill SET due=0 WHERE tenant=?",isolated);
+      s.storage.sql.exec("UPDATE console_timer_scan_progress SET retry=0 WHERE scope=?",scope);
+      await instance.alarm();
+    });
+    const progress=()=>runInDurableObject(reg,(_,s)=>s.storage.sql.exec<{attempts:number;first_failed_at:number;abandoned_at:number|null;retry:number|null}>(
+      "SELECT f.*,p.retry FROM console_timer_scan_failures f LEFT JOIN console_timer_scan_progress p USING(scope) WHERE f.scope=?",scope).toArray()[0]);
+    for (let i=0;i<3;i++) {
+      const before=Date.now();
+      await tick();
+      const failure=await progress();
+      expect(failure).toMatchObject({attempts:i+1,abandoned_at:null});
+      expect(failure.retry).toBeGreaterThanOrEqual(before+60_000*2**i);
+    }
+    expect(await read("timer")).toEqual({items:[],incomplete:true});
+    if (outcome==="recover") {
+      await runInDurableObject(reg,(_,s)=>s.storage.sql.exec("DROP TRIGGER unavailable_timer_fixture").toArray());
+      await tick();
+      expect(await reg.consoleTimerCandidates(isolated,"")).toMatchObject([{scope,timer:id}]);
+      expect(await progress()).toBeUndefined();
+      expect(await reg.scheduleTimerBackfill(isolated)).toBe(false);
+    } else {
+      await runInDurableObject(reg,(_,s)=>s.storage.sql.exec(
+        "UPDATE console_timer_scan_failures SET first_failed_at=?,attempts=10 WHERE scope=?",Date.now()-23*3_600_000,scope).toArray());
+      const before=Date.now();
+      await tick();
+      expect((await progress()).retry).toBeGreaterThanOrEqual(before+6*3_600_000);
+      await runInDurableObject(reg,(_,s)=>s.storage.sql.exec(
+        "UPDATE console_timer_scan_failures SET first_failed_at=first_failed_at-3600001 WHERE scope=?",scope).toArray());
+      await tick();
+      const abandoned=await progress();
+      expect(abandoned).toMatchObject({attempts:12,abandoned_at:expect.any(Number),retry:0});
+      expect(await read("timer")).toEqual({items:[],incomplete:true});
+      expect(await read("workflow")).toEqual({items:[]});
+      const queued=()=>runInDurableObject(reg,(_,s)=>s.storage.sql.exec(
+        "SELECT 1 FROM console_timer_backfill WHERE tenant=?",isolated).toArray().length);
+      expect(await queued()).toBe(0);
+      await reg.indexConsoleTimers(scope,["published-separately"]);
+      expect(await reg.scheduleTimerBackfill(isolated)).toBe(true);
+      expect(await queued()).toBe(0);
+      await reg.noteScope(scope);
+      expect(await queued()).toBe(1);
+      await tick();
+      expect(await progress()).toMatchObject({attempts:13,abandoned_at:abandoned.abandoned_at,first_failed_at:abandoned.first_failed_at});
+      await reg.noteScope(scope);
+      expect(await queued()).toBe(0);
+      expect(await reg.scheduleTimerBackfill(isolated)).toBe(true);
+      await runInDurableObject(reg,(_,s)=>{
+        s.storage.sql.exec("DROP TRIGGER unavailable_timer_fixture");
+        s.storage.sql.exec("UPDATE console_timer_scan_failures SET last_recovery_at=last_recovery_at-3600001 WHERE scope=?",scope);
+      });
+      await runInDurableObject(env.BRAIN.getByName(scope),(_,state)=>{
+        for (let n=0;n<64;n++) state.storage.sql.exec("INSERT INTO timers(id,due_at,note,created_at,session_key) VALUES(?,1,'test',1,'session')","a-legacy-"+n);
+      });
+      await reg.noteScope(scope);
+      await tick();
+      expect(await progress()).toMatchObject({abandoned_at:abandoned.abandoned_at});
+      expect(await reg.scheduleTimerBackfill(isolated)).toBe(true);
+      await tick();
+      expect(await reg.scheduleTimerBackfill(isolated)).toBe(false);
+      expect(await progress()).toBeUndefined();
+      expect(await runInDurableObject(reg,(_,s)=>s.storage.sql.exec<{n:number}>(
+        "SELECT count(*) AS n FROM console_timer_refs WHERE scope=?",scope).one().n)).toBe(66);
+    }
+  } finally {
+    await runInDurableObject(reg,(_,s)=>s.storage.sql.exec("DROP TRIGGER IF EXISTS unavailable_timer_fixture").toArray());
   }
 });

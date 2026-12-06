@@ -1,5 +1,6 @@
 import type { Entry } from "./connectors/declarations";
 import type { ScopeKind } from "./events";
+import type { BindingSummary, Place } from "./channel-directory-types";
 import type { RunOutcome, RunReference } from "./run-panel";
 
 export type TurnOutcome = RunOutcome;
@@ -44,6 +45,43 @@ export type OperationalWorkflowDetail = Pick<WorkflowDetail, "id" | "status" | "
   view: "operational";
 };
 export type WorkflowDetailResponse = WorkflowDetail | OperationalWorkflowDetail;
+
+export type TimerReadReason =
+  | "legacy_basis_missing" | "authorization_lapsed" | "authorization_refused" | "account_changed"
+  | "repository_unavailable" | "repository_identity_changed" | "repository_became_private"
+  | "installation_changed" | "chat_binding_changed" | "confirmation_withdrawn"
+  | "awaiting_confirmation" | "basis_changed" | "unknown";
+export type TimerNotice = "none" | "queued" | "delivered" | "undelivered" | "unverified";
+export type TimerReadSummary = {
+  incomplete?: true;
+  state: "normal" | "partly_paused" | "all_paused";
+  firstPausedAt: number | null;
+  notice: TimerNotice;
+  pausedCount: number;
+  totalCount: number;
+};
+export type TimerRepository = {
+  repo: string;
+  state: "normal" | "paused" | "pending_confirmation";
+  reason: TimerReadReason | null;
+  firstPausedAt: number | null;
+  notice: TimerNotice;
+  can: { resume: boolean };
+  next: "resume_here" | "reply_to_prompt" | "request_prompt" | "wait_for_delivery" | "wait_for_access" | "wait_for_other" | null;
+  promptExpiresAt?: number;
+  itemRef?: string;
+  resume: null | { itemRef: string; basis: "public" | "chat_installation" | "personal"; repoId: number; accountLogin?: string };
+};
+export type TimerListItem = {
+  kind: "timer"; id: string; detailRef: string; name: string; status: WorkflowItem["status"];
+  attention: "viewer" | "other" | null;
+  setter: BindingSummary["setter"]; isSetter: boolean; place?: Place; lastRun: BindingSummary["lastRun"];
+  schedule: { nextDueAt: number | null; repeatEverySeconds: number | null };
+  read: TimerReadSummary;
+};
+export type TimerDetail = TimerListItem & { etag: string; read: TimerReadSummary & { repositories: TimerRepository[] } };
+export type WorkflowFeedItem = TimerListItem | (WorkflowItem & { kind?: "workflow" });
+export type WorkflowFeedDetail = TimerDetail | (WorkflowDetailResponse & { kind?: "workflow" });
 
 export type Affects = {
   hasHiddenDependents?: true;

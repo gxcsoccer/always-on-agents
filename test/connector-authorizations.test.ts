@@ -421,7 +421,8 @@ describe("workflow console", () => {
     expect(first.items[0].runsAs).not.toHaveProperty("memberId");
     expect(first.items.map((r:any) => r.id)).toEqual(groupIds.slice(0,20));
     expect(await (await flows(member,"?cursor=" + first.nextCursor)).json()).toMatchObject({items:[{id:groupIds[20]}]});
-    expect(await (await flows(outsider)).json()).toEqual({items:[]});
+    expect(await (await flows(outsider)).json()).toMatchObject({items:[]});
+    expect(await (await flows(outsider,"?kind=workflow")).json()).toEqual({items:[]});
     expect((await flows(member,"/"+privateId)).status).toBe(404);
     expect((await flows(owner,"/"+privateId)).status).toBe(200);
     expect((await flows(outsider,"/"+privateId,{admin:true})).status).toBe(403);
@@ -494,20 +495,25 @@ describe("workflow console", () => {
     const timer=crypto.randomUUID(), now=Date.now(), due=now+3600000;
     const authority=await grant.sees(PUBLIC,world.repos.get(PUBLIC)!.id);
     await runInDurableObject(brain,(_,s) => {
+      const session = s.storage.sql.exec<{session_key:string;target:string}>("SELECT session_key,target FROM sessions WHERE target IS NOT NULL LIMIT 1").one();
       const d = {connector:"feishu",person:person.openId,origin:{app_id:person.who.chat_app_id,tenant_key:person.who.tenant_key},
-        made_from:[],created_at:now,tools:["github_read"],place:null,repos:[PUBLIC],
+        made_from:[],created_at:now,tools:["github_read"],place:session.target,repos:[PUBLIC],
         grants:[{repo:PUBLIC,setter:person.openId,basis:{kind:"personal",account:authority.account,generation:authority.generation,mark:authority.mark}}]};
-      s.storage.sql.exec("INSERT INTO timers(id,due_at,session_key,note,delegation,created_at) VALUES(?,?,?,?,?,?)",timer,due,"session","Reminder",JSON.stringify(d),now);
+      s.storage.sql.exec("INSERT INTO timers(id,due_at,session_key,note,delegation,created_at) VALUES(?,?,?,?,?,?)",timer,due,session.session_key,"Reminder",JSON.stringify(d),now);
+      s.storage.sql.exec("INSERT INTO timer_where(timer_id,target) VALUES(?,?)",timer,session.target);
     });
     await db().indexWorkflowPlace(scope,[],[await grantName(person.who)]);
     const headers=backend(entry(person)), [mine]=(await list(headers)).authorizations;
     expect(await (await revoke(headers,mine.id,mine.authorization.version!)).json()).toMatchObject({affects:{timers:[{id:timer,name:"Reminder"}]}});
+    const episode=()=>runInDurableObject(brain,(_,s)=>s.storage.sql.exec("SELECT 1 FROM delegation_told WHERE timer_id=? AND kind='lapse'",timer).toArray().length);
     const status=()=>runInDurableObject(brain,(_,s)=>s.storage.sql.exec<{status:string}>("SELECT status FROM timers WHERE id=?",timer).one().status);
     await brain.resumeAuthorizationTimers(tenant,await grantName(person.who),String(person.account+1),authority.generation+1);
     expect(await status()).toBe("paused");
+    expect(await episode()).toBe(1);
     await authorised(person);
     await runInDurableObject(grant,(instance:any)=>instance.alarm());
     expect(await status()).toBe("active");
+    expect(await episode()).toBe(0);
     await runInDurableObject(brain,(_,s)=>{
       const timers = new Timers(new BrainStore(s));
       timers.fire(due);
@@ -540,14 +546,15 @@ describe("workflow console", () => {
     const first = await revoke(headers,mine.id,mine.authorization.version!);
     expect(await first.json()).toEqual({id:mine.id,state:"revoked",affects});
     const pauseReason = {code:"grant_revoked",authorization:{id:mine.id,member:owner.openId}};
-    expect(await (await flows(owner,"/"+id)).json()).toMatchObject({status:"paused",generation:2,pausedAt:expect.any(Number),pauseReason});
+    const pausedWorkflow = await (await flows(owner,"/"+id)).json<{pausedAt:number}>();
+    expect(pausedWorkflow).toMatchObject({status:"paused",generation:2,pausedAt:expect.any(Number),pauseReason});
     expect(await (await flows(owner,"/"+paused)).json()).toMatchObject({status:"paused",pauseReason});
     for (const [independent,identity] of [[installation,"installation"],[open,"public"]])
       expect(await (await flows(owner,"/"+independent)).json()).toMatchObject({status:"active",generation:1,runsAs:{kind:identity}});
     const ended = await runInDurableObject(deployment.BRAIN.getByName(scope),(_,state) =>
       state.storage.sql.exec<{status:string;data:string}>("SELECT status,data FROM timers WHERE id=?",timer).one());
     expect(ended.status).toBe("paused");
-    expect(JSON.parse(ended.data).pauseReason).toEqual(pauseReason);
+    expect(JSON.parse(ended.data).pauseReason).toEqual({...pauseReason,at:pausedWorkflow.pausedAt});
     expect(await (await revoke(headers,mine.id,mine.authorization.version!)).json()).toEqual({id:mine.id,state:"revoked",affects});
   });
   it("shows the last twenty actual turns, UTC charges, real work references and unknown legacy usage", async () => {

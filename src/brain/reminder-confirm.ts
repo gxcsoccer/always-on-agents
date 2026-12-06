@@ -11,7 +11,7 @@
  * item, once.
  */
 import type { ReminderGrant } from "../connectors/types";
-import { type Mark, delegationOf, delegationStands } from "./delegation";
+import { type Delegation, type Mark, delegationOf, delegationStands } from "./delegation";
 import { firingBasisOf, firingHolds } from "./basis";
 import { placeOf } from "./reminders";
 import { standingOfMark } from "./revisions";
@@ -39,6 +39,7 @@ export type PendingConfirm = {
   why?: string;
   /** The firing it was paused in (for a reminder that is over: made up for once). */
   firing: string;
+  requestedBy?: string[];
   at: number;
   /** As delivered: the message's own name and when it was sent. Until then nothing confirms it. */
   delivered?: { subject: string | null; at: number };
@@ -88,6 +89,33 @@ const pauseKey = (timer: string, repo: string) => `${PAUSE}${timer}:${repo}`;
 /** Keeps an item paused (see the table above). */
 export function pause(store: BrainStore, timer: string, repo: string, why: string, source?: string): void {
   store.sql.exec("INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)", pauseKey(timer, repo), JSON.stringify({ why, source, at: Date.now() }));
+}
+
+/** A delivery belongs to one uninterrupted pause, even after the reply window closes. */
+export function pauseNotice(store:BrainStore,timer:string,repo:string) {
+  const mark=store.meta(pauseKey(timer,repo));
+  if (!mark) return;
+  const {at,notice}=JSON.parse(mark);
+  const latest=pendings(store).filter(p=>p.timer===timer && p.item.repo===repo && p.at>=at && p.state!=="used" && p.state!=="void").sort((a,b)=>b.at-a.at)[0];
+  const idem=notice ?? (latest && noticeIdem(latest.id));
+  if (!idem) return;
+  const status=store.rows<{status:string}>("SELECT status FROM outbox WHERE idem=?",idem)[0]?.status;
+  return {status:status ?? (latest?.state==="undelivered" ? "dead":null), delivered:!!latest?.delivered, neutral:!!notice};
+}
+
+export function queuePausedStatus(store:BrainStore,outbox:Pick<Outbox,"notice"|"notify">,timer:string,repo:string,session:string,place:string) {
+  const key=pauseKey(timer,repo), mark=store.meta(key);
+  if (!mark) return;
+  const old = JSON.parse(mark);
+  const prefix = pauseKey(timer,"");
+  const previous = store.rows<{notice:string}>(
+    `SELECT o.idem AS notice FROM meta m JOIN outbox o ON o.idem=json_extract(m.value,'$.notice')
+      WHERE m.key>=? AND m.key<? AND o.status<>'void' ORDER BY m.key LIMIT 1`,prefix,prefix+"￿",
+  )[0]?.notice;
+  const idem = previous ?? "timer-read-paused:"+crypto.randomUUID();
+  store.setMeta(key,JSON.stringify({...old,notice:idem}));
+  if (!previous) store.setMeta("timer_status_notice:"+idem,JSON.stringify({timer,session,place}));
+  outbox.notify(idem,session,null,outbox.notice("timerReadPaused",session),undefined,{target:place});
 }
 
 /** How an item stands, by the one table. */
@@ -184,16 +212,24 @@ export function delivered(store: BrainStore, idem: string, subject: string | und
  * for them in this conversation and place, delivered before the reply was written. "none", or "which" where more than
  * one could be meant.
  */
-export function answered(store: BrainStore, person: string, session: string, place: string | null, reply: { repliesTo?: string; at?: number; /** The notice the model takes the reply to mean (its reading is trusted; everything else is checked here). */ notice?: string }, now = Date.now()): PendingConfirm | "none" | "which" {
+export function answered(store: BrainStore, person: string, session: string, place: string | null, reply: { repliesTo?: string; at?: number; /** The notice the model takes the reply to mean (its reading is trusted; everything else is checked here). */ notice?: string }, now = Date.now()): PendingConfirm | "none" | "which" | "newer_delivered" | "newer_pending" {
   // (Each by the place it was asked in, as the conversation names it: one whose place cannot be told is not guessed at.)
   const here = placeOf(place);
-  const open = pendings(store).filter((each) => each.state === "asked" && each.setter === person && each.session_id === session && here !== undefined && placeOf(each.place) === here && each.delivered !== undefined && now < each.delivered.at + CONFIRM_FOR_MS);
+  const addressed = pendings(store).filter((each) => each.setter === person && each.session_id === session && here !== undefined && placeOf(each.place) === here);
+  const open = addressed.filter((each) => each.state === "asked" && each.delivered !== undefined && now < each.delivered.at + CONFIRM_FOR_MS);
   // A direct reply answers the notice it replies to, and nothing else: one that replies to anything else answers none.
   // (The model taking it to mean another notice than the one it replies to: the cues disagree, and which is asked.)
   if (reply.repliesTo) {
     const direct = open.find((each) => each.delivered!.subject === reply.repliesTo);
     if (direct && reply.notice !== undefined && reply.notice !== direct.id) return "which";
-    return direct ?? "none";
+    if (direct) return direct;
+    const old = addressed.find(each => each.state === "void" && each.delivered?.subject === reply.repliesTo);
+    if (old) {
+      const replacement = addressed.find(each => each.state === "asked" && each.timer === old.timer && each.made === old.made && each.item.repo === old.item.repo && each.at >= old.at);
+      if (replacement?.delivered && now < replacement.delivered.at + CONFIRM_FOR_MS) return "newer_delivered";
+      if (replacement && !replacement.delivered && now < replacement.at + UNDELIVERED_FOR_MS) return "newer_pending";
+    }
+    return "none";
   }
   // Quoting none: only by when it was written, as the chat service says (not when it arrived), after the notice was delivered;
   // and, where the model says which notice it means, only that one (still open, theirs, here).
@@ -220,31 +256,53 @@ export function confirm(store: BrainStore, id: string, mark: Mark, now = Date.no
     if (delegationStands(store, pending.timer, pending.made) !== "live") return { ok: false as const, why: "over" as const };
     if (standingOfMark(store, mark) !== "stands") return { ok: false as const, why: "withdrawn" as const };
     const item: ReminderGrant = { ...pending.item, confirmed_by: mark };
-    const grants = [...(d.grants ?? []).filter((each) => each.repo !== item.repo), item];
-    store.sql.exec("UPDATE timers SET delegation = ? WHERE id = ?", JSON.stringify({ ...d, grants, ...(d.grants === undefined ? { legacy: true } : {}) }), pending.timer);
     put(store, { ...pending, state: "used" });
-    store.sql.exec("DELETE FROM meta WHERE key = ?", pauseKey(pending.timer, item.repo));
+    const redo = installItem(store, pending.timer, d, item, timer, pending.firing);
+    return { ok: true as const, redo };
+  });
+}
+
+
+/** Commit the exact item approved by either the original chat reply or a verified console action. */
+function installItem(store: BrainStore, timerId: string, d: Delegation, item: ReminderGrant,
+  timer: {status:string; every_s:number|null}, source?: string) {
+    const grants = [...(d.grants ?? []).filter((each) => each.repo !== item.repo), item];
+    store.sql.exec("UPDATE timers SET delegation = ? WHERE id = ?", JSON.stringify({ ...d, grants, ...(d.grants === undefined ? { legacy: true } : {}) }), timerId);
+    store.sql.exec("DELETE FROM meta WHERE key = ?", pauseKey(timerId, item.repo));
     // A reminder that fired once and is over (never one that repeats and ended): that one item made up for, once (by the firing's own name and the item's).
     const redo = timer.status === "done" && timer.every_s === null;
-    if (redo) {
-      const firing = store.rows<{ session_key: string; text: string | null; data: string | null }>("SELECT session_key, text, data FROM inbox WHERE source = 'timer' AND source_id = ?", pending.firing)[0];
+    if (redo && source) {
+      const firing = store.rows<{ session_key: string; text: string | null; data: string | null }>("SELECT session_key, text, data FROM inbox WHERE source = 'timer' AND source_id = ?", source)[0];
       if (firing) {
         const data = JSON.parse(firing.data ?? "{}") as Record<string, unknown>;
         store.insertEvent({
           source: "timer",
-          source_id: `${pending.firing}:redo:${item.repo}`,
+          source_id: `${source}:redo:${item.repo}`,
           kind: "timer",
           session_key: firing.session_key,
-          principal: { kind: "timer", id: pending.timer, explicit: false },
+          principal: { kind: "timer", id: timerId, explicit: false },
           text: `${firing.text ?? ""}\n  (made up for, once, for ${item.repo} alone, which could not be read when this reminder fired: only what concerns ${item.repo}; everything else of it was done then and is not to be done again)`,
           data: { ...data, redo: item.repo },
         });
       }
     }
-    return { ok: true as const, redo };
-  });
+    return redo;
 }
 
+/** Called inside the Brain transaction, after checking the setter, original place, basis and version. */
+export function confirmConsoleItem(store: BrainStore, timer: string, item: ReminderGrant) {
+  const d = delegationOf(store,timer);
+  const row = store.rows<{status:string;every_s:number|null}>("SELECT status,every_s FROM timers WHERE id=?",timer)[0];
+  if (!row || !d || !d.repos.includes(item.repo) && !d.grants?.some(g=>g.repo===item.repo) ||
+      delegationStands(store,timer,d.created_at)!=="live") return false;
+  const notices = pendings(store).filter(p=>p.timer===timer && p.made===d.created_at && p.item.repo===item.repo);
+  const source = row.status==="done" && row.every_s===null ? store.rows<{source_id:string}>(
+    "SELECT source_id FROM inbox WHERE source='timer' AND kind='timer' AND json_extract(principal,'$.id')=? AND json_extract(data,'$.redo') IS NULL ORDER BY id LIMIT 1",timer)[0]?.source_id : undefined;
+  if (row.status === "done" && (row.every_s !== null || !source)) return false;
+  for (const p of notices) if (p.state==="asked" || p.state==="redacted") put(store,{...p,state:"void"});
+  installItem(store,timer,d,item,row,source);
+  return true;
+}
 
 /** The notices open to a person's confirmation here, as the model is shown them to say which one a reply means. */
 export function openHere(store: BrainStore, person: string, session: string, place: string | null, at: number | undefined, now = Date.now()): PendingConfirm[] {
@@ -397,8 +455,8 @@ export function noticeText(store: BrainStore, pending: PendingConfirm, item: Rem
   }
   if (zh) {
     const question = timer?.every_s === null ? `可以${read}补读一次这个仓库吗？` : `以后${read}读取这个仓库吗？`;
-    return `你设的${label}这次跳过了 ${target}。${reason}。${question}请在 7 天内直接回复这条消息确认。`;
+    return `你设的${label}这次跳过了 ${target}。${reason}。${question}请在 7 天内直接回复这条消息确认，也可以打开工作流核对并恢复读取。`;
   }
   const when = timer?.every_s === null ? "once to complete this check" : "from now on";
-  return `Your ${label} skipped ${target}. ${reason}. Should it read this repository ${read} ${when}? Reply directly to this message within 7 days to confirm.`;
+  return `Your ${label} skipped ${target}. ${reason}. Should it read this repository ${read} ${when}? Reply directly to this message within 7 days to confirm, or open Workflows to review and resume the read.`;
 }
