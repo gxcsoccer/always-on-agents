@@ -1110,6 +1110,18 @@ blockquote {
   padding: 10px 12px;
   border-radius: var(--aoa-radius-control);
 }
+.code-scroll-hint:not([hidden]) {
+  display: block;
+  color: var(--aoa-secondary);
+  font: var(--aoa-type-caption);
+}
+.aoa-composer__quote > span {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.aoa-composer__quote > button { flex: none; }
 .report-prose pre code {
   font: inherit;
   white-space: inherit;

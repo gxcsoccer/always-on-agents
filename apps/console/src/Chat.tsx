@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useRef, useState } from "react";
+import { Fragment, useLayoutEffect, useRef, useState } from "react";
 import {
   type AcceptedInput,
   elapsed,
@@ -25,6 +25,7 @@ export interface Message {
   at: number;
   seq: number;
   quote?: string | null;
+  quote_author?: "person" | "agent" | null;
   run?: WebRunReference | null;
 }
 
@@ -50,7 +51,7 @@ export function Chat({
   messages: Message[];
   pending: AcceptedInput[];
   active: boolean;
-  older?: React.ReactNode;
+  older?: { loading: boolean; load: (beforePrepend: () => void) => void };
   works: WorkSummary[];
   openWork: (id: string) => void;
   send: (text: string, id: string, replyTo?: string) => Promise<void>;
@@ -58,18 +59,55 @@ export function Chat({
   const [quote, setQuote] = useState<Message>();
   const [initial, prefill] = useState<{ text: string }>();
   const links = chatWorkLinks(messages, works);
-  const end = useRef<HTMLDivElement>(null);
+  const viewport = useRef<HTMLDivElement>(null);
+  const transcript = useRef<HTMLDivElement>(null);
+  const hasMessages = messages.length + pending.length > 0;
   const pinned = useRef(true);
-  useEffect(() => {
-    if (active && pinned.current) end.current?.scrollIntoView({ block: "nearest" });
-  }, [active, messages.at(-1)?.id, pending.at(-1)?.id]);
+  const lastTop = useRef(0);
+  const anchor = useRef<{ height: number; top: number } | null>(null);
+  useLayoutEffect(() => {
+    const el = viewport.current;
+    if (el && anchor.current) {
+      const saved = anchor.current;
+      anchor.current = null;
+      el.scrollTop = saved.top + el.scrollHeight - saved.height;
+      lastTop.current = el.scrollTop;
+    }
+  });
+  useLayoutEffect(() => {
+    const el = viewport.current;
+    if (active && el && pinned.current) {
+      el.scrollTop = el.scrollHeight;
+      lastTop.current = el.scrollTop;
+    }
+  }, [active, quote]);
+  useLayoutEffect(() => {
+    const scroller = viewport.current;
+    const content = transcript.current;
+    if (!active || !scroller || !content) return;
+    const follow = () => {
+      if (pinned.current) {
+        scroller.scrollTop = scroller.scrollHeight;
+        lastTop.current = scroller.scrollTop;
+      }
+    };
+    follow();
+    const observer = new ResizeObserver(follow);
+    observer.observe(scroller);
+    observer.observe(content);
+    return () => observer.disconnect();
+  }, [active, hasMessages]);
   return (
     <section className="aoa chat">
       <div
+        ref={viewport}
         className="chat-scroll"
         onScroll={(e) => {
           const el = e.currentTarget;
-          pinned.current = el.scrollHeight - el.clientHeight - el.scrollTop < 80;
+          const bottom = el.scrollHeight - el.clientHeight;
+          if (bottom - el.scrollTop < 1) pinned.current = true;
+          else if (el.scrollTop < lastTop.current) pinned.current = false;
+          lastTop.current = el.scrollTop;
         }}
       >
         {messages.length === 0 && pending.length === 0 ? (
@@ -86,8 +124,14 @@ export function Chat({
             </div>
           </div>
         ) : (
-          <div className="transcript">
-            {older}
+          <div ref={transcript} className="transcript">
+            {older && <button className="older" disabled={older.loading} onClick={() => older.load(() => {
+              const el = viewport.current;
+              if (el) {
+                pinned.current = false;
+                anchor.current = { height: el.scrollHeight, top: el.scrollTop };
+              }
+            })}>加载更早的消息</button>}
             {messages.map((m, index) => (
               <Fragment key={m.id}>
                 {(index === 0 ||
@@ -103,6 +147,7 @@ export function Chat({
                   avatar={avatar}
                   time={clock.format(m.at)}
                   quote={m.quote ?? undefined}
+                  quoteMarkdown={m.quote_author === "agent"}
                   selected={sameRun(m.run, target)}
                   onOpenDetails={m.run && openRun ? (source) => openRun(m.run!, source) : undefined}
                   status={
@@ -174,7 +219,6 @@ export function Chat({
                 <p className="preserve">{input.text}</p>
               </ChatMessage>
             ))}
-            <div ref={end} />
           </div>
         )}
       </div>
@@ -182,6 +226,7 @@ export function Chat({
         name={name}
         initial={initial}
         quote={quote?.text}
+        quoteMarkdown={quote?.author === "agent"}
         quoteId={quote?.id}
         clearQuote={() => setQuote(undefined)}
         send={async (text, id) => {
