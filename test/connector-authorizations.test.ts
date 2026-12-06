@@ -540,14 +540,15 @@ describe("workflow console", () => {
     const first = await revoke(headers,mine.id,mine.authorization.version!);
     expect(await first.json()).toEqual({id:mine.id,state:"revoked",affects});
     const pauseReason = {code:"grant_revoked",authorization:{id:mine.id,member:owner.openId}};
-    expect(await (await flows(owner,"/"+id)).json()).toMatchObject({status:"paused",generation:2,pausedAt:expect.any(Number),pauseReason});
+    const pausedWorkflow = await (await flows(owner,"/"+id)).json<{pausedAt:number}>();
+    expect(pausedWorkflow).toMatchObject({status:"paused",generation:2,pausedAt:expect.any(Number),pauseReason});
     expect(await (await flows(owner,"/"+paused)).json()).toMatchObject({status:"paused",pauseReason});
     for (const [independent,identity] of [[installation,"installation"],[open,"public"]])
       expect(await (await flows(owner,"/"+independent)).json()).toMatchObject({status:"active",generation:1,runsAs:{kind:identity}});
     const ended = await runInDurableObject(deployment.BRAIN.getByName(scope),(_,state) =>
       state.storage.sql.exec<{status:string;data:string}>("SELECT status,data FROM timers WHERE id=?",timer).one());
     expect(ended.status).toBe("paused");
-    expect(JSON.parse(ended.data).pauseReason).toEqual(pauseReason);
+    expect(JSON.parse(ended.data).pauseReason).toEqual({...pauseReason,at:pausedWorkflow.pausedAt});
     expect(await (await revoke(headers,mine.id,mine.authorization.version!)).json()).toEqual({id:mine.id,state:"revoked",affects});
   });
   it("shows the last twenty actual turns, UTC charges, real work references and unknown legacy usage", async () => {
