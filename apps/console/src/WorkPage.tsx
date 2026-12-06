@@ -403,7 +403,7 @@ export function WorkList({
   const current = Math.min(page, Math.max(0, pages - 1));
   const start = current * WORK_PAGE_SIZE;
   return (
-    <ListPage headline="全部工作">
+    <ListPage aria-labelledby="workspace-title">
       <div className="work-list-filters">
         <Filters
           label="工作筛选"

@@ -39,6 +39,7 @@ type Link = {
   name: string | null;
   generation: number;
   created: number;
+  oauth: number;
 };
 export type Notice = { id: string; tenant: string; target: string; text: string; tries: number; next_at: number };
 function mask(email: string) {
@@ -71,10 +72,13 @@ export class PersonLinks {
       CREATE TABLE IF NOT EXISTS person_link_notices (id TEXT PRIMARY KEY, tenant TEXT NOT NULL, target TEXT NOT NULL,
         text TEXT NOT NULL, attempt TEXT, tries INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS person_link_notice_due ON person_link_notices(next_at);`);
-    if (!this.sql.exec("SELECT 1 FROM pragma_table_info('person_links') WHERE name='oauth'").toArray().length) {
-      this.sql.exec("ALTER TABLE person_links ADD COLUMN oauth INTEGER NOT NULL DEFAULT 0");
-      if (this.sql.exec("SELECT 1 FROM sqlite_master WHERE type='table' AND name='person_oauth_credentials'").toArray().length)
-        this.sql.exec("UPDATE person_links SET oauth=1 WHERE generation IN (SELECT generation FROM person_oauth_credentials WHERE status!='pending')");
+    PersonLinks.migrateOAuth(this.sql);
+  }
+  static migrateOAuth(sql:SqlStorage) {
+    if (!sql.exec("SELECT 1 FROM pragma_table_info('person_links') WHERE name='oauth'").toArray().length) {
+      sql.exec("ALTER TABLE person_links ADD COLUMN oauth INTEGER NOT NULL DEFAULT 0");
+      if (sql.exec("SELECT 1 FROM sqlite_master WHERE type='table' AND name='person_oauth_credentials'").toArray().length)
+        sql.exec("UPDATE person_links SET oauth=1 WHERE generation IN (SELECT generation FROM person_oauth_credentials WHERE status!='pending')");
     }
   }
   private first<T extends Record<string, SqlStorageValue>>(q: string, ...args: SqlStorageValue[]): T | undefined {
@@ -203,7 +207,7 @@ export class PersonLinks {
     if (link && !credentialCurrent(this.sql,tenant,link.generation)) {
       if (this.first("SELECT 1 FROM sqlite_master WHERE name='person_oauth_credentials'") &&
           this.first("SELECT 1 FROM person_oauth_credentials c JOIN feishu_apps f ON f.app_id=c.app AND f.tenant=c.tenant AND f.identity_org=c.org WHERE c.generation=? AND c.expires>? AND c.status IN ('active','refreshing','retry','key_unavailable')", link.generation, Date.now()))
-        return {status:200, generation:link.generation, body:{linking:"available",link:{state:"temporarily_unconfirmed"},linked_entry_kinds:[]}};
+        return {status:200, generation:link.generation, body:{linking:"available",link:{state:"temporarily_unconfirmed",display_name:link.name ?? null,linked_at:link.created || null},linked_entry_kinds:[]}};
       return {status:200,generation:link.generation,body:{linking:"available",link:{state:"suspended",reason:"reconnect_required"},linked_entry_kinds:[]}};
     }
     if (link)
@@ -414,7 +418,7 @@ export class PersonLinks {
     this.sql.exec(`INSERT INTO person_links(tenant,web,person_key,chat,name,generation,created,handle,oauth) VALUES(?,?,?,?,?,?,?,?,?)
       ON CONFLICT(tenant,web) DO UPDATE SET handle=excluded.handle,chat=excluded.chat,name=excluded.name,generation=excluded.generation,created=excluded.created,oauth=excluded.oauth`,
       tenant,web,key,chat,name,generation,now,crypto.randomUUID(),Number(oauth));
-    this.notifyBoth({tenant,web,person_key:key,chat,name,generation,created:now},audit,"linked",oauth);
+    this.notifyBoth({tenant,web,person_key:key,chat,name,generation,created:now,oauth:Number(oauth)},audit,"linked",oauth);
   }
 
   oauthConflict(tenant:string, web:string, chat:string) {
@@ -435,9 +439,14 @@ export class PersonLinks {
     this.writeLink(tenant,web,key,chat,name,generation,seq,true);
   }
 
+  releaseQuarantined() {
+    const rows=this.sql.exec<{tenant:string;web:string;generation:number}>(
+      "SELECT tenant,web,generation FROM person_oauth_credentials WHERE status='quarantined'").toArray();
+    for (const row of rows) this.suspendOAuth(row.tenant,row.web,row.generation);
+  }
   suspendOAuth(tenant:string,web:string,generation:number) {
     const link=this.byWeb(tenant,web);
-    if(!link || link.generation!==generation) {
+    if(!link?.oauth || link.generation!==generation) {
       this.sql.exec("DELETE FROM person_oauth_credentials WHERE tenant=? AND generation=?",tenant,generation);
       return;
     }

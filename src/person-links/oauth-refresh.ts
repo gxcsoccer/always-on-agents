@@ -97,8 +97,11 @@ export class IdentityRenewal {
         generation,
       )
       .toArray()[0];
-    if (!link) return false;
-    if (!link.oauth) return true;
+    if (!link?.oauth) {
+      // A superseded generation can survive an older upgrade. It has no renewal work.
+      if (this.installed()) this.sql.exec("DELETE FROM person_oauth_credentials WHERE tenant=? AND generation=? AND status<>'pending'",tenant,generation);
+      return !!link;
+    }
     if (!this.installed()) return false;
     const flight = this.flights.get(generation);
     if (flight) return flight;

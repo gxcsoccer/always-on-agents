@@ -853,7 +853,7 @@
   justify-content: center;
   position: relative;
 }
-.aoa-sidebar[data-compact="true"] .aoa-badge {
+.aoa-sidebar[data-compact="true"] [data-nav-count] {
   position: absolute;
   right: 0;
   top: 0;

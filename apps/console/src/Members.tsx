@@ -139,7 +139,7 @@ export function Members({
   }
 
   return (
-    <FormPage headline="成员" contentClassName="member-page">
+    <FormPage aria-labelledby="workspace-title" contentClassName="member-page">
       <Tabs.Root
         defaultValue="members"
         className="member-tabs"
