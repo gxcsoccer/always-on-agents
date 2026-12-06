@@ -337,13 +337,10 @@ svg[data-icon] {
 }
 @media (min-width: 901px) {
   :is(.workspace[data-private-chat] > .workspace-toolbar, .workspace-toolbar[data-conversation]) {
-    display: contents;
-  }
-  :is(.workspace[data-private-chat] > .workspace-toolbar, .workspace-toolbar[data-conversation]) > :not(h1) {
-    display: none;
-  }
-  :is(.workspace[data-private-chat] > .workspace-toolbar, .workspace-toolbar[data-conversation]) > h1 {
     position: absolute;
+    min-height: 0;
+    padding: 0;
+    border: 0;
     width: 1px;
     height: 1px;
     clip-path: inset(50%);
