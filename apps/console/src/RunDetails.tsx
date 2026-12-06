@@ -206,7 +206,7 @@ export function WorkReceipt({ agent, id, close, openWork, onExpired }: {
         </RecordRow>}
         {work.steps.map(step => <RecordRow key={step.id} time={dateTime(step.at)}>{step.summary || step.text || step.label}</RecordRow>)}
       </div>
-      <details className="detail-technical"><summary>技术细节</summary><TraceView spans={work.trace ?? []} /></details>
+      <Disclosure label="技术细节"><TraceView spans={work.trace ?? []} /></Disclosure>
     </>}
   </DetailPanel>;
 }
