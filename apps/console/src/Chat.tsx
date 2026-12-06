@@ -117,7 +117,7 @@ export function Chat({
                   }
                   actions={
                     <>
-                      {!m.run &&
+                      {(!m.run || !openRun) &&
                         links
                           .get(m.id)
                           ?.map(({ work, label }, _, siblings) => (
@@ -131,17 +131,6 @@ export function Chat({
                             />
                           ))}
                       <div className="reply-actions">
-                        {m.run &&
-                          links.get(m.id)?.map(({ work, label }) => (
-                            <button
-                              type="button"
-                              className="message-reply"
-                              key={work.id}
-                              onClick={() => openWork(work.id)}
-                            >
-                              {label}
-                            </button>
-                          ))}
                         <button
                           className="message-reply"
                           aria-label="引用回复"

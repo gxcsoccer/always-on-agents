@@ -1,3 +1,4 @@
+import type { Place } from "../../../src/channel-directory-types";
 import type { MemberRole } from "../../../src/web/member-types";
 export type Agent = { id: string; name: string; role: MemberRole };
 export interface Viewer {
@@ -18,11 +19,28 @@ export interface WorkspaceRoom {
   path: string;
 }
 
-export function webRooms(agent?: Agent): WorkspaceRoom[] {
-  // The session currently grants one private web conversation per accessible agent.
-  return agent
-    ? [{ channel: "web", channelName: "网页", name: "我的网页对话", path: "/a/" + agent.id }]
-    : [];
+export function workspaceRooms(
+  agent: Agent | undefined,
+  places: Place[],
+  pathFor: (id: string) => string,
+): WorkspaceRoom[] {
+  if (!agent) return [];
+  const web = places.find((p) => p.channel === "web");
+  const rooms = places
+    .filter((p) => p.channel !== "web")
+    .map((place) => {
+      const channel = place.channel.startsWith("feishu_") ? "feishu" : place.channel;
+      const channelName =
+        channel === "feishu" ? "飞书" : channel === "github" ? "GitHub" : "Webhook";
+      return { channel, channelName, name: place.name, path: pathFor(place.id) };
+    });
+  rooms.push({
+    channel: "web",
+    channelName: "网页",
+    name: web?.name ?? "我的网页对话",
+    path: "/a/" + agent.id,
+  });
+  return rooms;
 }
 
 export function groupRooms(rooms: WorkspaceRoom[]) {

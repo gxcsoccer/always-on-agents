@@ -447,3 +447,9 @@ svg[data-icon] {
     display: flex;
   }
 }
+
+.workspace-toolbar .toolbar-context { display: block; }
+@media (min-width: 901px) {
+  .workspace-toolbar:not([data-detail]) { min-height: var(--aoa-layout-toolbar); padding-inline: var(--aoa-space-6); }
+  .workspace-toolbar:not([data-detail]) .toolbar-leading { display: none; }
+}

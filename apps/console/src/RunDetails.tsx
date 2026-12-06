@@ -73,6 +73,7 @@ export function RunDetails({
   target,
   works,
   openTechnical,
+  openWork,
   openRepository,
   openMerged,
   close,
@@ -81,6 +82,7 @@ export function RunDetails({
   now,
 }: {
   openTechnical: (id: string) => void;
+  openWork?: (id: string) => void;
   openRepository: (repository: string) => void;
   agent: string;
   target: RunTarget;
@@ -227,6 +229,14 @@ export function RunDetails({
                 ...verdict(panel),
                 actions: (
                   <>
+                    {openWork &&
+                      works
+                        .filter((work) => work.needsMe)
+                        .map((work) => (
+                          <Button key={work.id} onClick={() => openWork(work.id)}>
+                            {works.length > 1 ? work.title + " · " : ""}去确认
+                          </Button>
+                        ))}
                     {panel.can.stop && (
                       <Dialog
                         title="停止这次处理？"
