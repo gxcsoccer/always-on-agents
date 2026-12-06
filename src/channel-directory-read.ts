@@ -6,7 +6,7 @@ import { isOn } from "./connectors/off";
 import { parseScope } from "./events";
 import type { Env } from "./env";
 import { ownedBy } from "./person-identity";
-import { lookupRecord } from "./person-links/lookup-record";
+import { credentialCurrent, lookupRecord } from "./person-links/lookup-record";
 import { linkingEnabled } from "./person-links/types";
 import { liveChatName } from "./person-links/directory";
 import { entryKey, type ChannelDirectoryIndex } from "./channel-directory-index";
@@ -123,7 +123,9 @@ export class DirectoryReads {
       try {
         const viewer = web
           ? await webEntryViewer(registry(this.env), tenant, primary.entry!, async () => {
-              if (!before || !(await liveChatName(this.env, before.chat, budget.group()))) return null;
+              if (!before) return null;
+              const proof=credentialCurrent(this.index.sql,tenant,before.counterpart.generation);
+              if(!proof || (proof==="code" && !(await liveChatName(this.env,before.chat,budget.group())))) return null;
               const current = stored();
               return current?.counterpart.generation === before.counterpart.generation
                 ? current.counterpart
@@ -132,7 +134,7 @@ export class DirectoryReads {
           : primary;
         if (!ownedBy(viewer, seat)) return miss();
         const currentLink = () =>
-          !viewer.linked || stored()?.counterpart.generation === viewer.linked.generation;
+          !viewer.linked || (stored()?.counterpart.generation === viewer.linked.generation && !!credentialCurrent(this.index.sql,tenant,viewer.linked.generation));
         const admin = await liveViewerAdmin(this.env, viewer, async () => currentLink());
         if (viewer.role === "agentAdmin" && !admin) return miss();
         const gen = JSON.stringify([person, viewer.linked?.generation ?? null, admin]);

@@ -233,6 +233,8 @@ export async function handleFeishuWebhook(request: Request, env: Env, appId: str
  * should be answered with.
  */
 export async function receiveFeishu(env: Env, app: FeishuApp, body: any, defer?: (work: Promise<unknown>) => void): Promise<unknown> {
+  if (linkingEnabled(env, app.tenant) && body.header?.app_id === app.app_id && typeof body.header.tenant_key === "string" && body.header.tenant_key !== app.identity_org && app.identity_org !== "")
+    await registry(env).noteIdentityOrganization(app.tenant,app.app_id,body.header.tenant_key);
   if (linkingEnabled(env, app.tenant) && await receiveIdentityCommand(env, app, body, flat)) return { handled: true };
   // A button pressed on one of the agent's cards. Feishu shows what we return as a toast.
   if (body.header?.event_type === "card.action.trigger") {

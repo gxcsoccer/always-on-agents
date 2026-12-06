@@ -18,7 +18,7 @@ const issued = {
 } satisfies IdentityView;
 const linked = {
   linking: "available",
-  link: { state: "linked", display_name: "林澈" },
+  link: { state: "linked", display_name: "林澈", linked_at: 1000 },
   linked_entry_kinds: ["feishu"],
 } satisfies WebIdentityResponse;
 describe("personal chat identity in settings", () => {

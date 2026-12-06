@@ -1,3 +1,4 @@
+import { canManageRole } from "./member-types";
 import { gmail } from "./member-types";
 import { SESSION_SECONDS, webViewer } from "./accounts";
 import type { MemberRole, MemberEntry, MemberDirectory, MemberChange } from "./member-types";
@@ -76,7 +77,7 @@ export function manageMembers(
     const role =
       actor.kind === "platform" ? "owner" : viewer?.agents.find((a) => a.id === tenant)?.role;
     if (!role) return { status: 404, error: "找不到这个工作台。" };
-    if (role !== "admin" && role !== "owner")
+    if (!canManageRole(role))
       return { status: 403, error: "只有所有者和管理员可以管理成员。" };
     if (
       !sql.exec("SELECT 1 FROM web_members WHERE tenant=? AND role='owner'", tenant).toArray()
