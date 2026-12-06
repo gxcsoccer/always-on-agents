@@ -78,6 +78,8 @@ stage() {
 
 身份关联 #320 的 A 阶段合入后将增加一个开关，届时再补入阶段表。[身份关联 RFC](https://github.com/gxcsoccer/always-on-agents/issues/320)
 
+部署后运行 `pnpm console:verify-origin "$PUBLIC_ORIGIN"`，核对工作台实际使用的字体、预加载地址和许可文件。
+
 ### 先用测试数据演练
 
 执行 `CONNECTOR_DECLARATIONS=github-read,github-write,github-triggers TEAM_WORKFLOWS=dispatch RUN_OUTCOMES=record pnpm exec vitest run test/workflow-dispatch.test.ts test/team-workflows.test.ts test/github-operations.test.ts test/declared-triggers.test.ts test/workflow-dogfood-api.test.ts test/web-workbench.test.ts test/run-outcomes.test.ts test/turn-stop.test.ts`。Workers SQLite、模型轮次驱动逻辑和审批处理程序在本地真实运行，输入信号、模型答复和平台投递采用模拟响应。CI 覆盖各项独立影子模式和部分启用组合。阶段表中的混合配置要在测试 Worker 上逐项验收。[CI 矩阵](../../.github/workflows/ci.yml)

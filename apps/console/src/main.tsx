@@ -13,7 +13,7 @@ import {
 import { ChatIdentityPanel } from "./ChatIdentityPanel";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Dialog } from "radix-ui";
-import { ConversationPage } from "./ui/templates";
+import { ConversationPage, FormPage } from "./ui/templates";
 import { WorkbenchIcon } from "./components/WorkbenchIcon";
 import avatar from "../../../brand/avatars-blob/png/manbo.png";
 import "../../../brand/spec/moon.css";
@@ -479,14 +479,10 @@ export function App() {
   if (viewer === null) return <Login signedIn={load} />;
   if (invite)
     return (
-      <main className="center">
-        <section className="single">
-          <img src={avatar} alt="" />
-          <h1>接受工作台邀请</h1>
-          <p>你将用 {viewer.email} 成为受邀 agent 的所有者。</p>
+      <FormPage headline="接受工作台邀请" summary={`你将用 ${viewer.email} 成为受邀 agent 的所有者。`}>
           {error && <p role="alert">{error}</p>}
-          <Action
-            className="primary"
+          <Button
+            variant="primary"
             disabled={busy}
             onClick={() =>
               action(async () => {
@@ -499,7 +495,7 @@ export function App() {
             }
           >
             接受邀请
-          </Action>{" "}
+          </Button>{" "}
           <Action onClick={logout}>切换账号</Action>
           <p>
             <Action
@@ -513,8 +509,7 @@ export function App() {
               返回工作台
             </Action>
           </p>
-        </section>
-      </main>
+      </FormPage>
     );
   const channelNames = agent?.chat_channels.map((channel) => channel.display_name) ?? [];
   const area = inSettings

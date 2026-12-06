@@ -137,13 +137,13 @@ export function Chat({
           </div>
         ) : (
           <div ref={transcript} className="transcript">
-            {older && <button className="older" disabled={older.loading} onClick={() => older.load(() => {
+            {older && <Action className="older" disabled={older.loading} onClick={() => older.load(() => {
               const el = viewport.current;
               if (el) {
                 pinned.current = false;
                 anchor.current = { height: el.scrollHeight, top: el.scrollTop };
               }
-            })}>加载更早的消息</button>}
+            })}>加载更早的消息</Action>}
             {messages.map((m, index) => (
               <Fragment key={m.id}>
                 {(index === 0 ||

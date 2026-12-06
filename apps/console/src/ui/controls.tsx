@@ -21,8 +21,8 @@ export function Button({
 export function Action({ className = "", ...props }: ComponentPropsWithRef<"button">) {
   return <button {...props} className={("aoa-action " + className).trim()} />;
 }
-export function TextLink({ className = "", ...props }: ComponentPropsWithRef<"a">) {
-  return <a {...props} className={("aoa-link " + className).trim()} />;
+export function TextLink({ className = "", standalone = false, ...props }: ComponentPropsWithRef<"a"> & {standalone?: boolean}) {
+  return <a {...props} className={["aoa-link", standalone && "aoa-link--standalone", className].filter(Boolean).join(" ")} />;
 }
 export function Tooltip({ children, label, side = "bottom" }: {
   children: ReactElement;
@@ -30,7 +30,7 @@ export function Tooltip({ children, label, side = "bottom" }: {
   side?: "right" | "bottom";
 }) {
   return (
-    <RadixTooltip.Provider delayDuration={350}>
+    <RadixTooltip.Provider delayDuration={350} disableHoverableContent>
       <RadixTooltip.Root>
         <RadixTooltip.Trigger asChild>{children}</RadixTooltip.Trigger>
         <RadixTooltip.Portal>
@@ -55,7 +55,7 @@ export function IconButton({
 }) {
   return (
     <Tooltip side={side} label={<>{label}{shortcut && <kbd>{shortcut}</kbd>}</>}>
-      <button type="button" {...button} className={("aoa-iconbtn " + className).trim()} aria-label={label}>
+      <button type="button" {...button} aria-describedby={undefined} aria-description={shortcut} className={("aoa-iconbtn " + className).trim()} aria-label={label}>
         {icon ? <Glyph icon={icon} /> : children}
       </button>
     </Tooltip>

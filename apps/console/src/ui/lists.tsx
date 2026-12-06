@@ -91,7 +91,7 @@ export function Segment({ label, options, value, onChange }: SegmentProps) {
         onValueChange={onChange}
       >
         {options.map((item) => (
-          <RadioGroup.Item key={item.value} value={item.value}>
+          <RadioGroup.Item className="aoa-segment" key={item.value} value={item.value}>
             {item.label}
           </RadioGroup.Item>
         ))}

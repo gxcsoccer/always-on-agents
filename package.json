@@ -19,6 +19,7 @@
     "eval": "node eval/run.mjs",
     "e2e": "node e2e/local.mjs",
     "tokens": "node design/build-tokens.mjs",
+    "console:verify-origin": "node design/check-console-font.mjs --origin",
     "console:build": "pnpm --filter @aoa/console build",
     "check:styles": "node --test design/check-console-styles.test.mjs && node design/check-console-styles.mjs"
   },

@@ -96,7 +96,7 @@
   border-color: transparent;
   background: none;
 }
-.aoa .aoa-btn[disabled],
+:is(.aoa, :root) :is(.aoa-action, .aoa-btn, .aoa-iconbtn):disabled,
 .aoa .aoa-btn[aria-disabled="true"] {
   background: var(--aoa-hover);
   border-color: var(--aoa-line);
@@ -117,7 +117,7 @@
   background: var(--aoa-hover);
   color: var(--aoa-ink);
 }
-:root .aoa-iconbtn[aria-expanded="true"], :root .aoa-iconbtn:enabled:active {
+:root .aoa-iconbtn[aria-haspopup][aria-expanded="true"], :root .aoa-iconbtn:enabled:active {
   background: var(--aoa-selected);
 }
 
@@ -185,7 +185,7 @@
   text-decoration: none;
   transition: background var(--aoa-motion-hover) var(--aoa-easing);
 }
-.aoa .aoa-nav:where(:enabled):hover {
+.aoa .aoa-nav:where(:enabled):hover:not([aria-current]) {
   background: var(--aoa-hover);
 }
 .aoa .aoa-nav:enabled:active { background: var(--aoa-selected); }
@@ -469,6 +469,7 @@
 }
 .aoa .aoa-seg button {
   height: 26px;
+  transition: background var(--aoa-motion-hover) var(--aoa-easing);
   padding: 0 10px;
   border-radius: var(--aoa-radius-row);
   color: var(--aoa-secondary);
@@ -593,7 +594,7 @@
   color: var(--aoa-secondary);
   font: var(--aoa-type-caption);
 }
-.aoa-link {
+.aoa-link--standalone {
   color: var(--aoa-ink);
   font: var(--aoa-type-body-strong);
   text-decoration: underline;
@@ -965,21 +966,6 @@
   }
 }
 @media (pointer: coarse) {
-  .aoa
-    :is(
-      .aoa-nav,
-      .aoa-input,
-      .aoa-select,
-      .aoa-btn,
-      .aoa-iconbtn,
-      .aoa-menu__item,
-      .aoa-statusline button,
-      .aoa-tabs button,
-      .aoa-seg button
-    ) {
-    min-height: 44px;
-    min-width: 44px;
-  }
   .aoa-sidebar[data-compact="true"] {
     width: 60px;
   }
@@ -1014,14 +1000,14 @@
   border-radius: var(--aoa-radius-row);
   transition: background var(--aoa-motion-hover) var(--aoa-easing);
 }
-.aoa-action:enabled:hover { background: var(--aoa-hover); }
-.aoa-action:enabled:active, .aoa-action[aria-expanded="true"] {
+.aoa-action:enabled:hover:not([aria-current]):not([data-state="open"]) { background: var(--aoa-hover); }
+.aoa-action:enabled:active, .aoa-action[data-state="open"] {
   background: var(--aoa-selected);
 }
-:is(.aoa-action, .aoa-btn, .aoa-iconbtn):disabled {
-  color: var(--aoa-secondary);
-  cursor: not-allowed;
-}
+.aoa .aoa-send:enabled { background:var(--aoa-ink); color:var(--aoa-on-ink); }
+.aoa .aoa-send:enabled:hover, .aoa .aoa-send:enabled:active { background:var(--aoa-ink); color:var(--aoa-on-ink); }
+.aoa-field:enabled:hover { border-color:var(--aoa-secondary); }
+.aoa-field:disabled { color:var(--aoa-secondary); border-color:var(--aoa-line); background:var(--aoa-hover); }
 :is(.aoa-field, .aoa-input) {
   box-sizing: border-box;
   height: 32px;
@@ -1036,13 +1022,37 @@
   outline: var(--aoa-focus-ring) solid var(--aoa-focus);
   outline-offset: var(--aoa-focus-offset);
 }
-:is(.aoa-nav, .aoa-row, .template-row):focus-visible {
+:is(.aoa-nav, .aoa-row, .template-list-row):focus-visible {
   outline-offset: calc(0px - var(--aoa-focus-ring));
 }
-@media (max-width: 900px) {
-  :is(.aoa-action, .aoa-btn, .aoa-iconbtn, .aoa-field, .aoa-seg button) {
-    min-width: 44px;
-    min-height: 44px;
+@media (pointer: coarse) {
+  :is(.aoa-action, .aoa-btn, .aoa-iconbtn, .aoa-segment) { position:relative; }
+  :is(.aoa-action, .aoa-btn, .aoa-iconbtn, .aoa-segment)::after {
+    content:""; position:absolute; top:50%; left:50%; transform:translate(-50%, -50%);
+    width:max(100%, 44px); height:max(100%, 44px);
   }
-  .aoa-input .aoa-field { min-height: 0; }
+  .aoa-input { min-height:44px; }
+}
+@media (forced-colors: active) {
+  :is(.aoa-action,.aoa-btn,.aoa-iconbtn,.aoa-field):disabled { color:GrayText; border-color:GrayText; }
+  .aoa :is(.aoa-nav[aria-current], .aoa-segment[aria-checked="true"]) { outline:1px solid Highlight; }
+}
+
+.shortcut-tooltip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 7px 5px 11px;
+  border-radius: var(--aoa-radius-pill);
+  background: var(--aoa-ink);
+  color: var(--aoa-on-ink);
+  font: var(--aoa-type-label);
+  box-shadow: var(--aoa-shadow-popover);
+  z-index: var(--aoa-z-toast);
+}
+.shortcut-tooltip kbd {
+  padding: 1px 6px;
+  border-radius: var(--aoa-radius-pill);
+  background: color-mix(in srgb, currentColor 18%, transparent);
+  font: inherit;
 }

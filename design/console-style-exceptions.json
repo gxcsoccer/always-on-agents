@@ -30,18 +30,51 @@
   ],
   "sharedControls": {
     "ui/moon-ui.css": [
-      { "component": "Input", "gallery": "controls", "selectors": 10 },
-      { "component": "Action", "gallery": "controls", "selectors": 12 },
-      { "component": "IconButton", "gallery": "controls", "selectors": 3 }
+      {
+        "component": "Input",
+        "gallery": "controls"
+      },
+      {
+        "component": "Button",
+        "gallery": "controls"
+      },
+      {
+        "component": "Action",
+        "gallery": "controls"
+      },
+      {
+        "component": "IconButton",
+        "gallery": "controls"
+      },
+      {
+        "component": "TextLink",
+        "gallery": "controls"
+      },
+      {
+        "component": "Segment",
+        "gallery": "controls"
+      },
+      {
+        "component": "SidebarRow",
+        "gallery": "controls"
+      },
+      {
+        "component": "WorkRows",
+        "gallery": "controls"
+      },
+      {
+        "component": "ListRow",
+        "gallery": "controls"
+      }
     ]
   },
   "selectorCounts": {
     "ChatIdentityPanel.css": 16,
-    "components/components.css": 111,
+    "components/components.css": 109,
     "preview/gallery.css": 20,
     "preview/preview.css": 15,
-    "style.css": 511,
-    "ui/moon-ui.css": 244,
+    "style.css": 510,
+    "ui/moon-ui.css": 251,
     "ui/status.css": 11,
     "ui/templates.css": 49
   },

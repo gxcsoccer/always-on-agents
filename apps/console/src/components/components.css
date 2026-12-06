@@ -331,24 +331,6 @@ svg[data-icon] {
     padding-inline-start: 10px;
   }
 }
-.shortcut-tooltip {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  padding: 5px 7px 5px 11px;
-  border-radius: var(--aoa-radius-pill);
-  background: var(--aoa-ink);
-  color: var(--aoa-on-ink);
-  font: var(--aoa-type-label);
-  box-shadow: var(--aoa-shadow-popover);
-  z-index: var(--aoa-z-toast);
-}
-.shortcut-tooltip kbd {
-  padding: 1px 6px;
-  border-radius: var(--aoa-radius-pill);
-  background: color-mix(in srgb, currentColor 18%, transparent);
-  font: inherit;
-}
 .workspace-toolbar .mobile-toggle {
   display: none;
 }

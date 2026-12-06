@@ -22,7 +22,6 @@ export function SectionTabs({
           key={item.value}
           value={item.value}
           disabled={disabled || !!item.unavailable}
-          title={item.unavailable}
           aria-description={item.unavailable}
         >
           {item.label ?? item.value}

@@ -540,7 +540,7 @@ function Readiness({ agent, onExpired, navigate, params }: Props & { params: URL
                         .join(" ")}
                       action={
                         link ? (
-                          <TextLink href={link} target="_blank" rel="noreferrer">
+                          <TextLink standalone href={link} target="_blank" rel="noreferrer">
                             去 GitHub 设置 ↗
                           </TextLink>
                         ) : (

@@ -78,6 +78,8 @@ For the stage 6 positive case, use a test member whose exact web entry is alread
 
 Stage A of identity linking in #320 will add one more flag when it lands. [Identity linking RFC](https://github.com/gxcsoccer/always-on-agents/issues/320)
 
+Run `pnpm console:verify-origin "$PUBLIC_ORIGIN"` after deployment to check that the site preloads and serves the licensed font used by the console.
+
 ### Rehearse with fixtures
 
 Run `CONNECTOR_DECLARATIONS=github-read,github-write,github-triggers TEAM_WORKFLOWS=dispatch RUN_OUTCOMES=record pnpm exec vitest run test/workflow-dispatch.test.ts test/team-workflows.test.ts test/github-operations.test.ts test/declared-triggers.test.ts test/workflow-dogfood-api.test.ts test/web-workbench.test.ts test/run-outcomes.test.ts test/turn-stop.test.ts`. Workers SQLite, the turn driver and the approval owner execute locally. Signals, model responses and provider delivery are simulated. CI covers individual shadow modes and selected active combinations. Exercise the mixed settings in the stage table on the test Worker. [CI matrix](../../.github/workflows/ci.yml)

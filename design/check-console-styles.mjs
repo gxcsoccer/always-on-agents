@@ -8,7 +8,9 @@ import postcss from "postcss";
 import ts from "typescript";
 
 // Checks color, typography, corner radius and z-index in console CSS and inline literals.
-// Spacing and motion are reviewed in the gallery.
+// Literal JSX, local tag aliases, inline objects and named icon imports are checked here.
+// Runtime component factories, classes assembled from application data and custom wrappers
+// need the gallery walk. A class on Action may position it, so check its computed states there.
 // Each exception identifies one existing declaration, including its selector.
 // A duplicate occurrence, new selector, or obsolete exception fails the check.
 const root = fileURLToPath(new URL("../apps/console/src/", import.meta.url));
@@ -50,6 +52,16 @@ function inspect(report, file, context, property, value, line) {
   const scaled = /^(?:font|font-size|font-weight|border(?:-[\w-]+)?-radius|z-index)$/.test(
     property,
   );
+  const invalidFont = property === "font-size" && /var\(--aoa-(?!font-size|text-size)/.test(value) ||
+    property === "font-family" && !/^(?:inherit|var\(--aoa-(?:ui|mono)\))$/.test(value) ||
+    property === "line-height" && !/^(?:normal|inherit|1|var\(--aoa-[\w-]+\))$/.test(value);
+  const faded = (property === "opacity" && !/^(?:0|1|100%|inherit)$/.test(value.trim()) && !context.includes("::before")) ||
+    property === "filter" && /opacity\(/i.test(value) ||
+    property === "color" && /color-mix\([^;]*transparent/i.test(value);
+  if (invalidFont || faded) {
+    report([relative(root, file), context, property + ": " + value, "readable type"].join(" | "), line);
+    return;
+  }
   const reset = /^(?:0|auto|inherit|initial|unset|revert)$/.test(value);
   const tokenValue = /^(?:var\(--aoa-[\w-]+\)(?:\s+|$))+$/.test(value);
   if (!property.startsWith("--aoa-") && !unknown && !literal && !(scaled && !reset && !tokenValue))
@@ -68,22 +80,56 @@ function inspectScript(report, file, source) {
     true,
     file.endsWith("x") ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
   );
+  const bindings = new Map();
+  function collect(node) {
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer)
+      bindings.set(node.name.text, node.initializer);
+    ts.forEachChild(node, collect);
+  }
+  collect(tree);
+  const resolve = node => node && ts.isIdentifier(node) ? bindings.get(node.text) ?? node : node;
+  const literal = node => {
+    const expr = resolve(node && ts.isJsxExpression(node) ? node.expression : node);
+    return expr && ts.isStringLiteralLike(expr) ? expr.text : undefined;
+  };
+  const iconLibrary = /^(?:@tabler\/icons(?:-react)?|lucide(?:-react)?|react-icons|@heroicons\/react|@phosphor-icons\/react)(?:\/|$)/;
+  const native = new Set(["button", "input", "a", "textarea", "select", "summary"]);
   function visit(node) {
     const name = relative(root, file);
     const ui = name.startsWith("ui/");
     const production = !name.startsWith("preview/");
     const problem = (message) => report(name + " | " + message, tree.getLineAndCharacterOfPosition(node.getStart()).line + 1);
     if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
-        node.moduleSpecifier?.text === "@tabler/icons-react" && name !== "ui/icons.tsx") problem("use the shared icon registry");
+        iconLibrary.test(node.moduleSpecifier?.text ?? "") && name !== "ui/icons.tsx") problem("use the shared icon registry");
+    if (ts.isCallExpression(node)) {
+      const callee = node.expression.getText(tree);
+      const arg = literal(node.arguments[0]);
+      if (name !== "ui/icons.tsx" && ["import", "require"].includes(callee) && iconLibrary.test(arg ?? ""))
+        problem("use the shared icon registry");
+      if (!ui && /(?:^|\.)createElement$/.test(callee) && (arg === "svg" || native.has(arg)))
+        problem("use a shared control or shared icon component");
+    }
     if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
-      const tag = node.tagName.getText(tree);
+      const tag = literal(node.tagName) ?? node.tagName.getText(tree);
+      const props = node.attributes.properties.flatMap(prop => {
+        if (!ts.isJsxSpreadAttribute(prop)) return [prop];
+        const obj = resolve(prop.expression);
+        return obj && ts.isObjectLiteralExpression(obj) ? [...obj.properties] : [];
+      });
       if (tag === "svg" && !ui) problem("use the shared icon component");
-      if (["IconButton", "Button", "Action", "TextLink", "button"].includes(tag) &&
-          node.attributes.properties.some(prop => prop.name?.text === "title"))
-        problem("use the shared icon tooltip or the full visible label");
-      if (production && !ui && ["button", "input", "a"].includes(tag) &&
-          !node.attributes.properties.some(p => p.name?.text === "type" && p.initializer?.text === "radio"))
+      if (!ui && /^(?:span|div|section|li|p)$/.test(tag) && props.some(p =>
+        p.name?.text === "onClick" || (p.name?.text === "role" && ["button", "link", "tab"].includes(literal(p.initializer)))))
         problem("use a shared control");
+      if (["Glyph", "WorkbenchIcon"].includes(tag) && props.some(p =>
+        ["stroke", "strokeWidth", "width", "height"].includes(p.name?.text) ||
+        p.name?.text === "size" && !/^\{?(?:14|16)\}?$/.test(p.initializer?.getText(tree))))
+        problem("use a registered icon size and stroke");
+      if ((["IconButton", "Button", "Action", "TextLink", "button"].includes(tag) || tag.endsWith(".Trigger")) &&
+          props.some(prop => prop.name?.text === "title"))
+        problem("use the shared icon tooltip or the full visible label");
+      if (production && !ui && native.has(tag) &&
+          !node.attributes.properties.some(p => p.name?.text === "type" && p.initializer?.text === "radio"))
+        problem(["textarea", "summary"].includes(tag) ? "use a shared control (" + tag + ")" : "use a shared control");
     }
     const text =
       ts.isStringLiteralLike(node) || ts.isJsxText(node) || ts.isTemplateLiteralToken(node);
@@ -114,7 +160,7 @@ function inspectScript(report, file, source) {
       const property = name.replace(/[A-Z]/g, (letter) => "-" + letter.toLowerCase());
       // CSS properties in style objects (including separately declared objects) and SVG paints.
       const style =
-        /^(?:--|color$|background|border|outline|box-shadow|text-shadow|fill$|stroke$|font(?:$|-)|z-index$)/.test(
+        /^(?:--|color$|background|border|outline|box-shadow|text-shadow|fill$|stroke$|opacity$|filter$|line-height$|font(?:$|-)|z-index$)/.test(
           property,
         );
       let value = node.initializer;
@@ -362,16 +408,22 @@ export function checkSource(file, source, report, budgets, routes) {
         );
     }
     sheet.walkRules(rule => {
-      if (rule.selectors.some(selector => /^(?:\.aoa\s+)?button(?::(?:hover|active))?$/.test(selector)) &&
-          rule.nodes.some(d => d.type === "decl" && (d.prop === "border-radius" || /:(?:hover|active)/.test(rule.selector))))
+      const broad = rule.selectors.some(selector => {
+        const ast = selectorParser().astSync(selector);
+        let control, scoped = false;
+        ast.walkTags(node => { if (["button", "a", "input", "select", "textarea"].includes(node.value)) control = node.value; });
+        ast.walkClasses(node => {
+          if (node.value !== "aoa" && !node.parent?.parent?.value?.includes(":not")) scoped = true;
+        });
+        return control && !scoped && (control === "input" || /:(?:hover|active)\b/.test(selector) ||
+          rule.nodes.some(d => d.type === "decl" && d.prop === "border-radius"));
+      });
+      if (broad)
         report(name + " | keep interaction paint and radius out of the button reset", rule.source.start.line);
     });
     sheet.walkDecls((d) => {
       // Variable font descriptors declare the available axes, not the weight of UI text.
-      if (d.parent.type === "atrule" && d.parent.name === "font-face" && d.prop === "font-weight") return;
-      if (d.prop === "opacity" && Number(d.value) > 0 && Number(d.value) < 1 &&
-          !d.parent.selector?.includes(":before") && !d.parent.selector?.includes("::before"))
-        report(name + " | use the secondary text color instead of opacity", d.source.start.line);
+      if (d.parent.type === "atrule" && d.parent.name === "font-face" && ["font-weight", "font-family"].includes(d.prop)) return;
       inspect(
         report,
         file,
@@ -431,6 +483,49 @@ export function budgetProblem(name, count, previous, documentedGrowth = 0) {
   const allowance = sharedSheets.has(name) ? documentedGrowth : 0;
   return count > previous + allowance ? name + " | exceeds merge-base selector count " + previous : null;
 }
+// A selector may grow only on a demonstrated control. Enumerate every class in the
+// selector so an unrelated descendant cannot consume a control's allowance.
+const controlRoots = {
+  Input: ["aoa-field", "aoa-input"], Button: ["aoa-btn", "aoa-btn--primary"],
+  Action: ["aoa-action"], IconButton: ["aoa-iconbtn", "aoa-send", "shortcut-tooltip"],
+  TextLink: ["aoa-link", "aoa-link--standalone"], Segment: ["aoa-segment", "aoa-seg"],
+  SidebarRow: ["aoa-nav"], WorkRows: ["aoa-row"], ListRow: ["template-list-row"],
+};
+function selectorInventory(sheet) {
+  const entries = new Map();
+  sheet.walkRules(rule => {
+    const context = [];
+    for (let n = rule.parent; n?.type === "atrule"; n = n.parent) context.push(n.name + " " + n.params);
+    for (const selector of selectorParser().astSync(rule.selector).nodes) {
+      const key = context.join("/") + "|" + selector.toString().trim();
+      const prior = entries.get(key);
+      if (prior) { prior.count++; continue; }
+      const classes = [];
+      selector.walkClasses(n => { if (n.value !== "aoa") classes.push(n.value); });
+      entries.set(key, { count: 1, classes });
+    }
+  });
+  return entries;
+}
+function validateGrowth(before, after, examples, gallery) {
+  const issues = [];
+  const demonstrated = new Set();
+  for (const example of examples) {
+    const roots = controlRoots[example.component];
+    const tag = "<" + example.component + ' data-control-case="' + example.gallery + '"';
+    if (!roots || !gallery.includes(tag) || Object.hasOwn(example, "selectors")) {
+      issues.push("selector growth needs a named shared component and gallery example");
+    } else for (const root of roots) demonstrated.add(root);
+  }
+  for (const [key, entry] of after) {
+    if (entry.count <= (before.get(key)?.count ?? 0)) continue;
+    // The low-specificity button reset only inherits native typography and layout.
+    if (key === "|:where(.aoa) :where(button)") continue;
+    if (!entry.classes.length || entry.classes.some(name => !demonstrated.has(name)))
+      issues.push("selector exceeds merge-base without a demonstrated shared control: " + key);
+  }
+  return issues;
+}
 function resolveBase() {
   // Prefer the integration branch locally. Clones with a different default use their remote HEAD.
   const refs = process.env.AOA_STYLE_BASE
@@ -457,7 +552,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const { exceptions, selectorCounts, routeChrome } = config;
   const base = resolveBase();
   const previous = new Set(previousBudgetFiles(base));
-  const baseControls = JSON.parse(git("show", base + ":design/console-style-exceptions.json")).sharedControls ?? {};
+
   const legacy = new Map(),
     problems = [],
     allowed = new Set(exceptions);
@@ -480,6 +575,12 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   for (const file of sources(root)) {
     const name = relative(root, file);
     const priorPaint = new Set();
+    const existingRules = new Map();
+    if (previous.has(name) || /\.tsx?$/.test(name)) {
+      let source;
+      try { source = git("show", base + ":" + prefix + name); } catch { /* New source. */ }
+      if (source) checkSource(file, source, entry => existingRules.set(entry, (existingRules.get(entry) ?? 0) + 1));
+    }
     if (name.endsWith(".css")) {
       seen.add(name);
       const budget = selectorCounts?.[name];
@@ -491,28 +592,28 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
         prior = selectorCount(postcss.parse(source));
         checkSource(file, source, (entry) => priorPaint.add(entry));
       }
-      const changes = config.sharedControls?.[name] ?? [];
-      let growth = 0;
-      for (const change of changes) {
-        const { component, gallery, selectors } = change;
-        const example = join(root, "preview/MoonGallery.tsx");
-        if (!sharedSheets.has(name) || !/^[A-Z][A-Za-z0-9]+$/.test(component) ||
-            !Number.isInteger(selectors) || selectors <= 0 ||
-            !existsSync(example) || !readFileSync(example, "utf8").includes('id: "' + gallery + '"') ||
-            !readFileSync(example, "utf8").includes("<" + component))
-          problems.push(name + " | selector growth needs a named shared component and gallery example");
-        else {
-          const old = baseControls[name]?.find(entry => entry.component === component && entry.gallery === gallery);
-          growth += Math.max(0, selectors - (old?.selectors ?? 0));
-        }
+      const examples = config.sharedControls?.[name] ?? [];
+      const growth = prior !== undefined && budget > prior;
+      if (growth && sharedSheets.has(name)) {
+        const demo = join(root, "preview/MoonGallery.tsx");
+        const issues = validateGrowth(
+          selectorInventory(postcss.parse(git("show", base + ":" + prefix + name))),
+          selectorInventory(postcss.parse(readFileSync(file, "utf8"))),
+          examples, existsSync(demo) ? readFileSync(demo, "utf8") : ""
+        );
+        problems.push(...issues.map(issue => name + " | " + issue));
       }
-      const issue = budgetProblem(name, budget, prior, growth);
+      const issue = budgetProblem(name, budget, prior, growth && sharedSheets.has(name) ? budget - prior : 0);
       if (issue) problems.push(issue);
     }
     checkSource(
       file,
       readFileSync(file, "utf8"),
       (entry, line) => {
+        if ((entry.endsWith(" | readable type") || / \| use a shared control \((?:textarea|summary)\)$/.test(entry) || entry.includes("keep interaction paint and radius out of the button reset")) && existingRules.get(entry) > 0) {
+          existingRules.set(entry, existingRules.get(entry) - 1);
+          return;
+        }
         if (
           !entry.endsWith(" | reserved paint") ||
           !priorPaint.has(entry) ||

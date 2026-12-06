@@ -35,6 +35,7 @@ export function SidebarRow({
       aria-current={current ? "page" : undefined}
       aria-expanded={expanded}
       aria-label={description ?? label}
+      aria-describedby={undefined}
       aria-description={hint}
       onClick={onClick}
     >

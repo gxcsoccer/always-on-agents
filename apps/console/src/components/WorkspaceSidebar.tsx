@@ -87,12 +87,12 @@ export function WorkspaceSidebar({
       <DropdownMenu.Root>
         {compact ? (
           <Tooltip side="right" label={pickerLabel}>
-            <DropdownMenu.Trigger className="menu-trigger workspace-picker" aria-label={pickerLabel}>
+            <DropdownMenu.Trigger aria-describedby={undefined} className="aoa-action menu-trigger workspace-picker" aria-label={pickerLabel}>
               <img src={avatar} alt="" />
             </DropdownMenu.Trigger>
           </Tooltip>
         ) : (
-          <DropdownMenu.Trigger className="menu-trigger workspace-picker" aria-label={pickerLabel}>
+          <DropdownMenu.Trigger className="aoa-action menu-trigger workspace-picker" aria-label={pickerLabel}>
             <img src={avatar} alt="" />
             <strong>{agent?.name ?? "我的 agent"}</strong>
             <WorkbenchIcon name="switchWorkspace" />

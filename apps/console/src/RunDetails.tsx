@@ -319,7 +319,7 @@ export function RunDetails({
       {panel && works.length > 0 && (
         <footer>
           {works.map((work) => (
-            <TextLink
+            <TextLink standalone
               key={work.id}
               onClick={(e) => {
                 if (e.button === 0 && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey) {
