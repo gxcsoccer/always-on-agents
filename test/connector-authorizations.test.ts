@@ -9,7 +9,7 @@ import { env, exports } from "cloudflare:workers";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Env } from "../src/env";
 import type { Entry } from "../src/connectors/declarations";
-import { grantName } from "../src/connectors/github-grant";
+import { GithubGrant, grantName } from "../src/connectors/github-grant";
 import { Registry, registry } from "../src/registry";
 import { call, model, say } from "./helpers";
 import { authorised, reported, someone, setupGithubWorld, TENANT, APP, PUBLIC, PRIVATE, useGithubInstallation, world } from "./github-world";
@@ -223,6 +223,32 @@ describe("workbench personal authorizations", () => {
     expect((await first.stored()).bound).toBe(replacement);
     expect((await revoke(owner, old.id, old.authorization.version!)).status).toBe(200);
     expect(await db().githubGrantsOf(String(replacement))).toContain(await grantName(first.who));
+  });
+
+  it.each(["off", "shadow", "dispatch"])("clears a lapsed binding and preserves a newer generation on replay with workflows %s", async (mode) => {
+    const owner = newPerson();
+    const stub = await seed(owner);
+    const name = await grantName(owner.who);
+    const [link] = await db().githubAuthorizationBindings(tenant, { owner: name });
+    await runInDurableObject(stub, async (_instance, state) => {
+      const held = (await state.storage.get<Record<string, unknown>>("grant"))!;
+      delete held.grant;
+      await state.storage.put("grant", held);
+    });
+    const [row] = (await list(backend(entry(owner)))).authorizations;
+    expect(row.authorization.state).toBe("reauthorization_required");
+    const request = { id: link.id, key: "lapsed", version: row.authorization.version!, who: owner.who,
+      link, attribution: { actor: entry(owner) }, admin: false };
+    // Exercise the durable object's workflow modes even in CI jobs whose deployment has them off.
+    const revokeInMode = () => runInDurableObject(stub, (_instance, state) =>
+      new GithubGrant(state, { ...deployment, TEAM_WORKFLOWS: mode === "off" ? undefined : mode }).revokeAuthorization(request));
+    expect(await revokeInMode()).toMatchObject({ affects: { timers: [], workflows: [] } });
+    expect(await db().githubPersonGrant(tenant, link.account)).toBeNull();
+
+    // All registry keys match the receipt; only the newer generation protects this claim.
+    expect(await db().claimGithubPerson(tenant, link.account, name, link.binding, 2)).toMatchObject({ how: "new" });
+    expect(await revokeInMode()).toMatchObject({ affects: { timers: [], workflows: [] } });
+    expect(await db().githubPersonGrant(tenant, link.account)).toEqual({ grant: name, binding: link.binding });
   });
 
   it("records successful credential handoff, while reading the projection and checking standing preserve the timestamp", async () => {
