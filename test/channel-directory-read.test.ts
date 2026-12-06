@@ -1569,11 +1569,39 @@ it.each(["recover","abandon"] as const)("reports the state of a failing legacy t
       await runInDurableObject(reg,(_,s)=>s.storage.sql.exec(
         "UPDATE console_timer_scan_failures SET first_failed_at=first_failed_at-3600001 WHERE scope=?",scope).toArray());
       await tick();
-      expect(await progress()).toMatchObject({attempts:12,abandoned_at:expect.any(Number),retry:null});
+      const abandoned=await progress();
+      expect(abandoned).toMatchObject({attempts:12,abandoned_at:expect.any(Number),retry:0});
       expect(await read("timer")).toEqual({items:[],incomplete:true});
       expect(await read("workflow")).toEqual({items:[]});
-      expect(await runInDurableObject(reg,(_,s)=>s.storage.sql.exec(
-        "SELECT 1 FROM console_timer_backfill WHERE tenant=?",isolated).toArray())).toEqual([]);
+      const queued=()=>runInDurableObject(reg,(_,s)=>s.storage.sql.exec(
+        "SELECT 1 FROM console_timer_backfill WHERE tenant=?",isolated).toArray().length);
+      expect(await queued()).toBe(0);
+      await reg.indexConsoleTimers(scope,["published-separately"]);
+      expect(await reg.scheduleTimerBackfill(isolated)).toBe(true);
+      expect(await queued()).toBe(0);
+      await reg.noteScope(scope);
+      expect(await queued()).toBe(1);
+      await tick();
+      expect(await progress()).toMatchObject({attempts:13,abandoned_at:abandoned.abandoned_at,first_failed_at:abandoned.first_failed_at});
+      await reg.noteScope(scope);
+      expect(await queued()).toBe(0);
+      expect(await reg.scheduleTimerBackfill(isolated)).toBe(true);
+      await runInDurableObject(reg,(_,s)=>{
+        s.storage.sql.exec("DROP TRIGGER unavailable_timer_fixture");
+        s.storage.sql.exec("UPDATE console_timer_scan_failures SET last_recovery_at=last_recovery_at-3600001 WHERE scope=?",scope);
+      });
+      await runInDurableObject(env.BRAIN.getByName(scope),(_,state)=>{
+        for (let n=0;n<64;n++) state.storage.sql.exec("INSERT INTO timers(id,due_at,note,created_at,session_key) VALUES(?,1,'test',1,'session')","a-legacy-"+n);
+      });
+      await reg.noteScope(scope);
+      await tick();
+      expect(await progress()).toMatchObject({abandoned_at:abandoned.abandoned_at});
+      expect(await reg.scheduleTimerBackfill(isolated)).toBe(true);
+      await tick();
+      expect(await reg.scheduleTimerBackfill(isolated)).toBe(false);
+      expect(await progress()).toBeUndefined();
+      expect(await runInDurableObject(reg,(_,s)=>s.storage.sql.exec<{n:number}>(
+        "SELECT count(*) AS n FROM console_timer_refs WHERE scope=?",scope).one().n)).toBe(66);
     }
   } finally {
     await runInDurableObject(reg,(_,s)=>s.storage.sql.exec("DROP TRIGGER IF EXISTS unavailable_timer_fixture").toArray());

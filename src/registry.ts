@@ -312,6 +312,7 @@ export class Registry extends DurableObject<Env> {
         ctx.storage.sql.exec("DELETE FROM console_timer_scanned WHERE scope IN (SELECT scope FROM console_timer_scan_failures)");
       }
       this.#addColumn("console_timer_scan_failures", "abandoned_at INTEGER");
+      this.#addColumn("console_timer_scan_failures", "last_recovery_at INTEGER");
     });
     // Rows saying a conversation no longer holds a message (written by an earlier version, also one run again between
     // two starts of this) become its floor: looked for at each start by the index on them alone, and folded, all or
@@ -544,8 +545,20 @@ export class Registry extends DurableObject<Env> {
     const [tenant, kind] = name.split(":");
     if (!tenant || !kind || name.length > 500) return;
     const now = Date.now();
-    this.ctx.storage.sql.exec("INSERT INTO scopes (name, tenant, kind, first_at, noted_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET noted_at = excluded.noted_at", name, tenant, kind, now, now);
-    if (this.#directory && directoryPilot(this.env,tenant) && this.#directory.pending(tenant,1).length)
+    const sql = this.ctx.storage.sql;
+    sql.exec("INSERT INTO scopes (name, tenant, kind, first_at, noted_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET noted_at = excluded.noted_at", name, tenant, kind, now, now);
+    // A normal heartbeat can reopen an abandoned scan. Keep the outage visible through every page.
+    const recovering = this.ctx.storage.transactionSync(() => {
+      const claimed = sql.exec(`UPDATE console_timer_scan_failures SET last_recovery_at=?
+        WHERE scope=? AND abandoned_at IS NOT NULL AND (last_recovery_at IS NULL OR last_recovery_at<=?)
+          AND EXISTS (SELECT 1 FROM console_timer_scanned WHERE scope=?)`,now,name,now-3_600_000,name).rowsWritten;
+      if (claimed) {
+        sql.exec("DELETE FROM console_timer_scanned WHERE scope=?",name);
+        sql.exec("INSERT INTO console_timer_backfill VALUES(?,?) ON CONFLICT(tenant) DO UPDATE SET due=min(due,excluded.due)",tenant,now+1000);
+      }
+      return claimed > 0;
+    });
+    if (recovering || (this.#directory && directoryPilot(this.env,tenant) && this.#directory.pending(tenant,1).length))
       await this.#seeTo(now + 1_000);
   }
 
@@ -671,20 +684,22 @@ export class Registry extends DurableObject<Env> {
         try {
           const ids = await this.env.BRAIN.getByName(row.name).consoleTimerIds(row.pos);
           await this.indexConsoleTimers(row.name,ids,ids.length < 64);
-          sql.exec("DELETE FROM console_timer_scan_failures WHERE scope=?",row.name);
+          if (ids.length === 64) sql.exec("DELETE FROM console_timer_scan_failures WHERE scope=? AND abandoned_at IS NULL",row.name);
           if (ids.length < 64) sql.exec("DELETE FROM console_timer_scan_progress WHERE scope=?",row.name);
           else sql.exec("UPDATE console_timer_scan_progress SET after_id=?, retry=? WHERE scope=?",ids[ids.length-1],now+1000,row.name);
         } catch {
-          const {attempts,first_failed_at} = sql.exec<{attempts:number;first_failed_at:number}>(
+          const {attempts,first_failed_at,abandoned_at} = sql.exec<{attempts:number;first_failed_at:number;abandoned_at:number|null}>(
             `INSERT INTO console_timer_scan_failures(scope,attempts,first_failed_at) VALUES(?,1,?)
              ON CONFLICT(scope) DO UPDATE SET attempts=attempts+1,first_failed_at=coalesce(first_failed_at,excluded.first_failed_at)
-             RETURNING attempts,first_failed_at`,row.name,now,
+             RETURNING attempts,first_failed_at,abandoned_at`,row.name,now,
           ).one();
           if (attempts >= 3 && now-first_failed_at >= 24*60*60_000) {
-            sql.exec("UPDATE console_timer_scan_failures SET abandoned_at=? WHERE scope=?",now,row.name);
             sql.exec("INSERT OR IGNORE INTO console_timer_scanned VALUES(?)",row.name);
-            sql.exec("DELETE FROM console_timer_scan_progress WHERE scope=?",row.name);
-            console.log(JSON.stringify({event:"timer_backfill_abandoned",tenant,scope:row.name,attempts,first_failed_at}));
+            sql.exec("UPDATE console_timer_scan_progress SET retry=0 WHERE scope=?",row.name);
+            if (abandoned_at === null) {
+              sql.exec("UPDATE console_timer_scan_failures SET abandoned_at=? WHERE scope=?",now,row.name);
+              console.log(JSON.stringify({event:"timer_backfill_abandoned",tenant,scope:row.name,attempts,first_failed_at}));
+            }
           } else {
             const delay = Math.min(6*60*60_000, 60_000 * 2 ** Math.min(attempts-1,9));
             sql.exec("UPDATE console_timer_scan_progress SET retry=? WHERE scope=?",now+delay,row.name);
