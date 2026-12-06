@@ -1920,16 +1920,18 @@ export function eligibleSource(reads: Read[], acting: Acting | undefined, toolsO
   // An answer written from several things rests on all of them: none of them alone is its source,
   // whichever of them the person can still point at.
   const distinct = [...new Map(reads.map((each) => [`${each.connector}\u0000${each.identity}`, each])).values()];
-  if (distinct.length !== 1 || distinct[0].connector !== acting.connector) return undefined;
+  if (distinct.length !== 1) return undefined;
   const eligible = distinct.flatMap((each) => {
     const tool = tools.find((candidate) => candidate.name === each.tool);
+    // Older rows name the conversation. New rows name the owner of the tool offered here.
+    if (!tool || (each.connector !== acting.connector && each.connector !== connectorForTool(tool.name))) return [];
     let request: Record<string, unknown>;
     try {
       request = JSON.parse(each.args) as Record<string, unknown>;
     } catch {
       return [];
     }
-    return tool?.links && own.some((message) => tool.links!(message, request, kept)) ? [{ tool: each.tool, request, identity: each.identity }] : [];
+    return tool.links && own.some((message) => tool.links!(message, request, kept)) ? [{ tool: each.tool, request, identity: each.identity }] : [];
   });
   return eligible.length === 1 ? eligible[0] : undefined;
 }

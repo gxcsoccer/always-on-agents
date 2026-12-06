@@ -135,13 +135,15 @@ describe("host-owned connector observations", () => {
     }
   });
 
-  it("accepts a guard backed by the same visible read and keeps standalone discovery private", async () => {
+  it("checks each source independently and keeps guard-only rows private", async () => {
     const guard = { connector: "github", condition: "repo-access", generation: 3 };
     const read = { ...guard, ...source("/repos/acme/repo/pulls/2/files"), tool: "github_api", identity: "github:42" };
     const discovery = { ...guard, condition: "github|discovery|place|repo-access" };
     for (const [rows, expected] of [
-      [[guard, read], true],
-      [[read, guard], true],
+      [[read], true],
+      [[guard, read], false],
+      [[read, guard], false],
+      [[{ ...read, connector: "doubao" }], false],
       [[discovery], false],
       [[read, discovery], false],
       [[read, { ...guard, generation: 4 }], false],
