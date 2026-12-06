@@ -2,7 +2,7 @@ import { Action, TextLink, IconButton } from "./controls";
 import { useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { WorkbenchIcon } from "../components/WorkbenchIcon";
 import { Dialog } from "radix-ui";
-import { StatusWord } from "./status";
+import { StatusMark, StatusWord } from "./status";
 import { type Attention } from "./controls";
 import { OverlaySurface } from "./Surface";
 import "./templates.css";
@@ -61,6 +61,13 @@ type DetailProps = PageProps & {
   footer?: ReactNode;
   accountability?: ReactNode;
 };
+const sideMedia = () => window.matchMedia("(min-width: 601px)");
+function subscribeSide(change: () => void) {
+  const media = sideMedia();
+  media.addEventListener("change", change);
+  return () => media.removeEventListener("change", change);
+}
+const isSideSheet = () => sideMedia().matches;
 function dockMedia() {
   const width = getComputedStyle(document.documentElement).getPropertyValue("--aoa-bp-dock").trim();
   return window.matchMedia("(min-width: " + width + ")");
@@ -89,11 +96,21 @@ export function DetailPanel({
       : null,
   );
   const docked = useSyncExternalStore(subscribeDock, isDocked, neverDock);
+  const sideSheet = useSyncExternalStore(subscribeSide, isSideSheet, neverDock);
   const panelBody = useRef<HTMLDivElement>(null);
+  const replyTrigger = useRef<HTMLElement | null>(null);
+  const findReply = () => document.querySelector<HTMLElement>(".chat-round[data-selected] .aoa-statusline button");
   useEffect(() => {
-    if (docked) panelBody.current?.focus({ preventScroll: true });
-  }, [docked]);
+    replyTrigger.current = findReply() ?? replyTrigger.current;
+  });
+  useEffect(() => {
+    if (docked || sideSheet) panelBody.current?.focus({ preventScroll: true });
+  }, [docked, sideSheet]);
   const restoreFocus = () => {
+    if (replyTrigger.current?.isConnected) {
+      replyTrigger.current.focus({ preventScroll: true });
+      if (document.activeElement === replyTrigger.current) return;
+    }
     if (opener?.isConnected && opener !== document.body && !opener.closest("[hidden], [inert]")) {
       opener.focus({ preventScroll: true });
       if (document.activeElement === opener) return;
@@ -109,9 +126,19 @@ export function DetailPanel({
     }
   };
   const close = () => {
+    replyTrigger.current = findReply() ?? replyTrigger.current;
     onClose();
-    if (docked) requestAnimationFrame(restoreFocus);
+    if (docked || sideSheet) requestAnimationFrame(restoreFocus);
   };
+  useEffect(() => {
+    if (!docked && !sideSheet) return;
+    function onKey(event: KeyboardEvent) {
+      if (event.key !== "Escape" || event.defaultPrevented || document.querySelector('[role="alertdialog"],[role="dialog"],[role="menu"]')) return;
+      close();
+    }
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  });
   const content = (
     <>
       <div className="template-detail-bar">
@@ -134,15 +161,12 @@ export function DetailPanel({
       {footer && <footer className="template-detail-footer">{footer}</footer>}
     </>
   );
-  if (docked)
+  if (docked || sideSheet)
     return (
       <aside
-        className="aoa template-detail"
+        className={docked ? "aoa template-detail" : "aoa template-detail template-detail-sheet"}
         data-template="detail"
         aria-labelledby={headline ? id + "-label " + id : id + "-label"}
-        onKeyDown={(event) => {
-          if (event.key === "Escape" && !event.defaultPrevented) close();
-        }}
       >
         {content}
       </aside>
@@ -170,7 +194,7 @@ export function DetailPanel({
               restoreFocus();
             }}
           >
-            <Dialog.Title className="sr-only">{headline ? <>详情 · {headline}</> : "详情"}</Dialog.Title>
+            <Dialog.Title asChild><span className="sr-only">{headline ? <>详情 · {headline}</> : "详情"}</span></Dialog.Title>
             {content}
           </Dialog.Content>
         </OverlaySurface>
@@ -240,10 +264,12 @@ export function ListRow({
 export function RecordRow({
   children,
   time,
+  level,
   href,
 }: {
   children: ReactNode;
   time?: ReactNode;
+  level?: Attention;
   href?: string;
 }) {
   const content = (
@@ -257,7 +283,7 @@ export function RecordRow({
       {content}
     </TextLink>
   ) : (
-    <div className="template-record">{content}</div>
+    <div className="template-record" data-attention={level}>{level && <StatusMark level={level} />}{content}</div>
   );
 }
 export function AccountabilityLine({

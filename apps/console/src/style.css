@@ -1455,19 +1455,26 @@ blockquote {
 .run-facts dt { color:var(--aoa-secondary); }
 .run-facts dd { margin:0; }
 .aoa-bubble[data-inspectable] { cursor:pointer; }
-.chat-round { display:grid; gap:var(--aoa-space-3); border-radius:var(--aoa-radius-control); }
+.chat-round { display:grid; gap:var(--aoa-space-3); border-radius:var(--aoa-radius-row); }
 .chat-round[data-selected] { background:var(--aoa-selected); }
 .chat .composer-skip { position:absolute; z-index:var(--aoa-z-raised); clip-path:inset(50%); }
 .chat .composer-skip:focus-visible { clip-path:none; background:var(--aoa-panel); padding:var(--aoa-space-2); }
 .detail-context,.detail-note,.detail-evidence { color:var(--aoa-secondary); font:var(--aoa-type-caption); }
 .detail-context { margin-inline-start:var(--aoa-space-3); }
-.detail-evidence { display:inline-block; margin-inline-start:var(--aoa-space-2); }
+.detail-evidence { display:inline-block; margin-inline-start:var(--aoa-space-2); border:1px solid var(--aoa-line); border-radius:var(--aoa-radius-tag); padding-inline:var(--aoa-space-1); }
+.detail-reason { display:block; color:var(--aoa-secondary); font:var(--aoa-type-caption); }
 .detail-actions { display:flex; gap:var(--aoa-space-2); flex-wrap:wrap; }
-.detail-records { border-top:1px solid var(--aoa-line); margin-block:var(--aoa-space-6); padding-block-start:var(--aoa-space-2); }
+.detail-records { margin-block:var(--aoa-space-6); }
+.detail-records .template-record { position:relative; padding-inline-start:var(--aoa-space-4); border:0; min-height:36px; }
+.detail-records .template-record::before { content:""; position:absolute; inset:0 auto 0 3px; width:1px; background:var(--aoa-line); }
+.detail-records .template-record:first-child::before { top:18px; }
+.detail-records .template-record:last-of-type::before { bottom:calc(100% - 18px); }
+.template-detail-sheet { width:min(46%, var(--aoa-layout-detail)); box-shadow:var(--aoa-shadow-popover); }
+.detail-records .template-record > .status-mark { position:absolute; inset:15px auto auto 0; }
+.detail-records .template-record:not([data-attention])::after { content:""; position:absolute; inset:15px auto auto 0; width:7px; height:7px; border-radius:var(--aoa-radius-pill); background:var(--aoa-control); }
 .detail-technical summary { cursor:pointer; color:var(--aoa-secondary); font:var(--aoa-type-note); }
 .detail-technical { overflow-wrap:anywhere; }
 .detail-bottom { display:flex; gap:var(--aoa-space-3); align-items:baseline; justify-content:flex-end; }
-.detail-bottom .template-accountability { margin:0 auto 0 0; }
 .fact-disclosure > summary { display:flex; align-items:center; gap:var(--aoa-space-1); width:fit-content; cursor:pointer; list-style:none; font:var(--aoa-type-caption); }
 .fact-disclosure > summary::-webkit-details-marker { display:none; }
 .fact-disclosure[open] > summary svg { transform:rotate(90deg); }

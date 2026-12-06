@@ -301,6 +301,7 @@ function Conversation({
             close={closeRun}
             works={linkedWorks}
             openWork={openWork}
+            askedHere={messages.some(message => message.author === "person" && sameRun(message.run, target))}
             context={(() => {
               const message = messages.filter(m => m.author === "agent" && sameRun(m.run, target)).at(-1);
               return message ? agent.name + "的回复 · " + new Date(message.at).toLocaleTimeString("zh-CN", {hour:"2-digit",minute:"2-digit",hour12:false}) : undefined;

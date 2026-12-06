@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { AttemptReceipt, Stage } from "../../../src/run-panel";
 import { api, ApiError } from "./api";
 import { useWorkFeed } from "./WorkFeed";
-import { AccountabilityLine, Action, Button, DetailPanel, Dialog, Disclosure, RecordRow, StatusWord } from "./ui";
+import { Action, Button, DetailPanel, Dialog, Disclosure, RecordRow, StatusWord } from "./ui";
 import { TraceView } from "./components/TraceView";
 import { dateTime, displayName, duration, elapsed, runStatus, verdict, type RunPanel, type RunTarget } from "./run-status";
 import type { WorkDetail, WorkSummary } from "./work";
@@ -32,6 +32,7 @@ export function RunDetails({
   target,
   works,
   context,
+  askedHere,
   openWork,
   openRepository,
   openMerged,
@@ -41,6 +42,7 @@ export function RunDetails({
   now,
 }: {
   context?: string;
+  askedHere?: boolean;
   openWork?: (id: string) => void;
   openRepository: (repository: string) => void;
   agent: string;
@@ -109,15 +111,14 @@ export function RunDetails({
     visible?.outcome === "partial" || visible?.outcome === "incomplete" ? "unsure" : conclusion?.level;
   const steps = visible?.steps.filter(step => !["receive", "send", "process work"].includes(step.title) || (!step.detail_hidden && step.summary));
   const actor = displayName(visible?.requested_by ?? null);
-  const destinations = new Set(visible?.deliveries.flatMap(delivery => {
-    const receipt = delivery.receipt;
-    return receipt?.state === "accepted" && channels[receipt.channel] ? [channels[receipt.channel]] : [];
-  }));
-  const delivery = destinations.size ? "回复发往" + [...destinations].join("、") : undefined;
+  const requester = actor ?? (askedHere ? "你" : undefined);
+  const refused = visible?.deliveries.find(delivery => delivery.receipt?.state === "refused")?.receipt;
+  const failedSend = visible?.outcome === "send_failed" && !steps?.some(step => step.state === "problem");
+  const failedChannel = refused && channels[refused.channel];
   return (
     <DetailPanel onClose={close} context={context}
       headline={error ? "暂时无法读取详情" : visible ? <StatusWord level={attention}>{title}</StatusWord> : "正在读取详情…"}
-      summary={visible && conclusion?.outcome}
+      summary={failedSend && visible?.reason_code === "channel_refused" ? "这一轮结束时，回复仍未送达。" : visible && conclusion?.outcome}
     >
       {error && <Button onClick={refresh}>重试</Button>}
       {notice && <p role="status">{notice}</p>}
@@ -139,17 +140,21 @@ export function RunDetails({
             <Button onClick={() => openMerged({turn_id:visible.merged_into!, scope:target.scope})}>查看合并后的处理</Button>}
         </div>
         <div className="detail-records">
-          <RecordRow time={dateTime(visible.started_at)}>{actor ? actor + "发起请求" : "开始处理"}</RecordRow>
+          <RecordRow time={dateTime(visible.started_at)}>{requester ? requester + "发起请求" : "发起人未记录"}</RecordRow>
           {steps?.map(step => <RecordRow key={step.trace_id + "/" + step.span_id}
+            level={step.state === "problem" ? "fail" : step.state === "active" && waiting && wait?.ref === "self" ? "wait" : undefined}
             time={step.duration_ms !== null && step.duration_ms > 0 ? duration(step.duration_ms) : undefined}>
-            {step.detail_hidden ? step.title : step.summary || step.title}
+            {step.title}
+            {!step.detail_hidden && step.summary && step.summary !== step.title && <small className="detail-reason">{step.summary}</small>}
             {!step.detail_hidden && step.evidence.map((e, index) =>
-              <small key={index} className="detail-evidence">{e.label}{e.kind === "count" && " " + e.value + (e.total === undefined ? "" : "/" + e.total)}</small>)}
+              <small key={index} className="detail-evidence">{e.kind === "repository" ? <code>{e.label}</code> : e.label}{e.kind === "count" && " " + e.value + (e.total === undefined ? "" : "/" + e.total)}</small>)}
           </RecordRow>)}
+          {failedSend && <RecordRow level="fail">{failedChannel ? "向" + failedChannel + "发送回复" : "发送本轮回复"}
+            {visible.reason_code === "channel_refused" && <small className="detail-reason">渠道拒绝接收</small>}
+          </RecordRow>}
           {!!visible.not_reached.length && <p className="detail-note">还没到：{visible.not_reached.map(s => stages[s]).join("、")}</p>}
         </div>
         <div className="detail-bottom">
-          <AccountabilityLine write={delivery} />
           <Action aria-expanded={technical} onClick={() => setTechnical(value => !value)}>技术细节</Action>
         </div>
         {technical && <section className="detail-technical" aria-label="技术细节">

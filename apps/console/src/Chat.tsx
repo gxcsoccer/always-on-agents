@@ -98,6 +98,9 @@ export function Chat({
     }
   }
   const pinned = useRef(true);
+  const inspecting = Boolean(target || selectedWork);
+  const selectedRound = useRef<HTMLDivElement>(null);
+  const selectedKey = rounds.find(round => round.selected)?.key;
   const lastTop = useRef(0);
   const anchor = useRef<{ height: number; top: number } | null>(null);
   useLayoutEffect(() => {
@@ -111,15 +114,15 @@ export function Chat({
   });
   useLayoutEffect(() => {
     const el = viewport.current;
-    if (active && el && pinned.current) {
+    if (active && !inspecting && el && pinned.current) {
       el.scrollTop = el.scrollHeight;
       lastTop.current = el.scrollTop;
     }
-  }, [active, quote]);
+  }, [active, inspecting, quote]);
   useLayoutEffect(() => {
     const scroller = viewport.current;
     const content = transcript.current;
-    if (!active || !scroller || !content) return;
+    if (!active || inspecting || !scroller || !content) return;
     const follow = () => {
       if (pinned.current) {
         scroller.scrollTop = scroller.scrollHeight;
@@ -131,7 +134,14 @@ export function Chat({
     observer.observe(scroller);
     observer.observe(content);
     return () => observer.disconnect();
-  }, [active, hasMessages]);
+  }, [active, hasMessages, inspecting]);
+  useLayoutEffect(() => {
+    const scroller = viewport.current;
+    if (!active || !selectedKey || !scroller || !selectedRound.current) return;
+    selectedRound.current.scrollIntoView({ block: "nearest" });
+    lastTop.current = scroller.scrollTop;
+    pinned.current = scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop < 1;
+  }, [active, selectedKey]);
   return (
     <section className="aoa chat">
       <TextLink className="composer-skip" href={"#" + inputId} onClick={event => {
@@ -176,7 +186,7 @@ export function Chat({
                 {round.date !== rounds[index - 1]?.date && (
                   <time className="chat-day" dateTime={new Date(round.rows[0].at).toISOString()}>{dayOf(round.rows[0].at)}</time>
                 )}
-                <div className="chat-round" data-selected={round.selected || undefined}>
+                <div className="chat-round" ref={round.selected ? selectedRound : undefined} data-selected={round.selected || undefined}>
                   {round.rows.map(m => (
                 <ChatMessage key={m.id}
                   speaker={m.author === "person" ? "mine" : "agent"}
