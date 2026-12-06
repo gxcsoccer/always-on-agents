@@ -180,13 +180,25 @@ it.each(["", "groupPage=middle"])("offers the earlier page without announcing an
   fetcher.mockImplementation(async url => String(url).includes("/bindings?")
     ? Response.json({ place, items: [] }) : Response.json({ items: [], nextCursor: "older" }));
   await show(query);
-  expect(host.textContent).not.toContain("回到最新消息");
+  expect(host.textContent?.includes("回到最新消息")).toBe(!!query);
   expect(host.textContent).not.toContain("还没有和");
   const earlier = [...host.querySelectorAll("button")].find(button => button.textContent === "加载更早的消息");
   expect(earlier).toBeDefined();
   expect(fetcher.mock.calls.filter(([url]) => String(url).includes("/messages"))).toHaveLength(1);
   await act(async () => earlier!.click());
   expect(navigate).toHaveBeenCalledWith("/a/acme?place=group-a&groupPage=older");
+});
+
+it("returns to the latest messages from an empty last page", async () => {
+  fetcher.mockImplementation(async url => String(url).includes("/bindings?")
+    ? Response.json({ place, items: [] }) : Response.json({ items: [] }));
+  await show("groupPage=last");
+  expect(host.textContent).not.toContain("还没有和");
+  expect(host.textContent).not.toContain("加载更早的消息");
+  const latest = [...host.querySelectorAll("button")].find(button => button.textContent === "回到最新消息");
+  expect(latest).toBeDefined();
+  await act(async () => latest!.click());
+  expect(navigate).toHaveBeenCalledWith("/a/acme?place=group-a");
 });
 
 it("uses the configured channel and workspace names only after a proved empty history", async () => {
