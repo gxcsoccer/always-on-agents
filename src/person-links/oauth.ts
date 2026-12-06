@@ -4,8 +4,7 @@ import { IdentityOAuthState } from "./oauth-state";
 import { IdentityTokenKeys } from "./oauth-keys";
 import { pinnedOrganization } from "./oauth-installation";
 import { identify, identityAuthorize } from "./oauth-provider";
-import { liveChatName } from "./directory";
-import { encodeChat, decodeChat, linkingEnabled } from "./types";
+import { encodeChat, linkingEnabled } from "./types";
 import type { PersonLinks } from "./store";
 
 export const callbackPath = "/v1/identity/feishu/oauth/callback";
@@ -14,7 +13,7 @@ export const refusalText = {
   session: "请在发起关联的浏览器会话中打开账号设置。",
   organization: "这个聊天账号无法用于当前工作台。",
   conflict: "这个聊天账号暂时无法关联。",
-  not_ready: "暂时无法关联，请稍后重试。",
+  not_ready: "这个工作台的聊天渠道还没准备好，请稍后再试。",
 } as const;
 type Reason = keyof typeof refusalText;
 const refuse = (error: Reason) => ({ ok: false as const, error });
@@ -174,6 +173,7 @@ export class IdentityOAuth {
       const { key, generation } = this.links.reserveOAuth(a.tenant, a.web);
       const box = await keys.encrypt(token.refresh, {
         tenant: a.tenant,
+        web: a.web,
         generation,
         purpose: "refresh",
       });
@@ -224,19 +224,6 @@ export class IdentityOAuth {
         .toArray()[0];
     const proof = read();
     if (!proof || proof.expires <= Date.now()) return refuse("expired");
-    if (
-      proof.status === "active" &&
-      commit &&
-      this.sql
-        .exec(
-          "SELECT 1 FROM person_links WHERE tenant=? AND web=? AND generation=?",
-          tenant,
-          proof.web,
-          proof.generation,
-        )
-        .toArray().length
-    )
-      return { ok: true as const, state: "linked" as const };
     const valid = (p: Proof | undefined) =>
       p?.status === "pending" && p.expires > Date.now() && this.current({ ...p, id });
     if (!valid(proof)) return refuse("expired");
@@ -251,18 +238,11 @@ export class IdentityOAuth {
         scope: ["authorizations", "workflows"] as const,
         private_history: false as const,
       };
-    let name: string | null;
-    try {
-      name = await liveChatName(this.env, decodeChat(proof.chat));
-    } catch {
-      return refuse("not_ready");
-    }
-    if (!name) return refuse("not_ready");
     return this.storage.transactionSync(() => {
       if (!valid(read())) return refuse("expired");
       if (this.links.oauthConflict(tenant, proof.web, proof.chat)) return refuse("conflict");
       this.sql.exec(
-        "UPDATE person_oauth_credentials SET status='active' WHERE generation=?",
+        "UPDATE person_oauth_credentials SET status='active',session='' WHERE generation=?",
         proof.generation,
       );
       this.links.activateOAuth(

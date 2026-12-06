@@ -63,6 +63,7 @@ export async function oauthCallback(request: Request, env: Env) {
     "/a/" + encodeURIComponent(result.tenant) + "/settings/account",
     url.origin,
   );
+  settings.searchParams.set("identity_channel", "feishu");
   settings.searchParams.set("identity_attempt", result.attempt);
   return new Response(null, {
     status: 303,

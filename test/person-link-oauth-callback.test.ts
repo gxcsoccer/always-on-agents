@@ -58,7 +58,7 @@ async function flow(tenant: string) {
       });
     throw Error("unexpected provider route");
   });
-  const base = "web/agents/" + tenant + "/identity/oauth";
+  const base = "web/agents/" + tenant + "/identity/oauth/feishu";
   const start = () => request(base + "/start", {}, me.cookie);
   const verify = async (key: string) =>
     receiveFeishu(env as unknown as Env, (await reg().feishuApp(app))!, {
@@ -92,6 +92,26 @@ it("links only after the original session confirms, and erases the identity cred
   const f = await flow("identity-pilot");
   expect((await f.start()).status).toBe(503);
   await f.verify(f.org);
+  const config = () => request(f.base + "/config", undefined, f.me.cookie);
+  const details = await (await config()).json();
+  expect(details).toEqual({
+    redirect_uri: origin + "/v1/identity/feishu/oauth/callback",
+    installed: true,
+    delivery: { connected: false, observed_at: null },
+  });
+  await dbRows("UPDATE web_members SET role='member' WHERE sub=? AND tenant=?", f.me.sub, f.tenant);
+  expect((await config()).status).toBe(404);
+  await dbRows("UPDATE web_members SET role='admin' WHERE sub=? AND tenant=?", f.me.sub, f.tenant);
+  expect((await config()).status).toBe(200);
+  const session = (await (await request("web/session", undefined, f.me.cookie)).json()) as {
+    agents: { id: string; chat_channels: unknown[] }[];
+  };
+  expect(session.agents.find((a) => a.id === f.tenant)?.chat_channels).toEqual([
+    { id: "feishu", display_name: "飞书", linking: "oauth" },
+  ]);
+  expect(
+    (await request(f.base.replace("/oauth/feishu", "/oauth") + "/start", {}, f.me.cookie)).status,
+  ).toBe(200);
   const cb = await f.url(),
     other = await member(f.me.sub, f.me.email);
   const refused = await request(cb, undefined, other);
@@ -119,7 +139,7 @@ it("links only after the original session confirms, and erases the identity cred
   expect((await request(f.base + "/confirm", { attempt }, f.me.cookie)).status).toBe(200);
   const link = await reg().lookupViewerLink(f.tenant, f.me.entry);
   expect(link?.entry.subject).toBe("ou_test");
-  expect((await request(f.base + "/confirm", { attempt }, f.me.cookie)).status).toBe(200);
+  expect((await request(f.base + "/confirm", { attempt }, f.me.cookie)).status).toBe(410);
   const stored = await dbRows(
     "SELECT kid,sealed FROM person_oauth_credentials WHERE generation=?",
     link!.generation,

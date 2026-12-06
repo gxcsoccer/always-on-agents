@@ -22,3 +22,5 @@ export function gmail(value: unknown): string | null {
     ? address
     : null;
 }
+
+export const canManageRole = (role: string | undefined) => role === "owner" || role === "admin";

@@ -77,7 +77,13 @@ export async function identify(
     });
     info = (await found.json()) as {
       code?: number;
-      data?: { open_id?: unknown; tenant_key?: unknown; name?: unknown };
+      data?: {
+        open_id?: unknown;
+        tenant_key?: unknown;
+        name?: unknown;
+        union_id?: unknown;
+        user_id?: unknown;
+      };
     };
     if (!found.ok || info?.code !== 0) throw new Error();
   } catch {
@@ -89,7 +95,11 @@ export async function identify(
     !safeId(who.open_id) ||
     !safeId(who.tenant_key) ||
     typeof who.name !== "string" ||
-    !who.name.trim()
+    !who.name.trim() ||
+    who.name.trim().length > 120 ||
+    /[\u0000-\u001f\u007f@]/.test(who.name) ||
+    /^(ou_|on_|oc_|cli_)/i.test(who.name.trim()) ||
+    [who.open_id, who.tenant_key, who.union_id, who.user_id, app.app_id].includes(who.name.trim())
   )
     throw new ProviderFailure("invalid");
   return {

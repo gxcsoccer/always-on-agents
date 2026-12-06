@@ -1,3 +1,4 @@
+import { canManageRole } from "./web/member-types";
 import { recordVerifiedOrganization } from "./person-links/oauth-installation";
 import { IdentityOAuth } from "./person-links/oauth";
 import { DirectoryReads } from "./channel-directory-read";
@@ -711,6 +712,24 @@ export class Registry extends DurableObject<Env> {
     if (linkingEnabled(this.env,tenant)) recordVerifiedOrganization(this.ctx.storage.sql,tenant,app,org);
   }
   get #oauth() { return new IdentityOAuth(this.ctx.storage,this.env,this.#links); }
+  async identityOAuthConfig(tenant:string,session:string) {
+    const viewer=await this.webViewer(session);
+    const membership=viewer?.agents.find(a=>a.id===tenant);
+    if (!canManageRole(membership?.role) || !linkingEnabled(this.env,tenant) || !isOn(this.env,"feishu")) return null;
+    const apps=this.ctx.storage.sql.exec<{app_id:string;transport:string}>("SELECT app_id,transport FROM feishu_apps WHERE tenant=? LIMIT 2",tenant).toArray();
+    if (!apps.length) return null;
+    let connected:boolean|null=null, observed_at:number|null=null;
+    if(apps.length===1 && apps[0].transport==="long_connection") {
+      try {
+        const s:Record<string,unknown>=await this.env.FEISHU_LINKS.getByName(apps[0].app_id).status();
+        connected=typeof s.connected==="boolean" ? s.connected : null;
+        const times=[s.connected_at,s.last_frame_at].filter((v):v is number=>typeof v==="number" && Number.isSafeInteger(v) && v>0);
+        observed_at=times.length ? Math.max(...times) : null;
+      } catch { /* A link read may be temporarily unavailable. */ }
+    }
+    if (!canManageRole((await this.webViewer(session))?.agents.find(a=>a.id===tenant)?.role)) return null;
+    return {installed:true as const,delivery:{connected,observed_at}};
+  }
   async identityOAuthStart(tenant:string, session:string, installation?:string) {
     return this.#oauth.start(tenant,await digest(session),installation);
   }
@@ -883,18 +902,20 @@ export class Registry extends DurableObject<Env> {
     if (!linkingEnabled(this.env, tenant)) return null;
     const sql = this.ctx.storage.sql;
     const before = lookupRecord(sql, tenant, authenticated);
-    if (!before || !this.identityCredentialCurrent(tenant,before.counterpart.generation) || !await liveChatName(this.env, before.chat)) return null;
+    if (!before) return null;
+    const credential=this.identityCredentialCurrent(tenant,before.counterpart.generation);
+    if (!credential || (credential==="code" && !await liveChatName(this.env, before.chat))) return null;
     const current = lookupRecord(sql, tenant, authenticated);
     return current?.counterpart.generation === before.counterpart.generation && this.identityCredentialCurrent(tenant,current.counterpart.generation) ? current.counterpart : null;
   }
 
   private identityCredentialCurrent(tenant:string,generation:number) {
     const sql=this.ctx.storage.sql;
-    if (!sql.exec("SELECT 1 FROM sqlite_master WHERE type='table' AND name='person_oauth_credentials'").toArray().length) return true;
+    if (!sql.exec("SELECT 1 FROM sqlite_master WHERE type='table' AND name='person_oauth_credentials'").toArray().length) return "code";
     const row=sql.exec<{status:string;due:number;expires:number;org:string;pin:string|null}>(`SELECT c.status,c.due,c.expires,c.org,f.identity_org AS pin
       FROM person_oauth_credentials c LEFT JOIN feishu_apps f ON f.app_id=c.app AND f.tenant=c.tenant
       WHERE c.tenant=? AND c.generation=?`,tenant,generation).toArray()[0];
-    return !row || (row.status==="active" && row.org===row.pin && row.due>Date.now() && row.expires>Date.now());
+    return !row ? "code" : (row.status==="active" && row.org===row.pin && row.due>Date.now() && row.expires>Date.now());
   }
 
   async hasWebMember(tenant: string, person: string): Promise<boolean> {
@@ -923,7 +944,7 @@ export class Registry extends DurableObject<Env> {
           updated.sub,
         ).toArray().map(row => row.tenant) : []);
         return { ...updated, agents: updated.agents.map(agent => ({
-          ...agent, chat_channels: feishu.has(agent.id) ? [{ id: "feishu", display_name: "飞书" }] : [],
+          ...agent, chat_channels: feishu.has(agent.id) ? [{ id: "feishu", display_name: "飞书", linking: linkingEnabled(this.env,agent.id) ? "oauth" as const : "code" as const }] : [],
         })) };
       }
       sql.exec("DELETE FROM web_sessions WHERE hash=?", hash);
