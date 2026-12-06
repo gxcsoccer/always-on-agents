@@ -1,6 +1,6 @@
 import { permitsGithubRead } from "../connectors/github-dispatch";
 import { isWebReadTool, readPublicGithub } from "../connectors/github-web-read";
-import { webReadTurn } from "./web-read-basis";
+import { webPublicReadsEnabled, webReadTurn } from "./web-read-basis";
 import { webSessionKey } from "../web/history";
 import type { WorkflowWords } from "./workflow-chat-view";
 import { declaredSchedule, githubChangeProbe, prepareGithubTriggers, triggerMode, type GithubTriggers } from "../connectors/github-trigger-dispatch";
@@ -998,7 +998,7 @@ export class RunTools {
 
     const host: ToolHost = {
       connectorTool: async (callId, name, args) => {
-        if (name.startsWith("github_") && session.session_key===webSessionKey) {
+        if (name.startsWith("github_") && session.session_key === webSessionKey && webPublicReadsEnabled(this.#b.env)) {
           const stands = () => webReadTurn(this.#b.env, this.#s, run.id) && !this.#b.requests.continuationOf(run.id);
           const refused = { error: "Only a signed-in member's direct web question can use the anonymous public read tools." };
           if (!isWebReadTool(name) || !this.#b.toolsOn("github").some(tool => tool.name === name) || !stands()) return refused;
@@ -1018,7 +1018,7 @@ export class RunTools {
             async resource => await permitsGithubRead(this.#b.env, name, entry, resource, { kind: "anonymous" }) && stands(),
           );
           const current = stands();
-          if (turn) turns?.end(turn, key, Date.now(), !current || read.outcome === "held_off" || read.outcome === "unavailable");
+          if (turn) turns?.end(turn, key, Date.now(), !current || read.outcome === "unavailable");
           if (!current) return refused;
           this.#s.sql.exec("INSERT INTO web_repository_turns(run,public_read) VALUES(?,1) ON CONFLICT(run) DO UPDATE SET public_read=1", run.id);
           this.#s.audit(scope.id, "tool.ended", {tool: name, call: callId, outcome: read.outcome});

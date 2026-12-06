@@ -62,7 +62,7 @@ export async function readPublicGithub(
       const candidates = [
         ...new Set(listing.candidates.filter((row) => pin(row.repo.toLowerCase(), row.id)).map((row) => row.repo)),
       ];
-      if (!candidates.length && listing.complete) return { outcome: "no_public_match", result: missing };
+      if (!candidates.length && (listing.complete || listing.pageCap)) return { outcome: "no_public_match", result: missing };
       if (!candidates.length) return { outcome: "unavailable", result: unavailable };
       return { outcome: "read", result: { scope: "public", candidates, complete: listing.complete } };
     }

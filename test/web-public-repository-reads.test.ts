@@ -1,6 +1,7 @@
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Env } from "../src/env";
+import type { RunPanel } from "../src/run-panel";
 import { githubDispatchModes } from "../src/connectors/github-dispatch-modes";
 import { readPublicGithub } from "../src/connectors/github-web-read";
 import { webSessionKey, type ChatMessage } from "../src/web/history";
@@ -36,6 +37,18 @@ afterEach(() => vi.unstubAllGlobals());
 describe.runIf(githubDispatchModes(config.CONNECTOR_DECLARATIONS).webPublicRead)(
   "public GitHub in signed-in web chat",
   () => {
+    it("requires accepted membership in the target tenant before a repository question enters the Brain", async () => {
+      const email = "pending-public-member@gmail.com";
+      await invite("web-public-pending", email);
+      const pending = await member("pending-public-member", email);
+      const other = await chat("other-tenant");
+      const question = { id: crypto.randomUUID(), text: "看看 needle 仓库" };
+      const target = "web/agents/web-public-pending/messages";
+      expect((await request(target, question, pending)).status).toBe(404);
+      expect((await request(target, question, other.cookie)).status).toBe(404);
+      expect(modelCalls).toHaveLength(0);
+    });
+
     it("asks once with the same result for a private-only match and an absent repository", async () => {
       const web = await chat("missing");
       const outputs: unknown[] = [];
@@ -245,6 +258,82 @@ describe.runIf(githubDispatchModes(config.CONNECTOR_DECLARATIONS).webPublicRead)
       ).toHaveLength(0);
     });
 
+    it("asks once after the search cap, and reports a provider failure separately", async () => {
+      const web = await chat("page-cap");
+      let pages = 0;
+      world.readHook = (path) => {
+        if (path !== "/search/repositories") return;
+        const items = Array.from({ length: 8 }, (_, i) => ({
+          id: pages * 8 + i + 1,
+          full_name: "acme/needle-part-" + i,
+          private: false,
+        }));
+        pages++;
+        return Response.json(
+          { items, total_count: 80 },
+          { headers: { link: '<https://api.github.com/search/repositories?page=2>; rel="next"' } },
+        );
+      };
+      model.replies([lookup("needle")], ...done(clarification));
+      await web.send("查看 needle");
+      expect(pages).toBe(3);
+      expect(modelCalls.flatMap((log) => toolOutputs(log))).toContainEqual(
+        expect.objectContaining({ candidates: [], note: expect.stringContaining("owner/name") }),
+      );
+      expect((await web.messages()).filter((row) => row.author === "agent").map((row) => row.text)).toEqual([
+        clarification,
+      ]);
+      const discover = () =>
+        readPublicGithub(
+          "github_api",
+          { repo: "", method: "GET", path: "/search/repositories?q=needle" },
+          () => true,
+          async () => true,
+        );
+      world.readHook = () => new Response(null, { status: 503 });
+      expect((await discover()).outcome).toBe("unavailable");
+      world.readHook = () => {
+        throw Error("offline");
+      };
+      expect((await discover()).outcome).toBe("unavailable");
+    });
+
+    it("keeps the public reply visible when a later timer call is denied", async () => {
+      const web = await chat("denied-timer");
+      world.readHook = () =>
+        Response.json({ items: [{ id: 5, private: false, full_name: "acme/needle" }], total_count: 1 });
+      model.replies(
+        [lookup("needle")],
+        [call("set_timer", { delay_seconds: 600, note: "Check", repeat_every_seconds: null })],
+        ...done("找到了 acme/needle。"),
+      );
+      await web.send("看看 needle");
+      expect(await rowsOf(web.brain, "SELECT id FROM timers")).toHaveLength(0);
+      expect(await rowsOf(web.brain, "SELECT public_read,other_tool FROM web_repository_turns")).toEqual([
+        { public_read: 1, other_tool: 0 },
+      ]);
+      expect((await web.messages()).at(-1)?.text).toBe("找到了 acme/needle。");
+    });
+
+    it("does not follow a renamed repository or send a credential to its new address", async () => {
+      const sent: Request[] = [];
+      vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+        sent.push(new Request(input, init));
+        return new Response(null, { status: 301, headers: { location: "https://api.github.com/repos/other/renamed" } });
+      });
+      const answer = await readPublicGithub(
+        "github_read",
+        { what: "issue", repo: PUBLIC, number: 1 },
+        () => true,
+        async () => true,
+      );
+      expect(answer).toMatchObject({ outcome: "no_public_match", result: { candidates: [] } });
+      expect(sent).toHaveLength(1);
+      expect(sent[0].url).toBe("https://api.github.com/repos/" + PUBLIC);
+      expect(sent[0].redirect).toBe("manual");
+      expect(sent[0].headers.has("authorization")).toBe(false);
+    });
+
     it("records anonymous rate limiting as held off and tells the member to try later", async () => {
       const web = await chat("quota");
       const reset = Math.floor(Date.now() / 1000) + 120;
@@ -261,7 +350,19 @@ describe.runIf(githubDispatchModes(config.CONNECTOR_DECLARATIONS).webPublicRead)
       expect(modelCalls.flatMap((log) => toolOutputs(log))).toContainEqual(
         expect.objectContaining({ rate_limited: true, retry_at: retryAt, error: expect.stringContaining(retryAt) }),
       );
-      expect((await web.messages()).at(-1)?.text).toContain(retryAt);
+      const reply = (await web.messages()).at(-1);
+      expect(reply?.text).toContain(retryAt);
+      if (config.RUN_OUTCOMES === "record") {
+        const ref = reply!.run!;
+        const path =
+          web.path.replace(/messages$/, "runs/" + ref.turn_id) + "?" + new URLSearchParams({ scope: ref.scope });
+        const response = await request(path, undefined, web.cookie);
+        expect(response.status).toBe(200);
+        const panel = await response.json<RunPanel>();
+        expect(panel.steps.filter((step) => step.stage === "executor")).toEqual([
+          expect.objectContaining({ state: "done", duration_ms: expect.any(Number) }),
+        ]);
+      }
       expect(
         await rowsOf(
           web.brain,

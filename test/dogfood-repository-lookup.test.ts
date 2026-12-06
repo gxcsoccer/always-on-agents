@@ -66,6 +66,7 @@ it.runIf(env.RUN_OUTCOMES === "record")("1.2 resolves a bare name in the group a
     expect(calls[0].tools.filter((tool:any)=>tool.name.startsWith("github_")).map((tool:any)=>tool.name).sort()).toEqual(["github_api","github_read"]);
   } else {
     expect(reads).toEqual([]);
+    expect(calls.flatMap(log => toolOutputs(log))).toContainEqual(expect.objectContaining({error: 'there is no tool "github_api" in this run'}));
   }
   expect(reply).toMatchObject({text:enabled ? answer : clarification,run:{...receipt.run,started_at:expect.any(Number),ended_at:expect.any(Number)}});
   const ref = reply!.run!;

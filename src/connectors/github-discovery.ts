@@ -29,7 +29,7 @@ export function discoveryAsked(repo: unknown, path: unknown): RepositoryDiscover
 }
 
 type Candidate = { repo: string; id: number; public: boolean };
-type Listing = { candidates: Candidate[]; complete: boolean; limited: boolean };
+type Listing = { candidates: Candidate[]; complete: boolean; limited: boolean; pageCap?: true };
 // Keep each invocation bounded, including the per-repository checks before results can be disclosed.
 const perPage = 8;
 export async function repositoryCandidates(ask: RepositoryDiscovery, installations: string[], get: (path: string) => Promise<ReadAnswer>): Promise<Listing> {
@@ -55,7 +55,7 @@ export async function repositoryCandidates(ask: RepositoryDiscovery, installatio
   for (const path of paths) {
     let count = 0;
     for (let page = 1; ; page++) {
-      if (++pages > 3) return { ...result, complete: false };
+      if (++pages > 3) return { ...result, complete: false, pageCap: true };
       const query = new URLSearchParams({ per_page: String(perPage), page: String(page) });
       const answer = await get(path + (path.endsWith("?") ? "" : "&") + query).catch(() => undefined);
       if (!answer) return { ...result, complete: false };

@@ -3,10 +3,14 @@ import { githubDispatchModes } from "../connectors/github-dispatch-modes";
 import { webSessionKey } from "../web/history";
 import type { BrainStore } from "./store";
 
+export function webPublicReadsEnabled(env: Env): boolean {
+  return githubDispatchModes(env.CONNECTOR_DECLARATIONS).webPublicRead === true;
+}
+
 /** All the inbox rows must be the member's original web messages, including after a run is resumed. */
 export function webReadTurn(env: Env, store: BrainStore, run: string): boolean {
   if (
-    !githubDispatchModes(env.CONNECTOR_DECLARATIONS).webPublicRead ||
+    !webPublicReadsEnabled(env) ||
     store.scope().kind !== "user" ||
     store.stops.fenced("run", run)
   )
