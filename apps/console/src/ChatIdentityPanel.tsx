@@ -54,9 +54,10 @@ export function ChatIdentityPanel({
 }) {
   const channel = chatChannelName(configuredChannels);
   const account = channel + "账号";
+  const waiting = "等待你在" + channel + "里确认";
   const announcements: Partial<Record<IdentityView["state"], string>> = {
     ...finished,
-    waiting: "等待" + channel + "端确认。",
+    waiting: waiting + "。",
     awaiting_browser: channel + "端已确认，请核对" + account + "。",
     linked: "已关联" + account + "。",
   };
@@ -273,7 +274,7 @@ export function ChatIdentityPanel({
         )}
         {view.state === "waiting" && (
           <div className="identity-step">
-            <h3 ref={codeHeading} tabIndex={-1}>{view.code ? "把关联码发给" + name  : "等待" + channel + "端确认"}</h3>
+            <h3 ref={codeHeading} tabIndex={-1}>{view.code ? "把关联码发给" + name : waiting}</h3>
             <p>
               {view.code
                 ? "在" + channel + "里打开和" + name + "的一对一聊天，发送下面的关联码，再按提示回复「确认」。"

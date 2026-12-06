@@ -514,6 +514,7 @@ export function App() {
         </section>
       </main>
     );
+  const channelNames = (agent?.chat_channels ?? []).map((channel) => channel.display_name);
   const area = inSettings
     ? "settings"
     : !agent
@@ -676,6 +677,7 @@ export function App() {
             />
           ) : agent && authorizations ? (
             <MyAuthorizations
+              configuredChannels={channelNames}
               name={agent.name}
               key={viewer.email + "/" + agent.id}
               agent={agent.id}
@@ -725,6 +727,7 @@ export function App() {
               )}
               {accountSettings && agent && (
                 <ChatIdentityPanel
+                  configuredChannels={channelNames}
                   key={agent.id}
                   agent={agent.id}
                   name={agent.name}
