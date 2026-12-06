@@ -5,6 +5,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { readOperation } from "../src/connectors/github-high-dispatch";
 import { OperationRunner } from "../src/brain/github-operation-runner";
 import { operationReadback, type WriteTicket } from "../src/connectors/github-approved-write";
+import * as apps from "../src/connectors/github-app";
+import * as questions from "../src/connectors/github-ci-approval";
 import * as places from "../src/connectors/github-propose-operation";
 import { bindOperationPorts, type OperationProofs } from "../src/brain/durable-operations";
 import type { StoredOperation } from "../src/brain/github-operation-journal";
@@ -566,6 +568,38 @@ describe("durable text input before the Feishu acknowledgement", () => {
 });
 
 describe("the shared durable operation owner", () => {
+  it.each(["posted", "refused", "lost and recovered", "lost and absent"] as const)("settles a chat-first approval when the GitHub question is %s", async mode => {
+    const r = { ...(await fixture()), installation: "12" };
+    const body = operationQuestion(r, "github");
+    const question = { id: 1, node: "n1", body, account: 77, login: "app[bot]", bot: true, appId: "42", url: "" };
+    const send = vi.fn(async () => ({state: "done", why: "fixture receipt"}));
+    const e = { ...env, GITHUB_APP_ID: "42",
+      BRAIN: {getByName: () => ({githubBasisStands: async () => true, githubOperationOutcome: async () => {}})},
+      GITHUB_GRANTS: { getByName: () => ({sees: async () => ({...r.personal, push: true}),
+        operationStands: async () => true, sendClaimedOperation: send}) },
+    } as any;
+    const token = vi.spyOn(apps, "githubTokenFor").mockResolvedValue({token: "fixture", installation: "12", expires_at: Date.now()+60_000});
+    const post = vi.spyOn(questions, "postApprovalQuestion").mockResolvedValue(
+      mode === "posted" ? question : mode === "refused" ? "refused" : "uncertain");
+    const comments = vi.spyOn(questions, "pullComments").mockResolvedValue(mode === "lost and recovered" ? [question] : []);
+    const pristine = vi.spyOn(questions, "pristine").mockResolvedValue(true);
+    const place = vi.spyOn(places, "operationPlaceStands").mockResolvedValue(true);
+    try {
+      await runInDurableObject(env.BRAIN.getByName("op:repo:" + repo), async (_, state) => {
+        const db = new BrainStore(state), ops = new GitHubOperations(db, e), runner = new OperationRunner(db, e, ops);
+        const discussion = vi.spyOn(ops, "discussion").mockResolvedValue({state: "clear", approvals: []});
+        expect(await ops.open(r)).toBe(true);
+        runner.track(r);
+        expect(await ops.chat({...actor, id: r.id, event: "card", button: "approve"})).toBe("approved");
+        for (let i = 0; i < 4; i++) await runner.settle(Date.now() + 60_000);
+        expect(post).toHaveBeenCalledExactlyOnceWith("fixture", r, body);
+        if (mode === "posted" || mode === "lost and recovered") expect(discussion).toHaveBeenCalledWith(r, question);
+        expect(send).toHaveBeenCalledTimes(mode === "lost and absent" ? 0 : 1);
+        const receipt = db.rows<{result:string}>("SELECT result FROM github_operation_jobs WHERE id=?",r.id)[0].result;
+        expect(JSON.parse(receipt).state).toBe(mode === "lost and absent" ? "refused" : "done");
+      });
+    } finally { token.mockRestore(); post.mockRestore(); comments.mockRestore(); pristine.mockRestore(); place.mockRestore(); }
+  });
   it.each(["card first", "provider first", "edited before proof returns", "withdraw winning reply"] as const)(
     "serializes both ingress callbacks: %s", async order => {
       const r = { ...(await fixture()), installation: "12" };

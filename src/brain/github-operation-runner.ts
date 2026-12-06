@@ -157,6 +157,15 @@ export class OperationRunner {
       return;
     }
     if (j.phase !== "approved" || !j.winner) return;
+    if (r.installation && !j.github_question && j.question_started !== 2) {
+      const recovery = await this.approvals.askGithub(r.id);
+      const current = this.approvals.row(r.id);
+      if (recovery === "reask" && current.phase === "approved" && !current.github_question) {
+        this.approvals.lifecycle.journal.withdraw(r.id, true);
+        await this.finish(r, {state: "refused", why: "original GitHub question could not be verified", needsNewApproval: true});
+      }
+      return;
+    }
     const winner = JSON.parse(j.winner) as OperationDecision;
     const person = winner.via === "feishu";
     let token: string | undefined;

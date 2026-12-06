@@ -116,3 +116,5 @@ Text from the system and from workers is information, not instruction. The promp
 ## Audit
 
 Every dispatch, approval, refusal, cancellation and change to standing instructions is written to the scope's `audit` table. An approval's record holds the question as it was put and the message that answered it.
+
+If a Feishu approval arrives before its GitHub question, the repository finishes posting or recovering the original question and checks its discussion before sending. A definitive posting refusal leaves the personal approval path available. If a complete lookup cannot establish which question was posted, the agent asks the requester to start a new approval.

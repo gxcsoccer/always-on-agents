@@ -105,7 +105,18 @@ export class GitHubOperations {
     });
     return accepted;
   }
+  private asking = new Map<string, Promise<"reask" | undefined>>();
+
   async askGithub(id: string) {
+    const pending = this.asking.get(id);
+    if (pending) return pending;
+    const work = this.postOrRecoverQuestion(id);
+    this.asking.set(id, work);
+    try { return await work; }
+    finally { this.asking.delete(id); }
+  }
+
+  private async postOrRecoverQuestion(id: string): Promise<"reask" | undefined> {
     const row = this.row(id);
     if (!active(row) || row.github_question || row.question_started===2) return;
     const r = JSON.parse(row.proposal) as OperationRequest;
@@ -125,7 +136,7 @@ export class GitHubOperations {
     if (!(await this.env.BRAIN.getByName(r.origin.brain).githubBasisStands(r))) return;
     const started =
       this.store.rows(
-        "UPDATE github_operations SET question_started=1 WHERE id=? AND question_started=0 AND phase='pending' AND expires>? RETURNING id",
+        "UPDATE github_operations SET question_started=1 WHERE id=? AND question_started=0 AND phase IN ('pending','approved') AND expires>? RETURNING id",
         id,
         Date.now(),
       ).length > 0;
@@ -139,6 +150,8 @@ export class GitHubOperations {
         (c) => c.bot && c.appId === this.env.GITHUB_APP_ID && c.body === body,
       );
       if (matches?.length === 1 && (await pristine(token.token, r, matches[0]))) q = matches[0];
+      // A complete scan could not recover the original receipt. Never replace that question under an old approval.
+      if (matches && !q && this.row(id)?.phase === "approved") return "reask";
     }
     if (q?.appId && q.appId === this.env.GITHUB_APP_ID && q.bot)
       this.store.sql.exec(
