@@ -36,12 +36,18 @@ function PageContent({ children, headline, summary, actions, tabs, beforeHead, c
   );
 }
 
-export function ListPage({ detail, toolbar, ...props }: PageProps & { detail?: ReactNode; toolbar?: Omit<ComponentProps<typeof WorkspaceToolbar>, "title" | "list"> }) {
+export function ListPage({ detail, toolbar, workspaceToolbar, ...props }: PageProps & { detail?: ReactNode; workspaceToolbar?: ReactNode; toolbar?: Omit<ComponentProps<typeof WorkspaceToolbar>, "title" | "list"> }) {
   const shellHeader = toolbar && typeof props.headline === "string" ? <WorkspaceToolbar {...toolbar} list title={props.headline} /> : null;
   const page = (
     <section className="aoa template-page" data-template="list" aria-labelledby={shellHeader ? "workspace-title" : props["aria-labelledby"]}>
       <PageContent {...props} headline={shellHeader ? null : props.headline} />
     </section>
+  );
+  if (workspaceToolbar) return (
+    <div className="run-layout" data-open={detail ? true : undefined}>
+      <div className="workspace" style={{ flex: 1 }}>{workspaceToolbar}{page}</div>
+      {detail}
+    </div>
   );
   return <>{shellHeader}{detail ? <div className="run-layout" data-open>{page}{detail}</div> : page}</>;
 }

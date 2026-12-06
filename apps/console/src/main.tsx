@@ -629,14 +629,6 @@ export function App() {
               ? "无法打开此 agent"
               : "我的 agent";
   const globalWorkList = !!agent && !missingAgent && worksPage && !workId && !scopedList;
-  const workspaceToolbar = (
-    <WorkspaceToolbar
-      navigation={navigation}
-      title={missingAgent ? agent?.name ?? "工作台" : pageTitle}
-      locationOnly={pageHasHeading}
-      context={privateChat ? "网页私聊" : undefined}
-    />
-  );
   return (
     <Dialog.Root open={drawer} onOpenChange={openDrawer}>
       <div className={"shell" + (collapsed ? " collapsed" : "")}>
@@ -661,7 +653,14 @@ export function App() {
               {side(false, true)}
             </Dialog.Content>
           </Dialog.Portal>
-          {!(agent && workId) && !globalWorkList && placeId === null && workspaceToolbar}
+          {!(agent && workId) && !globalWorkList && placeId === null && (
+            <WorkspaceToolbar
+              navigation={navigation}
+              title={missingAgent ? agent?.name ?? "工作台" : pageTitle}
+              locationOnly={pageHasHeading}
+              context={privateChat ? "网页私聊" : undefined}
+            />
+          )}
           {error && (
             <p role="alert" className="notice">
               {error}
@@ -867,15 +866,11 @@ export function App() {
                   onExpired={refreshIdentity}
                 />
               ) : (
-                <div className="run-layout" data-open={workList.detail ? true : undefined}>
-                  <div className="workspace" style={{ flex: 1 }}>
-                    {workspaceToolbar}
-                    <ListPage aria-labelledby="workspace-title" headline={workList.headline} summary={workList.summary}>
-                      {workList.content}
-                    </ListPage>
-                  </div>
-                  {workList.detail}
-                </div>
+                <ListPage aria-labelledby="workspace-title" headline={workList.headline} summary={workList.summary}
+                  workspaceToolbar={<WorkspaceToolbar navigation={navigation} title={pageTitle} locationOnly={pageHasHeading} />}
+                  detail={workList.detail}>
+                  {workList.content}
+                </ListPage>
               )
             ) : null
           ) : (

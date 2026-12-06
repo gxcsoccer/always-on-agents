@@ -127,7 +127,7 @@ export function WorkflowIndex({ agent, id, params, navigate, onExpired }: {
   return (
     <ListPage aria-labelledby="workspace-title" headline={heading?.headline ?? (error ? "暂时无法查看工作流"
       : empty ? "还没有工作流" : data?.incomplete ? "部分工作流暂时无法确认" : data ? "本页没有工作流" : "正在读取工作流…")}
-      summary={heading?.summary ?? (empty ? hint : undefined)} contentClassName={id ? "workflow-index workflow-index-open" : "workflow-index"}>
+      summary={heading?.summary ?? (empty ? hint : undefined)} contentClassName={id ? "workflow-index work-list-rows work-list-rows-open" : "workflow-index work-list-rows"}>
       {error ? <p role="alert">暂时无法查看工作流。 <Button onClick={refresh}>再查一次</Button></p>
         : !data ? <p role="status">正在读取工作流…</p>
         : empty ? <Button onClick={() => navigate("/a/" + encodeURIComponent(agent))}>去对话</Button>

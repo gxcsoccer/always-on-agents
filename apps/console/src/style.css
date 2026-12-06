@@ -1468,13 +1468,13 @@ blockquote {
   font: var(--aoa-type-caption);
 }
 .workflow-index [role="tabpanel"] { padding-top: var(--aoa-space-1); }
-:is(.workflow-index, .works-results) .template-list-row {
+.work-list-rows .template-list-row {
   width: calc(100% + 2 * var(--aoa-space-3));
   margin-inline: calc(-1 * var(--aoa-space-3));
   padding-inline: var(--aoa-space-3);
   border-radius: var(--aoa-radius-control);
 }
-:is(.workflow-index-open, .works-results[data-detail-open]) .template-list-row { grid-template-columns: minmax(0, 1fr) auto auto; column-gap: var(--aoa-space-4); }
+.work-list-rows-open .template-list-row { grid-template-columns: minmax(0, 1fr) auto auto; column-gap: var(--aoa-space-4); }
 .workflow-index .template-time { display: block; white-space: nowrap; }
 @container (max-width: 760px) {
   .workflow-index .template-list-row { grid-template-columns: minmax(0, 1fr) auto auto; }

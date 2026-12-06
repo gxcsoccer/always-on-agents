@@ -291,7 +291,7 @@ export function useWorkList({
         )}
         <Tabs.Root value={filter} onValueChange={(value) => navigate(listUrl(base, value as Filter))}>
           <TabList label="工作筛选" items={tabs} />
-          <Tabs.Content ref={listRef} className="works-results" data-detail-open={selectedRun ? true : undefined} value={filter}>
+          <Tabs.Content ref={listRef} className={selectedRun ? "works-results work-list-rows work-list-rows-open" : "works-results work-list-rows"} value={filter}>
             {(loadingFilter || (checkingPrivate && !legacy.error)) && <p role="status">正在读取工作…</p>}
             {checkingPrivate && legacy.error && <p role="alert">暂时无法读取网页交办的工作。 <Action onClick={legacy.refresh}>重试</Action></p>}
             {limited && <p role="alert">现在查不了，请稍后再试。 <DirectoryRetry read={read} /></p>}
