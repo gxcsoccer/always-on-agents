@@ -374,7 +374,9 @@ export async function receiveFeishu(env: Env, app: FeishuApp, body: any, defer?:
       try { words = JSON.parse(msg.content).text; } catch {}
       if (typeof words === "string" && (msg.mentions ?? []).every((m: any) => m.id?.open_id === app.bot_open_id)) {
         const result = await brain.githubChatInput({event:msg.message_id, person,org,app:app.app_id,session,chat:msg.chat_id,
-          parent:msg.parent_id ? "feishu:message:" + msg.parent_id : undefined,words,at:Number(msg.create_time),
+          parent:msg.parent_id ? "feishu:message:" + msg.parent_id : undefined,
+          words: kind === "chat" && msg.mentions?.length ? named(words, msg.mentions, [app.bot_open_id]) : words,
+          at:Number(msg.create_time),
           digest:await contentDigest(app,"text",msg.content,msg.mentions),ordinary:msg.parent_id ? undefined : normalize(app,body)?.event});
         if (result !== "unrelated") return {accepted:true, decision:result};
       }
