@@ -654,6 +654,10 @@ it.each(["visibility", "pagination", "budget", "report reply", "mention and repo
       const earlier = await next.json<MessagesPage>();
       expect(earlier.items.length).toBeGreaterThan(0);
       expect(earlier.items.every(row => !page.items.some(first => first.id === row.id))).toBe(true);
+      // An expired or unknown cursor answers exactly like a lost group; the console retries without it.
+      const stale = await request(path + "&cursor=expired-" + page.nextCursor);
+      expect(stale.status).toBe(404);
+      expect(await stale.json()).toEqual({ error: "unavailable" });
       return;
     }
     let cursor: string | undefined;

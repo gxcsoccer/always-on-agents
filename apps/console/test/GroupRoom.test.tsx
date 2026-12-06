@@ -65,14 +65,28 @@ it("keeps the bindings view after group history is switched off", async () => {
   expect(fetcher.mock.calls.some(([url]) => String(url).includes("/messages"))).toBe(false);
 });
 
-it("offers a fresh page for an expired message cursor", async () => {
+it("drops an expired message cursor in place once the latest page is readable", async () => {
+  // The server answers an expired or unknown cursor with the same 404 it uses for a lost group.
   fetcher.mockImplementation(async (url) => String(url).includes("/bindings?")
-    ? Response.json({ place, items: [] }) : String(url).includes("cursor=") ? new Response(null, { status: 404 }) : Response.json({ items: [] }));
+    ? Response.json({ place, items: [] })
+    : String(url).includes("cursor=") ? Response.json({ error: "unavailable" }, { status: 404 }) : Response.json({ items: [] }));
   await show("groupPage=expired");
-  const latest = [...host.querySelectorAll("button")].find(button => button.textContent === "回到最新消息");
-  expect(latest).toBeDefined();
-  await act(async () => latest!.click());
-  expect(navigate).toHaveBeenCalledWith("/a/acme?place=group-a");
+  expect(navigate).toHaveBeenCalledTimes(1);
+  expect(navigate).toHaveBeenCalledWith("/a/acme?place=group-a", true);
+  expect(host.querySelector('[aria-label="正在读取会话"]')).not.toBeNull();
+  expect([...host.querySelectorAll("button")].some(button => button.textContent === "回到最新消息")).toBe(false);
+  await show();
+  expect(host.textContent).toContain(place.name);
+  expect(navigate).toHaveBeenCalledTimes(1);
+});
+
+it("keeps the page frame when the latest page fails after an expired cursor", async () => {
+  fetcher.mockImplementation(async (url) => String(url).includes("/bindings?")
+    ? Response.json({ place, items: [] })
+    : String(url).includes("cursor=") ? Response.json({ error: "unavailable" }, { status: 404 }) : new Response(null, { status: 503 }));
+  await show("groupPage=expired");
+  expect(navigate).not.toHaveBeenCalled();
+  expect(host.querySelector('[role="alert"]')?.textContent).toBe("暂时无法读取群内记录。");
 });
 
 it("keeps group names and dependent links hidden until the same viewer can read group history", async () => {
