@@ -185,6 +185,16 @@ const request = (op: NonNullable<Awaited<ReturnType<typeof freezeSigned>>>) =>
 afterEach(() => vi.unstubAllGlobals());
 
 describe("signed work branch commits", () => {
+  it.each(["rate limit exceeded", "Resource not accessible by integration"])("classifies the signed mutation 403: %s", async message => {
+    const i = input(), g = github(i), r = request((await freezeSigned(g.read, repoId, 7, i))!);
+    const reset = Math.ceil(Date.now() / 1000) + 120;
+    vi.stubGlobal("fetch", (url: string, init?: RequestInit) => new URL(url).pathname === "/graphql"
+      ? Response.json({message}, {status:403, headers:{
+          "x-ratelimit-remaining":"0", "x-ratelimit-reset":String(reset)}})
+      : g.fetch(url, init));
+    expect(await sendSigned("scoped", r, ticket(), i)).toMatchObject(message === "rate limit exceeded"
+      ? {state:"not_sent", status:403, retryAt:reset * 1000} : {state:"refused", status:403});
+  });
   it.each([40, 64])("freezes and checks every byte and object at width %i", async (width) => {
     const i = signedInput({ query, operationName: "Make", variables: { input: input(width) } })!;
     const g = github(i),
@@ -268,7 +278,7 @@ describe("signed work branch commits", () => {
     expect(
       (await sendSigned("scoped", r, t, i, async () => key !== "cancelled after verification"))
         .state,
-    ).toBe("refused");
+    ).toBe("not_sent");
     expect(g.s.writes).toBe(0);
   });
   it.each([

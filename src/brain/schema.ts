@@ -693,6 +693,7 @@ export const MIGRATIONS: string[] = [
    CREATE TRIGGER IF NOT EXISTS clear_timer_status_notice AFTER UPDATE OF status ON outbox
    WHEN NEW.idem GLOB 'timer-read-paused:*' AND NEW.status IN ('void','sent','dead','unverified','withdrawn')
    BEGIN DELETE FROM meta WHERE key='timer_status_notice:' || NEW.idem; END;`,
+  "SELECT 1;", // The column is added conditionally by githubThrottleCount.
 ];
 
 /** What a timer's kept place says of when it was set (timer_where.before): before places were kept (its place is made out as it first fires), or that none could be made out then, and it is to be set anew. */
@@ -766,7 +767,12 @@ function workerReplyCalls(sql: SqlStorage): void {
     sql.exec("ALTER TABLE runs ADD COLUMN worker_reply_calls INTEGER NOT NULL DEFAULT 0");
 }
 
-const BEFORE: Record<number, (sql: SqlStorage) => void> = { 48: repairAnswers, 51: memberLeftAt, 52: memberLeftAt, 56: timerDelegation, 59: (sql) => { sql.exec(legacyReminderNotice); }, 67: sideChatReceiptOrder, 71: workerReplyCalls };
+function githubThrottleCount(sql: SqlStorage): void {
+  if (!sql.exec("SELECT 1 FROM pragma_table_info('github_operation_jobs') WHERE name = 'throttle_count'").toArray().length)
+    sql.exec("ALTER TABLE github_operation_jobs ADD COLUMN throttle_count INTEGER NOT NULL DEFAULT 0");
+}
+
+const BEFORE: Record<number, (sql: SqlStorage) => void> = { 48: repairAnswers, 51: memberLeftAt, 52: memberLeftAt, 56: timerDelegation, 59: (sql) => { sql.exec(legacyReminderNotice); }, 67: sideChatReceiptOrder, 71: workerReplyCalls, 73: githubThrottleCount };
 
 export function migrate(storage: DurableObjectStorage): void {
   const sql = storage.sql;

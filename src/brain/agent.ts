@@ -665,7 +665,8 @@ export class BrainAgent extends DurableObject<Env> {
     // A stop withdraws unclaimed work. A claimed provider operation can still finish,
     // and its actual receipt belongs at the original destination even after the stop.
     if (!claimed && result.state === "refused" && r.origin.task && this.taskTurnStopped(r.origin.task)) return;
-    this.#sayFixed(r.id+":result",r.origin.target,text);
+    const notice = visible && result.throttleEnded ? " · GitHub 持续限流，已停止重试。若仍需执行，请重新发起确认。" : "";
+    this.#sayFixed(r.id+":result",r.origin.target,text + notice);
     await this.#wakeBy(Date.now());
   }
 
