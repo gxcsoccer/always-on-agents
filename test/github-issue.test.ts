@@ -3087,7 +3087,7 @@ describe("reminding people where several talk", () => {
     for (const n of [2, 3]) {
       model.replies(step(String(n), true), [say("")]);
       await fire();
-      expect(last()).toBe(String(n));
+      expect(here.heard().slice(-2)).toEqual([String(n),"定时任务：下一个数"]);
     }
     model.replies(step("4，数完啦。", false, [ann.openId]), [say("")]);
     await fire();
@@ -7491,7 +7491,7 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       expect(notice).not.toMatch(/old internal note|内部说明|github_read|编号/);
     });
 
-    it("allows a neutral status when an old reminder pauses and no notice can be sent", async () => {
+    it("sends one neutral status when an old reminder pauses without a confirmable repository", async () => {
       const { group } = await member("reminder-unavailable");
       model.replies([sets()], [say("")]);
       await group.says(`每天检查 ${PRIVATE} 的 issue`);
@@ -7502,9 +7502,13 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       expect(await pendingsOf(group.stub)).toEqual([]);
       expect(await rowsOf(group.stub, "SELECT id FROM outbox WHERE idem LIKE 'reminder_confirm:%'")).toEqual([]);
       const feedback = String(toolOutputs()[0].error);
-      expect(feedback).toContain("If nothing was read, say the scheduled check could not run");
-      expect(feedback).toContain("Omit repository and account details");
-      expect(feedback).not.toMatch(/already asked|already queued|say nothing/i);
+      expect(feedback).toContain("Do not send another status or confirmation request");
+      const notices=()=>group.heard().filter(text=>text.includes("等权限可用后确认恢复"));
+      expect(notices()).toHaveLength(1);
+      expect(notices()[0]).not.toContain(PRIVATE);
+      model.replies([reads({ repo: PRIVATE, what: "issue", number: 7 })], [say("")]);
+      await fire(group.stub);
+      expect(notices()).toHaveLength(1);
     });
 
     it("names the account being confirmed when the setter connects a different GitHub account", async () => {
@@ -10284,7 +10288,8 @@ describe("asking for reviews in a person's name, and a timer doing it as whoever
     expect(notice).toContain(`读 ${PRIVATE}`);
     expect(notice).toContain("#5");
     expect(notice).toContain("请求 review");
-    expect(toolOutputs()[0].disclose).toContain(notice);
+    expect(notice.split("\n").at(-1)).toBe("定时任务：看 PR 并安排 reviewer");
+    expect(toolOutputs()[0].disclose).toContain(notice.split("\n").slice(0,-1).join("\n"));
   });
 
   it("a reminder that only writes guards what its run says by its writing, never by a reading it was never given (review on a1155d4)", async () => {
