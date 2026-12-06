@@ -569,6 +569,8 @@ export interface ToolContext {
    * goes no further (to the model, to the channel) once that no longer holds.
    */
   identified?(request: Record<string, unknown>, identity: string, under: { condition: string; generation: number }): void;
+  /** Attach a delivery condition to a clue without registering it as a reusable repository read. */
+  protectRead?(under: { condition: string; generation: number }): void;
   /**
    * How the call ended, in a few words from a fixed list of the tool's own (never anything of what was asked or read:
    * no names, paths, queries or answers): kept in the operator's audit with the call, so that one ending can be told

@@ -47,6 +47,7 @@ import { WRITE_TIMEOUT_MS } from "./github-pulls";
 import { type Ours, type PullFacts, type PullState, type Why, type Wrote, bodyWith, differences, draftPull, fromBranch, judge, owned, patchPull, postPull, readPull, stateOf, whyNot } from "./github-pulls";
 import { challengeOf, grantsKey, lifetime, open, random, seal } from "./feishu-grant";
 import { inert, retryAt } from "./github";
+import { repositoryCandidates, type RepositoryDiscovery } from "./github-discovery";
 import { publicRepoId } from "./github-public";
 import { githubTokenFor } from "./github-app";
 import { ciFacts } from "./github-ci";
@@ -3014,6 +3015,23 @@ export class GithubGrant extends DurableObject<Env> {
     });
   }
 
+  /** Search with one giving of the requester's user token, including the user-scoped installation listing. */
+  async discoverRepositories(ask: RepositoryDiscovery, tenant: string, generation: number) {
+    const held = await this.#token();
+    if (!held || held === "later") return;
+    const current = await this.#load();
+    if (current?.who.tenant !== tenant || current.generation !== generation || current.grant?.version !== held.version) return;
+    const installations = ask.kind === "installed" ? await registry(this.env).githubInstallations(tenant) : [];
+    const found = await repositoryCandidates(ask, installations, async path => {
+      const response = await github(held.token, path);
+      if (response.status === 401) await this.#refused(held.version);
+      return readAnswer(response);
+    });
+    const after = await this.#load();
+    if (after?.grant?.version !== held.version || after.generation !== generation) return;
+    return { ...found, account: held.account };
+  }
+
   /** Only the public repository number can leave this probe. A token that can see private metadata cannot turn that into a public read. */
   async publicRepository(repo: string): Promise<{ id: number } | { limited: true; retryAt?: number } | "not_public" | "unauthorised" | "later"> {
     const held = await this.#token();
@@ -4367,6 +4385,10 @@ export const githubDisconnect: ConnectorTool = {
 export async function grantHolds(env: Env, scope: Scope, condition: string, generation: number): Promise<Holds | undefined> {
   const part = condition.split("|");
   if (part[0] !== "github") return undefined;
+  if (part[1] === "discovery") {
+    if (part[2] !== encodeURIComponent(scopeName(scope)) || part[3] !== "github" || part[4] !== "read") return { state: "gone" };
+    return readHolds(env, scope, part.slice(3).join("|"), generation);
+  }
   if (part[1] === "read" || part[1] === "public-read") return readHolds(env, scope, condition, generation);
   // (A request that waited on a confirmation card, from before they were done away with, waits on nothing that can come: over.)
   if ((scope.kind !== "user" && scope.kind !== "chat") || part[1] !== "auth" || part.length !== 4 || !/^[0-9a-f]{64}$/.test(part[2])) return { state: "gone" };
