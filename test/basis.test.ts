@@ -97,6 +97,22 @@ describe("a request's one acting basis", () => {
     });
   });
 
+  it.each(["sent", "void", "dead", "unverified"])("holds the request for a pending expiry notice and releases it after %s", async (status) => {
+    await on(async (store) => {
+      freeze(store, "expiry-call", [said(store)]);
+      requireHeld(store, "expiry-call");
+      store.sql.exec("INSERT INTO outbox(idem,target,text,status,next_at,created_at) VALUES('operation-expired:expiry-call','{}','notice','pending',0,0)");
+      collectBases(store);
+      expect(basisOf(store, "expiry-call").marks).toHaveLength(1);
+      expect(anchorsInUse(store)).toContain(SUBJECT);
+
+      store.sql.exec("UPDATE outbox SET status=? WHERE idem='operation-expired:expiry-call'", status);
+      expect(anchorsInUse(store)).not.toContain(SUBJECT);
+      collectBases(store);
+      expect(basisOf(store, "expiry-call").marks).toBeUndefined();
+    });
+  });
+
   for (const [what, age, live] of [
     ["within the time what follows it may be taken up", 30 * 60_000, true],
     ["past the time what follows it may be taken up", 3 * 60 * 60_000, false],
