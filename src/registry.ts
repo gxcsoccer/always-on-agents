@@ -871,7 +871,7 @@ export class Registry extends DurableObject<Env> {
     const changed=this.ctx.storage.transactionSync(()=>{
       if (!recordVerifiedOrganization(this.ctx.storage.sql,tenant,app,org)) return false;
       if (this.ctx.storage.sql.exec("SELECT 1 FROM sqlite_master WHERE name='person_oauth_credentials'").toArray().length)
-        this.#links.releaseQuarantined();
+        this.#links.releaseQuarantined({tenant,app});
       return true;
     });
     if (changed) await this.#seeTo(Date.now());
