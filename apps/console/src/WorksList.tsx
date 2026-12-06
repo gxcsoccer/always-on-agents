@@ -1,4 +1,3 @@
-import { useContext } from "react";
 import { Tabs } from "radix-ui";
 import type { Page, WorkSummary as DirectoryWork } from "../../../src/channel-directory-types";
 import { DirectoryRetry, useDirectoryPage } from "./PlaceDirectory";
@@ -7,7 +6,7 @@ import { useWorkFeed } from "./WorkFeed";
 import { runStatus, sameRun, type RunTarget } from "./run-status";
 import { Action, Button, EmptyState, ListRow, TabList, type Attention } from "./ui";
 import { attentionFor, dayOf, timeOf, WORK_PAGE_SIZE, type WorkSummary } from "./work";
-import { WorkspaceChannels } from "./workspace";
+import type { Agent } from "./workspace";
 
 const filters = [
   { value: "all", label: "全部" },
@@ -71,6 +70,7 @@ function directoryStatus(work: DirectoryWork, onIssuesPage: boolean): { label: s
 
 export function useWorkList({
   agent,
+  channels,
   viewer,
   params,
   page,
@@ -79,6 +79,7 @@ export function useWorkList({
   expired,
 }: {
   agent?: string;
+  channels: Agent["chat_channels"];
   viewer?: string;
   params: URLSearchParams;
   page: number;
@@ -117,7 +118,6 @@ export function useWorkList({
         : filter === "issues"
           ? issues
           : otherPage;
-  const channels = useContext(WorkspaceChannels);
   const rows = legacy.data?.works ?? [];
   const legacyFiltered = rows.filter((row) => legacyMatches(row, filter));
   const pages = Math.ceil(legacyFiltered.length / WORK_PAGE_SIZE);

@@ -50,6 +50,7 @@ function Works({ query, viewer, rows }: { query: string; viewer: string; rows: W
   const params = new URLSearchParams(query);
   const page = useWorkList({
     agent: "acme",
+    channels: [{ id: "feishu", display_name: "工作消息" }],
     params,
     viewer,
     page: Number(params.get("page")),
@@ -104,7 +105,7 @@ it("counts the authorised scopes and keeps the private detail apart from a cross
   expect(host.querySelector("h1")?.textContent).toBe("1 件事出了问题");
   const items = host.querySelectorAll<HTMLElement>(".template-list-row");
   expect(items.length).toBe(3);
-  expect(items[0].textContent).toContain("测试群");
+  expect(items[0].textContent).toContain("工作消息 · 测试群");
   expect(items[0].getAttribute("href")).toContain("scope=test-group&turn=" + run.turn_id);
   expect(items[1].getAttribute("href")).toBe("/a/acme/works/private");
   expect(items[2].tagName).toBe("DIV");

@@ -472,7 +472,7 @@ export function App() {
     refreshIdentity,
   );
   const workList = useWorkList({ agent: worksPage && !scopedList && !workId ? agent?.id : undefined,
-    viewer: viewer?.email, params, page: listPage, legacy: feed, navigate, expired: refreshIdentity });
+    viewer: viewer?.email, channels: agent?.chat_channels ?? [], params, page: listPage, legacy: feed, navigate, expired: refreshIdentity });
   const works = feed.data?.works ?? [];
   const badge = workBadge?.data;
   const waitingCount = badge && "count" in badge ? badge.count : badge && "atLeast" in badge ? "100+"
