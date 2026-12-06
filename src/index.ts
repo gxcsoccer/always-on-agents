@@ -1,4 +1,4 @@
-import { matchConsoleRoute } from "./web/console-routes";
+import { isWorkspacePagePath, matchConsoleRoute } from "./web/console-routes";
 /**
  * The Worker entry: a stateless ingress. It authenticates, works out which tenant and scope a
  * request belongs to, and hands it to that scope's Brain. It holds no state and does no work itself,
@@ -32,11 +32,14 @@ export default {
     const path = url.pathname.split("/").filter(Boolean);
     try {
       if (url.pathname === "/healthz") return json({ ok: true });
-      if (env.ASSETS && (request.method === "GET" || request.method === "HEAD") && matchConsoleRoute(url.pathname)) {
+      const knownPage = matchConsoleRoute(url.pathname);
+      const missingPage = !knownPage && isWorkspacePagePath(url.pathname) && acceptsHtml(request);
+      if (env.ASSETS && (request.method === "GET" || request.method === "HEAD") && (knownPage || missingPage)) {
         // Each release names a different script. An old shell validator must not select a
         // 304 for the new deep link, or the browser can request a bundle that was retired.
         const asset = await env.ASSETS.fetch(new Request(new URL("/", url), { method: request.method }));
-        const shell = new Response(asset.body, asset);
+        const shell = new Response(asset.body, missingPage && asset.ok ? { status: 404, headers: asset.headers } : asset);
+        if (missingPage) shell.headers.append("Vary", "Accept");
         shell.headers.set("Cache-Control", "no-store");
         shell.headers.delete("ETag");
         shell.headers.delete("Last-Modified");
@@ -107,6 +110,20 @@ export default {
     }
   },
 } satisfies ExportedHandler<Env>;
+
+function acceptsHtml(request: Request): boolean {
+  let html = 0;
+  let json = 0;
+  for (const range of (request.headers.get("Accept") ?? "").toLowerCase().split(",")) {
+    const [type, ...options] = range.trim().split(/\s*;\s*/);
+    const q = Number(options.find((option) => option.startsWith("q="))?.slice(2) ?? 1);
+    if (q > 0 && q <= 1) {
+      if (type === "text/html") html = Math.max(html, q);
+      if (type === "application/json") json = Math.max(json, q);
+    }
+  }
+  return html > 0 && html >= json;
+}
 
 async function admin(request: Request, env: Env, path: string[], url: URL): Promise<Response> {
   const method = request.method;

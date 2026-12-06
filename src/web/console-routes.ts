@@ -16,6 +16,11 @@ type ConsoleRoute = {
   id?: string;
 };
 
+// Only extensionless workspace links are browser page candidates.
+export function isWorkspacePagePath(path: string): boolean {
+  return /^\/a\/[a-z0-9][a-z0-9-]{0,39}(?:\/[a-zA-Z0-9_-]+)+\/?$/.test(path);
+}
+
 export function matchConsoleRoute(pathname: string): ConsoleRoute | undefined {
   if (pathname === "/") return { page: "home" };
   if (pathname === "/settings") return { page: "settings" };

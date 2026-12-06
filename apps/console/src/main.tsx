@@ -1,5 +1,6 @@
 import { navigationScope, returnToWork, settingsOrigin } from "./settings-navigation";
 import { matchConsoleRoute } from "../../../src/web/console-routes";
+import { isWorkspacePagePath, matchConsoleRoute } from "../../../src/web/console-routes";
 import type { PlacesPage } from "../../../src/channel-directory-types";
 import {
   PlaceView,
@@ -869,4 +870,16 @@ function App() {
     </Dialog.Root>
   );
 }
-createRoot(document.getElementById("root")!).render(<App />);
+const missingPage = isWorkspacePagePath(location.pathname) && !matchConsoleRoute(location.pathname);
+createRoot(document.getElementById("root")!).render(
+  missingPage ? (
+    <main className="center">
+      <section className="single">
+        <img src={avatar} alt="" />
+        <h1>找不到这个页面</h1>
+        <p>请检查链接，或回到工作台继续。</p>
+        <a href="/">回到工作台</a>
+      </section>
+    </main>
+  ) : <App />,
+);
