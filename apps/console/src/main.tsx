@@ -699,8 +699,8 @@ export function App() {
                   navigation={navigation}
                   expired={refreshIdentity}
                   unavailable={() => openDirectory()}
-                  renderGroup={place => (
-                    <GroupRoom place={place} agent={agent.id} name={agent.name}
+                  renderGroup={(place, fallback) => (
+                    <GroupRoom place={place} fallback={fallback} agent={agent.id} name={agent.name}
                       viewer={viewer.email} params={params} navigation={navigation}
                       navigate={navigate} expired={refreshIdentity} />
                   )}

@@ -1,6 +1,5 @@
 import type { Target } from "../events";
 import { ownedBy } from "../person-identity";
-import type { GroupReportAccess } from "../group-report-access";
 import { timerRoom, workflowRoom } from "./channel-directory";
 import { placeOf } from "./reminders";
 import type { BindingKey } from "./directory-bindings";
@@ -12,22 +11,21 @@ type WorkflowPost = Kept & { generation: number; definition: string; source: str
 
 /** A binding alone does not prove where an individual report went. Match the native
  * generation and receipt. Only source reads still disclosable to this audience may contribute text. */
-export async function visibleGroupReports(
+export type ReportEvidence = { binding: BindingKey; repositories: number[]; version: string };
+export function groupReportCandidates(
   s: BrainStore,
   realm: string,
   connector: string,
   app: string,
   since: number,
   ceiling: number,
-  access: Pick<GroupReportAccess, "publicRepository">,
-): Promise<Map<number, BindingKey | null>> {
-  const accepted = new Map<number, BindingKey | null>();
-  const admit = (outbox: number, binding: BindingKey) => {
-    const prior = accepted.get(outbox);
-    // A delivered post remains visible if it has two proven origins, but cannot name one as its trigger.
-    if (prior === undefined) accepted.set(outbox, binding);
-    else if (prior?.kind !== binding.kind || prior.id !== binding.id) accepted.set(outbox, null);
-  };
+): Map<number, ReportEvidence[]> {
+  const accepted = new Map<number, ReportEvidence[]>();
+  function admit(outbox: number, evidence: ReportEvidence) {
+    const sources = accepted.get(outbox) ?? [];
+    sources.push(evidence);
+    accepted.set(outbox, sources);
+  }
   const bounds = `k.side='out' AND k.seq<=?1 AND k.at>=?2 AND o.created_at>=?2
     AND o.status='sent' AND o.text!='' AND json_type(o.receipt,'$.subject')='text'
     AND json_extract(o.target,'$.connector')=?3 AND json_extract(o.target,'$.address.app_id')=?4
@@ -60,7 +58,7 @@ export async function visibleGroupReports(
           placeOf(row.bound) === placeOf(row.target)
         );
       })
-      .forEach((row) => admit(row.id, { kind: "timer", id: row.native }));
+      .forEach((row) => admit(row.id, { binding: { kind: "timer", id: row.native }, repositories: [], version: JSON.stringify(row) }));
   if (!(has(s, "workflow_output") && has(s, "workflow_jobs") && has(s, "team_workflows"))) {
     admitTimers();
     return accepted;
@@ -76,7 +74,7 @@ export async function visibleGroupReports(
       ...args,
       s.scope().tenant,
     );
-  const approved = new Set<string>();
+  admitTimers();
   for (const post of posts()) {
     const def = JSON.parse(post.definition) as Confirmed,
       source = JSON.parse(post.source) as {
@@ -112,19 +110,11 @@ export async function visibleGroupReports(
       )
     )
       continue;
-    let disclosable = true;
-    for (const id of new Set(grants.map((grant) => Number(grant.resource)))) {
-      if (!(await access.publicRepository(id))) {
-        disclosable = false;
-        break;
-      }
-    }
-    if (disclosable) approved.add(JSON.stringify(post));
-  }
-  // A source or destination can change while another binding is being checked.
-  admitTimers();
-  for (const post of posts()) {
-    if (approved.has(JSON.stringify(post))) admit(post.id, { kind: "workflow", id: post.native });
+    admit(post.id, {
+      binding: { kind: "workflow", id: post.native },
+      repositories: [...new Set(grants.map(grant => Number(grant.resource)))],
+      version: JSON.stringify(post),
+    });
   }
   return accepted;
 }

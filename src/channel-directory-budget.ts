@@ -64,6 +64,10 @@ export class PageCallBudget {
     private includingToken=false,
   ) {}
 
+  remainingReads() {
+    return this.maxReads - this.readCalls - Number(this.includingToken && this.tokenReserved);
+  }
+
   tryOptionalRead(): boolean {
     if (this.exhausted || this.readCalls + Number(this.includingToken && this.tokenReserved) >= this.maxReads) return false;
     if (this.quota.physical(this.tenant, this.seat, Date.now(), this.caps) !== 0) return false;

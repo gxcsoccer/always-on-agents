@@ -170,7 +170,7 @@ export class BrainChannelDirectory {
 
   private captureWorks() {
     const s = this.store;
-    const watch = (table: string, changes: (row: string) => [string, string][]) => {
+    const watch = (table: string, changes: (row: string) => [string, string][], name = table) => {
       for (const action of ["INSERT", "DELETE", "UPDATE"]) {
         const refs = action === "UPDATE" ? ["OLD", "NEW"] : [action === "DELETE" ? "OLD" : "NEW"];
         const statements = refs
@@ -190,7 +190,7 @@ export class BrainChannelDirectory {
           );
         s.sql.exec(
           "CREATE TRIGGER IF NOT EXISTS work_directory_" +
-            table +
+            name +
             "_" +
             action +
             " AFTER " +
@@ -230,6 +230,13 @@ export class BrainChannelDirectory {
       ],
     ]);
     if (s.turns) {
+      const cardTurns = `SELECT coalesce(m.merged_into,m.id) AS id FROM continuations c
+        JOIN turn_origins o ON o.kind='request' AND o.source=c.id JOIN turn_runs m ON m.id=o.turn`;
+      // Existing databases already have the task-card trigger. Install a separate turn-card trigger and repair its index.
+      const first = !s.rows("SELECT 1 FROM sqlite_master WHERE name='work_directory_continuation_card_INSERT'").length;
+      s.sql.exec("CREATE INDEX IF NOT EXISTS work_continuation_card ON continuations(interaction)");
+      watch("outbox", row => [["turn", cardTurns+" WHERE c.interaction="+row+".interaction"]], "continuation_card");
+      if (first) s.sql.exec("INSERT OR IGNORE INTO directory_outbox(kind,id) SELECT DISTINCT 'turn',id FROM ("+cardTurns+" WHERE c.status='waiting')");
       watch("continuations", (r) => [
         [
           "turn",
@@ -263,6 +270,7 @@ export class BrainChannelDirectory {
     s.sql.exec("DELETE FROM directory_scan WHERE source IN ('task','turn')");
     s.sql.exec("DELETE FROM directory_outbox WHERE kind IN ('task','turn')");
     s.sql.exec("DROP INDEX IF EXISTS work_open_ask");
+    s.sql.exec("DROP INDEX IF EXISTS work_continuation_card");
     s.sql.exec("DELETE FROM meta WHERE key='works_capturing'");
   }
 

@@ -6,7 +6,7 @@ import type { WebRunReference } from "../run-panel";
 import { HISTORY_KEPT_MS } from "./history";
 import type { BrainStore } from "./store";
 import { definitions, has, workflowName } from "./workflow-records";
-import { visibleGroupReports } from "./group-reports";
+import { groupReportCandidates, type ReportEvidence } from "./group-reports";
 import type { GroupReportAccess } from "../group-report-access";
 
 type PageMark = { before: number; ceiling: number };
@@ -74,7 +74,7 @@ export async function groupConversation(
   since: number,
   mark: PageMark | undefined,
   limit: number,
-  access: Pick<GroupReportAccess, "publicRepository">,
+  access: Pick<GroupReportAccess, "repositories">,
 ): Promise<PageResult> {
   const scope = s.scope(),
     chat = viewerChatEntry(viewer);
@@ -96,11 +96,13 @@ export async function groupConversation(
     mark?.ceiling ??
     s.rows<{ n: number }>("SELECT coalesce(max(seq),0) AS n FROM group_message_order")[0].n;
   const sinceAt = Math.max(since, Date.now() - HISTORY_KEPT_MS);
-  const reports = await visibleGroupReports(s, realm, chat.issuer, app, sinceAt, ceiling, access);
+  const before = mark?.before ?? Number.MAX_SAFE_INTEGER;
+  const candidates = () => groupReportCandidates(s, realm, chat.issuer, app, sinceAt, Math.min(ceiling, before - 1));
   const refused = s.turns
     ? "(SELECT p.receipt FROM spans p WHERE p.outbound_id=cast(o.id AS TEXT) AND p.receipt IS NOT NULL ORDER BY p.started_at DESC,p.rowid DESC LIMIT 1)"
     : "NULL";
-  const selected = s.rows<Stored>(
+  // Track each native root so a newer reply to an older report gets the same disclosure check.
+  const select = (ids: number[], upper: number, count: number) => s.rows<Stored & { roots: string }>(
     `WITH RECURSIVE
     people AS (
       SELECT k.seq,k.token,k.at,'person' AS who,i.text,NULL AS delivery,NULL AS run,json_extract(i.principal,'$.id') AS sender,
@@ -145,26 +147,68 @@ export async function groupConversation(
         AND NOT EXISTS(SELECT 1 FROM revisions r WHERE r.subject=json_extract(o.receipt,'$.subject') AND r.deleted=1)
     ), events AS (SELECT * FROM people UNION ALL SELECT * FROM replies WHERE seq NOT IN (SELECT seq FROM reports)
                   UNION ALL SELECT * FROM reports),
-    admitted(seq) AS (
-      SELECT seq FROM events WHERE root=1
-      UNION SELECT child.seq FROM admitted JOIN events parent ON parent.seq=admitted.seq
+    admitted(seq, origin) AS (
+      SELECT e.seq,coalesce((SELECT k.source FROM reports r JOIN group_message_order k ON k.seq=r.seq WHERE r.seq=e.seq),0)
+      FROM events e WHERE e.root=1
+      UNION SELECT child.seq,admitted.origin FROM admitted JOIN events parent ON parent.seq=admitted.seq
         JOIN events child ON child.parent=parent.subject AND child.who<>parent.who AND child.seq>parent.seq
     )
-    SELECT e.seq,e.token,e.at,e.who,e.text,e.delivery,e.run,e.sender,
+    SELECT e.seq,e.token,e.at,e.who,e.text,e.delivery,e.run,e.sender,json_group_array(DISTINCT a.origin) AS roots,
       (SELECT source FROM group_message_order WHERE seq=e.seq AND side='out') AS outbox,
       (SELECT p.token FROM events p JOIN admitted ap ON ap.seq=p.seq WHERE p.subject=e.parent AND p.who<>e.who AND p.seq<e.seq LIMIT 1) AS parent
-    FROM events e JOIN admitted a ON a.seq=e.seq WHERE e.seq<?7 ORDER BY e.seq DESC LIMIT ?8`,
+    FROM events e JOIN admitted a ON a.seq=e.seq WHERE e.seq<?7 GROUP BY e.seq ORDER BY e.seq DESC LIMIT ?8`,
     ceiling,
     chat.issuer,
     app,
     scope.id,
     organization,
     sinceAt,
-    mark?.before ?? Number.MAX_SAFE_INTEGER,
-    limit + 1,
-    JSON.stringify([...reports.keys()]),
+    upper,
+    count,
+    JSON.stringify(ids),
   );
-  const more = selected.length > limit;
+  const original = candidates();
+  const proved = new Map<number, ReportEvidence[]>();
+  const checked = new Set<number>();
+  const possible = [...original.keys()];
+  let next = before;
+  let admittedCount = 0;
+  let deferred: number | null = null;
+  // Walk candidates newest first. Only a root needed by this page may spend provider calls.
+  scan: while (admittedCount <= limit) {
+    const batch = select(possible, next, limit + 1);
+    for (const row of batch) {
+      const roots = JSON.parse(row.roots) as number[];
+      for (const root of roots) {
+        if (!root || checked.has(root)) continue;
+        const verified = [];
+        for (const evidence of original.get(root) ?? []) {
+          const allowed = evidence.repositories.length ? await access.repositories(evidence.repositories) : true;
+          if (allowed === "next_page") {
+            deferred = row.seq + 1;
+            break scan;
+          }
+          if (allowed) verified.push(evidence);
+        }
+        if (verified.length) proved.set(root, verified);
+        checked.add(root);
+      }
+      if (roots.some(root => !root || proved.has(root))) admittedCount++;
+      next = row.seq;
+      if (admittedCount > limit) break scan;
+    }
+    if (batch.length <= limit) break;
+  }
+  // Recheck the native records after the last provider call, before exposing any words.
+  const reports = new Map<number, ReportEvidence["binding"] | null>();
+  for (const [id, current] of candidates()) {
+    const matches = current.filter(row => proved.get(id)?.some(prior => prior.version === row.version));
+    if (matches.length) {
+      const binding = matches[0].binding;
+      reports.set(id, matches.every(row => row.binding.kind === binding.kind && row.binding.id === binding.id) ? binding : null);
+    }
+  }
+  const selected = select([...reports.keys()], before, limit + 1).filter(row => deferred === null || row.seq >= deferred);
   const rows = selected.slice(0, limit).reverse();
   const rowId = (key: string) => digest(JSON.stringify([viewer.tenant, viewer.entry, key]));
   const items = await Promise.all(
@@ -189,7 +233,7 @@ export async function groupConversation(
       return { message, ...(binding?.kind === "timer" && { timerId: binding.id }) };
     }),
   );
-  return { items, ceiling, before: more ? rows[0].seq : null };
+  return { items, ceiling, before: selected.length > limit ? rows[0].seq : deferred };
 }
 
 function reference(s: BrainStore, key: string | null, realm: string): WebRunReference | null {

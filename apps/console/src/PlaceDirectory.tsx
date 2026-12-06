@@ -240,7 +240,7 @@ export function PlaceView({
   viewer: string;
   expired: () => void;
   unavailable: () => void;
-  renderGroup?: (place: Place) => ReactNode;
+  renderGroup?: (place: Place, fallback: ReactNode) => ReactNode;
 }) {
   const [cursor, setCursor] = useState("");
   const query = new URLSearchParams({ place: placeId });
@@ -257,7 +257,8 @@ export function PlaceView({
       return <MissingPage workspace={agent} navigation={navigation} />;
     if (!data && !read.status) return <PlaceLoading />;
   }
-  if (place?.channel === "feishu_group" && renderGroup) return renderGroup(place);
+  if (place?.channel === "feishu_group" && place.groupMessages && renderGroup)
+    return renderGroup(place, <PlaceView {...{ agent, placeId, navigation, viewer, expired, unavailable }} />);
   const empty = data && !read.status && !data.items.length && !data.incomplete && !data.nextCursor;
   return (
     <>

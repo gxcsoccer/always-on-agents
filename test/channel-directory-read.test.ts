@@ -443,9 +443,9 @@ it("filters native workflow rows and cursors to the member's verified place and 
   expect(second.nextCursor).toBeUndefined();
 }, 15000);
 
-it("serves delivered bound reports only while the original audience and current source admit their text", async () => {
+it.each(["visibility", "pagination"])("serves delivered bound reports with current source proof: %s", async (scenario) => {
   const request = await pilotRequest(),
-    roomId = "reports",
+    roomId = "reports-" + scenario,
     scope = pilotTenant + ":chat:" + roomId;
   const brain = env.BRAIN.getByName(scope);
   await reg.publishDirectory(
@@ -463,7 +463,8 @@ it("serves delivered bound reports only while the original audience and current 
     0,
   );
   provider(() => members(1));
-  const [place] = (await (await request("places")).json<Page<Place>>()).items;
+  const places = (await (await request("places")).json<Page<Place>>()).items;
+  const [place] = places;
   const when = Date.now(),
     address = { app_id: pilotApp, chat_id: roomId },
     dest = JSON.stringify({ connector: pilotPerson.issuer, address });
@@ -587,6 +588,40 @@ it("serves delivered bound reports only while the original audience and current 
     expect(res.status, await res.clone().text()).toBe(200);
     return (await res.json<MessagesPage>()).items;
   };
+  if (scenario === "pagination") {
+    await runInDurableObject(brain, (_i, state) => {
+      const sql = state.storage.sql;
+      for (let n = 0; n < 6; n++) {
+        const key = "report-" + n;
+        sql.exec("INSERT INTO team_workflows SELECT tenant,kind,?,json_set(value,'$.active.spec.grants[0].resource',?) FROM team_workflows WHERE id='flow'", key, String(100+n));
+        sql.exec("INSERT INTO workflow_jobs(id,generation,source,started) SELECT ?,generation,source,started FROM workflow_jobs WHERE id='flow'", key);
+        sql.exec("INSERT INTO workflow_output VALUES(?,?,1)", key, key);
+        sql.exec("INSERT INTO outbox(idem,target,text,status,next_at,created_at,sent_at,authored,receipt) VALUES(?,?,?,'sent',0,?,?,1,?)",
+          key,dest,key,when+n+1,when+n+1,JSON.stringify({subject:"feishu:message:"+key}));
+      }
+    });
+    const checked: number[] = [];
+    vi.stubGlobal("fetch", async (input:RequestInfo|URL, init?:RequestInit) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.host !== "api.github.com") return chatTransport(input, init);
+      const id = Number(url.pathname.split("/").at(-1));
+      checked.push(id);
+      return Response.json({id, private:false});
+    });
+    let cursor: string | undefined;
+    const delivered: string[] = [];
+    do {
+      const response = await request("places/"+place.id+"/messages?limit=2"+(cursor ? "&cursor="+cursor : ""));
+      expect(response.status).toBe(200);
+      const page = await response.json<MessagesPage>();
+      delivered.push(...page.items.flatMap(row => row.kind === "message" && row.text ? [row.text] : []));
+      cursor = page.nextCursor;
+      expect(delivered.length).toBeLessThanOrEqual(8);
+    } while (cursor);
+    expect(delivered.sort()).toEqual(["event report", ...Array.from({length:6}, (_,n) => "report-"+n), "timer report"]);
+    expect(new Set(checked).size).toBe(7);
+    return;
+  }
   const roots = await read();
   expect(roots.map((r) => r.kind === "message" && r.text).sort()).toEqual([
     "event report",
@@ -610,7 +645,7 @@ it("serves delivered bound reports only while the original audience and current 
   const oversized = await request("places/" + place.id + "/messages");
   expect(oversized.status).toBe(404);
   expect(await oversized.json()).toEqual({ error: "unavailable" });
-});
+}, 20000);
 
 it.runIf(env.RUN_OUTCOMES === "record")(
   "serves a checked technical target and preserves the web work path",

@@ -49,6 +49,7 @@ type GroupWork = {
 };
 
 type Props = {
+  fallback?: ReactNode;
   place: Place;
   agent: string;
   name: string;
@@ -193,6 +194,8 @@ export function GroupRoom(props: Props) {
     place.id,
     "messages",
   );
+  const latest = useDirectoryPage<Page<GroupMessage>>(props.viewer,
+    cursor && history.status === 404 ? "agents/"+encodeURIComponent(agent)+"/places/"+encodeURIComponent(place.id)+"/messages" : null, expired);
   const requested = {
     turn_id: params.get("turn") ?? "",
     scope: params.get("scope") ?? "",
@@ -237,6 +240,14 @@ export function GroupRoom(props: Props) {
     opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     navigate(path("messages", run, cursor));
   };
+  if (history.status === 404) {
+    if (cursor && !latest.status && !latest.data) return <PlaceLoading />;
+    if (cursor && Array.isArray(latest.data?.items))
+      return <Action onClick={() => navigate(path("messages"))}>回到最新消息</Action>;
+    if (cursor && latest.status && latest.status !== 404 && latest.status !== 403)
+      return <DirectoryRetry read={latest} />;
+    if ((!cursor || latest.status === 404) && props.fallback) return <>{props.fallback}</>;
+  }
   if (lost || unsupported) return <MissingPage workspace={agent} navigation={navigation} />;
   if (history.status)
     return (
