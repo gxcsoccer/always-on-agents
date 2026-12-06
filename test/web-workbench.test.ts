@@ -321,6 +321,36 @@ it("serves the current shell on a bookmarked route even when the browser validat
   }
 });
 
+it("returns an HTML 404 only for browser workspace links", async () => {
+  const assets = { fetch: vi.fn((req: Request) => new Response(req.method === "HEAD" ? null : "console", {
+    headers: { "Content-Type": "text/html" },
+  })) };
+  const request = (path: string, accept: string, method = "GET") => worker.fetch(
+    new Request(origin + path, { method, headers: { Accept: accept } }),
+    { ...env, ASSETS: assets } as unknown as Env, {} as ExecutionContext,
+  );
+  for (const method of ["GET", "HEAD"]) {
+    const html = await request("/a/unknown-workspace/settings/missing", "text/html,*/*;q=0.8", method);
+    expect(html.status).toBe(404);
+    expect(html.headers.get("Cache-Control")).toBe("no-store");
+    expect(html.headers.get("Vary")).toContain("Accept");
+    expect(await html.text()).toBe(method === "HEAD" ? "" : "console");
+  }
+  for (const [path, accept] of [
+    ["/a/example/missing.json", "text/html"], ["/a/example/missing", ""], ["/a/example/missing.js", "text/html"], ["/v1/unknown", "text/html"],
+    ["/a/example/missing", "text/html;q=0"], ["/a/example/missing", "application/json,text/html;q=0.2"],
+  ]) {
+    const res = await request(path, accept);
+    expect(res.status).toBe(404);
+    expect(await res.json()).toEqual({ error: "not found" });
+  }
+  const existing = await request("/a/web-claim/old-link", "text/html");
+  const missing = await request("/a/no-such-workspace/old-link", "text/html");
+  expect([existing.status, await existing.text()]).toEqual([missing.status, await missing.text()]);
+  expect(Object.fromEntries(existing.headers)).toEqual(Object.fromEntries(missing.headers));
+  expect(assets.fetch).toHaveBeenCalledTimes(4);
+});
+
 it("keeps unknown paths, writes and API requests out of the console shell", async () => {
   const assets = { fetch: vi.fn() };
   const fetch = (path: string, method = "GET") => worker.fetch(

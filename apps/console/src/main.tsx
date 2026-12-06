@@ -1,5 +1,6 @@
 import { navigationScope, returnToWork, settingsOrigin } from "./settings-navigation";
-import { matchConsoleRoute } from "../../../src/web/console-routes";
+import { MissingPage } from "./MissingPage";
+import { workspacePageAgent, matchConsoleRoute } from "../../../src/web/console-routes";
 import type { PlacesPage } from "../../../src/channel-directory-types";
 import {
   PlaceView,
@@ -10,7 +11,6 @@ import {
 } from "./PlaceDirectory";
 import { ChatIdentityPanel } from "./ChatIdentityPanel";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { createRoot } from "react-dom/client";
 import { Dialog } from "radix-ui";
 import { WorkbenchIcon } from "./components/WorkbenchIcon";
 import avatar from "../../../brand/avatars-blob/png/manbo.png";
@@ -321,7 +321,7 @@ function readInvite() {
   }
   return sessionStorage.getItem(inviteKey);
 }
-function App() {
+export function App() {
   useSidebarMenuFocus();
   const [invite, setInvite] = useState(readInvite);
   const [viewer, setViewer] = useState<(Viewer & { navigationScope: string }) | null | undefined>();
@@ -364,6 +364,7 @@ function App() {
     return () => narrow.removeEventListener("change", closeOnDesktop);
   }, [drawer]);
   const load = useCallback(async () => {
+    setError("");
     try {
       const current = await api<Viewer>("session");
       setViewer({ ...current, navigationScope: await navigationScope(current.email).catch(() => "") });
@@ -386,7 +387,8 @@ function App() {
     void load();
   }, [load]);
   const route = matchConsoleRoute(path);
-  const agent = viewer?.agents.find((a) => a.id === route?.agent);
+  const missingAgent = !route ? workspacePageAgent(path) : undefined;
+  const agent = viewer?.agents.find((a) => a.id === (route?.agent ?? missingAgent));
   const membersPage = route?.page === "members";
   const settingsHome = route?.page === "settings";
   const githubSettings = route?.page === "github";
@@ -420,7 +422,7 @@ function App() {
   const roomPath = (id: string) => placePath(base, directoryCursor, id);
   const rooms = workspaceRooms(agent, places, roomPath);
   const openDirectory = (cursor?: string) => navigate(placePath(base, cursor));
-  const privateChat = !!agent && !inSettings && !worksPage && !workflowsPage && !directoryRoute;
+  const privateChat = !!agent && !missingAgent && !inSettings && !worksPage && !workflowsPage && !directoryRoute;
   const issuesOnly = params.get("status") === "issues";
   const workId = worksPage ? route.id : undefined;
   const feed = useWorkFeed<{ works: WorkSummary[] }>(
@@ -476,6 +478,7 @@ function App() {
         )}
       </main>
     );
+  if (missingAgent && !agent) return <main className="center"><MissingPage /></main>;
   if (viewer === null) return <Login signedIn={load} />;
   if (invite)
     return (
@@ -613,7 +616,7 @@ function App() {
           {!(agent && workId) && placeId === null && (
             <WorkspaceToolbar
               navigation={navigation}
-              title={pageTitle}
+              title={missingAgent ? agent?.name ?? "工作台" : pageTitle}
               context={privateChat ? "网页私聊" : undefined}
             />
           )}
@@ -622,7 +625,9 @@ function App() {
               {error}
             </p>
           )}
-          {agent && directoryRoute ? (
+          {missingAgent && agent ? (
+            <section className="page"><MissingPage workspace={agent.id} /></section>
+          ) : agent && directoryRoute ? (
             placeId !== null ? (
               <PlaceView
                 key={viewer.email + "/" + agent.id + "/" + placeId}
@@ -825,7 +830,7 @@ function App() {
               ))}
             </section>
           )}
-          {agent && (
+          {agent && !missingAgent && (
             <div className="conversation-pane" hidden={!privateChat}>
               <Conversation
                 key={viewer.email + "/" + agent.id}
@@ -869,4 +874,3 @@ function App() {
     </Dialog.Root>
   );
 }
-createRoot(document.getElementById("root")!).render(<App />);
