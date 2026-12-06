@@ -365,3 +365,16 @@ it("keeps calm work rows free of status words and describes the selected finishe
   expect(host.querySelector("h1")?.textContent).toBe("已经结束的工作");
   expect(host.querySelectorAll(".template-row-status .status-word")).toHaveLength(1);
 });
+
+it("keeps the typed case and offers the next page when a filtered page has no match", async () => {
+  fetcher.mockImplementation(async input => Response.json(url(input).searchParams.has("cursor")
+    ? { items: [{ ...groupWork, title: "Check pull request" }] } : { items: [groupWork], nextCursor: "next" }));
+  await show("q=PuLl");
+  expect(host.querySelector("h1")?.textContent).toBe("查找工作 · PuLl");
+  expect(host.textContent).toContain("这一页没有匹配的工作。");
+  await act(() => [...host.querySelectorAll("button")].find(button => button.textContent === "下一页")!.click());
+  const next = new URL(navigate.mock.lastCall![0], "http://fixture.invalid");
+  expect(next.searchParams.get("q")).toBe("PuLl");
+  await show(next.search);
+  expect(host.querySelector(".template-list-row")?.textContent).toContain("Check pull request");
+});

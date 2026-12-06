@@ -4,11 +4,11 @@ import { api, ApiError } from "../api";
 import { placePath, useDirectoryPage } from "../PlaceDirectory";
 import { CommandPalette, IconButton, TextLink, type CommandGroup } from "../ui";
 import { IconBrandGithub, IconFolder, IconMessages, IconSearch, IconWebhook, IconWorld } from "../ui/icons";
-import { workspaceRooms, type Agent, type WorkspaceRoom } from "../workspace";
+import { usesCommandKey, workspaceRooms, type Agent, type WorkspaceRoom } from "../workspace";
 import type { WorkSummary } from "../work";
 
 type WorkHit = { work: DirectoryWork; cursor: string };
-type WorkSearch = { term: string; hits: WorkHit[]; partial: boolean };
+type WorkSearch = { term: string; hits: WorkHit[]; partial?: "cutoff" | "unavailable" };
 
 const channelIcons = { github: IconBrandGithub, webhook: IconWebhook, web: IconWorld };
 
@@ -36,30 +36,41 @@ export function WorkspaceSearch({ agent, viewer, rooms, works, open, change, rea
     const controller = new AbortController();
     async function read() {
       const hits: WorkHit[] = [];
-      const seen = new Set<string>();
       let cursor = "";
-      let partial = false;
+      let truncated = false;
+      let incomplete = false;
       try {
-        do {
+        // This endpoint shares the viewer's directory quota across tabs.
+        for (let pageNumber = 0; pageNumber < 2; pageNumber++) {
           const params = new URLSearchParams({view: "all"});
           if (cursor) params.set("cursor", cursor);
           const page = await api<Page<DirectoryWork>>(root + "/works?" + params, undefined, controller.signal);
           if (controller.signal.aborted) return;
-          partial ||= Boolean(page.incomplete);
-          for (const work of page.items ?? []) {
+          incomplete ||= Boolean(page.incomplete);
+          const rows = page.items ?? [];
+          for (const [index, work] of rows.entries()) {
             if (!(work.title + " " + work.place.name).normalize("NFC").toLocaleLowerCase().includes(term)) continue;
             hits.push({ work, cursor });
-            if (hits.length === 8) break;
+            if (hits.length === 8) {
+              truncated = index + 1 < rows.length;
+              break;
+            }
           }
-          seen.add(cursor);
-          cursor = page.nextCursor ?? "";
-        } while (cursor && !seen.has(cursor) && hits.length < 8);
+          if (!page.nextCursor) break;
+          if (pageNumber === 1 || hits.length === 8 || page.nextCursor === cursor) {
+            truncated = true;
+            break;
+          }
+          cursor = page.nextCursor;
+        }
+        const partial = incomplete ? "unavailable" : truncated ? "cutoff" : undefined;
         setWorkSearch({ term, hits, partial });
       } catch (error) {
         if (controller.signal.aborted) return;
         if (error instanceof ApiError && error.status === 401) { expired(); return; }
         // The private work feed remains the supported search scope on pre-directory servers.
-        setWorkSearch({ term, hits: [], partial: !(error instanceof ApiError && error.status === 404 && !cursor)});
+        const unsupported = error instanceof ApiError && error.status === 404 && !cursor;
+        setWorkSearch({ term, hits, partial: unsupported ? undefined : "unavailable" });
       }
     }
     void read();
@@ -87,15 +98,22 @@ export function WorkspaceSearch({ agent, viewer, rooms, works, open, change, rea
   });
   const unique = (items: CommandGroup["items"]) => Array.from(new Map(items.map(item => [item.id, item])).values());
   const pending = typed && (!searching || (!places.data && !places.status) || !found);
-  const incomplete = typed && (places.status || places.data?.incomplete || found?.partial);
-  const status = pending ? "正在查找…" : incomplete ? "部分记录暂时无法加载。" : readStatus;
+  let resultNote: string | undefined;
+  if (found?.partial === "unavailable") resultNote = "有些工作暂时读不到。";
+  else if (found?.partial === "cutoff") {
+    const hit = found.hits.length || privateWorks.some(item =>
+      (item.title + " " + item.detail).normalize("NFC").toLocaleLowerCase().includes(typed));
+    resultNote = hit ? "只找了最近的工作，更早的可以去全部工作里找。" : "最近的工作里没有找到，可以去全部工作里继续找。";
+  } else if (typed && (places.status || places.data?.incomplete)) resultNote = "部分会话暂时无法加载。";
+  const status = pending ? "正在查找…" : readStatus;
+  const commandKey = usesCommandKey();
   return (
     <CommandPalette label="搜索会话和工作" open={open} onOpenChange={value => {
       if (!value) setQuery("");
       change?.(value);
-    }} onQueryChange={setQuery} readStatus={status}
-      trigger={<IconButton label="搜索会话和工作" icon={IconSearch} aria-keyshortcuts="Meta+K Control+K"
-        side={compact ? "right" : "bottom"} shortcut={/Mac|iPhone|iPad/.test(navigator.platform) ? "⌘K" : "Ctrl+K"} />}
+    }} onQueryChange={setQuery} readStatus={status} resultNote={resultNote}
+      trigger={<IconButton label="搜索会话和工作" icon={IconSearch} aria-keyshortcuts={commandKey ? "Meta+K" : "Control+K"}
+        side={compact ? "right" : "bottom"} shortcut={commandKey ? "⌘K" : "Ctrl+K"} />}
       groups={[
         {label:"会话", recentLabel:"最近会话", items:unique(candidates)},
         {label:"工作", recentLabel:"最近工作", items:typed ? unique([...privateWorks, ...directoryWorks]) : privateWorks.slice(0, 3)},

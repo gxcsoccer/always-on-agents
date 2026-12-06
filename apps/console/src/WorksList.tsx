@@ -111,10 +111,11 @@ export function useWorkList({
   const base = "/a/" + encodeURIComponent(agent ?? "") + "/works";
   const endpoint = "agents/" + encodeURIComponent(agent ?? "") + "/works?view=all";
   const filter = filters.find((tab) => tab.value === params.get("status"))?.value ?? "all";
-  const term = params.get("q")?.trim().normalize("NFC").toLocaleLowerCase() ?? "";
+  const searchText = params.get("q")?.trim() ?? "";
+  const term = searchText.normalize("NFC").toLocaleLowerCase();
   const matchesTerm = (title: string, place: string) => (title + " " + place).normalize("NFC").toLocaleLowerCase().includes(term);
   const resultUrl = (category: Filter, page?: number, pageCursor?: string, run?: RunTarget) =>
-    listUrl(base, category, page, pageCursor, run, term);
+    listUrl(base, category, page, pageCursor, run, searchText);
   const cursor = params.get("cursor") || undefined;
   const identity = JSON.stringify([viewer, agent]);
   const [verifiedDirectory, setVerifiedDirectory] = useState<string>();
@@ -271,7 +272,7 @@ export function useWorkList({
     };
   }
   return {
-    headline: !enabled && !fallback ? null : term ? "查找工作 · " + term : headline,
+    headline: !enabled && !fallback ? null : term ? "查找工作 · " + searchText : headline,
     summary: "这里显示你有权查看的会话和运行记录。",
     detail: selectedRun && agent && (
       <RunDetails
@@ -321,7 +322,7 @@ export function useWorkList({
                 部分记录暂时无法确认。 <DirectoryRetry read={read} />
               </p>
             )}
-            {!limited && !loadingFilter && !checkingPrivate && !items.length && !(enabled && read.data?.incomplete) && (term ? <p>本页没有匹配的工作。</p> : (
+            {!limited && !loadingFilter && !checkingPrivate && !items.length && !(enabled && read.data?.incomplete) && (term ? <p>这一页没有匹配的工作。</p> : (
               <EmptyState
                 title={filter === "all" ? "还没有工作" : "当前筛选下没有工作"}
                 reason={filter === "all" ? "在对话里，把第一件事交给它。" : "可以查看其他状态的工作。"}

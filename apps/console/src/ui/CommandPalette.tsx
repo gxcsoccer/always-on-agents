@@ -17,6 +17,7 @@ interface PaletteProps {
   empty: string;
   noMatch: string;
   readStatus?: string;
+  resultNote?: string;
   onQueryChange?: (query: string) => void;
   footer?: (query: string) => ReactNode;
   open?: boolean;
@@ -48,7 +49,7 @@ export function CommandPalette({ trigger, open, onOpenChange, ...props }: Palett
   );
 }
 
-function PaletteContents({ label, groups, empty, noMatch, readStatus, onQueryChange, footer, onSelect }: Omit<PaletteProps, "trigger" | "open" | "onOpenChange">) {
+function PaletteContents({ label, groups, empty, noMatch, readStatus, resultNote, onQueryChange, footer, onSelect }: Omit<PaletteProps, "trigger" | "open" | "onOpenChange">) {
   const listId = useId();
   const input = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState("");
@@ -102,7 +103,7 @@ function PaletteContents({ label, groups, empty, noMatch, readStatus, onQueryCha
           </div>
         ))}
       </div>
-      {!items.length && <p className="aoa-command-empty" role="status">{readStatus ?? (term ? noMatch : empty)}</p>}
+      {(resultNote || !items.length) && <p className="aoa-command-empty" role="status">{resultNote ?? readStatus ?? (term ? noMatch : empty)}</p>}
       {footer && <footer>{footer(query)}</footer>}
     </Dialog.Content>
   );

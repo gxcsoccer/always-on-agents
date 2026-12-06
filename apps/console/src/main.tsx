@@ -41,7 +41,7 @@ import { GitHubSettings, MyAuthorizations } from "./ChannelAccess";
 import { LinkedWorkPolling, Workflows } from "./Workflows";
 import { workflowPageTitle } from "./workflow-display";
 import { Members } from "./Members";
-import { canManageAgent, roleName, sessionViewer, workspaceRooms, type SessionResponse, type Agent, type Viewer } from "./workspace";
+import { canManageAgent, roleName, sessionViewer, usesCommandKey, workspaceRooms, type SessionResponse, type Agent, type Viewer } from "./workspace";
 import { Login } from "./Login";
 import { api, ApiError } from "./api";
 
@@ -415,9 +415,11 @@ export function App() {
   useEffect(() => {
     setSearchSurface(null);
     if (!agent) return;
+    const commandKey = usesCommandKey();
     const shortcut = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing || event.repeat || event.altKey || event.shiftKey ||
-        event.metaKey === event.ctrlKey || event.key.toLowerCase() !== "k") return;
+      const modifier = commandKey ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
+      if (!modifier || event.defaultPrevented || event.isComposing || event.repeat || event.altKey || event.shiftKey ||
+        event.key.toLowerCase() !== "k") return;
       if (document.querySelector('[role="alertdialog"], [role="menu"], [role="dialog"]:not(.drawer,.aoa-command)')) return;
       event.preventDefault();
       if (matchMedia("(max-width: 900px)").matches) {
@@ -467,7 +469,7 @@ export function App() {
   const channel = params.get("channel");
   const directoryChannel = ["feishu_group", "github", "webhook", "web"].includes(channel ?? "") ? channel : null;
   const indexQuery = new URLSearchParams();
-  const searchTerm = params.get("q")?.trim() ?? "";
+  const searchTerm = directoryIndex ? params.get("q")?.trim() ?? "" : "";
   if (directoryChannel || searchTerm) {
     indexQuery.set("view", "search");
     if (directoryChannel) indexQuery.set("channel", directoryChannel);
@@ -494,8 +496,8 @@ export function App() {
   const places = directory.data ? [...privateRooms, ...directory.data.items] : [];
   const rooms = workspaceRooms(agent, places, roomPath).filter(room => !directoryChannel ||
     room.channel === (directoryChannel === "feishu_group" ? "feishu" : directoryChannel));
-  const openDirectory = (cursor?: string, selectedChannel = directoryChannel) =>
-    navigate(placePath(base, cursor, undefined, selectedChannel) + (searchTerm ? "&" + new URLSearchParams({ q: searchTerm }) : ""));
+  const openDirectory = (cursor?: string) =>
+    navigate(placePath(base, cursor, undefined, directoryChannel) + (searchTerm ? "&" + new URLSearchParams({ q: searchTerm }) : ""));
   const workBadge = useWorkBadge(agent?.id, viewer?.email, refreshIdentity, !inSettings);
   const privateChat = !!agent && !missingAgent && !inSettings && !worksPage && !workflowsPage && !directoryRoute;
   const workId = worksPage ? route.id : undefined;
@@ -627,7 +629,7 @@ export function App() {
       } }}
       localBadge={workBadge?.unavailable}
       showDirectoryNotices={!directoryIndex}
-      openDirectory={id => openDirectory(undefined, id === "feishu" ? "feishu_group" : id)}
+      openDirectory={id => navigate(placePath(base, undefined, undefined, id === "feishu" ? "feishu_group" : id))}
       expired={refreshIdentity}
       searchReadStatus={recent.status || feed.error ? "部分记录暂时无法加载。" :
         !recent.data || !feed.data ? "正在读取最近记录…" : undefined}
