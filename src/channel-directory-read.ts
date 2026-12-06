@@ -301,7 +301,7 @@ export class DirectoryReads {
       );
     const progress = badge ? index.badge(badgeKey, fingerprint()) : null;
     if (progress) marks = progress.mark;
-    const visible: { a: Audience; name: string; key: SortKey; work: Omit<WorkSummary, "place"> }[] =
+    const visible: { a: Audience; name: string; key: SortKey; requester: string | null; work: Omit<WorkSummary, "place"> }[] =
       [];
     let remaining = 64,
       overflow = false;
@@ -331,7 +331,7 @@ export class DirectoryReads {
         progress.checked[a.place] = projection.version;
         if (batch.length) marks.after[a.place] = batch[batch.length - 1];
       }
-      for (const { key, work, issue, repository, validUntil } of projection.rows) {
+      for (const { key, work, requester, issue, repository, validUntil } of projection.rows) {
         if (progress && validUntil) progress.expires = Math.min(progress.expires, validUntil);
         if (source && repository !== source.repository) continue;
         if (
@@ -341,30 +341,21 @@ export class DirectoryReads {
         )
           continue;
         const order = batch.find((k) => k.kind === key.kind && k.id === key.id)!;
-        visible.push({ a, name, key: order, work });
+        const subject = !work.requesterName && a.channel === "feishu_group" &&
+          requester?.issuer === "feishu" && requester.realm === a.realm ? requester.subject : null;
+        visible.push({ a, name, key: order, work, requester: subject });
       }
     }
-    if (!(await stillCurrent()) || (source && linkedSource()?.repository !== source.repository))
-      return miss();
-    for (const { a, since } of admitted) {
-      if (
-        !this.index
-          .audiences(
-            tenant,
-            viewer.entry!,
-            viewer.linked?.entry ?? null,
-            false,
-            "",
-            1,
-            a.place,
-            snapshot.places,
-          )
-          .some((live) => live.revision === a.revision) ||
-        (since && this.index.groupHistory().since(a.place, entryKey(chat!)) !== since)
-      )
-        return miss();
-      snapshot.guards[a.place] = a.revision;
-    }
+    const audiencesCurrent = () =>
+      (!source || linkedSource()?.repository === source.repository) &&
+      admitted.every(({ a, since }) =>
+        this.index
+          .audiences(tenant, viewer.entry!, viewer.linked?.entry ?? null, false, "", 1, a.place, snapshot.places)
+          .some((live) => live.revision === a.revision) &&
+        (!since || this.index.groupHistory().since(a.place, entryKey(chat!)) === since)
+      );
+    if (!(await stillCurrent()) || !audiencesCurrent()) return miss();
+    for (const { a } of admitted) snapshot.guards[a.place] = a.revision;
     if (progress) {
       if (progress.expires <= Date.now() || progress.fingerprint !== fingerprint()) {
         index.saveBadge(badgeKey, null);
@@ -387,22 +378,34 @@ export class DirectoryReads {
         cmp(x.key.id, y.key.id) ||
         cmp(x.key.kind, y.key.kind),
     );
+    const names = new Map<string, { item: WorkSummary; subject: string }[]>();
     for (const row of visible) {
       const n = counts.get(row.a.place) ?? 0;
       if (n === 4 || items.length === q.limit) continue;
       counts.set(row.a.place, n + 1);
       marks.after[row.a.place] = row.key;
-      items.push({
+      const item = {
         ...row.work,
         place: {
           id: this.pages.issue(tenant, person, gen, row.a),
           name: row.name,
           channel: row.a.channel as Place["channel"],
         },
-      });
+      };
+      items.push(item);
+      if (row.requester) {
+        const group = names.get(row.a.realm) ?? [];
+        group.push({ item, subject: row.requester });
+        names.set(row.a.realm, group);
+      }
     }
     const hasMore = visible.length > items.length;
     if (!hasMore && overflow) return pending();
+    for (const [realm, group] of names) {
+      const labels = await this.senderNames.forPage(this.env, tenant, realm, group.map((row) => row.subject), budget);
+      for (const { item, subject } of group) item.requesterName = labels.get(subject) ?? null;
+    }
+    if (names.size && (!(await stillCurrent()) || !audiencesCurrent())) return miss();
     const nextCursor = hasMore
       ? this.pages.save(tenant, person, gen, q, { ...snapshot, work: marks })
       : undefined;

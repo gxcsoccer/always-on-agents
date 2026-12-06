@@ -713,7 +713,12 @@ it("reads two authorized places, pages by logical work and counts only decisions
     })),
     0,
   );
-  provider(() => members(2));
+  const contacts: string[] = [];
+  provider(() => members(2), [], undefined, (url) => {
+    const id = url.pathname.split("/").pop()!;
+    contacts.push(id);
+    return yes({ user: { open_id: id, tenant_key: org, name: "林青" } });
+  });
   const [groupPlace] = (await (await request("places")).json<Page<Place>>()).items;
   const now = Date.now();
   for (const [owner, group] of [
@@ -777,6 +782,8 @@ it("reads two authorized places, pages by logical work and counts only decisions
           );
           db.exec("UPDATE turn_runs SET input_ref=? WHERE id=?", inbound, id);
           turns.link("task", task, id);
+          if (i === 1) db.exec("UPDATE turn_runs SET outcome='paused',reason='budget_exhausted' WHERE id=?", id);
+          if (i === 5) db.exec("UPDATE turn_runs SET reason='private-free-text-fixture' WHERE id=?", id);
         }
         if (i < 3)
           db.exec(
@@ -796,6 +803,11 @@ it("reads two authorized places, pages by logical work and counts only decisions
   const list = await first.json<Page<WorkSummary>>();
   expect(list.items.map((w) => w.id)).toEqual(["work-1", "work-6", "work-5", "work-4", "work-3"]);
   expect(list.items.filter((w) => w.needsMe).map((w) => w.id)).toEqual(["work-1"]);
+  expect(list.items.find((row) => row.id === "work-1")).toMatchObject({
+    requesterName: "你", reason: env.RUN_OUTCOMES === "record" ? "可用额度已用完，工作已暂停。" : null,
+  });
+  expect(list.items.find((row) => row.id === "work-5")?.reason).toBeNull();
+  expect(JSON.stringify(list.items)).not.toContain("private-free-text-fixture");
   expect(new Set(list.items.map((w) => w.place.channel)).size).toBe(2);
   expect(list.nextCursor).toEqual(expect.any(String));
   const scoped = await request("works?view=all&place=" + groupPlace.id);
@@ -811,8 +823,20 @@ it("reads two authorized places, pages by logical work and counts only decisions
   await publish(groupScope);
   const later = await request("works?view=all&cursor=" + list.nextCursor);
   expect(later.status, await later.clone().text()).toBe(200);
-  expect(await later.json()).toMatchObject({ items: [{ id: "work-2", needsMe: false }] });
+  expect(await later.json()).toMatchObject({ items: [{ id: "work-2", needsMe: false, requesterName: "林青" }] });
   expect(await (await request("works/badge")).json()).toEqual({ count: 0 });
+  const groupPath = "works?view=all&place=" + groupPlace.id;
+  const foreign = await request(groupPath, other);
+  expect(foreign.status).toBe(404);
+  const before = contacts.length;
+  provider(() => members(0), [], undefined, (url) => {
+    contacts.push(url.pathname);
+    return yes({});
+  });
+  const revoked = await request(groupPath);
+  expect(revoked.status).toBe(404);
+  expect(await revoked.json()).toEqual(await foreign.json());
+  expect(contacts).toHaveLength(before);
 });
 
 it.runIf(env.RUN_OUTCOMES === "record")(

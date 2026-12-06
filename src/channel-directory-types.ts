@@ -7,6 +7,8 @@ export type Place = {
   name: string;
 };
 export type WorkSummary = {
+  requesterName: string | null;
+  reason: string | null;
   id: string;
   source: Place["channel"] | "timer";
   place: Place;
