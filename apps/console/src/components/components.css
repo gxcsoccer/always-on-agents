@@ -336,8 +336,15 @@ svg[data-icon] {
   display: none;
 }
 @media (min-width: 901px) {
-  .shell:not(.collapsed) .workspace-toolbar .chat-all {
-    display: none;
+  :is(.workspace[data-private-chat] > .workspace-toolbar, .workspace-toolbar[data-conversation]) {
+    position: absolute;
+    min-height: 0;
+    padding: 0;
+    border: 0;
+    width: 1px;
+    height: 1px;
+    clip-path: inset(50%);
+    overflow: hidden;
   }
 }
 @media (max-width: 900px) {
@@ -346,9 +353,6 @@ svg[data-icon] {
   }
   .workspace-toolbar .mobile-toggle {
     display: inline-grid;
-  }
-  .toolbar-context {
-    display: block;
   }
 }
 @media (max-width: 599px) {

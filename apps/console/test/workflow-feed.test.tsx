@@ -1,3 +1,6 @@
+import { act } from "react";
+import { createRoot } from "react-dom/client";
+import { WorkflowIndex } from "../src/WorkflowList";
 import { afterEach, expect, it, vi } from "vitest";
 import type { TimerDetail, TimerRepository, WorkflowItem } from "../../../src/workflow-types";
 import {
@@ -83,6 +86,111 @@ it("fills the visible list across two-candidate timer pages and keeps incomplete
   expect(http).toHaveBeenCalledTimes(2);
 });
 
+it.each([200, 503, 403])("renders the first visible rows while the continuation is pending (%i)", async status => {
+  const stopped = { ...timer, status: "stopped" as const };
+  const http = servePages([{ items: [stopped], nextCursor: "timer.second" }]);
+  let finish!: (response: Response) => void;
+  http.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(<WorkflowIndex agent="acme" params={new URLSearchParams()}
+      navigate={vi.fn()} onExpired={vi.fn()} />));
+    expect(host.querySelector("a")?.textContent).toContain(timer.name);
+    expect(host.querySelector('[role="status"]')?.textContent).toContain("正在读取后续");
+    expect(host.querySelector("h1")?.textContent).toBe("工作流均已停止");
+    expect(host.textContent).toContain("1 个已停止。");
+    expect(host.textContent).not.toContain("类型筛选与计数仅含本页");
+    expect(host.textContent).not.toContain("下一页");
+    await act(async () => finish(Response.json(status === 200 ? {
+      items: [{ ...stopped, detailRef: "second", name: "后续工作流" }], nextCursor: "events",
+    } : {}, { status })));
+    if (status === 200) {
+      expect(host.querySelectorAll("a")).toHaveLength(2);
+      expect(host.textContent).toContain("下一页");
+      expect(host.textContent).toContain("2 个已停止。");
+      expect(host.textContent).not.toContain("类型筛选与计数仅含本页");
+    } else {
+      expect(host.querySelector('[role="alert"]')).not.toBeNull();
+      if (status === 503) expect(host.textContent).toContain("类型筛选与计数仅含本页");
+      expect(host.querySelectorAll("a")).toHaveLength(status === 403 ? 0 : 1);
+    }
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
+
+it("keeps the complete workflow page and its cursor after a poll or retry fails on page two", async () => {
+  vi.useFakeTimers();
+  const next = "events";
+  const http = servePages([
+    { items: [timer], nextCursor: "timer.initial" },
+    { items: [{ ...timer, detailRef: "second", name: "已显示的后续工作流" }], nextCursor: next },
+  ]);
+  const host = document.createElement("div"), root = createRoot(host);
+  const navigate = vi.fn();
+  const failContinuation = () => http
+    .mockResolvedValueOnce(Response.json({ items: [{ ...timer, name: "未完成的更新" }], nextCursor: "timer.failed" }))
+    .mockResolvedValueOnce(Response.json({}, { status: 503 }));
+  try {
+    await act(async () => root.render(<WorkflowIndex agent="acme" params={new URLSearchParams()} navigate={navigate} onExpired={vi.fn()} />));
+    expect(host.textContent).toContain("已显示的后续工作流");
+    failContinuation();
+    await act(() => vi.advanceTimersByTimeAsync(30_000));
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain("未能全部更新");
+    expect(host.textContent).toContain("已显示的后续工作流");
+    failContinuation();
+    await act(async () => host.querySelector<HTMLButtonElement>('[role="alert"] button')!.click());
+    expect(host.textContent).toContain("已显示的后续工作流");
+    expect(host.textContent).not.toContain("未完成的更新");
+    await act(async () => [...host.querySelectorAll("button")].find(b => b.textContent === "下一页")!.click());
+    expect(navigate).toHaveBeenCalledWith("/a/acme/workflows?cursor=" + next);
+  } finally {
+    await act(async () => root.unmount());
+    vi.useRealTimers();
+  }
+});
+
+it("shows a retryable error when an empty first page has a failed continuation", async () => {
+  const http = servePages([{ items: [], nextCursor: "timer.failed" }]);
+  http.mockResolvedValueOnce(Response.json({}, { status: 503 }));
+  const host = document.createElement("div"), root = createRoot(host);
+  try {
+    await act(async () => root.render(<WorkflowIndex agent="acme" params={new URLSearchParams()} navigate={vi.fn()} onExpired={vi.fn()} />));
+    expect(host.querySelector("h1")?.textContent).toBe("暂时无法查看工作流");
+    expect(host.querySelector('[role="alert"] button')).not.toBeNull();
+    expect(host.textContent).not.toContain("本页没有工作流");
+    expect(host.textContent).not.toContain("下一页");
+    http.mockResolvedValueOnce(Response.json({ items: [timer] }));
+    await act(async () => host.querySelector<HTMLButtonElement>('[role="alert"] button')!.click());
+    expect(host.querySelector("a")?.textContent).toContain(timer.name);
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
+
+it("ignores a late continuation from a previous workspace", async () => {
+  const http = servePages([{ items: [timer], nextCursor: "timer.more" }]);
+  let finish!: (r: Response) => void;
+  http.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+    .mockResolvedValueOnce(Response.json({ items: [] }));
+  const host = document.createElement("div");
+  const root = createRoot(host), navigate = vi.fn(), onExpired = vi.fn();
+  const show = (agent: string) => act(async () => root.render(<WorkflowIndex agent={agent}
+    params={new URLSearchParams()} navigate={navigate} onExpired={onExpired} />));
+  try {
+    await show("acme");
+    expect(host.textContent).toContain(timer.name);
+    await show("other");
+    expect(http.mock.calls[1][1]?.signal?.aborted).toBe(true);
+    await act(async () => finish(Response.json({ items: [timer] })));
+    expect(host.textContent).toContain("还没有工作流");
+    expect(host.textContent).not.toContain(timer.name);
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
+
 it("leaves the next timer page unopened after the list fills", async () => {
   const next = "timer." + "d".repeat(64);
   const http = servePages([{ items: Array.from({ length: 20 }, (_, i) => ({ ...timer, id: String(i) })), nextCursor: next }]);
@@ -95,7 +203,7 @@ it.each([readWorkflowPage, readWorkflowListPage])("bounds consecutive invisible 
   const http = servePages([...pages, { items: [timer] }]);
   const page = await read("acme", null, freshSignal());
   expect(http).toHaveBeenCalledTimes(10);
-  expect(page).toEqual({ items: [], nextCursor: "timer.10", incomplete: true });
+  expect(page).toEqual({ items: [], nextCursor: "timer.10", ...(read === readWorkflowPage ? { incomplete: true } : { requestLimitReached: true }) });
   expect(await read("acme", page.nextCursor!, freshSignal())).toEqual({ items: [timer] });
   expect(http.mock.calls.at(-1)?.[0]).toBe("/v1/web/agents/acme/workflows?cursor=timer.10");
 });
@@ -108,7 +216,8 @@ it("shares one request budget across visible and invisible timer candidate pages
   const page = await readWorkflowListPage("acme", null, freshSignal());
   expect(http).toHaveBeenCalledTimes(10);
   expect(page.items.map(row => row.id)).toEqual(["0", "9"]);
-  expect(page).toMatchObject({ nextCursor: "timer.10", incomplete: true });
+  expect(page.nextCursor).toBe("timer.10");
+  expect(page.incomplete).toBeUndefined();
 });
 
 it("rejects a non-advancing cursor even on nonempty timer pages", async () => {

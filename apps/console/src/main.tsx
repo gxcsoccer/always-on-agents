@@ -353,6 +353,7 @@ export function App() {
   const listPage = Number.isSafeInteger(requestedPage) && requestedPage > 0 ? requestedPage : 0;
   const [collapsed, collapse] = useState(false);
   const [drawer, openDrawer] = useState(false);
+  const [webPlaceId, setWebPlaceId] = useState<string | null>(null);
   const navigate = (to: string, replace = false, state: object | null = null) => {
     if (location.pathname + location.search !== to) {
       const origin = viewer && settingsOrigin(location.pathname + location.search, to, viewer.navigationScope, history.state?.settingsOrigin);
@@ -591,6 +592,7 @@ export function App() {
       membersPage={membersPage}
       key={viewer.email + "/" + base}
       path={placeId ? placePath(base, undefined, placeId) : directoryRoute ? address : path.replace(/\/$/, "")}
+      webPlaceOpen={directoryIndex ? directoryChannel === "web" : directoryRoute && !!placeId && placeId === webPlaceId}
       rooms={recentRooms}
       works={works}
       recentChannels={recentChannels}
@@ -662,18 +664,21 @@ export function App() {
         >
           {side(collapsed)}
         </aside>
-        <main className="workspace">
-          <Dialog.Portal>
-            <Dialog.Overlay className="overlay" />
-            <Dialog.Content className="aoa drawer">
-              <Dialog.Title className="sr-only">工作台导航</Dialog.Title>
-              <Dialog.Description className="sr-only">切换 agent 或管理账号</Dialog.Description>
-              <Dialog.Close className="drawer-close" aria-label="关闭导航">
-                <WorkbenchIcon name="close" />
-              </Dialog.Close>
-              {side(false, true)}
-            </Dialog.Content>
-          </Dialog.Portal>
+        <Dialog.Portal>
+          <Dialog.Overlay className="overlay" />
+          <Dialog.Content className="aoa drawer" onEscapeKeyDown={event => {
+            // Let the search field return to its navigation row before dismissing the drawer.
+            if (event.target instanceof HTMLInputElement && event.target.matches(".directory-search")) event.preventDefault();
+          }}>
+            <Dialog.Title className="sr-only">工作台导航</Dialog.Title>
+            <Dialog.Description className="sr-only">切换 agent 或管理账号</Dialog.Description>
+            <Dialog.Close className="drawer-close" aria-label="关闭导航">
+              <WorkbenchIcon name="close" />
+            </Dialog.Close>
+            {side(false, true)}
+          </Dialog.Content>
+        </Dialog.Portal>
+        <main className="workspace" data-private-chat={privateChat || undefined}>
           {!(agent && workId) && !globalWorkList && !(agent && workflowsPage && !scopedList) && placeId === null && (
             <WorkspaceToolbar
               navigation={navigation}
@@ -716,6 +721,7 @@ export function App() {
                   viewer={viewer.email}
                   agent={agent.id}
                   placeId={placeId}
+                  onWebPlace={setWebPlaceId}
                   navigation={navigation}
                   expired={refreshIdentity}
                   unavailable={() => openDirectory()}

@@ -6,7 +6,7 @@ import { timeOf } from "./work";
 import { calendarDay } from "./workflow-date";
 import { dateTime, runStatus } from "./run-status";
 import { pauseNotice, trigger, usage, why } from "./workflow-display";
-import { readWorkflowListPage, workflowAttention, workflowDetailRef, type WorkflowRow } from "./workflow-feed";
+import { readWorkflowListPage, workflowAttention, workflowDetailRef, type WorkflowPage, type WorkflowRow } from "./workflow-feed";
 import { Button, ListPage, ListRow, TabList, type Attention } from "./ui";
 import { WorkspaceChannels } from "./workspace";
 
@@ -110,13 +110,15 @@ export function WorkflowIndex({ agent, id, params, navigate, onExpired }: {
   const cursor = params.get("cursor");
   const kind = filters.find(item => item.value === params.get("kind"))?.value ?? "all";
   const base = "/a/" + encodeURIComponent(agent) + "/workflows";
-  const read = useCallback((_path: string, _data: undefined, signal: AbortSignal) => readWorkflowListPage(agent, cursor, signal), [agent, cursor]);
-  const { data, error, refresh } = useWorkFeed(base + "?" + new URLSearchParams(cursor ? { cursor } : {}), onExpired, read, 30_000);
+  const read = useCallback((_path: string, _data: undefined, signal: AbortSignal, publish: (page: WorkflowPage) => void) => readWorkflowListPage(agent, cursor, signal, publish), [agent, cursor]);
+  const { data, error, loadingMore, refresh } = useWorkFeed<WorkflowPage>(base + "?" + new URLSearchParams(cursor ? { cursor } : {}), onExpired, read, 30_000);
   const rows = data?.items ?? [];
   const channel = useContext(WorkspaceChannels).find(item => item.id === "feishu")?.display_name;
   const more = Boolean(cursor || data?.nextCursor);
-  const empty = data && !rows.length && !more && !data.incomplete;
-  const heading = rows.length && !error ? listHeading(rows) : undefined;
+  const unavailable = error && !rows.length;
+  const empty = data && !error && !rows.length && !more && !data.incomplete;
+  const heading = rows.length ? listHeading(rows) : undefined;
+  const partial = !loadingMore && (error || data?.incomplete || data?.requestLimitReached);
   function path(filter: Kind, page: string | null, ref?: string) {
     const search = new URLSearchParams();
     if (page) search.set("cursor", page);
@@ -125,11 +127,11 @@ export function WorkflowIndex({ agent, id, params, navigate, onExpired }: {
   }
   const hint = "在对话里说明要定时做什么，或者什么事发生时做什么。";
   return (
-    <ListPage aria-labelledby="workspace-title" headline={heading?.headline ?? (error ? "暂时无法查看工作流"
-      : empty ? "还没有工作流" : data?.incomplete ? "部分工作流暂时无法确认" : data ? "本页没有工作流" : "正在读取工作流…")}
+    <ListPage aria-labelledby="workspace-title" headline={heading?.headline ?? (unavailable ? "暂时无法查看工作流"
+      : loadingMore ? "工作流" : empty ? "还没有工作流" : data?.incomplete ? "部分工作流暂时无法确认" : data ? "本页没有工作流" : "工作流")}
       summary={heading?.summary ?? (empty ? hint : undefined)} contentClassName={id ? "workflow-index work-list-rows work-list-rows-open" : "workflow-index work-list-rows"}>
-      {error ? <p role="alert">暂时无法查看工作流。 <Button onClick={refresh}>再查一次</Button></p>
-        : !data ? <p role="status">正在读取工作流…</p>
+      {unavailable ? <p role="alert">暂时无法查看工作流。 <Button onClick={refresh}>再查一次</Button></p>
+        : !data ? <footer className="workflow-index-footer"><span role="status">正在读取工作流…</span></footer>
         : empty ? <Button onClick={() => navigate("/a/" + encodeURIComponent(agent))}>去对话</Button>
         : <>
           {!!rows.length && <Tabs.Root value={kind} onValueChange={value => navigate(path(value as Kind, cursor))}>
@@ -151,15 +153,17 @@ export function WorkflowIndex({ agent, id, params, navigate, onExpired }: {
                   description={setter ? row.name + " · " + setter : view.facts} status={status}
                   attention={view.status.attention} time={time} selected={id === ref} href={href} onOpen={() => navigate(href)} />;
               })}
-              {filter.value === kind && !rows.some(row => matches(row, kind)) && <p>本页没有此类工作流。</p>}
+              {filter.value === kind && !loadingMore && !rows.some(row => matches(row, kind)) && <p>本页没有此类工作流。</p>}
             </Tabs.Content>)}
           </Tabs.Root>}
           <footer className="workflow-index-footer">
-            {data.incomplete ? <span>部分工作流暂时无法确认，未在此列出。 <Button variant="quiet" onClick={refresh}>重试</Button></span> : <span>要新建一个，{hint}</span>}
-            {more && <div className="access-pager">
-              <span>类型筛选与计数仅含本页。</span>
+            {error ? <span role="alert">工作流未能全部更新。 <Button variant="quiet" onClick={refresh}>重试</Button></span>
+              : loadingMore ? <span role="status">正在读取后续工作流…</span>
+              : data.incomplete ? <span>部分工作流暂时无法确认，未在此列出。 <Button variant="quiet" onClick={refresh}>重试</Button></span> : <span>要新建一个，{hint}</span>}
+            {(partial || more) && <div className="access-pager">
+              {partial && <span>类型筛选与计数仅含本页。</span>}
               {cursor && <Button onClick={() => navigate(path(kind, null))}>回到首页</Button>}
-              {data.nextCursor && <Button onClick={() => navigate(path(kind, data.nextCursor!))}>下一页</Button>}
+              {!loadingMore && data.nextCursor && <Button onClick={() => navigate(path(kind, data.nextCursor!))}>下一页</Button>}
             </div>}
           </footer>
         </>}
