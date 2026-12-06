@@ -2266,37 +2266,56 @@ it("shows only this timer's recent recorded firings, once per native turn, withi
   });
 });
 
-it.each(["setter", "peer", "admin", "suspended", "removed"] as const)(
+it.each(["setter", "peer", "admin", "suspended", "removed", "not enrolled"] as const)(
   "stops a visible timer through the web session under current %s standing", async role => {
-    const chat = "oc_web_stop_"+role, scope = group(chat), id = "timer-"+role;
-    const url = "https://agent.test/v1/web/agents/"+tenant;
-    const target = JSON.stringify({connector:"feishu", address:{app_id:app, chat_id:chat}});
+    const disabled = role === "not enrolled";
+    const agent = disabled ? "timer-stop-off" : tenant;
+    const application = disabled ? "cli_stop_off" : app;
+    const admin = role === "admin" || disabled;
+    if (disabled) {
+      await reg.createTenant(agent, "Unenrolled");
+      await reg.setFeishuApp(agent, { app_id: application, app_secret: "fixture", transport: "long_connection" });
+      await reg.saveFeishuToken(application, "token", Date.now() + 60_000);
+    }
+    const chat = "oc_web_stop_" + role, scope = agent + ":chat:" + chat, id = "timer-" + role;
+    const url = "https://agent.test/v1/web/agents/" + agent;
+    const target = JSON.stringify({connector:"feishu", address:{app_id:application, chat_id:chat}});
     const brain = env.BRAIN.getByName(scope);
-    const cookie = await directoryWebSession(role !== "admin");
+    const cookie = await directoryWebSession(!admin, agent);
     const setter = role === "peer" ? "ou_other" : member.subject;
-    const d = {connector:"feishu",origin:{app_id:app,tenant_key:org},person:setter,place:target,
+    const d = {connector:"feishu",origin:{app_id:application,tenant_key:org},person:setter,place:target,
       repos:[], grants:[], made_from:[], created_at:1};
     await runInDurableObject(brain,(_i,state)=>{
       const s = new BrainStore(state);
       s.sql.exec("INSERT INTO sessions(id,session_key,target,created_at,updated_at) VALUES('home','chat',?,1,1)",target);
+      s.sql.exec("INSERT INTO inbox(source,source_id,kind,session_key,principal,text,status,received_at) VALUES('feishu','greeting','message','chat',?,'你好','done',1)",
+        JSON.stringify({kind: "human", id: member.subject}));
       for (const timer of [id, "chat-control"]) {
         s.sql.exec("INSERT INTO timers(id,due_at,every_s,note,status,created_at,session_key,delegation) VALUES(?,9999999999999,3600,'提醒','active',1,'chat',?)",timer,JSON.stringify(d));
         s.sql.exec("INSERT INTO timer_where(timer_id,target) VALUES(?,?)",timer,target);
       }
     });
     await reg.indexConsoleTimers(scope,[id],true);
-    const [row] = await reg.consoleTimerCandidates(tenant,"");
+    const [row] = await reg.consoleTimerCandidates(agent,"");
     provider(()=>members(1));
-    await reg.setConnectorAdmins(tenant,role === "admin" ? [web] : []);
-    const detail = () => get("workflows/"+row.ref,cookie,true);
+    await reg.setConnectorAdmins(agent, admin ? [{ ...web, realm: agent }] : []);
+    const detail = () => exports.default.fetch(new Request(url + "/workflows/" + row.ref, { headers: cookie }));
     const first = await detail();
     expect(first.status).toBe(200);
     const current = await first.json<{etag:string;can:{stop:boolean}}>();
-    expect(current.can.stop).toBe(role !== "peer");
+    expect(current.can.stop).toBe(!disabled && role !== "peer");
     const stop = (etag:string,ref=row.ref,csrf=true) => exports.default.fetch(new Request(url+"/timers/"+ref+"/stop",{
       method:"POST",headers:{...cookie,Origin:"https://agent.test","Content-Type":"application/json",...(csrf && {"X-AOA-Web":"1"})},
       body:JSON.stringify({etag}),
     }));
+    if (disabled) {
+      const response = await stop(current.etag);
+      const unknown = await stop(current.etag, "0".repeat(64));
+      expect([response.status, unknown.status]).toEqual([404, 404]);
+      expect(await response.json()).toEqual(await unknown.json());
+      expect(await brain.consoleStopTimer({ tenant: agent, entry: { ...web, realm: agent }, role: "agentAdmin" }, id, current.etag)).toBe("missing");
+      return;
+    }
     expect((await stop(current.etag,row.ref,false)).status).toBe(403);
     if (role === "suspended") provider(()=>members(1),[],undefined,()=>yes({
       user:{open_id:member.subject, tenant_key:org, name:"测试成员", status:{is_activated:false,is_resigned:true}},
@@ -2329,7 +2348,11 @@ it.each(["setter", "peer", "admin", "suspended", "removed"] as const)(
       const s = new BrainStore(state);
       expect(s.rows<{detail:string}>("SELECT detail FROM audit WHERE action='timer.stopped'").map(r=>JSON.parse(r.detail))).toEqual([
         expect.objectContaining({timer:id,via:"web",role,actor:web})]);
-      expect(s.rows<{target:string}>("SELECT target FROM outbox WHERE idem LIKE 'console-timer-stop:%'")).toEqual([{target}]);
+      const label = role === "admin" ? "管理员" : "测试成员";
+      expect(s.rows<{detail: string}>("SELECT detail FROM audit WHERE action='timer.stopped'").map(r => JSON.parse(r.detail).actorLabel)).toEqual([label]);
+      expect(s.rows("SELECT target,text FROM outbox WHERE idem LIKE 'console-timer-stop:%'")).toEqual([
+        {target, text: "这个定时已从工作台停止，操作人：" + label + "。"},
+      ]);
     });
   },15000);
 

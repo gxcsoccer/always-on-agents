@@ -13,7 +13,7 @@ import { directoryPilot, worksMode } from "./channel-directory-config";
 import { directoryRoute } from "./channel-directory-route";
 import { stopTimerApi, workflowsApi } from "./workflow-api";
 import { githubReadiness } from "./connectors/github-readiness";
-import type { Env } from "./env";
+import { timerStopEnabled, type Env } from "./env";
 import { registry } from "./registry";
 import { parseMemberChange } from "./web/members";
 import { DEFAULT_LIMITS, LEAST, MODEL_CALL_RESERVE, MOST } from "./limits";
@@ -77,6 +77,7 @@ export default {
         catch {return apiJson({error:"temporarily_unavailable"},503);}
       }
       if (directoryBase === 3 && collection === "timers" && path.length === 7 && path[6] === "stop") {
+        if (!timerStopEnabled(env, path[3])) return invisible();
         try {
           const viewer = await connectorViewer(request, env, path[3], false);
           if (viewer instanceof Response) return viewer;

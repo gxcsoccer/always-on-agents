@@ -8,6 +8,7 @@
   // Markdown shipped with the Worker (the guidance on which worker a piece of work goes to) is read as text.
   "rules": [{ "type": "Text", "globs": ["**/*.md"], "fallthrough": true }],
   "vars": {
+    "CONSOLE_TIMER_STOP": "directory-read",
     "CONSOLE_CROSS_PLACE_WORKS": "{\"group-history\":\"read\"}",
     "OPENAI_BASE_URL": "https://model.test/v1",
     "CONSOLE_CHANNEL_DIRECTORY": "{\"directory-pilot\":{\"mode\":\"shadow\",\"viewers\":[]},\"directory-read\":{\"mode\":\"read\",\"viewers\":[{\"issuer\":\"feishu\",\"realm\":\"[\\\"cli_directory\\\",\\\"org\\\"]\",\"subject\":\"ou_one\"},{\"issuer\":\"web\",\"realm\":\"directory-read\",\"subject\":\"web/one\"}]},\"group-history\":{\"mode\":\"read\",\"viewers\":[{\"issuer\":\"feishu\",\"realm\":\"[\\\"cli_history\\\",\\\"org\\\"]\",\"subject\":\"ou_one\"},{\"issuer\":\"web\",\"realm\":\"group-history\",\"subject\":\"web/one\"}],\"groupMessages\":true}}",
