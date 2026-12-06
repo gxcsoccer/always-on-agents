@@ -46,7 +46,7 @@ import { messageText, respond } from "../model/openai";
 import { standsInChat } from "../connectors/feishu-docs";
 import { showableReminderGrant } from "../connectors/github-read";
 import { collectAnchors, delegationOf, sayOnScope, delegationStands, type Mark, markOf, sayLapsed, syncHolders, timersGone, toSync, usedWell, keptAnchorsHold, keptAnchorsNow } from "./delegation";
-import { UNDELIVERED_FOR_MS, queueNotice, calledOff as confirmCalledOff, noticeText as confirmText, stranded as strandedOf, strandedWake, delivered as confirmDelivered, pendingOf as confirmPending, redact as confirmRedact, undeliverable as confirmUndeliverable } from "./reminder-confirm";
+import { timerDelegationSummary, UNDELIVERED_FOR_MS, queueNotice, calledOff as confirmCalledOff, noticeText as confirmText, stranded as strandedOf, strandedWake, delivered as confirmDelivered, pendingOf as confirmPending, redact as confirmRedact, undeliverable as confirmUndeliverable } from "./reminder-confirm";
 import { reposIn } from "../connectors/repos-in";
 import { AMBIENT_RETENTION_MS, type WatchNotice, registry } from "../registry";
 import { firstWorker, guidance, workerKnown, workerNamed, workers } from "../workers";
@@ -2080,7 +2080,13 @@ export class BrainAgent extends DurableObject<Env> {
    * which the agent wrote), and whether a person is on record as having asked for it. Not a
    * task's own watch.
    */
-  async timersNamed(ids: string[]): Promise<Record<string, unknown>[]> {
+  async timersNamed(ids: string[], summary = false): Promise<Record<string, unknown>[]> {
+    if (summary) {
+      return this.#store.rows<{ id: string; status: string }>(
+        "SELECT id,status FROM timers WHERE id IN (SELECT value FROM json_each(?)) AND (data IS NULL OR json_extract(data, '$.task_id') IS NULL) ORDER BY id",
+        JSON.stringify(ids),
+      ).map(({ id, status }) => ({ id, status, delegation: timerDelegationSummary(this.#store, id, status) }));
+    }
     return this.#store
       .rows<{ id: string; status: string; session_key: string; note: string; every_s: number | null; due_at: number; created_at: number; data: string | null }>(
         "SELECT id, status, session_key, note, every_s, due_at, created_at, data FROM timers WHERE id IN (SELECT value FROM json_each(?)) AND (data IS NULL OR json_extract(data, '$.task_id') IS NULL) ORDER BY id",
