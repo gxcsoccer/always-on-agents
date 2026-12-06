@@ -91,7 +91,7 @@ const NOTICES = {
   delegationWithdrawn: { en: "This time I did not use the authorisation of whoever set this reminder: what they said in setting it was taken back or changed.", zh: "这次没有使用设置这个提醒的人的授权：设置提醒时说的话已经被撤回或修改。" },
   delegationUnknown: { en: "This time I did not use the authorisation of whoever set this reminder: it could not be confirmed just now.", zh: "这次没有使用设置这个提醒的人的授权：暂时无法确认。" },
   timerSetupNote: {en:"Scheduled task: {note}",zh:"定时任务：{note}"},
-  timerReadPaused: {en:"A scheduled repository read is paused. The person who set it can open Workflows to check its status and confirm the read when access is available.",zh:"这里有一项定时任务的仓库读取已暂停。请设置人打开工作流查看原因，等权限可用后确认恢复。"},
+  timerReadPaused: {en:"Scheduled task “{note}” has paused repository reads{repos}. The person who set it can open Workflows to check its status and confirm the read when access is available.",zh:"定时任务「{note}」的仓库读取已暂停{repos}。请设置人打开工作流查看原因，等权限可用后确认恢复。"},
   delegationLapsed: { en: "The GitHub authorisation of whoever set this reminder has lapsed; they can reconnect the same account and open Workflows to check any remaining paused reads.", zh: "设置这个提醒的人的 GitHub 授权已经失效，请设置人重新授权同一个账号，再打开工作流查看是否还有暂停的读取。" },
   // What a reminder reads, said where it was set as it is set; and what it could not read when it fired, and why (RFC #236).
   timerReads: { en: "Reminder set: when it fires, it reads {repos} with the GitHub authorisation of whoever set it.", zh: "提醒已设：到点用设置人的 GitHub 授权读 {repos}。" },
@@ -226,7 +226,7 @@ export class Outbox implements Wakes {
     if (!already && bound?.authored && runId && !ask && !review) {
       const place=placeOf(target);
       const lines=this.#s.rows<{target:string|null;text:string}>("SELECT target,text FROM setup_disclosures WHERE run_id=? AND idem LIKE 'timer-note:%' ORDER BY rowid",runId);
-      for (const line of lines) if (line.target && (line.target===target || place && placeOf(line.target)===place) &&
+      for (const line of lines) if (!text.split("\n").includes(line.text) && line.target && (line.target===target || place && placeOf(line.target)===place) &&
         !this.#s.rows("SELECT 1 FROM outbox WHERE run_id=? AND target=? AND authored=1 AND instr(text,?)>0 AND status IN ('pending','sent','reconciling','draft') LIMIT 1",runId,target,line.text).length)
         text+="\n"+line.text;
     }
@@ -443,8 +443,9 @@ export class Outbox implements Wakes {
           this.#s.sql.exec("UPDATE outbox SET text = ? WHERE id = ? AND status = 'pending'", text, row.id);
           row.text = text;
         }
-        if (String(row.idem).startsWith("reminder_confirm:")) {
-          const how = await this.#b.confirmGate(String(row.idem)).catch(() => "plain" as const);
+        const timerStatus = String(row.idem).startsWith("timer-read-paused:");
+        if (timerStatus || String(row.idem).startsWith("reminder_confirm:")) {
+          const how = await this.#b.confirmGate(String(row.idem)).catch(() => timerStatus ? "void" as const : "plain" as const);
           if (how === "void") {
             // (An attempt begun and never heard of keeps that, whatever ended it: whether it arrived is not known. Decided
             // once, for the outbox's own record and the notice's alike.)

@@ -45,7 +45,7 @@ import { teamWorkflowsEnabled, type Env } from "../env";
 import { type InboundEvent, type Principal, privateSessionKey, scopeName, isPrivateSession, type Target, type WorkerEventKind } from "../events";
 import { messageText, respond } from "../model/openai";
 import { standsInChat } from "../connectors/feishu-docs";
-import { showableReminderGrant } from "../connectors/github-read";
+import { readingIdentity, showableReminderGrant } from "../connectors/github-read";
 import { collectAnchors, delegationOf, sayOnScope, delegationStands, type Mark, markOf, sayLapsed, syncHolders, timersGone, toSync, usedWell, keptAnchorsHold, keptAnchorsNow } from "./delegation";
 import { timerDelegationSummary, UNDELIVERED_FOR_MS, queueNotice, calledOff as confirmCalledOff, noticeText as confirmText, stranded as strandedOf, strandedWake, delivered as confirmDelivered, pendingOf as confirmPending, redact as confirmRedact, undeliverable as confirmUndeliverable } from "./reminder-confirm";
 import { reposIn } from "../connectors/repos-in";
@@ -1048,7 +1048,7 @@ export class BrainAgent extends DurableObject<Env> {
 
   async consoleTimerView(viewer: ConnectorViewer, id:string, detail:boolean) {
     const result = await consoleTimer(this.env,this.#store,viewer,id,detail);
-    return result && (detail ? result.detail : result.item);
+    return result && (result === "unavailable" ? result : detail ? result.detail : result.item);
   }
   async consoleResumeTimer(viewer: ConnectorViewer, input:TimerResumeInput) {
     const result = await resumeTimer(this.env,this.#store,viewer,input);
@@ -1551,8 +1551,50 @@ export class BrainAgent extends DurableObject<Env> {
     }
   }
 
+  /** Compose one status line for the original audience immediately before delivery. */
+  async #timerPauseLine(idem: string): Promise<{text:string} | "void"> {
+    const record = this.#store.meta("timer_status_notice:"+idem);
+    if (!record) return "void";
+    const {timer,session,place} = JSON.parse(record);
+    const scope = this.#store.scope();
+    const snapshot = () => {
+      const d = delegationOf(this.#store,timer);
+      const row = this.#store.rows<{note:string;status:string;target:string|null}>(
+        "SELECT t.note,t.status,w.target FROM timers t JOIN timer_where w ON w.timer_id=t.id WHERE t.id=?",timer,
+      )[0];
+      if (!d || d.place !== place || row?.target !== place || row.status === "cancelled" || delegationStands(this.#store,timer,d.created_at) !== "live") return;
+      const prefix = "reminder_pause:"+timer+":";
+      const marked = this.#store.rows<{key:string;value:string}>("SELECT key,value FROM meta WHERE key>=? AND key<? ORDER BY key",prefix,prefix+"￿");
+      if (!marked.some(mark => JSON.parse(mark.value).notice === idem)) return;
+      return {d, note:row.note.slice(0,160) || "定时任务", repos:marked.map(mark => mark.key.slice(prefix.length))};
+    };
+    const state = snapshot();
+    if (!state) return "void";
+    const {d} = state;
+    const names:string[] = [];
+    for (const repo of state.repos) {
+      const previous = d.grants?.find(item => item.repo === repo);
+      try {
+        const identity = await readingIdentity(this.env,scope,repo,undefined,true);
+        const id = identity.kind === "public" ? (identity.id ?? (typeof identity.repository === "object" ? identity.repository.id : undefined)) : undefined;
+        if (id !== undefined && (!previous || previous.repo_id === id)) names.push(repo);
+        else if (previous && (scope.kind === "user" || previous.basis.kind === "chat-bound") &&
+          await showableReminderGrant(this.env,scope,d.origin,d.person,place,previous)) names.push(repo);
+      } catch { /* A name that cannot be verified stays out of this audience's line. */ }
+    }
+    if (scope.kind === "chat" && (d.connector !== "feishu" ||
+      await standsInChat(this.env,d.origin.app_id,scope.id,d.person,d.origin.tenant_key) !== "yes")) return "void";
+    const latest = snapshot();
+    if (!latest || latest.d.created_at !== d.created_at) return "void";
+    const visible = names.filter(repo => latest.repos.includes(repo));
+    const line = this.#outbox.notice("timerReadPaused",session);
+    const repos = visible.length ? (/仓库/.test(line) ? "（"+visible.join("、")+"）" : " ("+visible.join(", ")+")") : "";
+    return {text:line.replace(/\{note\}|\{repos\}/g, key => key === "{note}" ? latest.note : repos)};
+  }
+
   /** See OutboxHost.confirmGate. */
   async #confirmGate(idem: string): Promise<{ text: string } | "plain" | "void"> {
+    if (idem.startsWith("timer-read-paused:")) return this.#timerPauseLine(idem);
     // Whether the reminder and what it was set with still stand, as they are now (read again after any wait).
     const standing = (): ReturnType<typeof confirmPending> | undefined => {
       const pending = confirmPending(this.#store, idem);

@@ -6,6 +6,7 @@ import { grantName, repositoryOf } from "../connectors/github-grant";
 import { readingIdentity, reminderGrant } from "../connectors/github-read";
 import type { ReminderGrant } from "../connectors/types";
 import type { Env } from "../env";
+import { sameEntry } from "../run-panel";
 import { ownedBy } from "../person-identity";
 import type { TimerDetail, TimerNotice, TimerReadReason, TimerRepository } from "../workflow-types";
 import { directoryPilot } from "../channel-directory-config";
@@ -85,7 +86,7 @@ export async function consoleTimer(
   if (viewer.tenant !== scope.tenant || !viewer.entry || !snap) return;
   const { row, origin, summary, lapse } = snap;
   const directory = directoryOrigin !== undefined && directoryOrigin === originKey(origin);
-  const authority = !directory || detail ? await workflowViewer(env, viewer) : undefined;
+  const authority = !directory || summary?.repositories.length ? await workflowViewer(env, viewer) : undefined;
   const named: { name?: string } = {};
   const member = async (requireMembership = action) => {
     if (directory) return true; // The directory validates this exact audience after collecting every native row.
@@ -95,16 +96,21 @@ export async function consoleTimer(
     if (!requireMembership && viewer.role === "agentAdmin" && await liveViewerAdmin(env,viewer)) {
       const [app, org]=JSON.parse(origin.realm) as [string,string];
       if ((await registry(env).feishuApp(app))?.tenant !== scope.tenant) return false;
-      const facts=await chatFactsFor(env,app,scope.id,named);
-      return chatIs(facts,org)==="internal";
+      const facts = await chatFactsFor(env,app,scope.id,named).catch(() => null);
+      if (facts?.member.code === 0 && facts.member.status === 200 && facts.member.is_in_chat === false) return false;
+      const state = facts && chatIs(facts,org);
+      return state === "unknown" || !state ? "unknown" : state === "internal";
     }
     const who = authority?.who;
     if (!who || JSON.stringify([who.chat_app_id, who.tenant_key]) !== origin.realm) return false;
-    const result = await standsInChat(env, who.chat_app_id, scope.id, who.open_id, who.tenant_key, named);
-    if (result === "unknown") throw new Error("Timer membership unavailable");
-    return result === "yes";
+    const result = await standsInChat(env, who.chat_app_id, scope.id, who.open_id, who.tenant_key, named, undefined, !detail);
+    return result === "unknown" ? "unknown" : result === "yes";
   };
-  if (!(await member())) return;
+  if (detail) {
+    const access = await member();
+    if (access === "unknown") return "unavailable" as const;
+    if (!access) return;
+  }
   const d = delegationOf(s, id);
   const creator = JSON.parse(s.meta("timer_creator:" + id) ?? "null");
   const data = JSON.parse(row.data ?? "{}");
@@ -116,11 +122,13 @@ export async function consoleTimer(
         (typeof data.by === "string"
           ? { issuer: origin.channel === "web" ? "web" : "feishu", realm, subject: data.by }
           : null));
-  const isSetter = ownedBy(viewer, setter);
-  const setterInPlace = isSetter && (!detail || viewer.role!=="agentAdmin" || await member(true));
+  const isSetter = sameEntry(viewer.entry, setter);
+  const linkedSetter = !isSetter && ownedBy(viewer, setter);
+  const setterInPlace = isSetter && (!detail || viewer.role!=="agentAdmin" || (await member(true)) === true);
   const refs = await timerDetailRef(s.scopeName(), id);
   const repositories: TimerRepository[] = [];
-  let hiddenCount = 0,
+  let incomplete = false,
+    visibleCount = 0,
     pausedCount = 0,
     firstPausedAt: number | null = null,
     notice: TimerNotice = "none";
@@ -136,14 +144,6 @@ export async function consoleTimer(
     const n = paused
       ? delivery(pending?.status ?? (revoked ? snap.lapseStatus : null) ?? null, pending?.delivered ?? false)
       : "none";
-    if (paused) {
-      pausedCount++;
-      if (pausedCount === 1 || (at !== null && (firstPausedAt === null || at < firstPausedAt))) {
-        firstPausedAt = at;
-        notice = n;
-      }
-    }
-    if (!detail) continue;
     const connected = await repositoryOf(env, scope.tenant, item.repo, "viewer");
     const identity = await readingIdentity(env, scope, item.repo, connected, true);
     const repoId =
@@ -162,9 +162,18 @@ export async function consoleTimer(
     }
     if (prev && repoId !== prev.repo_id) visible = false;
     if (!visible) {
-      hiddenCount++;
+      incomplete = true;
       continue;
     }
+    visibleCount++;
+    if (paused) {
+      pausedCount++;
+      if (pausedCount === 1 || (at !== null && (firstPausedAt === null || at < firstPausedAt))) {
+        firstPausedAt = at;
+        notice = n;
+      }
+    }
+    if (!detail) continue;
     let resume: TimerRepository["resume"] = null;
     if (
       paused &&
@@ -216,9 +225,13 @@ export async function consoleTimer(
       firstPausedAt: at,
       notice: n,
       can: { resume: !!resume },
+      ...(linkedSetter && paused && {resumeVia: "original_entry" as const}),
       resume,
     });
   }
+  const finalAccess = await member();
+  if (finalAccess === "unknown") return "unavailable" as const;
+  if (!finalAccess) return;
   const pilot = directoryPilot(env, viewer.tenant);
   const place =
     !directory && pilot?.mode === "read"
@@ -233,14 +246,15 @@ export async function consoleTimer(
               : "我的飞书私聊",
         )
       : undefined;
-  if (!(await member()) || JSON.stringify(snap) !== JSON.stringify(timerSnapshot(s, id))) return;
+  if (JSON.stringify(snap) !== JSON.stringify(timerSnapshot(s, id))) return;
   const read = {
     state: !pausedCount
       ? ("normal" as const)
-      : pausedCount === current.length
+      : pausedCount === visibleCount
         ? ("all_paused" as const)
         : ("partly_paused" as const),
-    totalCount: current.length,
+    totalCount: visibleCount,
+    ...(incomplete && {incomplete: true as const}),
     pausedCount,
     firstPausedAt,
     notice,
@@ -265,18 +279,19 @@ export async function consoleTimer(
   };
   const etag = await digest([
     refs,
-    JSON.stringify(snap),
+    row.created_at, row.status, row.note, row.due_at, row.every_s,
     viewer.entry,
     viewer.linked?.generation ?? null,
     repositories,
   ]);
-  const exposed: TimerDetail = { ...item, etag, read: { ...read, hiddenCount, repositories } };
+  const exposed: TimerDetail = { ...item, etag, read: { ...read, repositories } };
   return { item, detail: exposed, snapshot: JSON.stringify(snap), origin: originKey(origin), proposals };
 }
 
 export type TimerResumeInput = { id: string; itemRef: string; version: string; key: string };
 export async function resumeTimer(env: Env, s: BrainStore, viewer: ConnectorViewer, input: TimerResumeInput) {
   const view = await consoleTimer(env, s, viewer, input.id, true, undefined, true);
+  if (view === "unavailable") return view;
   if (!view) return "missing";
   if (!view.item.isSetter) return "forbidden";
   const receipt =
@@ -296,7 +311,6 @@ export async function resumeTimer(env: Env, s: BrainStore, viewer: ConnectorView
     s.audit("(console)", "timer.read.resumed", {
       timer: input.id,
       actor: viewer.entry,
-      ...(viewer.linked && { on_behalf_of: viewer.linked.entry }),
       item: input.itemRef,
     });
     return "resumed";

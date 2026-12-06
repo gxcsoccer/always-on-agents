@@ -899,10 +899,12 @@ export class RunTools {
             if (creators[0] && creators.every(e=>JSON.stringify(e)===JSON.stringify(creators[0])))
               this.#s.setMeta("timer_creator:"+id,JSON.stringify(creators[0]));
           }
-          // This exact, system-composed line accompanies the setup confirmation in its original place.
-          const noteLine = this.#b.outbox.notice("timerSetupNote",run.session_id).replace("{note}",()=>note);
-          sql.exec("INSERT INTO setup_disclosures(idem,run_id,target,text) SELECT ?,?,target,? FROM timer_where WHERE timer_id=?",
-            "timer-note:"+id,run.id,noteLine,id);
+          // A firing that schedules its next step has no person to confirm setup to.
+          if (made || this.#s.meta("timer_creator:" + id)) {
+            const noteLine = this.#b.outbox.notice("timerSetupNote",run.session_id).replace("{note}",()=>note);
+            sql.exec("INSERT INTO setup_disclosures(idem,run_id,target,text) SELECT ?,?,target,? FROM timer_where WHERE timer_id=?",
+              "timer-note:"+id,run.id,noteLine,id);
+          }
           // Keep the fallback with the timer so an interrupted tool call returns the same disclosure.
           if (made) {
             const facts: string[] = [];
@@ -925,8 +927,11 @@ export class RunTools {
       // that timer has fired for the last time or been cancelled since, that it will not.
       const stored = this.#s.rows<{ due_at: number; status: string }>("SELECT due_at, status FROM timers WHERE id = ?", id)[0];
       if (stored.status !== "active") return { ok: true, id, status: stored.status };
-      const disclosure = this.#s.rows<{ text: string }>("SELECT text FROM setup_disclosures WHERE idem = ? AND run_id = ?", `timer-setup:${id}`, run.id)[0];
-      return { ok: true, id, fires_at: new Date(stored.due_at).toISOString(), ...(disclosure ? { disclose: `Include these facts in your confirmation to the requester, in your own words: ${disclosure.text}` } : {}) };
+      const facts = this.#s.rows<{text:string}>(
+        "SELECT text FROM setup_disclosures WHERE run_id=? AND idem IN (?,?) ORDER BY CASE idem WHEN ? THEN 0 ELSE 1 END",
+        run.id, `timer-setup:${id}`, `timer-note:${id}`, `timer-setup:${id}`,
+      ).map(row => row.text).join("\n");
+      return { ok: true, id, fires_at: new Date(stored.due_at).toISOString(), ...(facts && { disclose: `Include these facts in your confirmation to the requester: ${facts}` }) };
     };
 
     // One item of a proposal (design §2 R3): this run's open proposal (not yet carried by a message), merged by pull

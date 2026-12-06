@@ -105,10 +105,15 @@ export function pauseNotice(store:BrainStore,timer:string,repo:string) {
 export function queuePausedStatus(store:BrainStore,outbox:Pick<Outbox,"notice"|"notify">,timer:string,repo:string,session:string,place:string) {
   const key=pauseKey(timer,repo), mark=store.meta(key);
   if (!mark) return;
-  const old=JSON.parse(mark);
-  const idem=old.notice ?? "timer-read-paused:"+crypto.randomUUID();
-  outbox.notify(idem,session,null,outbox.notice("timerReadPaused",session),undefined,{target:place});
+  const old = JSON.parse(mark);
+  const prefix = pauseKey(timer,"");
+  const previous = store.rows<{notice:string}>(
+    "SELECT json_extract(value,'$.notice') AS notice FROM meta WHERE key>=? AND key<? AND json_type(value,'$.notice')='text' ORDER BY key LIMIT 1", prefix, prefix+"￿",
+  )[0]?.notice;
+  const idem = old.notice ?? previous ?? "timer-read-paused:"+crypto.randomUUID();
   store.setMeta(key,JSON.stringify({...old,notice:idem}));
+  store.setMeta("timer_status_notice:"+idem,JSON.stringify({timer,session,place}));
+  outbox.notify(idem,session,null,outbox.notice("timerReadPaused",session),undefined,{target:place});
 }
 
 /** How an item stands, by the one table. */

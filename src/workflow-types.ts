@@ -53,6 +53,7 @@ export type TimerReadReason =
   | "awaiting_confirmation" | "basis_changed" | "unknown";
 export type TimerNotice = "none" | "queued" | "delivered" | "undelivered" | "unverified";
 export type TimerReadSummary = {
+  incomplete?: true;
   state: "normal" | "partly_paused" | "all_paused";
   firstPausedAt: number | null;
   notice: TimerNotice;
@@ -66,6 +67,7 @@ export type TimerRepository = {
   firstPausedAt: number | null;
   notice: TimerNotice;
   can: { resume: boolean };
+  resumeVia?: "original_entry";
   resume: null | { itemRef: string; basis: "public" | "chat_installation" | "personal"; repoId: number; accountLogin?: string };
 };
 export type TimerListItem = {
@@ -74,7 +76,7 @@ export type TimerListItem = {
   schedule: { nextDueAt: number | null; repeatEverySeconds: number | null };
   read: TimerReadSummary;
 };
-export type TimerDetail = TimerListItem & { etag: string; read: TimerReadSummary & { hiddenCount: number; repositories: TimerRepository[] } };
+export type TimerDetail = TimerListItem & { etag: string; read: TimerReadSummary & { repositories: TimerRepository[] } };
 export type WorkflowFeedItem = TimerListItem | (WorkflowItem & { kind?: "workflow" });
 export type WorkflowFeedDetail = TimerDetail | (WorkflowDetailResponse & { kind?: "workflow" });
 

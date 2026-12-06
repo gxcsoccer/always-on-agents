@@ -252,6 +252,8 @@ export class Registry extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS workflow_scanned_places (scope TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS console_timer_refs(tenant TEXT, ref TEXT, scope TEXT, timer TEXT, PRIMARY KEY(tenant,ref));
       CREATE TABLE IF NOT EXISTS console_timer_scanned(scope TEXT PRIMARY KEY);
+      CREATE TABLE IF NOT EXISTS console_timer_backfill(tenant TEXT PRIMARY KEY, due INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS console_timer_scan_progress(scope TEXT PRIMARY KEY, after_id TEXT NOT NULL, retry INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS workflow_stop_keys (tenant TEXT, actor TEXT, key TEXT, target TEXT NOT NULL, PRIMARY KEY(tenant,actor,key));
       CREATE TABLE IF NOT EXISTS api_keys (hash TEXT PRIMARY KEY, tenant TEXT NOT NULL, created_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS budget_waiters (tenant TEXT NOT NULL, scope TEXT NOT NULL, stamp TEXT NOT NULL, day TEXT NOT NULL, PRIMARY KEY(tenant,scope));
@@ -554,6 +556,9 @@ export class Registry extends DurableObject<Env> {
 
   async publishDirectory(owner: string, changes: DirectoryChange[], lag: number) {
     if (!this.#directory || !directoryPilot(this.env,owner.split(":")[0])) return false;
+    // A visible directory row must resolve even before the legacy timer scan reaches its owner.
+    const timers = changes.filter(change => change.kind === "timer" && change.origin).map(change => change.id);
+    if (timers.length) await this.indexConsoleTimers(owner, timers);
     this.#directory.publish(owner,changes);
     this.#directory.sql.exec("INSERT OR REPLACE INTO directory_progress VALUES(?,?,?)",owner.split(":")[0],Date.now(),lag);
     return true;
@@ -623,15 +628,51 @@ export class Registry extends DurableObject<Env> {
     });
   }
 
-  async unindexedTimerScopes(tenant: string) {
-    return this.ctx.storage.sql.exec<{ name: string }>(
-      "SELECT name FROM scopes WHERE tenant=? AND kind IN ('user','chat') AND NOT EXISTS (SELECT 1 FROM console_timer_scanned WHERE scope=scopes.name) ORDER BY name LIMIT 12", tenant,
-    ).toArray().map(row => row.name);
+  async scheduleTimerBackfill(tenant: string) {
+    const sql = this.ctx.storage.sql;
+    const pending = sql.exec("SELECT 1 FROM scopes WHERE tenant=? AND kind IN ('user','chat') AND NOT EXISTS (SELECT 1 FROM console_timer_scanned WHERE scope=scopes.name) LIMIT 1", tenant).toArray().length > 0;
+    if (pending) {
+      const due = Date.now() + 1000;
+      sql.exec("INSERT OR IGNORE INTO console_timer_backfill VALUES(?,?)", tenant, due);
+      await this.#seeTo(sql.exec<{due:number}>("SELECT due FROM console_timer_backfill WHERE tenant=?", tenant).one().due);
+    }
+    return pending;
+  }
+
+  /** At most two owner RPCs per alarm. Both the identifier cursor and a failed owner's retry survive restart. */
+  async #backfillTimers() {
+    const sql = this.ctx.storage.sql;
+    const now = Date.now();
+    const tenants = sql.exec<{tenant:string}>("SELECT tenant FROM console_timer_backfill WHERE due<=? ORDER BY due, tenant LIMIT 2", now).toArray();
+    let budget = 2;
+    for (const {tenant} of tenants) {
+      const pending = () => sql.exec<{name:string; pos:string; retry:number}>(
+        `SELECT s.name, coalesce(p.after_id,'') AS pos, coalesce(p.retry,0) AS retry
+           FROM scopes s LEFT JOIN console_timer_scan_progress p ON p.scope=s.name
+          WHERE s.tenant=? AND s.kind IN ('user','chat') AND NOT EXISTS (SELECT 1 FROM console_timer_scanned x WHERE x.scope=s.name)
+          ORDER BY retry, s.name LIMIT ?`, tenant, Math.max(1,budget),
+      ).toArray();
+      for (const row of pending()) {
+        if (budget === 0 || row.retry > now) break;
+        budget--;
+        sql.exec("INSERT OR REPLACE INTO console_timer_scan_progress VALUES(?,?,?)",row.name,row.pos,now+60_000);
+        try {
+          const ids = await this.env.BRAIN.getByName(row.name).consoleTimerIds(row.pos);
+          await this.indexConsoleTimers(row.name,ids,ids.length < 64);
+          if (ids.length < 64) sql.exec("DELETE FROM console_timer_scan_progress WHERE scope=?",row.name);
+          else sql.exec("UPDATE console_timer_scan_progress SET after_id=?, retry=? WHERE scope=?",ids[ids.length-1],now+1000,row.name);
+        } catch { /* Retry this owner at its recorded time; other owners can proceed. */ }
+      }
+      const next = pending()[0];
+      if (next) sql.exec("UPDATE console_timer_backfill SET due=? WHERE tenant=?", Math.max(now+1000,next.retry), tenant);
+      else sql.exec("DELETE FROM console_timer_backfill WHERE tenant=?",tenant);
+    }
+    return sql.exec<{at:number|null}>("SELECT min(due) AS at FROM console_timer_backfill").one().at;
   }
 
   async consoleTimerCandidates(tenant: string, after: string, exact = false) {
     return this.ctx.storage.sql.exec<{ scope: string; ref: string; timer: string }>(
-      "SELECT scope,ref,timer FROM console_timer_refs WHERE tenant=? AND ref " + (exact ? "=" : ">") + " ? ORDER BY ref LIMIT 32", tenant, after,
+      "SELECT scope,ref,timer FROM console_timer_refs WHERE tenant=? AND ref " + (exact ? "=" : ">") + " ? ORDER BY ref LIMIT 3", tenant, after,
     ).toArray();
   }
 
@@ -1815,6 +1856,7 @@ export class Registry extends DurableObject<Env> {
     const identityNext = await this.#deliverLinkNotices(now);
     const waits = [
       this.#directory ? await this.#backfillDirectory() : null,
+      await this.#backfillTimers(),
       identityNext,
       guidanceEnabled(this.env) ? this.#setup.next() : null,
       sql.exec<{ at: number | null }>("SELECT MIN(next_at) AS at FROM installation_checks").one().at,

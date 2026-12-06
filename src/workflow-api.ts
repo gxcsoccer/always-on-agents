@@ -2,7 +2,6 @@ import type { PlaceVisibility } from "./connectors/github-viewer";
 import { apiError, apiJson, invisible, workflowViewer, type ConnectorViewer } from "./connector-viewer";
 import { appendImpact, type Affects, type GrantImpact } from "./workflow-types";
 import type { Env } from "./env";
-import { prepareTimerIndex } from "./timer-console-index";
 import { registry } from "./registry";
 import { workflowPlaces } from "./workflow-index";
 
@@ -81,7 +80,9 @@ export async function workflowsApi(
   const items: import("./workflow-types").WorkflowFeedItem[] = [];
   let incomplete = false;
   let last: Position | undefined;
-  if (kind !== "timer" && !timerCursor && !resuming) {
+  const db = registry(env);
+  const timerTarget = id && !stopping ? await db.consoleTimerCandidates(viewer.tenant, id, true) : undefined;
+  if (kind !== "timer" && !timerCursor && !resuming && !timerTarget?.length) {
     const authority = await workflowViewer(env, viewer);
     for await (const scope of workflowPlaces(env, viewer.tenant, {
       id,
@@ -139,63 +140,64 @@ export async function workflowsApi(
     }
   }
   if (kind !== "workflow" && !stopping) {
-    await prepareTimerIndex(env, viewer.tenant);
-    const db = registry(env);
-    let after = id || timerCursor || "";
-    for (;;) {
-      const page = await db.consoleTimerCandidates(viewer.tenant, after, !!id);
-      for (const candidate of page) {
-        const brain = env.BRAIN.getByName(candidate.scope);
-        if (resuming) {
-          const tag = request.headers.get("If-Match"),
-            key = request.headers.get("Idempotency-Key");
-          if (!tag || !key)
-            return apiError(428, "precondition_required", "Supply If-Match and Idempotency-Key.");
-          const version = /^"([a-f0-9]{64})"$/.exec(tag)?.[1];
-          if (!version || !/^[A-Za-z0-9._:-]{1,128}$/.test(key))
-            return apiError(
-              400,
-              "invalid_precondition",
-              "Supply one quoted version and a valid idempotency key.",
-            );
-          const body = await request.json().catch(() => null);
-          if (!body || typeof body !== "object" || Array.isArray(body) || Object.keys(body).length)
-            return apiError(400, "invalid_request", "Supply an empty JSON object.");
-          const result = await brain.consoleResumeTimer(viewer, {
-            id: candidate.timer,
-            version,
-            key,
-            itemRef,
-          });
-          if (result === "missing") return invisible();
-          if (result === "forbidden")
-            return apiError(403, "forbidden", "This read cannot be confirmed by this viewer.");
-          if (result === "changed")
-            return apiError(412, "version_mismatch", "Read the current timer before confirming.");
-          if (result === "conflict")
-            return apiError(409, "idempotency_conflict", "This key was used for another confirmation.");
-          return apiJson({ state: "resumed" });
-        }
-        const row = await brain.consoleTimerView(viewer, candidate.timer, !!id);
-        if (!row) continue;
-        if (id && "etag" in row) {
-          const response = apiJson(row);
-          response.headers.set("ETag", '"' + row.etag + '"');
-          return response;
-        }
-        if (items.length === 20) {
-          const previous = items.at(-1)!;
-          return apiJson({
-            items,
-            nextCursor: "detailRef" in previous ? "timer." + previous.detailRef : encodeCursor(last!),
-            ...(incomplete && { incomplete: true }),
-          });
-        }
-        items.push(row);
+    if (!id && (await db.scheduleTimerBackfill(viewer.tenant))) incomplete = true;
+    const page = timerTarget ?? await db.consoleTimerCandidates(viewer.tenant, timerCursor || "");
+    // Two candidate projections per request, including invisible rows. Resume after the last candidate inspected.
+    let inspected = timerCursor || "";
+    for (const candidate of page.slice(0, 2)) {
+      if (!id && items.length === 20) {
+        const cursor = inspected ? "timer." + inspected : encodeCursor(last!);
+        return apiJson({ items, nextCursor: cursor, ...(incomplete && { incomplete: true }) });
       }
-      if (id || page.length < 32) break;
-      after = page[page.length - 1].ref;
+      inspected = candidate.ref;
+      const brain = env.BRAIN.getByName(candidate.scope);
+      if (resuming) {
+        const tag = request.headers.get("If-Match"),
+          key = request.headers.get("Idempotency-Key");
+        if (!tag || !key)
+          return apiError(428, "precondition_required", "Supply If-Match and Idempotency-Key.");
+        const version = /^"([a-f0-9]{64})"$/.exec(tag)?.[1];
+        if (!version || !/^[A-Za-z0-9._:-]{1,128}$/.test(key))
+          return apiError(
+            400,
+            "invalid_precondition",
+            "Supply one quoted version and a valid idempotency key.",
+          );
+        const body = await request.json().catch(() => null);
+        if (!body || typeof body !== "object" || Array.isArray(body) || Object.keys(body).length)
+          return apiError(400, "invalid_request", "Supply an empty JSON object.");
+        const result = await brain.consoleResumeTimer(viewer, {
+          id: candidate.timer,
+          version,
+          key,
+          itemRef,
+        });
+        if (result === "unavailable") return apiError(503, "temporarily_unavailable", "Group membership could not be verified.");
+        if (result === "missing") return invisible();
+        if (result === "forbidden")
+          return apiError(403, "forbidden", "This read cannot be confirmed by this viewer.");
+        if (result === "changed")
+          return apiError(412, "version_mismatch", "Read the current timer before confirming.");
+        if (result === "conflict")
+          return apiError(409, "idempotency_conflict", "This key was used for another confirmation.");
+        return apiJson({ state: "resumed" });
+      }
+      const row = await brain.consoleTimerView(viewer, candidate.timer, !!id);
+      if (row === "unavailable") {
+        if (id) return apiError(503, "temporarily_unavailable", "Group membership could not be verified.");
+        incomplete = true;
+        continue;
+      }
+      if (!row) continue;
+      if (id && "etag" in row) {
+        const response = apiJson(row);
+        response.headers.set("ETag", '"' + row.etag + '"');
+        return response;
+      }
+      items.push(row);
     }
+    if (!id && page.length > 2)
+      return apiJson({ items, nextCursor: "timer." + inspected, ...(incomplete && { incomplete: true }) });
   }
   return id ? invisible() : apiJson({ items, ...(incomplete && { incomplete: true }) });
 }
