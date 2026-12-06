@@ -1,4 +1,3 @@
-import { StatusWord } from "./status";
 import { WorkbenchIcon } from "../components/WorkbenchIcon";
 import type { ReactNode } from "react";
 import { RadioGroup, Tabs as RadixTabs } from "radix-ui";
@@ -48,7 +47,9 @@ export function WorkRows({
               {row.note && <span className="aoa-row__note">{row.note}</span>}
             </span>
             <span className="aoa-row__where">{row.source}</span>
-            <span className="aoa-row__result"><StatusWord level={row.level}>{row.result}</StatusWord></span>
+            <span className="aoa-row__result" data-level={row.level}>
+              {row.result}
+            </span>
           </>
         );
         return row.href ? (

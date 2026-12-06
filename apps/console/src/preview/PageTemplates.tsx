@@ -15,8 +15,8 @@ import {
 } from "../ui";
 
 // Example values belong to the component gallery and never enter a workspace response.
-function ListExample() {
-  const [selected, select] = useState<"scan" | "release" | null>(null);
+function ListExample({ openDetail }: { openDetail: boolean }) {
+  const [selected, select] = useState<"scan" | "release" | null>(openDetail ? "scan" : null);
   const scan = selected === "scan";
   return (
     <div style={{ display: "flex", height: "100%" }}>
@@ -171,7 +171,8 @@ export function PageTemplates() {
         <nav aria-label="模板预览" className="template-detail-bar">
           <div>
             {[
-              ["list", "列表与详情"],
+              ["list", "列表"],
+              ["detail", "详情"],
               ["form", "设置"],
               ["conversation", "对话"],
             ].map(([id, label]) => (
@@ -197,7 +198,7 @@ export function PageTemplates() {
             <ConversationExample />
           ) : (
             <div style={{ width: "100%" }}>
-              <ListExample />
+              <ListExample openDetail={sample === "detail"} />
             </div>
           )}
         </div>

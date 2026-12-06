@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { consoleRouteTemplates } from "../src/web/console-routes.ts";
 import selectorParser from "postcss-selector-parser";
 import { readdirSync, readFileSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
@@ -187,12 +188,91 @@ function checkRoutes(tree, report, { legacy = new Map(), capture = false, routeC
   const attr = (node, name) =>
     (node.openingElement ?? node).attributes?.properties.find((p) => p.name?.text === name)
       ?.initializer?.text;
+  const bindings = new Map();
+  for (const statement of app.body.statements) {
+    if (!ts.isVariableStatement(statement)) continue;
+    for (const decl of statement.declarationList.declarations) {
+      if (ts.isIdentifier(decl.name) && decl.initializer)
+        bindings.set(decl.name.text, decl.initializer);
+    }
+  }
+  // Resolve the route predicates used in App, including aliases such as githubSettings.
+  function pageKinds(expr, seen = new Set()) {
+    if (ts.isParenthesizedExpression(expr)) return pageKinds(expr.expression, seen);
+    if (ts.isIdentifier(expr) && bindings.has(expr.text) && !seen.has(expr.text)) {
+      return pageKinds(bindings.get(expr.text), new Set([...seen, expr.text]));
+    }
+    if (!ts.isBinaryExpression(expr)) return [];
+    if (expr.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken) {
+      for (const [field, value] of [
+        [expr.left, expr.right],
+        [expr.right, expr.left],
+      ]) {
+        if (
+          ts.isPropertyAccessExpression(field) &&
+          field.name.text === "page" &&
+          field.expression.getText(tree) === "route" &&
+          ts.isStringLiteralLike(value) &&
+          Object.hasOwn(consoleRouteTemplates, value.text)
+        )
+          return [value.text];
+      }
+    }
+    if (
+      [ts.SyntaxKind.AmpersandAmpersandToken, ts.SyntaxKind.BarBarToken].includes(
+        expr.operatorToken.kind,
+      )
+    )
+      return [...pageKinds(expr.left, seen), ...pageKinds(expr.right, seen)];
+    return [];
+  }
+  function guardedPages(node) {
+    for (
+      let child = node, parent = node.parent;
+      parent && parent !== app;
+      child = parent, parent = parent.parent
+    ) {
+      if (ts.isConditionalExpression(parent) && parent.whenTrue === child) {
+        const kinds = pageKinds(parent.condition);
+        if (kinds.length) return kinds;
+      }
+      if (
+        ts.isBinaryExpression(parent) &&
+        parent.right === child &&
+        parent.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken
+      ) {
+        const kinds = pageKinds(parent.left);
+        if (kinds.length) return kinds;
+      }
+    }
+    return [];
+  }
+  function hasValue(prop) {
+    const value = prop?.initializer;
+    if (!value) return false;
+    const expr = ts.isJsxExpression(value) ? value.expression : value;
+    if (!expr || [ts.SyntaxKind.NullKeyword, ts.SyntaxKind.FalseKeyword].includes(expr.kind))
+      return false;
+    if (ts.isStringLiteralLike(expr)) return Boolean(expr.text.trim());
+    return !(ts.isIdentifier(expr) && expr.text === "undefined");
+  }
   function route(node) {
     const name = tag(node);
     if (templates.has(name)) {
       const attrs = (node.openingElement ?? node).attributes.properties;
-      const has = (key) => attrs.some((prop) => prop.name?.text === key && prop.initializer);
+      const has = (key) => hasValue(attrs.find((prop) => prop.name?.text === key));
+      const wrongRoute = guardedPages(node).some(
+        (page) => !consoleRouteTemplates[page].includes(name),
+      );
+      const children = (node.children ?? []).filter((n) => !ts.isJsxText(n) || n.text.trim());
+      // Conversation is a persistent pane even when another route is active.
+      const wrongChat =
+        name === "ConversationPage" &&
+        (children.length !== 1 ||
+          !["Conversation", "PlaceView", "Chat"].includes(tag(children[0])));
       if (
+        wrongRoute ||
+        wrongChat ||
         attrs.some((prop) => prop.name?.text === "standalone") ||
         (name !== "ConversationPage" && !has("headline")) ||
         (name === "DetailPanel" && !has("onClose"))
@@ -293,6 +373,7 @@ function git(...args) {
   return execFileSync("git", args, {
     cwd: root,
     encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
     maxBuffer: 8 * 1024 * 1024,
   }).trimEnd();
 }
@@ -309,18 +390,42 @@ function previousBudgetFiles(base) {
   ).split("\n");
   return paths.filter((path) => path.endsWith(".css")).map((path) => path.slice(prefix.length));
 }
+const sharedSheets = new Set([
+  "ui/templates.css",
+  "ui/status.css",
+  "ui/moon-ui.css",
+  "ui/conversation.css",
+]);
 export function budgetProblem(name, count, previous) {
   if (previous === undefined)
-    return /^ui\/[A-Za-z0-9-]+\.css$/.test(name) ? null : name + " | new stylesheets belong in ui/";
+    return sharedSheets.has(name) ? null : name + " | unapproved shared stylesheet";
   return count > previous ? name + " | exceeds merge-base selector count " + previous : null;
+}
+function resolveBase() {
+  // Prefer the integration branch locally. Clones with a different default use their remote HEAD.
+  const refs = process.env.AOA_STYLE_BASE
+    ? [process.env.AOA_STYLE_BASE]
+    : ["origin/github-integration", "origin/HEAD"];
+  for (const ref of refs) {
+    try {
+      return git("merge-base", "HEAD", ref);
+    } catch {
+      /* Try the next known upstream. */
+    }
+  }
+  console.error(
+    "Console styles: no merge base for " +
+      refs.join(" or ") +
+      ". Fetch the upstream branch or set AOA_STYLE_BASE.",
+  );
+  process.exit(1);
 }
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const config = JSON.parse(
     readFileSync(new URL("console-style-exceptions.json", import.meta.url), "utf8"),
   );
   const { exceptions, selectorCounts, routeChrome } = config;
-  // PR CI supplies the immutable base SHA. Local checks use the integration tracking ref.
-  const base = git("merge-base", "HEAD", process.env.AOA_STYLE_BASE || "origin/github-integration");
+  const base = resolveBase();
   const previous = new Set(previousBudgetFiles(base));
   const legacy = new Map(),
     problems = [],

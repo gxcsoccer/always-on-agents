@@ -1,6 +1,9 @@
+import { Workflows } from "../src/Workflows";
 import { renderToStaticMarkup } from "react-dom/server";
-import { expect, it } from "vitest";
-import { AccountabilityLine, ListRow, StatusWord } from "../src/ui";
+import { act, useState } from "react";
+import { createRoot } from "react-dom/client";
+import { expect, it, vi } from "vitest";
+import { AccountabilityLine, DetailPanel, ListRow, StatusWord } from "../src/ui";
 
 it("shows one attention mark for an actionable row and keeps routine and reply text unmarked", () => {
   const html = renderToStaticMarkup(
@@ -28,4 +31,94 @@ it("includes only recorded accountability facts and preserves explicit negative 
   expect(host.textContent).toBe("你设定 · 未读仓库；没有写入");
   host.innerHTML = renderToStaticMarkup(<AccountabilityLine setter="你设定" />);
   expect(host.textContent).toBe("你设定");
+});
+
+it.each([false, true])(
+  "moves focus into detail and returns it on Escape (docked=%s)",
+  async (docked) => {
+    vi.stubGlobal("matchMedia", (media: string) => ({
+      media,
+      matches: docked,
+      addEventListener() {},
+      removeEventListener() {},
+    }));
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = createRoot(host);
+    function Sample() {
+      const [open, setOpen] = useState(false);
+      return (
+        <>
+          <button onClick={() => setOpen(true)}>打开记录</button>
+          {open && (
+            <DetailPanel headline="这次运行" onClose={() => setOpen(false)}>
+              已收到
+            </DetailPanel>
+          )}
+        </>
+      );
+    }
+    try {
+      await act(async () => root.render(<Sample />));
+      const trigger = host.querySelector("button")!;
+      trigger.focus();
+      await act(async () => trigger.click());
+      const panel = document.querySelector('[data-template="detail"]')!;
+      expect(panel.tagName === "ASIDE").toBe(docked);
+      await vi.waitFor(() => expect(panel.contains(document.activeElement)).toBe(true));
+      await act(async () =>
+        document.activeElement!.dispatchEvent(
+          new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+        ),
+      );
+      await vi.waitFor(() => {
+        expect(document.querySelector('[data-template="detail"]')).toBeNull();
+        expect(document.activeElement).toBe(trigger);
+      });
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+      vi.unstubAllGlobals();
+    }
+  },
+);
+
+it("marks a workflow once when a paused, exhausted workflow also failed its last run", async () => {
+  const item = {
+    id: "check",
+    name: "检查回执",
+    scope: { name: "发布协作" },
+    trigger: { kind: "event", events: [] },
+    usageToday: { tokens: 10, turns: 1 },
+    limits: { dailyTokens: 10 },
+    status: "paused",
+    lastTurn: { outcome: "send_failed", at: null },
+  };
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => Response.json({ items: [item] })),
+  );
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  try {
+    await act(async () =>
+      root.render(
+        <Workflows
+          agent="test"
+          params={new URLSearchParams()}
+          navigate={() => {}}
+          onExpired={() => {}}
+          works={[]}
+        />,
+      ),
+    );
+    const row = host.querySelector(".workflow-row")!;
+    expect(row.textContent).toContain("已暂停");
+    expect(row.textContent).toContain("今天已用 100%");
+    expect(row.querySelectorAll(".status-mark")).toHaveLength(1);
+    expect(row.querySelector("b .status-mark")?.parentElement?.textContent).toBe("发送失败");
+  } finally {
+    await act(async () => root.unmount());
+    vi.unstubAllGlobals();
+  }
 });

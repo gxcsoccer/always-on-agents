@@ -1202,7 +1202,7 @@ blockquote {
   height: 16px;
 }
 .slider:focus-within {
-  outline: 2px solid var(--aoa-focus);
+  outline: 2px solid var(--aoa-accent);
   outline-offset: 1px;
   border-radius: var(--aoa-radius-tag);
 }

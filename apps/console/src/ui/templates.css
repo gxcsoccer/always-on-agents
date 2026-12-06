@@ -54,7 +54,8 @@
 .template-page[data-template="form"] input:not([type="checkbox"], [type="radio"]) {
   max-width: min(100%, var(--aoa-layout-input-max));
 }
-[data-template="conversation"] .chat :is(.transcript, .aoa-composer-wrap) {
+[data-template="conversation"] .chat :is(.transcript, .aoa-composer-wrap),
+[data-template="conversation"] .place-page {
   width: min(100%, var(--aoa-layout-content));
   max-width: var(--aoa-layout-content);
 }

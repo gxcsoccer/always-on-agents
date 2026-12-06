@@ -626,15 +626,17 @@ export function App() {
             <section className="page"><MissingPage workspace={agent.id} /></section>
           ) : agent && directoryRoute ? (
             placeId !== null ? (
-              <PlaceView
-                key={viewer.email + "/" + agent.id + "/" + placeId}
-                viewer={viewer.email}
-                agent={agent.id}
-                placeId={placeId}
-                navigation={navigation}
-                expired={refreshIdentity}
-                unavailable={() => openDirectory()}
-              />
+              <ConversationPage>
+                <PlaceView
+                  key={viewer.email + "/" + agent.id + "/" + placeId}
+                  viewer={viewer.email}
+                  agent={agent.id}
+                  placeId={placeId}
+                  navigation={navigation}
+                  expired={refreshIdentity}
+                  unavailable={() => openDirectory()}
+                />
+              </ConversationPage>
             ) : (
               <section className="aoa place-page">
                 <Panel title="会话">

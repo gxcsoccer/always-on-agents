@@ -122,7 +122,7 @@ test("checks every rendered branch of the workspace and top-level entry routes",
     projectIssues(
       "main.tsx",
       shell(
-        'open ? <DetailPanel headline="详情" onClose={close}/> : (chat && <ConversationPage/>)',
+        'open ? <DetailPanel headline="详情" onClose={close}/> : (chat && <ConversationPage><Chat/></ConversationPage>)',
       ),
     ),
     [],
@@ -142,6 +142,11 @@ test("checks every rendered branch of the workspace and top-level entry routes",
     "<FormPage standalone><Bare/></FormPage>",
     '<DetailPanel headline="详情"><Bare/></DetailPanel>',
     "<ListPage><Bare/></ListPage>",
+    '<FormPage headline="  "/>',
+    '<ListPage headline={""}/>',
+    "<ConversationPage><Settings/></ConversationPage>",
+    'route?.page === "settings" && <ConversationPage><Chat/></ConversationPage>',
+    'route?.page === "github" && <ListPage headline="GitHub"/>',
   ])
     assert.equal(projectIssues("main.tsx", shell(bypass)).length, 1);
   assert.equal(projectIssues("main.tsx", "function App(){return <Bare/>;}").length, 1);
@@ -152,13 +157,14 @@ test("CLI compares budgets and unmigrated routes with git, including when the re
   const dir = mkdtempSync(join(tmpdir(), "aoa-styles-"));
   const write = (path, content) => writeFileSync(join(dir, path), content);
   try {
-    for (const folder of ["apps/console/src/ui", "design", "brand/spec"])
+    for (const folder of ["apps/console/src/ui", "design", "brand/spec", "src/web"])
       mkdirSync(join(dir, folder), { recursive: true });
     symlinkSync(join(project, "node_modules"), join(dir, "node_modules"), "dir");
     cpSync(
       join(project, "design/check-console-styles.mjs"),
       join(dir, "design/check-console-styles.mjs"),
     );
+    cpSync(join(project, "src/web/console-routes.ts"), join(dir, "src/web/console-routes.ts"));
     cpSync(join(project, "brand/spec/moon.css"), join(dir, "brand/spec/moon.css"));
     const config = JSON.parse(
       readFileSync(join(project, "design/console-style-exceptions.json"), "utf8"),
@@ -185,13 +191,17 @@ test("CLI compares budgets and unmigrated routes with git, including when the re
       "-qm",
       "base",
     );
-    const run = () =>
+    const run = (base = "HEAD") =>
       spawnSync(process.execPath, ["design/check-console-styles.mjs"], {
         cwd: dir,
         encoding: "utf8",
-        env: { ...process.env, AOA_STYLE_BASE: "HEAD" },
+        env: { ...process.env, AOA_STYLE_BASE: base },
       });
     assert.equal(run().status, 0);
+    assert.match(run("missing-remote-ref").stderr, /^Console styles: no merge base[^\n]+\n$/);
+    git("update-ref", "refs/remotes/origin/main", "HEAD");
+    git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main");
+    assert.equal(run("").status, 0);
     write(css, ".one:is(.a,.b){}");
     config.selectorCounts["style.css"] = 2;
     save();
@@ -201,13 +211,19 @@ test("CLI compares budgets and unmigrated routes with git, including when the re
     write("apps/console/src/route.css", ".new{}");
     config.selectorCounts["route.css"] = 1;
     save();
-    assert.match(run().stderr, /new stylesheets belong in ui/);
+    assert.match(run().stderr, /unapproved shared stylesheet/);
     rmSync(join(dir, "apps/console/src/route.css"));
     delete config.selectorCounts["route.css"];
     write("apps/console/src/ui/new.css", ".new{}");
     save();
     assert.match(run().stderr, /missing stylesheet budget/);
     config.selectorCounts["ui/new.css"] = 1;
+    save();
+    assert.match(run().stderr, /unapproved shared stylesheet/);
+    rmSync(join(dir, "apps/console/src/ui/new.css"));
+    delete config.selectorCounts["ui/new.css"];
+    write("apps/console/src/ui/templates.css", ".one{}");
+    config.selectorCounts["ui/templates.css"] = 1;
     save();
     assert.equal(run().status, 0);
     write(app, "function App(){return <FormPage standalone><Legacy/></FormPage>;}");

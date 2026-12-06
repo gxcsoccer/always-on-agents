@@ -80,5 +80,5 @@ export function updatedLabel(at: number) {
 export function attentionFor(work: Pick<WorkSummary, "state" | "needsMe">) {
   if (work.state === "失败") return "fail";
   if (work.state === "失去联系" || work.state === "等待启动回执") return "unsure";
-  if (work.needsMe) return "wait";
+  if (work.needsMe || work.state === "待确认") return "wait";
 }

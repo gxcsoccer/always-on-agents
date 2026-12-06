@@ -21,8 +21,7 @@
 .status-mark[data-attention="fail"] {
   background: var(--aoa-diff-del);
 }
-.status-word[data-reply][data-attention="wait"],
-.aoa .aoa-badge--needs {
+.status-word[data-reply][data-attention="wait"] {
   color: var(--aoa-accent);
 }
 .status-word[data-reply][data-attention="fail"] {

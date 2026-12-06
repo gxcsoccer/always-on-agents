@@ -1,8 +1,14 @@
 {
   "exceptions": [
+    "components/components.css | .work-state[data-level=\"wait\"] | color: var(--aoa-accent) | reserved paint",
+    "components/components.css | .work-state[data-level=\"unsure\"] | color: var(--aoa-warn) | reserved paint",
+    "components/components.css | .work-state[data-level=\"fail\"] | color: var(--aoa-diff-del) | reserved paint",
+    "components/components.css | .trace-entry[data-state=\"error\"] .trace-track i | background: var(--aoa-diff-del) | reserved paint",
+    "components/components.css | .trace-entry[data-state=\"error\"] .trace-state | color: var(--aoa-diff-del) | reserved paint",
     "style.css | .side-work svg.attention | color: var(--aoa-accent) | reserved paint",
     "style.css | .attention | color: var(--aoa-accent) | reserved paint",
     "style.css | .report-prose a | color: var(--aoa-accent) | reserved paint",
+    "style.css | .slider:focus-within | outline: 2px solid var(--aoa-accent) | reserved paint",
     "style.css | .decision button[aria-pressed=\"true\"] | border-color: var(--aoa-accent) | reserved paint",
     "style.css | .decision button[aria-pressed=\"true\"] | background: var(--aoa-accent-soft) | reserved paint",
     "style.css | .field-error | color: var(--aoa-diff-del) | reserved paint",
@@ -10,17 +16,27 @@
     "style.css | .member-table .pending | color: var(--aoa-accent) | reserved paint",
     "style.css | .aoa .workflow-stop-button.aoa-btn--danger | color: var(--aoa-diff-del) | reserved paint",
     "ui/moon-ui.css | .aoa ::selection | background: var(--aoa-accent-soft) | reserved paint",
+    "ui/moon-ui.css | .aoa-badge--needs | background: var(--aoa-accent-soft) | reserved paint",
+    "ui/moon-ui.css | .aoa-badge--needs | color: var(--aoa-accent) | reserved paint",
+    "ui/moon-ui.css | .aoa-dot | background: var(--aoa-accent-dot) | reserved paint",
+    "ui/moon-ui.css | .aoa b[data-level=\"wait\"],\n.aoa span[data-level=\"wait\"] | color: var(--aoa-accent) | reserved paint",
+    "ui/moon-ui.css | .aoa b[data-level=\"unsure\"],\n.aoa span[data-level=\"unsure\"] | color: var(--aoa-warn) | reserved paint",
+    "ui/moon-ui.css | .aoa b[data-level=\"fail\"],\n.aoa span[data-level=\"fail\"] | color: var(--aoa-diff-del) | reserved paint",
+    "ui/moon-ui.css | .aoa-tl[data-level=\"wait\"]::before | background: var(--aoa-accent) | reserved paint",
+    "ui/moon-ui.css | .aoa-tl[data-level=\"wait\"]::before | box-shadow: 0 0 0 3px var(--aoa-accent-soft) | reserved paint",
+    "ui/moon-ui.css | .aoa-tl[data-level=\"unsure\"]::before | box-shadow: inset 0 0 0 1.5px var(--aoa-warn) | reserved paint",
+    "ui/moon-ui.css | .aoa-tl[data-level=\"fail\"]::before | background: var(--aoa-diff-del) | reserved paint",
     "ui/moon-ui.css | .aoa .aoa-btn--danger | color: var(--aoa-diff-del) | reserved paint"
   ],
   "selectorCounts": {
     "ChatIdentityPanel.css": 16,
-    "components/components.css": 112,
+    "components/components.css": 117,
     "preview/gallery.css": 20,
     "preview/preview.css": 15,
     "style.css": 513,
-    "ui/moon-ui.css": 210,
-    "ui/status.css": 12,
-    "ui/templates.css": 48
+    "ui/moon-ui.css": 219,
+    "ui/status.css": 11,
+    "ui/templates.css": 49
   },
   "routeChrome": {
     "Dialog.Portal": "Hosts the mobile navigation drawer outside the route content.",

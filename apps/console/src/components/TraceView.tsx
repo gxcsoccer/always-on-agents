@@ -1,4 +1,3 @@
-import { StatusWord } from "../ui/status";
 import { WorkbenchIcon } from "./WorkbenchIcon";
 import { EmptyState } from "./EmptyState";
 import { traceTimeline } from "./traceTimeline";
@@ -62,7 +61,8 @@ export function TraceView({ spans }: { spans: TraceSpan[] }) {
                 <span className="trace-duration">{durationLabel(row.duration)}</span>
                 <span className="trace-state">
                   {row.state === "ok" && <WorkbenchIcon name="done" />}
-                  <StatusWord level={row.state === "error" ? "fail" : undefined}>{state}</StatusWord>
+                  {row.state === "error" && <WorkbenchIcon name="failed" />}
+                  {state}
                 </span>
               </summary>
               <dl>

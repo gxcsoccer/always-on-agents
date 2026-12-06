@@ -1,5 +1,5 @@
 import { QuoteText } from "../Prose";
-import { StatusMark, StatusWord } from "./status";
+import { StatusWord } from "./status";
 import type { ComponentProps, ReactNode } from "react";
 import { Composer as MessageInput } from "../components/Composer";
 import { type Attention } from "./controls";
@@ -131,7 +131,7 @@ export function Steps({
       {conclusion && (
         <header className="aoa-verdict">
           <h3>
-            <StatusWord level={conclusion.level}>{conclusion.label}</StatusWord>
+            <span data-level={conclusion.level}>{conclusion.label}</span>
           </h3>
           <p>{conclusion.outcome}</p>
           {conclusion.advice && <p>{conclusion.advice}</p>}
@@ -142,7 +142,7 @@ export function Steps({
         <ol className="aoa-timeline" aria-label="执行步骤">
           {items.map((step) => (
             <li className="aoa-tl" key={step.id} data-state={step.state} data-level={step.level}>
-              <StatusMark level={step.level} /><div className="aoa-tl__head">
+              <div className="aoa-tl__head">
                 <b>{step.title}</b>
                 {step.time && <span>{step.time}</span>}
               </div>
