@@ -1,3 +1,4 @@
+import { credentialCurrent } from "./lookup-record";
 import type { Entry } from "../connectors/declarations";
 import type { WebIdentityResponse } from "../person-identity";
 import { digest } from "../web/accounts";
@@ -194,6 +195,8 @@ export class PersonLinks {
   }
   status(tenant: string, who: WebPerson): LinkResponse {
     const link = this.byWeb(tenant, who.person);
+    if (link && !credentialCurrent(this.sql,tenant,link.generation))
+      return {status:200,generation:link.generation,body:{linking:"available",link:{state:"suspended",reason:"reconnect_required"},linked_entry_kinds:[]}};
     if (link)
       return {
         status: 200,
@@ -339,7 +342,7 @@ export class PersonLinks {
     );
     const email = oauth ? this.first<{ email: string }>("SELECT email FROM web_accounts WHERE person=?",link.web)?.email : undefined;
     // A different provider account can be selected in a shared browser. Only hint at the web account in its DM.
-    const webAccount = email?.replace(/^(.{1,2})[^@]*@/u, "$1…@");
+    const webAccount = email?.replace(/^(.)[^@]*@/u, "$1…@");
     this.notice(
       "identity:" + seq + ":chat",
       link.tenant,

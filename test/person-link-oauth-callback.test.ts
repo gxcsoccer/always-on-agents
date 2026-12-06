@@ -1,5 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { runDurableObjectAlarm } from "cloudflare:test";
+import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
+import { handleWeb } from "../src/web/http";
+import { IdentityOAuthState } from "../src/person-links/oauth-state";
 import { oauthCallback } from "../src/person-links/oauth-http";
 import { env, exports } from "cloudflare:workers";
 import type { Env } from "../src/env";
@@ -24,7 +26,8 @@ async function flow(tenant: string) {
   await reg().saveFeishuToken(app, "app-fixture", Date.now() + 3600000);
   let providerOrg = org,
     exchangeCount = 0,
-    failed = false;
+    failed = false,
+    avatar = "https://image.feishucdn.com/member";
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(input instanceof Request ? input.url : String(input));
     if (url.origin === "https://accounts.feishu.cn" && url.pathname === "/oauth/v3/token") {
@@ -51,7 +54,7 @@ async function flow(tenant: string) {
           tenant_key: providerOrg,
           name: "Member @ Home",
           en_name: "Member Two",
-          avatar_url: "https://image.test/member",
+          avatar_url: avatar,
         },
       });
     if (url.pathname === "/open-apis/contact/v3/users/ou_test")
@@ -92,6 +95,9 @@ async function flow(tenant: string) {
     verify,
     url,
     exchangeCount: () => exchangeCount,
+    avatar: (url: string) => {
+      avatar = url;
+    },
     fail: () => {
       failed = true;
     },
@@ -147,7 +153,7 @@ it("links only after the original session confirms, and erases the identity cred
   expect(page).toMatchObject({
     chat_account: "Member @ Home",
     chat_second_name: "Member Two",
-    chat_avatar_url: "https://image.test/member",
+    chat_avatar_url: "https://image.feishucdn.com/member",
   });
   expect(await reg().lookupViewerLink(f.tenant, f.me.entry)).toBeNull();
   expect(
@@ -157,7 +163,14 @@ it("links only after the original session confirms, and erases the identity cred
       })
     ).status,
   ).toBe(403);
+  await dbRows("UPDATE web_accounts SET email='ab@example.test' WHERE sub=?", f.me.sub);
   expect((await request(f.base + "/confirm", { attempt }, f.me.cookie)).status).toBe(200);
+  const notices = await dbRows<{ text: string }>(
+    "SELECT text FROM person_link_notices WHERE tenant=? AND target<>?",
+    f.tenant,
+    f.me.entry.subject,
+  );
+  expect(notices.map((n) => n.text)).toContainEqual(expect.stringContaining("a…@example.test"));
   const link = await reg().lookupViewerLink(f.tenant, f.me.entry);
   expect(link?.entry.subject).toBe("ou_test");
   expect((await request(f.base + "/confirm", { attempt }, f.me.cookie)).status).toBe(410);
@@ -326,6 +339,10 @@ it("confirms a chat identity only once across members and refuses another worksp
       )
     ).status,
   ).toBe(410);
+  expect((await request(f.base + "/confirm", { attempt: a }, other.cookie)).status).toBe(410);
+  expect(
+    (await request(f.base + "/confirmation?attempt=" + a, undefined, other.cookie)).status,
+  ).toBe(410);
   const results = await Promise.all([
     request(f.base + "/confirm", { attempt: a }, f.me.cookie),
     request(f.base + "/confirm", { attempt: b }, other.cookie),
@@ -340,7 +357,7 @@ it("confirms a chat identity only once across members and refuses another worksp
       "SELECT status,length(sealed)>0 AS kept FROM person_oauth_credentials WHERE tenant=?",
       f.tenant,
     ),
-  ).toEqual([{ status: "quarantined", kept: 1 }]);
+  ).toEqual([{ status: "quarantined", kept: 0 }]);
   expect(await reg().lookupViewerLink(f.tenant, f.me.entry)).toBeNull();
   await dbRows("UPDATE person_oauth_credentials SET expires=0 WHERE tenant=?", f.tenant);
   await runDurableObjectAlarm(reg());
@@ -403,4 +420,63 @@ it("bounds repeated starts and callbacks before the provider is contacted", asyn
   expect(start?.status).toBe(429);
   expect(claim?.status).toBe(429);
   expect(f.exchangeCount()).toBe(0);
+});
+
+it("applies the same expiry and quarantine to link resolution and account status", async () => {
+  const f = await flow("identity-revoked");
+  await f.verify(f.org);
+  f.avatar("https://image.feishucdn.com.example.test/a");
+  const cb = await f.url();
+  const alarm = () => runInDurableObject(reg(), (_, state) => state.storage.getAlarm());
+  const [a] = await dbRows<{ expires: number }>(
+    "SELECT expires FROM person_oauth_attempts WHERE tenant=?",
+    f.tenant,
+  );
+  const scheduled = await alarm();
+  expect(scheduled).not.toBeNull();
+  expect(scheduled!).toBeLessThanOrEqual(a.expires);
+  const state = new URL(origin + "/v1/" + cb).searchParams.get("state")!;
+  const disabled = await runInDurableObject(reg(), (_, ctx) =>
+    new IdentityOAuthState(ctx.storage, { PERSON_IDENTITY_LINKING: "other" }).claim(
+      state,
+      "invalid",
+    ),
+  );
+  expect(disabled).toEqual({ ok: false, reason: "disabled" });
+  const attempt = new URL(
+    (await callback(cb, f.me.cookie)).headers.get("location")!,
+  ).searchParams.get("identity_attempt");
+  const preview = await request(
+    f.base + "/confirmation?attempt=" + attempt,
+    undefined,
+    f.me.cookie,
+  );
+  expect(await preview.json()).toMatchObject({ chat_avatar_url: null });
+  await request(f.base + "/confirm", { attempt }, f.me.cookie);
+  const path = "web/agents/" + f.tenant + "/identity",
+    status = async () =>
+      (await (await request(path, undefined, f.me.cookie)).json<any>()).link.state;
+  await dbRows("UPDATE person_oauth_credentials SET due=0 WHERE tenant=?", f.tenant);
+  expect(await reg().lookupViewerLink(f.tenant, f.me.entry)).not.toBeNull();
+  expect(await status()).toBe("linked");
+  await dbRows("UPDATE person_oauth_credentials SET expires=0 WHERE tenant=?", f.tenant);
+  expect(await reg().lookupViewerLink(f.tenant, f.me.entry)).toBeNull();
+  expect(await status()).toBe("suspended");
+  await dbRows(
+    "UPDATE person_oauth_credentials SET expires=? WHERE tenant=?",
+    Date.now() + 60000,
+    f.tenant,
+  );
+  await runInDurableObject(reg(), (_, ctx) => ctx.storage.setAlarm(Date.now() + 600_000));
+  await f.verify("different");
+  expect((await alarm())!).toBeLessThanOrEqual(Date.now());
+  expect(await status()).toBe("suspended");
+  expect(await reg().lookupViewerLink(f.tenant, f.me.entry)).toBeNull();
+  const off = { ...env, CONNECTORS_OFF: "feishu" } as unknown as Env;
+  const denied = await handleWeb(
+    new Request(origin + "/v1/" + f.base + "/config", { headers: { Cookie: f.me.cookie } }),
+    off,
+    ["agents", f.tenant, "identity", "oauth", "feishu", "config"],
+  );
+  expect(denied.status).toBe(404);
 });

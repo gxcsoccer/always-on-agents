@@ -50,6 +50,7 @@ export function recordVerifiedOrganization(
   app: string,
   org: string,
 ) {
+  // The pilot supports one organization per installed app. A conflicting verified event quarantines its credentials.
   if (!orgKey(org)) return;
   const previous = pinnedOrganization(sql, tenant, app);
   if (previous === "" || previous === org) return;
@@ -66,7 +67,7 @@ export function recordVerifiedOrganization(
       sql.exec("SELECT 1 FROM sqlite_master WHERE name='person_oauth_credentials'").toArray().length
     )
       sql.exec(
-        "UPDATE person_oauth_credentials SET status='quarantined' WHERE tenant=? AND app=? AND status<>'suspended'",
+        "UPDATE person_oauth_credentials SET status='quarantined',sealed='',kid='' WHERE tenant=? AND app=? AND status<>'suspended'",
         tenant,
         app,
       );

@@ -113,7 +113,11 @@ export async function identify(
   if (typeof who.avatar_url === "string" && who.avatar_url.length <= 2048) {
     try {
       const url = new URL(who.avatar_url);
-      if (url.protocol === "https:" && !url.username && !url.password) avatar = url.href;
+      const official = ["feishu.cn", "feishucdn.com", "larksuitecdn.com"].some(
+        (host) => url.hostname === host || url.hostname.endsWith("." + host),
+      );
+      if (official && url.protocol === "https:" && !url.port && !url.username && !url.password)
+        avatar = url.href;
     } catch {
       /* Optional provider image. */
     }

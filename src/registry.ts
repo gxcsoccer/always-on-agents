@@ -1774,13 +1774,6 @@ export class Registry extends DurableObject<Env> {
     return settled;
   }
 
-  #quarantinedCredentials(now: number) {
-    const sql=this.ctx.storage.sql;
-    if (!sql.exec("SELECT 1 FROM sqlite_master WHERE name='person_oauth_credentials'").toArray().length) return null;
-    sql.exec("UPDATE person_oauth_credentials SET sealed='',kid='' WHERE status='quarantined' AND expires<=? AND sealed<>''",now);
-    return sql.exec<{at:number|null}>("SELECT MIN(expires) AS at FROM person_oauth_credentials WHERE status='quarantined' AND sealed<>''").one().at;
-  }
-
   /** The alarm is set for no later than this. */
   async #seeTo(at: number): Promise<void> {
     const set = await this.ctx.storage.getAlarm();
@@ -1854,7 +1847,6 @@ export class Registry extends DurableObject<Env> {
       this.#directory ? await this.#backfillDirectory() : null,
       identityNext,
       expireOAuthAttempts(sql, now),
-      this.#quarantinedCredentials(now),
       guidanceEnabled(this.env) ? this.#setup.next() : null,
       sql.exec<{ at: number | null }>("SELECT MIN(next_at) AS at FROM installation_checks").one().at,
       sql.exec<{ at: number | null }>("SELECT MIN(next_at) AS at FROM watch_notices").one().at,
