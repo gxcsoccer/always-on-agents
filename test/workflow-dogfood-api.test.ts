@@ -2,7 +2,7 @@ import { LinkLookupUnavailable } from "../src/person-links/lookup";
 import { browser, identityPath, setup as setupLink } from "./person-link-fixture";
 import { request as webRequest } from "./web-session";
 import type { OperationRequest } from "../src/connectors/github-operation";
-import type { OperationalWorkflowDetail, WorkflowDetail, WorkflowItem } from "../src/workflow-types";
+import type { OperationalWorkflowDetail, TimerDetail, TimerListItem, WorkflowDetail, WorkflowItem } from "../src/workflow-types";
 import { env, exports } from "cloudflare:workers";
 import { runInDurableObject, runDurableObjectAlarm } from "cloudflare:test";
 import { BrainStore } from "../src/brain/store";
@@ -1182,6 +1182,207 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
       );
     return { web, browser };
   }
+
+  async function connectSetter(
+    member: Member,
+    browser: Awaited<ReturnType<typeof signedInBrowser>>["browser"],
+  ) {
+    const issued = await browser("identity/code", "POST", {}, {});
+    expect(issued.status).toBe(201);
+    const { code, attempt } = await issued.json<{ code: string; attempt: string }>();
+    const dm = member.at();
+    await dm.saysViaFeishu("/link " + code);
+    await runDurableObjectAlarm(registry(env as unknown as Env));
+    await dm.saysViaFeishu("确认关联");
+    expect((await browser("identity/confirm", "POST", {}, { attempt })).status).toBe(200);
+  }
+
+  // The group signs its request, the browser signs in independently, and the GitHub fixture answers actual reads.
+  async function timerScenario(repository: string) {
+    const f = await authorizeMember();
+    const { browser } = await signedInBrowser();
+    const group = f.group + "_timer";
+    const chat = f.member.at(group);
+    const title = "检查未关闭的 issue " + f.member.account;
+    model.replies(
+      [call("set_timer", { delay_seconds: 60, repeat_every_seconds: 600, note: title, reads: [repository] })],
+      [say("")],
+    );
+    const sourceMessage = await chat.saysViaFeishu("每十分钟查看 " + repository + " 的 issue，在这里汇报。");
+    const timers = async () => {
+      const response = await browser("workflows?kind=timer");
+      expect(response.status).toBe(200);
+      return (await response.json<{ items: TimerListItem[] }>()).items.filter((row) => row.name === title);
+    };
+    expect(await timers()).toEqual([]);
+    expect((await browser("connectors/github/authorizations/" + f.row.id)).status).toBe(404);
+    await connectSetter(f.member, browser);
+    const rows = await timers();
+    expect(rows).toHaveLength(1);
+    const [timer] = rows;
+    expect(timer).toMatchObject({ kind: "timer", isSetter: true, read: { state: "normal", totalCount: 1 } });
+    const path = "workflows/" + timer.detailRef;
+    const detail = async () => {
+      const response = await browser(path);
+      expect(response.status).toBe(200);
+      return response.json<TimerDetail>();
+    };
+    async function fireNext() {
+      const current = await detail();
+      const text = "已在仓库里查到第七项。";
+      reported(repository, 7, "本轮试用的第七项");
+      const reads: string[] = [];
+      const prior = world.readHook;
+      world.readHook = (p) => {
+        reads.push(p);
+        return prior?.(p);
+      };
+      const at = chat.heard().length;
+      try {
+        model.replies([call("github_read", { repo: repository, what: "issue", number: 7 })], ...done(text));
+        vi.setSystemTime(current.schedule.nextDueAt! + 1);
+        await rest(chat.stub);
+        expect(reads).toContain("/repos/" + repository + "/issues/7");
+        expect(toolOutputs(modelCalls.at(-2))[0]).toMatchObject({ title: "本轮试用的第七项" });
+        expect(chat.heard().slice(at)).toContain(text);
+      } finally {
+        world.readHook = prior;
+      }
+    }
+    return { f, browser, chat, group, sourceMessage, timer, path, detail, fireNext, timers };
+  }
+
+  it.runIf(env.RUN_OUTCOMES === "record")(
+    "2.5 shows a legacy paused read to its linked setter and reads the repository at the next firing after confirmation",
+    async () => {
+      const s = await timerScenario(PUBLIC);
+      vi.useFakeTimers({ toFake: ["Date"] });
+      const pausedAt = Date.now();
+      vi.setSystemTime(pausedAt + 1000);
+      // Reconstruct just the persisted pre-upgrade shape and its recorded pause time.
+      await runInDurableObject(s.chat.stub, (_i, state) => {
+        const store = new BrainStore(state);
+        store.sql.exec(
+          "UPDATE timers SET delegation=json_set(json_remove(delegation,'$.grants'),'$.repos',json_array(?)) WHERE id=?",
+          PUBLIC,
+          s.timer.id,
+        );
+        store.setMeta(
+          "reminder_pause:" + s.timer.id + ":" + PUBLIC,
+          JSON.stringify({ why: "set before its items were kept", source: "repository", at: pausedAt }),
+        );
+      });
+      expect(await s.timers()).toMatchObject([{ read: { state: "all_paused", firstPausedAt: pausedAt } }]);
+      const d = await s.detail();
+      expect(d.read).toMatchObject({
+        firstPausedAt: pausedAt,
+        repositories: [
+          {
+            repo: PUBLIC,
+            reason: "legacy_basis_missing",
+            notice: "none",
+            can: { resume: true },
+            resume: { basis: "public", repoId: world.repos.get(PUBLIC)!.id },
+          },
+        ],
+      });
+      const resume = d.read.repositories[0].resume!;
+      const { browser: peer } = await signedInBrowser();
+      await connectSetter(s.f.other, peer);
+      const peerResponse = await peer(s.path);
+      expect(peerResponse.status).toBe(200);
+      expect(await peerResponse.json()).toMatchObject({
+        isSetter: false,
+        read: { repositories: [{ repo: PUBLIC, resume: null }] },
+      });
+      const resumePath = s.path + "/timer-reads/" + resume.itemRef + "/resume";
+      expect(
+        (
+          await peer(
+            resumePath,
+            "POST",
+            { "If-Match": peerResponse.headers.get("ETag")!, "Idempotency-Key": "peer-resume" },
+            {},
+          )
+        ).status,
+      ).toBe(403);
+      const result = await s.browser(
+        resumePath,
+        "POST",
+        { "If-Match": '"' + d.etag + '"', "Idempotency-Key": "trial-resume" },
+        {},
+      );
+      expect(result.status).toBe(200);
+      expect(await result.json()).toEqual({ state: "resumed" });
+      expect((await s.detail()).read).toMatchObject({
+        state: "normal",
+        repositories: [{ repo: PUBLIC, state: "normal", resume: null }],
+      });
+      await s.fireNext();
+    },
+    15000,
+  );
+
+  it.runIf(env.RUN_OUTCOMES === "record")(
+    "2.6 revokes the linked setter's own grant, counts each pause notice, and checks the next workflow and timer after reconnect",
+    async () => {
+      const s = await timerScenario(PRIVATE);
+      const { member, row, group } = s.f;
+      const workflowChat = await activate(s.f, PRIVATE);
+      const flow = (await listWorkflows((path) => s.browser(path))).find(
+        (item) => item.name === name && item.scope?.id === group,
+      )!;
+      expect(flow.status).toBe("active");
+      const workflow = async () => (await s.browser("workflows/" + flow.id)).json<WorkflowDetail>();
+      const grant = "connectors/github/authorizations/" + row.id;
+      const mine = await (await s.browser(grant)).json<Row>();
+      expect(mine.authorization).toMatchObject({
+        state: "active",
+        providerLogin: loginOf(member.account),
+        version: expect.any(String),
+      });
+      const count = world.sent.length;
+      const remove = () =>
+        s.browser(grant, "DELETE", {
+          "If-Match": '"' + mine.authorization.version + '"',
+          "Idempotency-Key": "trial-revoke",
+        });
+      const result = await remove();
+      expect(result.status).toBe(200);
+      expect(await result.json()).toMatchObject({
+        state: "revoked",
+        affects: { timers: [{ id: s.timer.id }], workflows: [{ id: flow.id }] },
+      });
+      expect((await remove()).status).toBe(200);
+      await rest(workflowChat.stub);
+      await rest(s.chat.stub);
+      expect(await workflow()).toMatchObject({ status: "paused", pauseReason: { code: "grant_revoked" } });
+      expect((await s.detail()).read).toMatchObject({ state: "all_paused", notice: "delivered" });
+      const notices = world.sent.slice(count);
+      expect(notices.filter((m) => m.to === group).map((m) => m.content.text)).toEqual([
+        expect.stringContaining("授权已撤销"),
+      ]);
+      expect(notices).toHaveLength(2);
+      expect(notices.filter((m) => m.to === "reply:" + s.sourceMessage).map((m) => m.content.text)).toEqual([
+        expect.stringMatching(/授权已经失效|authorisation.*lapsed/),
+      ]);
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(Date.now() + 1);
+      await grantFromChat(member);
+      await rest(workflowChat.stub);
+      expect(await workflow()).toMatchObject({ status: "active" });
+      const summary = "授权恢复后收到一次新的评审。";
+      model.replies([say(summary)]);
+      await review(490);
+      await rest(workflowChat.stub);
+      vi.setSystemTime(Date.now() + flow.limits.windowMs + 1);
+      await rest(workflowChat.stub);
+      expect(workflowChat.heard().filter((text) => text === summary)).toHaveLength(1);
+      await s.fireNext();
+      expect((await s.detail()).read.state).toBe("normal");
+    },
+    15000,
+  );
 
   async function linkedBrowser(member: Member) {
     const { web, browser } = await signedInBrowser();
