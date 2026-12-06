@@ -747,15 +747,17 @@ it("can service the alarm after upgrading an existing pilot with the switch now 
 
 it.each(["stale","code"])("finishes one renewal pass for a %s stored generation",async kind=>{
   const f=await active("identity-alarm-"+kind);
+  const draft=await callback(await f.url(),f.me.cookie);
+  expect(draft.status).toBe(303);
   const next=await runInDurableObject(reg(),async(_,ctx)=>{
     const sql=ctx.storage.sql;
-    sql.exec("UPDATE person_oauth_credentials SET due=1 WHERE tenant=?",f.tenant);
-    if(kind==="stale") sql.exec("UPDATE person_oauth_credentials SET generation=generation+100000000 WHERE tenant=?",f.tenant);
+    sql.exec("UPDATE person_oauth_credentials SET due=1 WHERE tenant=? AND status='active'",f.tenant);
+    if(kind==="stale") sql.exec("UPDATE person_oauth_credentials SET generation=generation+100000000 WHERE tenant=? AND status='active'",f.tenant);
     else sql.exec("UPDATE person_links SET oauth=0 WHERE tenant=?",f.tenant);
     return new IdentityRenewal(ctx.storage,{...env,PERSON_IDENTITY_LINKING:f.tenant} as unknown as Env,
       new PersonLinks(ctx.storage),async()=>{}).due();
   });
-  expect(await dbRows("SELECT 1 FROM person_oauth_credentials WHERE tenant=?",f.tenant)).toEqual([]);
+  expect(await dbRows("SELECT status FROM person_oauth_credentials WHERE tenant=?",f.tenant)).toEqual([{status:"pending"}]);
   expect(next===null || next>Date.now()).toBe(true);
   expect(f.provider.attempts).toBe(0);
 });
