@@ -1,3 +1,4 @@
+import { TextLink } from "./ui/controls";
 import { memo, useLayoutEffect, useRef, type ReactNode } from "react";
 import Markdown, { type Components } from "react-markdown";
 
@@ -53,9 +54,9 @@ const components: Components = {
   img: ({ alt }) => alt || null,
   a: ({ href, children }) =>
     href && /^https?:\/\//i.test(href) ? (
-      <a href={href} target="_blank" rel="noopener noreferrer">
+      <TextLink href={href} target="_blank" rel="noopener noreferrer">
         {children}
-      </a>
+      </TextLink>
     ) : (
       <>{children}</>
     ),

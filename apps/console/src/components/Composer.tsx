@@ -124,15 +124,9 @@ export function Composer({
         />
         <div className={moon ? "aoa-composer__foot" : "send-row"}>
           <small>{small ? "补充到这件工作" : `发给 ${name}`}</small>
-          <button
-            type="submit"
-            title="发送"
-            className={moon ? "aoa-send" : "primary send"}
-            disabled={!draft.trim() || busy}
-            aria-label="发送"
-          >
+          <IconButton type="submit" label="发送" disabled={!draft.trim() || busy}>
             <WorkbenchIcon name="send" />
-          </button>
+          </IconButton>
         </div>
       </div>
       {!small && !moon && (

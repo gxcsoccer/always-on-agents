@@ -1,3 +1,4 @@
+import { Action } from "./ui/controls";
 import { useCallback, useEffect, useState } from "react";
 import type { ReactNode } from "react";
 import { WorkbenchIcon } from "./components/WorkbenchIcon";
@@ -99,10 +100,10 @@ export function WorkView({
         title={data?.title ?? "工作详情"}
         leading={
           <>
-            <button className="work-crumb" onClick={all} aria-label="全部工作" title="全部工作">
+            <Action className="work-crumb" onClick={all} aria-label="全部工作">
               <WorkbenchIcon name="back" />
               <span>全部工作</span>
-            </button>
+            </Action>
             <span className="crumb-separator" aria-hidden="true">
               /
             </span>
@@ -110,15 +111,15 @@ export function WorkView({
         }
         status={data && data.state !== "已完成" && <WorkStatus work={data} variant="badge" />}
         action={
-          <button className="to-chat" onClick={chat} aria-label="回到对话" title="回到对话">
+          <Action className="to-chat" onClick={chat} aria-label="回到对话">
             <WorkbenchIcon name="chat" size={16} />
             <span>回到对话</span>
-          </button>
+          </Action>
         }
       />
       {!data ? (
         <div className="loading" role="status">
-          {error || "正在读取工作…"} {error && <button onClick={refresh}>重试</button>}
+          {error || "正在读取工作…"} {error && <Action onClick={refresh}>重试</Action>}
         </div>
       ) : (
         <>

@@ -1,3 +1,4 @@
+import { Action } from "./ui/controls";
 import { Fragment, useLayoutEffect, useRef, useState } from "react";
 import {
   type AcceptedInput,
@@ -193,13 +194,13 @@ export function Chat({
                             />
                           ))}
                       <div className="reply-actions">
-                        <button
+                        <Action
                           className="message-reply"
                           aria-label="引用回复"
                           onClick={() => setQuote(m)}
                         >
                           <WorkbenchIcon name="reply" size={14} /> 回复
-                        </button>
+                        </Action>
                       </div>
                     </>
                   }

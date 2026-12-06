@@ -1,3 +1,4 @@
+import { Action, TextLink, Input } from "./ui/controls";
 import type { WebIdentityResponse } from "../../../src/person-identity";
 import { useEffect, useRef, useState } from "react";
 import { AlertDialog } from "radix-ui";
@@ -222,12 +223,12 @@ function AuthorizationDetail({ name, agent, id, onExpired, navigate }: Props & {
   const impact = attempt?.record.affects;
   return (
     <section className="aoa settings-page access-page">
-      <button
+      <Action
         className="access-back"
         onClick={() => navigate("/a/" + agent + "/settings/authorizations")}
       >
         ← 我的授权
-      </button>
+      </Action>
       <PageHeader
         title="GitHub 个人授权"
         description={receipt ? undefined : (mine?.authorization.providerLogin ?? undefined)}
@@ -378,7 +379,7 @@ export function GitHubSettings({
   return (
     <section className="aoa settings-page access-page">
       {params.has("turn") && params.has("scope") && (
-        <button
+        <Action
           className="access-back"
           onClick={() =>
             navigate(
@@ -399,7 +400,7 @@ export function GitHubSettings({
           }
         >
           ← 回到刚才那一轮
-        </button>
+        </Action>
       )}
       <PageHeader title="GitHub" description={"查看" + name + "在仓库里可以做哪些事。"} />
       {canView ? (
@@ -497,7 +498,7 @@ function Readiness({ agent, onExpired, navigate, params }: Props & { params: URL
       >
         <label>
           仓库
-          <input
+          <Input
             aria-label="仓库"
             className="aoa-input"
             placeholder="owner/name"
@@ -539,9 +540,9 @@ function Readiness({ agent, onExpired, navigate, params }: Props & { params: URL
                         .join(" ")}
                       action={
                         link ? (
-                          <a href={link} target="_blank" rel="noreferrer">
+                          <TextLink href={link} target="_blank" rel="noreferrer">
                             去 GitHub 设置 ↗
-                          </a>
+                          </TextLink>
                         ) : (
                           row.reason === "personal_authorization_not_checked" && (
                             <Button

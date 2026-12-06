@@ -3,7 +3,7 @@ import type { ReactElement, ReactNode } from "react";
 import { useEffect } from "react";
 import { OverlaySurface } from "./Surface";
 import { Button, Glyph } from "./controls";
-import { IconCheck } from "@tabler/icons-react";
+import { IconCheck } from "./icons";
 
 export function Dialog({
   trigger,

@@ -17,20 +17,11 @@ textarea {
 button {
   border: 0;
   background: transparent;
-  border-radius: var(--aoa-radius-row);
   cursor: pointer;
-  padding: 6px 10px;
+  padding: 0;
 }
-button:hover,
 :root[data-pointer-input] .menu [data-highlighted]:where(:not([aria-current="true"])) {
   background: var(--aoa-hover);
-}
-button:active {
-  background: var(--aoa-selected);
-}
-button:disabled {
-  opacity: 0.5;
-  cursor: default;
 }
 button:focus-visible,
 textarea:focus-visible {
@@ -45,14 +36,13 @@ h1 {
 p {
   line-height: 1.6;
 }
-.primary,
-.send {
+.primary {
   background: var(--aoa-ink);
   color: var(--aoa-on-ink);
 }
 .primary:hover {
   background: var(--aoa-ink);
-  opacity: 0.88;
+  background: color-mix(in srgb, var(--aoa-ink) 90%, var(--aoa-panel));
 }
 .secondary {
   border: 1px solid var(--aoa-control);
@@ -194,7 +184,7 @@ small,
   padding-block: 0;
 }
 :is(.nav, .menu-trigger, .side-work button, .menu [role="menuitem"], .sidebar-toggle, .drawer-close):focus-visible {
-  outline: var(--aoa-focus-ring) solid var(--aoa-ink);
+  outline: var(--aoa-focus-ring) solid var(--aoa-focus);
   outline-offset: calc(-1 * var(--aoa-focus-ring));
 }
 @media (forced-colors: active) {
@@ -455,17 +445,6 @@ small,
 .send-row,
 .quote {
   justify-content: space-between;
-}
-.send {
-  display: grid;
-  place-items: center;
-  width: 32px;
-  height: 32px;
-  padding: 0;
-  border-radius: var(--aoa-radius-pill);
-}
-.send:disabled {
-  opacity: 0.22;
 }
 .hint kbd {
   font: inherit;

@@ -1,5 +1,4 @@
 import { useEffect, useRef } from "react";
-import { Tooltip } from "radix-ui";
 import { IconButton } from "./IconButton";
 import { WorkbenchIcon } from "./WorkbenchIcon";
 
@@ -52,34 +51,18 @@ export function SidebarToggle({
     return () => window.removeEventListener("keydown", shortcut);
   }, [mac, controls]);
   return (
-    <Tooltip.Provider delayDuration={350}>
-      <Tooltip.Root>
-        <Tooltip.Trigger asChild>
-          <IconButton
-            ref={button}
-            label={label}
-            title={undefined}
-            className={"sidebar-toggle " + className}
-            aria-controls={controls}
-            aria-expanded={expanded}
-            aria-keyshortcuts={mac ? "Meta+Shift+S" : "Control+Shift+S"}
-            onClick={onToggle}
-          >
-            <WorkbenchIcon name="sidebar" />
-          </IconButton>
-        </Tooltip.Trigger>
-        <Tooltip.Portal>
-          <Tooltip.Content
-            className="shortcut-tooltip"
-            side="bottom"
-            sideOffset={6}
-            collisionPadding={8}
-          >
-            {label}
-            <kbd>{mac ? "⇧⌘S" : "Ctrl+Shift+S"}</kbd>
-          </Tooltip.Content>
-        </Tooltip.Portal>
-      </Tooltip.Root>
-    </Tooltip.Provider>
+    <IconButton
+      ref={button}
+      label={label}
+      side={expanded ? "bottom" : "right"}
+      shortcut={mac ? "⇧⌘S" : "Ctrl+Shift+S"}
+      className={"sidebar-toggle " + className}
+      aria-controls={controls}
+      aria-expanded={expanded}
+      aria-keyshortcuts={mac ? "Meta+Shift+S" : "Control+Shift+S"}
+      onClick={onToggle}
+    >
+      <WorkbenchIcon name="sidebar" />
+    </IconButton>
   );
 }

@@ -1,3 +1,4 @@
+import { Action } from "./ui/controls";
 import { navigationScope, returnToWork, settingsOrigin } from "./settings-navigation";
 import { MissingPage } from "./MissingPage";
 import { workspacePageAgent, matchConsoleRoute } from "../../../src/web/console-routes";
@@ -237,7 +238,7 @@ function Conversation({
     <>
       {error && (
         <div className="notice" role="alert">
-          {error} <button onClick={() => setRetry((i) => i + 1)}>重试</button>
+          {error} <Action onClick={() => setRetry((i) => i + 1)}>重试</Action>
         </div>
       )}
       <div className="run-layout" data-open={panelOpen || undefined}>
@@ -468,9 +469,9 @@ export function App() {
       <main className="center">
         <p role="status">{error || "正在打开工作台…"}</p>
         {error && (
-          <button className="secondary" onClick={load}>
+          <Action className="secondary" onClick={load}>
             重试
-          </button>
+          </Action>
         )}
       </main>
     );
@@ -484,7 +485,7 @@ export function App() {
           <h1>接受工作台邀请</h1>
           <p>你将用 {viewer.email} 成为受邀 agent 的所有者。</p>
           {error && <p role="alert">{error}</p>}
-          <button
+          <Action
             className="primary"
             disabled={busy}
             onClick={() =>
@@ -498,10 +499,10 @@ export function App() {
             }
           >
             接受邀请
-          </button>{" "}
-          <button onClick={logout}>切换账号</button>
+          </Action>{" "}
+          <Action onClick={logout}>切换账号</Action>
           <p>
-            <button
+            <Action
               onClick={() => {
                 sessionStorage.removeItem(inviteKey);
                 setInvite(null);
@@ -510,7 +511,7 @@ export function App() {
               }}
             >
               返回工作台
-            </button>
+            </Action>
           </p>
         </section>
       </main>
@@ -766,9 +767,9 @@ export function App() {
               ) : (
                 <section className="page">
                   <p>只有所有者和管理员可以打开成员管理页。</p>
-                  <button className="secondary" onClick={() => navigate("/a/" + agent.id)}>
+                  <Action className="secondary" onClick={() => navigate("/a/" + agent.id)}>
                     返回对话
-                  </button>
+                  </Action>
                 </section>
               )
             ) : worksPage ? (
@@ -798,7 +799,7 @@ export function App() {
                 <>
                   {feed.error && (
                     <p className="notice" role="alert">
-                      {feed.error} <button onClick={feed.refresh}>重试</button>
+                      {feed.error} <Action onClick={feed.refresh}>重试</Action>
                     </p>
                   )}
                   <WorkList
@@ -816,7 +817,7 @@ export function App() {
               ) : (
                 <div className="loading" role="status">
                   {feed.error || "正在读取工作…"}{" "}
-                  {feed.error && <button onClick={feed.refresh}>重试</button>}
+                  {feed.error && <Action onClick={feed.refresh}>重试</Action>}
                 </div>
               )
             ) : null
@@ -824,10 +825,10 @@ export function App() {
             <section className="page">
               {!viewer.agents.length && <p>请让管理员添加你的 Gmail，或打开所有者邀请链接。</p>}
               {viewer.agents.map((a) => (
-                <button className="agent-row" key={a.id} onClick={() => navigate("/a/" + a.id)}>
+                <Action className="agent-row" key={a.id} onClick={() => navigate("/a/" + a.id)}>
                   <img src={avatar} alt="" />
                   {a.name} <small>{roleName[a.role]}</small>
-                </button>
+                </Action>
               ))}
             </section>
           )}

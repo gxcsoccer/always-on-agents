@@ -1,3 +1,4 @@
+import { Action, TextLink } from "./ui/controls";
 import { useEffect, useRef, useState } from "react";
 import type { WorkflowDetailResponse, WorkflowItem } from "../../../src/workflow-types";
 import { api, ApiError } from "./api";
@@ -67,7 +68,7 @@ function WorkflowIndex({ agent, params, navigate, onExpired }: Props) {
                 const paused = item.status === "paused" && !last?.level;
                 const limited = today.atLimit && !paused && !last?.level;
                 return (
-                  <a
+                  <TextLink
                     className="workflow-row"
                     key={item.id}
                     href={
@@ -98,7 +99,7 @@ function WorkflowIndex({ agent, params, navigate, onExpired }: Props) {
                       <b><StatusWord level={last?.level}>{last?.label ?? "还没有运行"}</StatusWord></b>
                       {item.lastTurn?.at != null && <small title={dateTime(item.lastTurn.at)}>{dateTime(item.lastTurn.at)}</small>}
                     </span>
-                  </a>
+                  </TextLink>
                 );
               })}
             </div>
@@ -235,9 +236,9 @@ function WorkflowView({ agent, id, params, navigate, onExpired, works }: Props &
   return (
     <div className="run-layout" data-open={!!run || undefined}>
       <section className="aoa work-list workflow-page">
-        <button className="access-back" onClick={() => navigate(base + baseQuery)}>
+        <Action className="access-back" onClick={() => navigate(base + baseQuery)}>
           ← {workflowPageTitle}
-        </button>
+        </Action>
         {notice && <p role="status">{notice}</p>}
         {error ? (
           <p role="alert">

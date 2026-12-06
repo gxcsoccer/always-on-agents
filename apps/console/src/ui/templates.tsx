@@ -1,3 +1,4 @@
+import { Action, TextLink, IconButton } from "./controls";
 import { useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { WorkbenchIcon } from "../components/WorkbenchIcon";
 import { Dialog } from "radix-ui";
@@ -86,23 +87,38 @@ export function DetailPanel({
       : null,
   );
   const docked = useSyncExternalStore(subscribeDock, isDocked, neverDock);
-  const closeButton = useRef<HTMLButtonElement>(null);
+  const panelBody = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    if (docked) closeButton.current?.focus({ preventScroll: true });
+    if (docked) panelBody.current?.focus({ preventScroll: true });
   }, [docked]);
+  const restoreFocus = () => {
+    if (opener?.isConnected && opener !== document.body && !opener.closest("[hidden], [inert]")) {
+      opener.focus({ preventScroll: true });
+      if (document.activeElement === opener) return;
+    }
+    const workspace = document.querySelector<HTMLElement>("main.workspace, main");
+    if (!workspace) return;
+    const candidates = workspace.querySelectorAll<HTMLElement>('[data-detail-return], textarea:not([disabled]), h1');
+    for (const target of [...candidates, workspace]) {
+      if (target.closest("[hidden], [inert]")) continue;
+      if (!target.hasAttribute("tabindex") && !target.matches("textarea,button,a[href]")) target.tabIndex = -1;
+      target.focus({ preventScroll: true });
+      if (document.activeElement === target) return;
+    }
+  };
   const close = () => {
     onClose();
-    opener?.focus();
+    if (docked) requestAnimationFrame(restoreFocus);
   };
   const content = (
     <>
       <div className="template-detail-bar">
-        <span>详情</span>
-        <button type="button" ref={closeButton} onClick={close} aria-label="关闭详情">
+        <span id={id + "-label"}>详情</span>
+        <IconButton onClick={close} label="关闭详情">
           <WorkbenchIcon name="close" />
-        </button>
+        </IconButton>
       </div>
-      <div className="template-detail-body">
+      <div className="template-detail-body" ref={panelBody} tabIndex={-1} aria-labelledby={headline ? id : undefined}>
         {headline && (
           <header className="template-head">
             <h2 id={id}>{headline}</h2>
@@ -121,10 +137,9 @@ export function DetailPanel({
       <aside
         className="aoa template-detail"
         data-template="detail"
-        aria-label={headline ? undefined : "详情"}
-        aria-labelledby={headline ? id : undefined}
+        aria-labelledby={headline ? id + "-label " + id : id + "-label"}
         onKeyDown={(event) => {
-          if (event.key === "Escape") close();
+          if (event.key === "Escape" && !event.defaultPrevented) close();
         }}
       >
         {content}
@@ -144,12 +159,16 @@ export function DetailPanel({
             className="template-detail template-detail-overlay"
             data-template="detail"
             aria-describedby={undefined}
+            onOpenAutoFocus={(event) => {
+              event.preventDefault();
+              panelBody.current?.focus({ preventScroll: true });
+            }}
             onCloseAutoFocus={(event) => {
               event.preventDefault();
-              opener?.focus();
+              restoreFocus();
             }}
           >
-            <Dialog.Title className="sr-only">详情</Dialog.Title>
+            <Dialog.Title className="sr-only">{headline ? <>详情 · {headline}</> : "详情"}</Dialog.Title>
             {content}
           </Dialog.Content>
         </OverlaySurface>
@@ -191,7 +210,7 @@ export function ListRow({
   );
   if (href)
     return (
-      <a
+      <TextLink
         href={href}
         aria-current={selected ? "true" : undefined}
         className="template-list-row"
@@ -203,17 +222,17 @@ export function ListRow({
         }}
       >
         {content}
-      </a>
+      </TextLink>
     );
   return (
-    <button
+    <Action
       type="button"
       className="template-list-row"
       aria-current={selected ? "true" : undefined}
       onClick={onOpen}
     >
       {content}
-    </button>
+    </Action>
   );
 }
 export function RecordRow({
@@ -232,9 +251,9 @@ export function RecordRow({
     </>
   );
   return href ? (
-    <a className="template-record" href={href}>
+    <TextLink className="template-record" href={href}>
       {content}
-    </a>
+    </TextLink>
   ) : (
     <div className="template-record">{content}</div>
   );

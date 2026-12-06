@@ -7,9 +7,10 @@ import {
   IconDots,
   IconMessages,
   IconWebhook,
-} from "@tabler/icons-react";
+} from "../ui/icons";
 import agentAvatar from "../../../../brand/avatars-blob/png/manbo.png";
 import {
+  Action,
   Badge,
   Banner,
   Button,
@@ -26,6 +27,8 @@ import {
   PanelRow,
   PanelValue,
   SearchField,
+  Input,
+  Segment,
   Sidebar,
   SidebarRow,
   Steps,
@@ -549,7 +552,22 @@ function StepsExample() {
     />
   );
 }
+function ControlsSample() {
+  const [scope, setScope] = useState("mine");
+  return (
+    <div className="gallery-controls">
+      <Input aria-label="搜索工作" placeholder="搜索工作" />
+      <Segment label="工作范围" value={scope} onChange={setScope}
+        options={[{ value: "mine", label: "与我有关" }, { value: "all", label: "全部" }]} />
+      <IconButton label="会话" icon={IconMessages} />
+      <Action type="button" onClick={() => setScope("mine")}>重置筛选</Action>
+      <Button disabled>确认</Button>
+    </div>
+  );
+}
+
 const examples: { id: string; label: string; render: () => ReactNode }[] = [
+  { id: "controls", label: "输入与操作", render: () => <ControlsSample /> },
   { id: "button", label: "按钮", render: () => <ButtonsExample /> },
   {
     id: "badge",

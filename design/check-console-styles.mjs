@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { consoleRouteTemplates } from "../src/web/console-routes.ts";
 import selectorParser from "postcss-selector-parser";
-import { readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import postcss from "postcss";
@@ -36,9 +36,8 @@ function inspect(report, file, context, property, value, line) {
   const misplacedFocus =
     names.includes("--aoa-focus") &&
     !(
-      context
-        .split(",")
-        .every((selector) => /:focus(?:-visible|-within)?(?![\w-])/.test(selector)) &&
+      selectorParser().astSync(context).nodes.every(selector =>
+        selector.nodes.some(node => node.type === "pseudo" && [":focus", ":focus-visible", ":focus-within"].includes(node.value))) &&
       /^(?:outline(?:-color)?|box-shadow|border-color)$/.test(property)
     );
   if (misplacedFocus || (statusPaint && relative(root, file) !== "ui/status.css" && !diff))
@@ -70,6 +69,22 @@ function inspectScript(report, file, source) {
     file.endsWith("x") ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
   );
   function visit(node) {
+    const name = relative(root, file);
+    const ui = name.startsWith("ui/");
+    const production = !name.startsWith("preview/");
+    const problem = (message) => report(name + " | " + message, tree.getLineAndCharacterOfPosition(node.getStart()).line + 1);
+    if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
+        node.moduleSpecifier?.text === "@tabler/icons-react" && name !== "ui/icons.tsx") problem("use the shared icon registry");
+    if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
+      const tag = node.tagName.getText(tree);
+      if (tag === "svg" && !ui) problem("use the shared icon component");
+      if (["IconButton", "Button", "Action", "TextLink", "button"].includes(tag) &&
+          node.attributes.properties.some(prop => prop.name?.text === "title"))
+        problem("use the shared icon tooltip or the full visible label");
+      if (production && !ui && ["button", "input", "a"].includes(tag) &&
+          !node.attributes.properties.some(p => p.name?.text === "type" && p.initializer?.text === "radio"))
+        problem("use a shared control");
+    }
     const text =
       ts.isStringLiteralLike(node) || ts.isJsxText(node) || ts.isTemplateLiteralToken(node);
     if (text && node.text.includes("助手")) {
@@ -202,7 +217,8 @@ function checkRoutes(tree, report, { legacy = new Map(), capture = false, routeC
     if (ts.isIdentifier(expr) && bindings.has(expr.text) && !seen.has(expr.text)) {
       return pageKinds(bindings.get(expr.text), new Set([...seen, expr.text]));
     }
-    if (!ts.isBinaryExpression(expr)) return [];
+    const unresolved = () => /\broute\??\.page\b/.test(expr.getText(tree)) ? ["<unknown route>"] : [];
+    if (!ts.isBinaryExpression(expr)) return unresolved();
     if (expr.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken) {
       for (const [field, value] of [
         [expr.left, expr.right],
@@ -212,8 +228,7 @@ function checkRoutes(tree, report, { legacy = new Map(), capture = false, routeC
           ts.isPropertyAccessExpression(field) &&
           field.name.text === "page" &&
           field.expression.getText(tree) === "route" &&
-          ts.isStringLiteralLike(value) &&
-          Object.hasOwn(consoleRouteTemplates, value.text)
+          ts.isStringLiteralLike(value)
         )
           return [value.text];
       }
@@ -224,7 +239,7 @@ function checkRoutes(tree, report, { legacy = new Map(), capture = false, routeC
       )
     )
       return [...pageKinds(expr.left, seen), ...pageKinds(expr.right, seen)];
-    return [];
+    return unresolved();
   }
   function guardedPages(node) {
     for (
@@ -256,13 +271,18 @@ function checkRoutes(tree, report, { legacy = new Map(), capture = false, routeC
     if (ts.isStringLiteralLike(expr)) return Boolean(expr.text.trim());
     return !(ts.isIdentifier(expr) && expr.text === "undefined");
   }
+  // Preserve the exact legacy subtree when its native tag was replaced by our forwarding control.
+  function nativeControlMarkup(node) {
+    return node.getText(tree).replace(/<(\/?)(Action|TextLink|Input)(?=[\s/>])/g,
+      (_, closing, tag) => "<" + closing + ({ Action: "button", TextLink: "a", Input: "input" })[tag]);
+  }
   function route(node) {
     const name = tag(node);
     if (templates.has(name)) {
       const attrs = (node.openingElement ?? node).attributes.properties;
       const has = (key) => hasValue(attrs.find((prop) => prop.name?.text === key));
       const wrongRoute = guardedPages(node).some(
-        (page) => !consoleRouteTemplates[page].includes(name),
+        (page) => !consoleRouteTemplates[page]?.includes(name),
       );
       const children = (node.children ?? []).filter((n) => !ts.isJsxText(n) || n.text.trim());
       // Conversation is a persistent pane even when another route is active.
@@ -281,7 +301,7 @@ function checkRoutes(tree, report, { legacy = new Map(), capture = false, routeC
       return;
     }
     // Preserve an existing unmigrated leaf exactly. A new or changed leaf must use the template.
-    const key = node.getText(tree);
+    const key = nativeControlMarkup(node);
     if (capture) legacy.set(key, (legacy.get(key) ?? 0) + 1);
     else if (legacy.get(key) > 0) legacy.set(key, legacy.get(key) - 1);
     else issue(node);
@@ -298,7 +318,7 @@ function checkRoutes(tree, report, { legacy = new Map(), capture = false, routeC
             if (Object.hasOwn(routeChrome, chrome)) {
               // Keep the drawer, toolbar and error announcement limited to their existing
               // subtree. A screen inserted under an exempt tag still needs a template.
-              const signature = "chrome:" + leaf.getText(tree);
+              const signature = "chrome:" + nativeControlMarkup(leaf);
               if (capture) legacy.set(signature, (legacy.get(signature) ?? 0) + 1);
               else if (legacy.get(signature) > 0) legacy.set(signature, legacy.get(signature) - 1);
               else issue(leaf);
@@ -341,7 +361,17 @@ export function checkSource(file, source, report, budgets, routes) {
           1,
         );
     }
-    sheet.walkDecls((d) =>
+    sheet.walkRules(rule => {
+      if (rule.selectors.some(selector => /^(?:\.aoa\s+)?button(?::(?:hover|active))?$/.test(selector)) &&
+          rule.nodes.some(d => d.type === "decl" && (d.prop === "border-radius" || /:(?:hover|active)/.test(rule.selector))))
+        report(name + " | keep interaction paint and radius out of the button reset", rule.source.start.line);
+    });
+    sheet.walkDecls((d) => {
+      // Variable font descriptors declare the available axes, not the weight of UI text.
+      if (d.parent.type === "atrule" && d.parent.name === "font-face" && d.prop === "font-weight") return;
+      if (d.prop === "opacity" && Number(d.value) > 0 && Number(d.value) < 1 &&
+          !d.parent.selector?.includes(":before") && !d.parent.selector?.includes("::before"))
+        report(name + " | use the secondary text color instead of opacity", d.source.start.line);
       inspect(
         report,
         file,
@@ -349,8 +379,8 @@ export function checkSource(file, source, report, budgets, routes) {
         d.prop,
         d.value,
         d.source.start.line,
-      ),
-    );
+      );
+    });
   } else {
     inspectScript(report, file, source);
     if (relative(root, file) === "main.tsx")
@@ -394,12 +424,12 @@ const sharedSheets = new Set([
   "ui/templates.css",
   "ui/status.css",
   "ui/moon-ui.css",
-  "ui/conversation.css",
 ]);
-export function budgetProblem(name, count, previous) {
+export function budgetProblem(name, count, previous, documentedGrowth = 0) {
   if (previous === undefined)
     return sharedSheets.has(name) ? null : name + " | unapproved shared stylesheet";
-  return count > previous ? name + " | exceeds merge-base selector count " + previous : null;
+  const allowance = sharedSheets.has(name) ? documentedGrowth : 0;
+  return count > previous + allowance ? name + " | exceeds merge-base selector count " + previous : null;
 }
 function resolveBase() {
   // Prefer the integration branch locally. Clones with a different default use their remote HEAD.
@@ -427,6 +457,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const { exceptions, selectorCounts, routeChrome } = config;
   const base = resolveBase();
   const previous = new Set(previousBudgetFiles(base));
+  const baseControls = JSON.parse(git("show", base + ":design/console-style-exceptions.json")).sharedControls ?? {};
   const legacy = new Map(),
     problems = [],
     allowed = new Set(exceptions);
@@ -460,7 +491,22 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
         prior = selectorCount(postcss.parse(source));
         checkSource(file, source, (entry) => priorPaint.add(entry));
       }
-      const issue = budgetProblem(name, budget, prior);
+      const changes = config.sharedControls?.[name] ?? [];
+      let growth = 0;
+      for (const change of changes) {
+        const { component, gallery, selectors } = change;
+        const example = join(root, "preview/MoonGallery.tsx");
+        if (!sharedSheets.has(name) || !/^[A-Z][A-Za-z0-9]+$/.test(component) ||
+            !Number.isInteger(selectors) || selectors <= 0 ||
+            !existsSync(example) || !readFileSync(example, "utf8").includes('id: "' + gallery + '"') ||
+            !readFileSync(example, "utf8").includes("<" + component))
+          problems.push(name + " | selector growth needs a named shared component and gallery example");
+        else {
+          const old = baseControls[name]?.find(entry => entry.component === component && entry.gallery === gallery);
+          growth += Math.max(0, selectors - (old?.selectors ?? 0));
+        }
+      }
+      const issue = budgetProblem(name, budget, prior, growth);
       if (issue) problems.push(issue);
     }
     checkSource(

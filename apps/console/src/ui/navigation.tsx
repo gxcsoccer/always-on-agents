@@ -1,7 +1,8 @@
-import { IconLayoutSidebar, IconSearch, IconSettings } from "@tabler/icons-react";
-import type { TablerIcon } from "@tabler/icons-react";
+import { Action } from "./controls";
+import { IconLayoutSidebar, IconSearch, IconSettings } from "./icons";
+import type { TablerIcon } from "./icons";
 import type { ReactNode } from "react";
-import { Glyph, IconButton } from "./controls";
+import { Glyph, IconButton, Tooltip } from "./controls";
 
 export function SidebarRow({
   label,
@@ -27,22 +28,22 @@ export function SidebarRow({
   onClick: () => void;
 }) {
   if (compact && sub) return null;
-  return (
-    <button
+  const control = (
+    <Action
       type="button"
       className={"aoa-nav" + (sub ? " aoa-nav--sub" : "")}
       aria-current={current ? "page" : undefined}
       aria-expanded={expanded}
       aria-label={description ?? label}
       aria-description={hint}
-      title={hint ? label + "，" + hint : (description ?? label)}
       onClick={onClick}
     >
       {icon && <Glyph icon={icon} />}
       <span className="aoa-nav__label">{label}</span>
       {end}
-    </button>
+    </Action>
   );
+  return compact ? <Tooltip label={description ?? label} side="right">{control}</Tooltip> : control;
 }
 
 export function Sidebar({
