@@ -29,7 +29,7 @@ import {
 } from "../workspace";
 
 import type { WorkSummary } from "../work";
-import { DirectoryNotice, type DirectoryRead } from "../PlaceDirectory";
+import { DirectoryNotice, DirectoryScope, type DirectoryRead } from "../PlaceDirectory";
 
 export function WorkspaceSidebar({
   viewer,
@@ -252,14 +252,11 @@ export function WorkspaceSidebar({
             hint={waitingCount > 0 ? `当前网页私聊有 ${waitingCount} 件待你处理` : undefined}
             end={
               waitingCount > 0 && (
-                <>
-                  {!compact && <small className="work-badge-scope">网页</small>}
-                  <Badge
-                    count={waitingCount}
-                    needsAttention
-                    label={`当前网页私聊有 ${waitingCount} 件待你处理`}
-                  />
-                </>
+                <Badge
+                  count={waitingCount}
+                  needsAttention
+                  label={`当前网页私聊有 ${waitingCount} 件待你处理`}
+                />
               )
             }
           />
@@ -278,7 +275,21 @@ export function WorkspaceSidebar({
           })}
         </div>
       )}
-      {channels.filter((c) => c.id !== "web").map(renderChannel)}
+      {channels.filter((c) => c.id === "feishu").map(renderChannel)}
+      {!compact &&
+        (!term || matches("飞书")) &&
+        !channels.some((c) => c.id === "feishu") &&
+        (directory.data?.notices?.includes("large_groups_omitted") ||
+          directory.data?.incomplete) && (
+          <section aria-label="飞书" className="directory-group">
+            <div className="directory-channel-label">
+              <Glyph icon={IconMessages} />
+              飞书
+            </div>
+            <DirectoryScope read={directory} />
+          </section>
+        )}
+      {channels.filter((c) => c.id !== "feishu" && c.id !== "web").map(renderChannel)}
       {agent && (!term || matches("工作流")) && (
         <SidebarRow
           label="工作流"
@@ -354,6 +365,7 @@ export function WorkspaceSidebar({
             }
           />
         )}
+        {!compact && channel.id === "feishu" && <DirectoryScope read={directory} />}
       </div>
     );
   }

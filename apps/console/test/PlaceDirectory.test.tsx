@@ -3,7 +3,12 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { directoryFixtures } from "../../../test/fixtures/channel-directory";
 import type { PlacesPage } from "../../../src/channel-directory-types";
-import { DirectoryNotice, PlaceView, useDirectoryPage } from "../src/PlaceDirectory";
+import {
+  DirectoryNotice,
+  DirectoryScope,
+  PlaceView,
+  useDirectoryPage,
+} from "../src/PlaceDirectory";
 
 const http = vi.fn<typeof fetch>();
 const expired = vi.fn();
@@ -37,6 +42,7 @@ function Directory({ viewer, cursor }: { viewer: string; cursor?: string }) {
       {read.data?.items.map((p) => (
         <span key={p.id}>{p.name}</span>
       ))}
+      <DirectoryScope read={read} />
       <DirectoryNotice read={read} cursor={cursor} first={first} next={next} />
     </>
   );
@@ -50,8 +56,24 @@ it("drops old place names on incomplete and failed reads and keeps the same pilo
     ok({ ...directoryFixtures.unknownEligibility.places, items: [], nextCursor: "next" }),
   );
   await act(async () => {
-    await vi.advanceTimersByTimeAsync(60_000);
+    await vi.advanceTimersByTimeAsync(3_600_000);
   });
+  expect(http).toHaveBeenCalledTimes(1);
+  const hidden = vi.spyOn(document, "hidden", "get");
+  async function leaveAndReturn(ms: number) {
+    await act(async () => {
+      hidden.mockReturnValue(true);
+      document.dispatchEvent(new Event("visibilitychange"));
+      await vi.advanceTimersByTimeAsync(ms);
+      hidden.mockReturnValue(false);
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+  }
+  await leaveAndReturn(2 * 60_000);
+  expect(http).toHaveBeenCalledTimes(1);
+  await leaveAndReturn(5 * 60_000);
+  expect(http).toHaveBeenCalledTimes(2);
+  hidden.mockRestore();
   expect(host.textContent).not.toContain("客户支持");
   expect(host.textContent).toContain("部分大群暂不在这里显示");
   expect(host.textContent).toContain("部分会话暂时无法确认");
@@ -97,6 +119,9 @@ it("requests bindings only for the visible handle and leaves group history read-
       />,
     ),
   );
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(3_600_000);
+  });
   expect(http.mock.calls.map(([url]) => url)).toEqual([
     "/v1/web/agents/test/bindings?place=" + place.id,
   ]);

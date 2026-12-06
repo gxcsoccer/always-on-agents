@@ -2,6 +2,7 @@ import type { PlacesPage } from "../../../src/channel-directory-types";
 import {
   PlaceView,
   DirectoryNotice,
+  DirectoryScope,
   useDirectoryPage,
   placeKinds,
   placePath,
@@ -643,6 +644,7 @@ function App() {
                   ))}
                   {!directory.data && !directory.status && <p role="status">正在读取会话…</p>}
                 </Panel>
+                <DirectoryScope read={directory} />
                 <DirectoryNotice
                   read={directory}
                   cursor={directoryCursor}

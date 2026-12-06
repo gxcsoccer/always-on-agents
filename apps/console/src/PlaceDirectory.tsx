@@ -41,7 +41,8 @@ export function useDirectoryPage<T>(
     const controller = new AbortController();
     let reading = false;
     let retryAfter = 0;
-    let timer: ReturnType<typeof setTimeout>;
+    let hasRead = false;
+    let hiddenAt: number | undefined;
     async function read() {
       if (
         document.hidden ||
@@ -52,7 +53,7 @@ export function useDirectoryPage<T>(
       )
         return;
       reading = true;
-      clearTimeout(timer);
+      hasRead = true;
       try {
         const data = await api<T>(path, undefined, controller.signal);
         if (!controller.signal.aborted) setState({ key, data });
@@ -64,15 +65,21 @@ export function useDirectoryPage<T>(
         if (status === 401) expired();
       } finally {
         reading = false;
-        if (!controller.signal.aborted) timer = setTimeout(read, 60_000);
       }
     }
+    function onVisibility() {
+      if (document.hidden) {
+        hiddenAt = Date.now();
+        return;
+      }
+      if (!hasRead || (hiddenAt !== undefined && Date.now() - hiddenAt >= 5 * 60_000)) void read();
+      hiddenAt = undefined;
+    }
     void read();
-    document.addEventListener("visibilitychange", read);
+    document.addEventListener("visibilitychange", onVisibility);
     return () => {
       controller.abort();
-      clearTimeout(timer);
-      document.removeEventListener("visibilitychange", read);
+      document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [key, path, viewer, revision, expired]);
   return { ...(state?.key === key ? state : {}), retry };
@@ -92,6 +99,20 @@ function Retry({ retryAt, retry }: { retryAt?: number; retry: () => void }) {
     </button>
   );
 }
+export function DirectoryScope({ read }: { read: DirectoryRead }) {
+  const page = read.data;
+  if (!page?.incomplete && !page?.notices?.includes("large_groups_omitted")) return null;
+  return (
+    <div className="directory-notice">
+      {page?.notices?.includes("large_groups_omitted") && <p>部分大群暂不在这里显示</p>}
+      {page?.incomplete && (
+        <p>
+          部分会话暂时无法确认。 <Retry retry={read.retry} />
+        </p>
+      )}
+    </div>
+  );
+}
 export function DirectoryNotice({
   read,
   cursor,
@@ -104,15 +125,9 @@ export function DirectoryNotice({
   next: (cursor: string) => void;
 }) {
   const page = read.data;
-  if (!cursor && !page && (!read.status || read.status === 404)) return null;
+  if (!cursor && !page?.nextCursor && (!read.status || read.status === 404)) return null;
   return (
     <div className="directory-notice">
-      {page?.notices?.includes("large_groups_omitted") && <p>部分大群暂不在这里显示</p>}
-      {page?.incomplete && (
-        <p>
-          部分会话暂时无法确认。 <Retry retry={read.retry} />
-        </p>
-      )}
       {read.status && read.status !== 404 && (
         <p role="alert">
           暂时无法读取会话。 <Retry retry={read.retry} retryAt={read.retryAt} />
