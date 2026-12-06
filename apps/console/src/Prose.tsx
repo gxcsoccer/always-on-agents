@@ -17,8 +17,13 @@ function CodeBlock({ children }: { children?: ReactNode }) {
     measure();
     const observer = new ResizeObserver(measure);
     observer.observe(el);
-    return () => observer.disconnect();
-  }, [children]);
+    // The code child can grow horizontally while its viewport keeps the same width.
+    const code = el.querySelector("code");
+    if (code) observer.observe(code);
+    const changes = new MutationObserver(measure);
+    changes.observe(el, { subtree: true, childList: true, characterData: true });
+    return () => { observer.disconnect(); changes.disconnect(); };
+  }, []);
   return (
     <>
       <pre ref={pre} role={overflow ? "region" : undefined} tabIndex={overflow ? 0 : undefined}

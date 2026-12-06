@@ -42,6 +42,7 @@ export function Message({
   time,
   avatar,
   quote,
+  quoteMarkdown,
   status,
   actions,
   selected,
@@ -53,6 +54,7 @@ export function Message({
   time?: string;
   avatar?: string;
   quote?: string;
+  quoteMarkdown?: boolean;
   status?: Status;
   actions?: ReactNode;
   selected?: boolean;
@@ -92,7 +94,7 @@ export function Message({
             })
           }
         >
-          {quote && <div className="aoa-quote"><QuoteText text={quote} /></div>}
+          {quote && <div className="aoa-quote">{quoteMarkdown ? <QuoteText text={quote} /> : quote}</div>}
           {children}
         </div>
         {status && <ReplyStatus {...status} />}

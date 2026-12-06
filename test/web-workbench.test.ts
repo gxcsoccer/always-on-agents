@@ -89,7 +89,7 @@ it("claims only the invited tenant and keeps both sides of a quoted conversation
   const read = async (cookie = owner) =>
     (
       (await (await request(url, undefined, cookie)).json()) as {
-        messages: { id: string; text: string; quote: string | null; run?: import("../src/web/history").WebRunReference | null }[];
+        messages: { id: string; text: string; quote: string | null; quote_author: string | null; run?: import("../src/web/history").WebRunReference | null }[];
       }
     ).messages;
   const id = crypto.randomUUID();
@@ -155,7 +155,7 @@ it("claims only the invited tenant and keeps both sides of a quoted conversation
   ).toBe(202);
   model.replies([call("send_message", { text: "The latest receipt." })], [say("")]);
   await wake(brain);
-  expect((await read())[2].quote).toBe(rows[1].text);
+  expect((await read())[2]).toMatchObject({quote: rows[1].text, quote_author: "agent"});
   expect(JSON.stringify(modelCalls.at(-1).input)).toContain("Check the delivery receipt.");
   const second = await member("sub-real", email);
   expect(await read(second)).toHaveLength(4);

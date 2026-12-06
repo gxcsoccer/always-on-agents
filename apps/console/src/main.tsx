@@ -216,11 +216,12 @@ function Conversation({
       document.removeEventListener("visibilitychange", refresh);
     };
   }, [url, retry, onExpired, active]);
-  async function earlier() {
+  async function earlier(beforePrepend: () => void) {
     if (!messages.length || loadingOlder) return;
     setLoadingOlder(true);
     try {
       const page = await api<Page>(url + "?before=" + cursor(messages[0]));
+      beforePrepend();
       setMessages((list) => [...page.messages, ...list]);
       setOlder(page.more);
     } catch (e) {
@@ -256,13 +257,7 @@ function Conversation({
             avatar={avatar}
             pending={pending}
             messages={messages}
-            older={
-              older && (
-                <button className="older" disabled={loadingOlder} onClick={earlier}>
-                  加载更早的消息
-                </button>
-              )
-            }
+            older={older ? { loading: loadingOlder, load: earlier } : undefined}
             send={async (text, id, replyTo) => {
               try {
                 const receipt = await api<{ accepted: true; run?: RunTarget | null }>(url, {

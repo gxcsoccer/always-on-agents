@@ -10,6 +10,7 @@ export interface ChatMessage {
   text: string;
   at: number;
   quote: string | null;
+  quote_author?: "person" | "agent" | null;
   seq: number;
   /** Absent with recording off. Null when the visible message has no retained turn. */
   run?: WebRunReference | null;
@@ -17,9 +18,10 @@ export interface ChatMessage {
 // Both sides are visible only in this person's web conversation. Draft, withdrawn and undelivered
 // answers aren't messages the person received. Keep the existing Brain retention policy.
 const visible = `SELECT 'p:' || source_id AS id, 'person' AS author, text, received_at AS at,
-    json_extract(data, '$.quote_preview') AS quote, 'web:message:' || source_id AS subject
+    json_extract(data, '$.quote_preview') AS quote,
+    CASE substr(json_extract(data, '$.web_reply'),1,2) WHEN 'p:' THEN 'person' WHEN 'a:' THEN 'agent' END AS quote_author, 'web:message:' || source_id AS subject
   FROM inbox WHERE source = 'web' AND kind = 'message' AND session_key = ?1
-  UNION ALL SELECT 'a:' || id, 'agent', text, sent_at, NULL, json_extract(receipt, '$.subject') FROM outbox
+  UNION ALL SELECT 'a:' || id, 'agent', text, sent_at, NULL, NULL, json_extract(receipt, '$.subject') FROM outbox
   WHERE json_extract(target,'$.connector') = 'web' AND json_extract(target,'$.address.session') = ?1 AND status = 'sent'`;
 
 // Install only on Brains used for web chat. The cursor advances when a message becomes visible,
@@ -76,7 +78,7 @@ export function webMessages(
   const ascending = direction === "after";
   const comparison = ascending ? ">" : "<";
   const order = ascending ? "ASC" : "DESC";
-  const page = `SELECT id, author, text, at, quote, seq FROM (${visible}) JOIN web_timeline ON message=id
+  const page = `SELECT id, author, text, at, quote, quote_author, seq FROM (${visible}) JOIN web_timeline ON message=id
     WHERE ?2 IS NULL OR seq ${comparison} ?2 ORDER BY seq ${order} LIMIT 51`;
   let rows: ChatMessage[];
   if (store.turns) {

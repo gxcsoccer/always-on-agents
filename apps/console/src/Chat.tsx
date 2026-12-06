@@ -25,6 +25,7 @@ export interface Message {
   at: number;
   seq: number;
   quote?: string | null;
+  quote_author?: "person" | "agent" | null;
   run?: WebRunReference | null;
 }
 
@@ -50,7 +51,7 @@ export function Chat({
   messages: Message[];
   pending: AcceptedInput[];
   active: boolean;
-  older?: React.ReactNode;
+  older?: { loading: boolean; load: (beforePrepend: () => void) => void };
   works: WorkSummary[];
   openWork: (id: string) => void;
   send: (text: string, id: string, replyTo?: string) => Promise<void>;
@@ -62,7 +63,26 @@ export function Chat({
   const transcript = useRef<HTMLDivElement>(null);
   const hasMessages = messages.length + pending.length > 0;
   const pinned = useRef(true);
-  const lastBottom = useRef(0);
+  const lastTop = useRef(0);
+  const touchY = useRef<number | undefined>(undefined);
+  const anchor = useRef<{ height: number; top: number } | null>(null);
+  const suppressPin = useRef(false);
+  useLayoutEffect(() => {
+    const el = viewport.current;
+    if (el && anchor.current) {
+      const saved = anchor.current;
+      anchor.current = null;
+      el.scrollTop = saved.top + el.scrollHeight - saved.height;
+      lastTop.current = el.scrollTop;
+    }
+  });
+  useLayoutEffect(() => {
+    const el = viewport.current;
+    if (active && el && pinned.current) {
+      el.scrollTop = el.scrollHeight;
+      lastTop.current = el.scrollTop;
+    }
+  }, [active, quote]);
   useLayoutEffect(() => {
     const scroller = viewport.current;
     const content = transcript.current;
@@ -70,7 +90,7 @@ export function Chat({
     const follow = () => {
       if (pinned.current) {
         scroller.scrollTop = scroller.scrollHeight;
-        lastBottom.current = scroller.scrollTop;
+        lastTop.current = scroller.scrollTop;
       }
     };
     follow();
@@ -84,15 +104,34 @@ export function Chat({
       <div
         ref={viewport}
         className="chat-scroll"
+        onWheel={(e) => {
+          if (e.deltaY !== 0) {
+            suppressPin.current = e.deltaY < 0;
+            if (suppressPin.current) pinned.current = false;
+          }
+        }}
+        onTouchStart={(event) => { touchY.current = event.touches[0]?.clientY; }}
+        onTouchMove={(event) => {
+          const y = event.touches[0]?.clientY;
+          if (y !== undefined && touchY.current !== undefined && y !== touchY.current) {
+            suppressPin.current = y > touchY.current;
+            if (suppressPin.current) pinned.current = false;
+          }
+          touchY.current = y;
+        }}
+        onPointerDown={() => { suppressPin.current = false; }}
+        onKeyDown={(e) => {
+          if (["ArrowUp", "PageUp", "Home"].includes(e.key)) {
+            pinned.current = false;
+            suppressPin.current = true;
+          } else if (["ArrowDown", "PageDown", "End"].includes(e.key)) suppressPin.current = false;
+        }}
         onScroll={(e) => {
           const el = e.currentTarget;
           const bottom = el.scrollHeight - el.clientHeight;
-          if (bottom - el.scrollTop <= 3) {
-            pinned.current = true;
-            lastBottom.current = el.scrollTop;
-          } else if (el.scrollTop < Math.min(lastBottom.current, bottom) - 3) {
-            pinned.current = false;
-          }
+          if (el.scrollTop < Math.min(lastTop.current, bottom)) pinned.current = false;
+          else if (!suppressPin.current && bottom - el.scrollTop <= 1) pinned.current = true;
+          lastTop.current = el.scrollTop;
         }}
       >
         {messages.length === 0 && pending.length === 0 ? (
@@ -110,7 +149,13 @@ export function Chat({
           </div>
         ) : (
           <div ref={transcript} className="transcript">
-            {older}
+            {older && <button className="older" disabled={older.loading} onClick={() => older.load(() => {
+              const el = viewport.current;
+              if (el) {
+                pinned.current = false;
+                anchor.current = { height: el.scrollHeight, top: el.scrollTop };
+              }
+            })}>加载更早的消息</button>}
             {messages.map((m, index) => (
               <Fragment key={m.id}>
                 {(index === 0 ||
@@ -126,6 +171,7 @@ export function Chat({
                   avatar={avatar}
                   time={clock.format(m.at)}
                   quote={m.quote ?? undefined}
+                  quoteMarkdown={m.quote_author === "agent"}
                   selected={sameRun(m.run, target)}
                   onOpenDetails={m.run && openRun ? (source) => openRun(m.run!, source) : undefined}
                   status={
@@ -209,6 +255,7 @@ export function Chat({
         clearQuote={() => setQuote(undefined)}
         send={async (text, id) => {
           pinned.current = true;
+          suppressPin.current = false;
           await send(text, id, quote?.id);
           prefill(undefined);
         }}
