@@ -27,7 +27,7 @@ type PageReply =
   | { status: 200; body: Page<Place | BindingSummary> | PlacesPage | BindingsPage }
   | { status: 404 | 429 | 503; body: { error: string } };
 const miss = (): PageReply => ({ status: 404, body: { error: "unavailable" } });
-const limited = (): PageReply => ({ status: 429, body: { error: "temporarily_unavailable" } });
+const limited = (error: "directory_viewer_quota" | "directory_proof_limited"): PageReply => ({ status: 429, body: { error } });
 const unavailable = (): PageReply => ({ status: 503, body: { error: "temporarily_unavailable" } });
 type Candidate = { key: string; source?: { version: string; repo: string }; binding?: OwnerSummary };
 type Segment = { a: Audience; candidates: Candidate[]; more: boolean };
@@ -95,7 +95,7 @@ export class DirectoryReads {
     const sharedSeat =
       pilot.viewers.find((v) => ownedBy({ entry: primary.entry, linked: recorded?.counterpart }, v)) ?? seat;
     const seatId = entryKey(sharedSeat);
-    if (!this.quota.start(tenant, seatId)) return limited();
+    if (!this.quota.start(tenant, seatId)) return limited("directory_viewer_quota");
     const budget = new PageCallBudget(this.quota, tenant, seatId, pilot);
     const work = (async () => {
       try {
@@ -136,9 +136,9 @@ export class DirectoryReads {
           person,
           gen,
         );
-        return budget.exhausted ? limited() : answer;
+        return budget.exhausted ? limited("directory_proof_limited") : answer;
       } catch {
-        return budget.exhausted ? limited() : unavailable();
+        return budget.exhausted ? limited("directory_proof_limited") : unavailable();
       }
     })();
     this.running.set(key, work);
@@ -285,7 +285,7 @@ export class DirectoryReads {
     // All Brain projections are collected before the last live group checks. Only one verdict is used per audience.
     const proofs: Proof[] = [];
     for (const { a } of segments) proofs.push(await this.proof(a, viewer, admin, budget));
-    if (budget.exhausted) return limited();
+    if (budget.exhausted) return limited("directory_proof_limited");
     if (!(await stillCurrent())) return miss();
     const output: (Place | BindingSummary)[] = [];
     let scopedPlace: Place | undefined;

@@ -1,11 +1,16 @@
 export class ApiError extends Error {
+  readonly retryAt?: number;
+  readonly retryAfterHeader?: string | null;
+  readonly code?: string;
   constructor(
     readonly status: number,
     message: string,
-    readonly retryAt?: number,
-    readonly retryAfterHeader?: string | null,
+    options: { retryAt?: number; retryAfterHeader?: string | null; code?: string } = {},
   ) {
     super(message);
+    this.retryAt = options.retryAt;
+    this.retryAfterHeader = options.retryAfterHeader;
+    this.code = options.code;
   }
 }
 type Mutation = { method: "DELETE" | "POST"; headers: Record<string, string> };
@@ -34,8 +39,11 @@ export async function apiResponse<T>(
       response.status,
       (typeof body.error === "string" ? body.error : body.error?.message) ||
         "暂时无法访问工作台，请重试。",
-      Number.isSafeInteger(body.retry_at) ? body.retry_at : undefined,
-      response.headers.get("Retry-After"),
+      {
+        retryAt: Number.isSafeInteger(body.retry_at) ? body.retry_at : undefined,
+        retryAfterHeader: response.headers.get("Retry-After"),
+        code: typeof body.error === "string" ? body.error : undefined,
+      },
     );
   return { data: body, headers: response.headers };
 }

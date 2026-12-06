@@ -447,7 +447,44 @@ it("paces a shared rolling second, limits six route starts per seat and reports 
   const r = await get("places");
   expect(r.status).toBe(429);
   expect(r.headers.get("Retry-After")).toBe("10");
-  expect(await r.json()).not.toHaveProperty("items");
+  expect(await r.json()).toEqual({ error: "directory_proof_limited" });
+});
+
+it("returns proof_limited when the linked identity proof throws after provider throttling", async () => {
+  await dm(web);
+  const cookie = await directoryWebSession(true);
+  const paths: string[] = [];
+  vi.stubGlobal("fetch", async (input: string | URL | Request) => {
+    paths.push(new URL(input instanceof Request ? input.url : input).pathname);
+    return new Response(null, { status: 429 });
+  });
+  const response = await get("places", cookie, true);
+  expect(paths).toEqual(["/open-apis/contact/v3/users/" + member.subject]);
+  expect(response.status).toBe(429);
+  expect(await response.json()).toEqual({ error: "directory_proof_limited" });
+  expect(response.headers.get("Retry-After")).toBe("10");
+});
+
+it("reveals no revoked place when the next request exhausts the page-start quota", async () => {
+  await seen("oc_quota");
+  provider(() => members(10));
+  const admitted = await get("places");
+  expect((await admitted.json<Page<Place>>()).items.map((item) => item.name)).toContain("试点群");
+  await reg.directoryMembership(group("oc_quota"), realm, "left", [member.subject], Date.now());
+  await runInDurableObject(reg, (_i, s) => {
+    const quota = new DirectoryQuota(s.storage.sql), now = Date.now();
+    s.storage.sql.exec("DELETE FROM directory_quota WHERE tenant=? AND kind='start'", tenant);
+    for (let i = 0; i < 6; i++) {
+      expect(quota.start(tenant, entryKey(member), now - 8000 + i * 1000)).toBe(true);
+    }
+  });
+  const calls: string[] = [];
+  provider(() => members(10), calls);
+  const r = await get("places");
+  expect(r.status).toBe(429);
+  expect(await r.json()).toEqual({ error: "directory_viewer_quota" });
+  expect(r.headers.get("Retry-After")).toBe("10");
+  expect(calls).toEqual([]);
 });
 it("reveals no continuation for two oversized groups and finds the small group on refresh", async () => {
   const none = await (await get("places")).text();

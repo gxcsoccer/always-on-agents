@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { directoryFixtures } from "../../../test/fixtures/channel-directory";
 import type { PlacesPage } from "../../../src/channel-directory-types";
 import {
+  directoryQuotaSnapshot,
   directoryRetryAt,
   DirectoryNotice,
   DirectoryScope,
@@ -33,10 +34,10 @@ afterEach(async () => {
   vi.unstubAllGlobals();
   vi.useRealTimers();
 });
-function Directory({ viewer, cursor }: { viewer: string; cursor?: string }) {
+function Directory({ viewer, cursor, agent = "test" }: { viewer?: string; cursor?: string; agent?: string }) {
   const read = useDirectoryPage<PlacesPage>(
     viewer,
-    "agents/test/places" + (cursor ? "?cursor=" + cursor : ""),
+    "agents/" + agent + "/places" + (cursor ? "?cursor=" + cursor : ""),
     expired,
   );
   return (
@@ -90,6 +91,97 @@ it("drops old place names on incomplete and failed reads and keeps the same pilo
   expect(host.textContent).toContain("返回会话首页");
   expect(host.textContent).not.toContain("部分大群");
 });
+const quota = () => Response.json({ error: "directory_viewer_quota" }, { status: 429 });
+const visible = () => ok({ ...directoryFixtures.severalGroups.places, incomplete: true });
+async function retryRead(response: Response) {
+  http.mockResolvedValueOnce(response);
+  const button = Array.from(host.querySelectorAll("button")).find(b => b.textContent === "重试" && !b.disabled);
+  expect(button).toBeDefined();
+  await act(async () => button!.click());
+}
+
+it.each([
+  [429, "directory_proof_limited"], [429, "unknown"], [401, "unauthorized"], [403, "forbidden"],
+  [404, "unavailable"], [503, "temporarily_unavailable"],
+] as const)("keeps the identical places page on quota and clears it on %s %s", async (status, error) => {
+  http.mockResolvedValueOnce(visible());
+  await act(async () => root.render(<Directory viewer="member" />));
+  await retryRead(quota());
+  expect(host.textContent).toContain("客户支持");
+  expect(host.textContent).toContain("次数已达上限");
+  await act(async () => { await vi.advanceTimersByTimeAsync(11_000); });
+  await retryRead(Response.json({ error }, { status }));
+  expect(host.textContent).not.toContain("客户支持");
+});
+
+it("expires a retained list without a request; another quota refusal cannot extend its original deadline", async () => {
+  http.mockResolvedValueOnce(visible());
+  await act(async () => root.render(<Directory viewer="member" />));
+  await retryRead(quota());
+  await act(async () => { await vi.advanceTimersByTimeAsync(299_999); });
+  await retryRead(quota());
+  expect(host.textContent).toContain("客户支持");
+  const requests = http.mock.calls.length;
+  await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+  expect(host.textContent).not.toContain("客户支持");
+  expect(http).toHaveBeenCalledTimes(requests);
+  expect(host.textContent).toContain("次数已达上限");
+});
+
+it("clears an already stale success on the first quota refusal", async () => {
+  http.mockResolvedValueOnce(visible());
+  await act(async () => root.render(<Directory viewer="member" />));
+  await act(async () => { await vi.advanceTimersByTimeAsync(300_000); });
+  await retryRead(quota());
+  expect(host.textContent).not.toContain("客户支持");
+});
+
+it("cannot copy another request key's snapshot into a quota response", () => {
+  const previous = { key: "old", data: directoryFixtures.severalGroups.places, verifiedAt: 100 };
+  expect(directoryQuotaSnapshot(previous, "new", "agents/test/places", 101)).toEqual({});
+});
+
+it.each([{ viewer: "another" }, { viewer: "member", cursor: "c2" }, { viewer: "member", agent: "other" }])(
+  "forgets the old list immediately on navigation and a return while the new request is unresolved: %o", async (props) => {
+    http.mockResolvedValueOnce(visible());
+    await act(async () => root.render(<Directory viewer="member" />));
+    http.mockImplementationOnce(() => new Promise(() => {}));
+    await act(async () => root.render(<Directory {...props} />));
+    expect(host.textContent).not.toContain("客户支持");
+    http.mockResolvedValueOnce(quota());
+    await act(async () => root.render(<Directory viewer="member" />));
+    expect(host.textContent).not.toContain("客户支持");
+  },
+);
+
+it.each(["member", "another"])("clears data across sign-out and sign-in as %s", async (viewer) => {
+  http.mockResolvedValueOnce(visible());
+  await act(async () => root.render(<Directory viewer="member" />));
+  await retryRead(quota());
+  expect(host.textContent).toContain("客户支持");
+  const requests = http.mock.calls.length;
+  await act(async () => root.render(<Directory />));
+  expect(host.textContent).not.toContain("客户支持");
+  expect(http).toHaveBeenCalledTimes(requests);
+  http.mockResolvedValueOnce(quota());
+  await act(async () => root.render(<Directory viewer={viewer} />));
+  expect(host.textContent).not.toContain("客户支持");
+});
+
+it("drops the bindings page title and work names on viewer quota even for a fresh identical request", async () => {
+  const { bindings } = directoryFixtures.severalGroups;
+  const place = bindings.items[0].place;
+  http.mockResolvedValueOnce(ok({ ...bindings, place, incomplete: true }));
+  await act(async () => root.render(<PlaceView agent="test" viewer="member" placeId={place.id}
+    navigation={null} expired={expired} unavailable={first} />));
+  expect(host.querySelector("h1")?.textContent).toBe(place.name);
+  expect(host.textContent).toContain("每周汇总");
+  await retryRead(quota());
+  expect(host.querySelector("h1")?.textContent).toBe("会话");
+  expect(host.textContent).not.toContain(place.name);
+  expect(host.textContent).not.toContain("每周汇总");
+});
+
 it("discards a late page from the previous viewer", async () => {
   let finish!: (response: Response) => void;
   http.mockImplementationOnce(
@@ -109,7 +201,7 @@ it("limits the directory wait and ignores invalid Retry-After values", () => {
   const now = Date.UTC(2026, 11, 6);
   for (const [header, seconds] of [[null, 10], ["3.5", 10], ["forever", 10], ["9999", 60],
     [new Date(now + 7000).toUTCString(), 7]] as const) {
-    expect(directoryRetryAt(new ApiError(429, "later", undefined, header), now)).toBe(now + seconds * 1000);
+    expect(directoryRetryAt(new ApiError(429, "later", { retryAfterHeader: header }), now)).toBe(now + seconds * 1000);
   }
 });
 it("starts a new wait on a second 429 and clears the notice on viewer switch", async () => {
