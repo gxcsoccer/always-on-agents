@@ -10,7 +10,7 @@ import { api, apiResponse } from "./api";
 
 type Attention = TimerListItem["attention"];
 export type WorkflowRow = WorkflowFeedItem & { attention?: Attention };
-export type WorkflowPage = Page<WorkflowRow>;
+export type WorkflowPage = Page<WorkflowRow> & { requestLimitReached?: true };
 
 export function workflowAttention(row: WorkflowRow): Attention {
   return row.attention === undefined ? "other" : row.attention;
@@ -75,6 +75,7 @@ const maxPageRequests = 10;
 
 async function readWorkflowPages(
   agent: string, cursor: string | null, signal: AbortSignal, fillTimerList: boolean,
+  publish?: (page: WorkflowPage) => void,
 ): Promise<WorkflowPage> {
   const path = "agents/" + encodeURIComponent(agent) + "/workflows";
   const items: WorkflowRow[] = [];
@@ -84,7 +85,8 @@ async function readWorkflowPages(
     signal.throwIfAborted();
     const query = cursor ? "?" + new URLSearchParams({ cursor }) : "";
     if (cursor) seen.add(cursor);
-    const page = await api<WorkflowPage>(path + query, undefined, signal);
+    const page = await api<Page<WorkflowRow>>(path + query, undefined, signal);
+    signal.throwIfAborted();
     items.push(...page.items);
     incomplete ||= !!page.incomplete;
     const next = page.nextCursor;
@@ -92,8 +94,13 @@ async function readWorkflowPages(
     if (seen.has(next)) throw new Error("工作流分页未能继续。");
     const filled = items.length > 0 && (!fillTimerList || !next.startsWith("timer.") || items.length >= 19);
     if (filled || request === maxPageRequests) {
-      return { items, nextCursor: next, ...((incomplete || request === maxPageRequests) && { incomplete: true }) };
+      return {
+        items, nextCursor: next,
+        ...((incomplete || (!fillTimerList && request === maxPageRequests)) && { incomplete: true }),
+        ...(fillTimerList && !filled && { requestLimitReached: true }),
+      };
     }
+    publish?.({ items: items.slice(), nextCursor: next, ...(incomplete && { incomplete: true }) });
     cursor = next;
   }
 }
@@ -102,6 +109,6 @@ export function readWorkflowPage(agent: string, cursor: string | null, signal: A
   return readWorkflowPages(agent, cursor, signal, false);
 }
 
-export function readWorkflowListPage(agent: string, cursor: string | null, signal: AbortSignal) {
-  return readWorkflowPages(agent, cursor, signal, true);
+export function readWorkflowListPage(agent: string, cursor: string | null, signal: AbortSignal, publish?: (page: WorkflowPage) => void) {
+  return readWorkflowPages(agent, cursor, signal, true, publish);
 }

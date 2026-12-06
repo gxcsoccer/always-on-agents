@@ -95,8 +95,9 @@ export class IdentityOAuth {
   }
   async start(tenant: string, session: string, installation?: string) {
     const redirect = redirectUri(this.env);
-    if (!redirect || !this.live(tenant) || !this.links.webUser(tenant, session))
-      return refuse("not_ready");
+    if (!redirect || !this.live(tenant)) return refuse("not_ready");
+    const owner = this.links.webUser(tenant, session);
+    if (!owner) return refuse("not_ready");
     if (!this.links.oauthRate("start", session, tenant)) return refuse("limited");
     const apps = this.sql
       .exec<{ app_id: string }>(
@@ -110,6 +111,8 @@ export class IdentityOAuth {
     const app = apps[0].app_id;
     const org = pinnedOrganization(this.sql, tenant, app);
     if (!org) return refuse("not_ready");
+    // Retiring an old generation also invalidates attempts. Do it before issuing the new one.
+    this.links.retireUnrenewableOAuth(tenant, owner.person);
     try {
       await IdentityTokenKeys.load(this.env);
     } catch {
@@ -164,15 +167,19 @@ export class IdentityOAuth {
     const a = claim.attempt,
       app = this.app(a.tenant, a.app),
       redirect = redirectUri(this.env);
-    if (!code || !app || !redirect || !this.current(a)) return refuse("expired");
+    const failed = (reason: Reason) => ({
+      ...refuse(reason),
+      tenant: this.links.webUser(a.tenant, session)?.person === a.web ? a.tenant : undefined,
+    });
+    if (!code || !app || !redirect || !this.current(a)) return failed("expired");
     try {
       const keys = await IdentityTokenKeys.load(this.env);
-      if (!this.current(a)) return refuse("expired");
+      if (!this.current(a)) return failed("expired");
       const token = await identify(app, { code, verifier: a.verifier, redirect });
-      if (token.org !== a.org) return refuse("organization");
+      if (token.org !== a.org) return failed("organization");
       const chat = encodeChat({ app: a.app, org: a.org, subject: token.openId });
-      if (!this.current(a)) return refuse("expired");
-      if (this.links.oauthConflict(a.tenant, a.web, chat)) return refuse("conflict");
+      if (!this.current(a)) return failed("expired");
+      if (this.links.oauthConflict(a.tenant, a.web, chat)) return failed("conflict");
       const { key, generation } = this.links.reserveOAuth(a.tenant, a.web);
       const box = await keys.encrypt(token.refresh, {
         tenant: a.tenant,
@@ -180,8 +187,8 @@ export class IdentityOAuth {
         generation,
         purpose: "refresh",
       });
-      if (!this.current(a)) return refuse("expired");
-      if (this.links.oauthConflict(a.tenant, a.web, chat)) return refuse("conflict");
+      if (!this.current(a)) return failed("expired");
+      if (this.links.oauthConflict(a.tenant, a.web, chat)) return failed("conflict");
       if (
         this.sql
           .exec(
@@ -192,7 +199,7 @@ export class IdentityOAuth {
           )
           .toArray().length
       )
-        return refuse("expired");
+        return failed("expired");
       this.sql.exec(
         `INSERT INTO person_oauth_credentials(generation,person_key,tenant,web,session,app,org,chat,name,attempt,kid,sealed,issued,expires,due,authorized,status)
         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending')`,
@@ -221,7 +228,7 @@ export class IdentityOAuth {
       );
       return { ok: true as const, tenant: a.tenant, attempt: a.id };
     } catch {
-      return refuse("exchange");
+      return failed("exchange");
     }
   }
 

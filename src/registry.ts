@@ -1,7 +1,7 @@
 import { timerDetailRef } from "./timer-console-index";
 import { IdentityTokenKeys } from "./person-links/oauth-keys";
 import { migrateMembership } from "./person-links/membership";
-import { IdentityRenewal } from "./person-links/oauth-refresh";
+import { IdentityRenewal, scheduledRenewal } from "./person-links/oauth-refresh";
 import { canManageRole } from "./web/member-types";
 import { recordVerifiedOrganization } from "./person-links/oauth-installation";
 import { expireOAuthAttempts } from "./person-links/oauth-state";
@@ -258,6 +258,7 @@ export class Registry extends DurableObject<Env> {
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
+    const startupDeadlines: number[] = [];
     ctx.storage.sql.exec(WEB_SCHEMA);
     if (!ctx.storage.sql.exec("SELECT 1 FROM pragma_table_info('web_members') WHERE name='grant_id'").toArray().length)
       ctx.storage.sql.exec("ALTER TABLE web_members ADD COLUMN grant_id TEXT");
@@ -435,11 +436,11 @@ export class Registry extends DurableObject<Env> {
     if (ctx.storage.sql.exec("SELECT 1 FROM sqlite_master WHERE name='person_oauth_credentials'").toArray().length) {
       if (ctx.storage.sql.exec("SELECT 1 FROM person_oauth_credentials WHERE status='quarantined' LIMIT 1").toArray().length) {
         ctx.storage.transactionSync(()=>this.#links.releaseQuarantined());
-        ctx.waitUntil(this.#seeTo(Date.now()));
+        startupDeadlines.push(Date.now());
       }
       ctx.storage.sql.exec("UPDATE person_oauth_credentials SET due=issued+86400000 WHERE status IN ('active','pending') AND due>issued+86400000");
-      const next = ctx.storage.sql.exec<{at:number|null}>("SELECT min(due) AS at FROM person_oauth_credentials WHERE status='active' AND tenant IN (SELECT value FROM json_each(?))", JSON.stringify((env.PERSON_IDENTITY_LINKING ?? "").split(/[\s,]+/))).one().at;
-      if (next !== null && isOn(env,"feishu")) ctx.waitUntil(this.#seeTo(Math.max(Date.now(), next)));
+      const next = ctx.storage.sql.exec<{at:number|null}>(`SELECT min(due) AS at FROM person_oauth_credentials WHERE ${scheduledRenewal} AND tenant IN (SELECT value FROM json_each(?))`, JSON.stringify((env.PERSON_IDENTITY_LINKING ?? "").split(/[\s,]+/))).one().at;
+      if (next !== null && isOn(env,"feishu")) startupDeadlines.push(next);
     }
     this.#addColumn("feishu_apps", "identity_org TEXT");
     this.#addColumn("feishu_apps", "identity_org_checked INTEGER NOT NULL DEFAULT 0");
@@ -453,7 +454,7 @@ export class Registry extends DurableObject<Env> {
       this.#addColumn("person_oauth_attempts", "avatar TEXT");
       this.#addColumn("person_oauth_attempts", "second_name TEXT");
       const next=expireOAuthAttempts(ctx.storage.sql,Date.now());
-      if (next!==null) ctx.waitUntil(this.#seeTo(next));
+      if (next !== null) startupDeadlines.push(next);
     }
     ctx.storage.sql.exec("DROP TRIGGER IF EXISTS person_oauth_org_changed");
     this.#addColumn("feishu_apps", "oauth_v2 INTEGER NOT NULL DEFAULT 0");
@@ -568,8 +569,10 @@ export class Registry extends DurableObject<Env> {
     if (directoryPilots(env).size) {
       this.#directory = new ChannelDirectoryIndex(ctx.storage);
       const next = this.#directoryNext();
-      if (next !== null) ctx.waitUntil(this.#seeTo(Math.max(next,Date.now()+1000)));
+      if (next !== null) startupDeadlines.push(Math.max(next, Date.now() + 1000));
     }
+    // Independent getAlarm/setAlarm pairs could overwrite an earlier startup deadline.
+    if (startupDeadlines.length) ctx.waitUntil(this.#seeTo(Math.max(Date.now(), Math.min(...startupDeadlines))));
   }
 
   /** Adds a column to a table made by an earlier deploy. A no-op once it exists. Whether it was added now. */
@@ -899,7 +902,9 @@ export class Registry extends DurableObject<Env> {
   }
   async identityOAuthStart(tenant:string, session:string, installation?:string) {
     const result=await this.#oauth.start(tenant,await digest(session),installation);
-    if (result.ok) await this.#seeTo(result.expires_at);
+    const notice = this.#links.nextNotice([tenant]);
+    if (result.ok) await this.#seeTo(Math.min(result.expires_at, notice ?? result.expires_at));
+    else if (notice !== null) await this.#seeTo(notice);
     return result;
   }
   async identityOAuthCallback(state:string, code:string, session:string) {

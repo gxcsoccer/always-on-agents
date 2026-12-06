@@ -13,10 +13,10 @@ import type { WorkDetail } from "./work";
 export function useWorkFeed<T>(
   path: string | null,
   onExpired: () => void,
-  load: (path: string, data: undefined, signal: AbortSignal) => Promise<T> = api<T>,
+  load?: (path: string, data: undefined, signal: AbortSignal, publish: (data: T) => void) => Promise<T>,
   refreshIntervalMs = 5000,
 ) {
-  const [state, setState] = useState<{ path: string; data?: T; error?: string; status?: number }>();
+  const [state, setState] = useState<{ path: string; data?: T; complete?: boolean; loadingMore?: boolean; error?: string; status?: number }>();
   const [revision, setRevision] = useState(0);
   const refresh = useCallback(() => setRevision((v) => v + 1), []);
   const invalidate = useCallback(() => {
@@ -37,21 +37,31 @@ export function useWorkFeed<T>(
       clearTimeout(timer);
       reading = true;
       try {
-        const data = await load(path, undefined, controller.signal);
-        if (!controller.signal.aborted) setState({ path, data });
+        const data = load
+          ? await load(path, undefined, controller.signal, partial => {
+              // A routine poll keeps its complete page visible until the replacement is ready.
+              if (!controller.signal.aborted) setState(old =>
+                old?.path === path && old.complete ? old : { path, data: partial, loadingMore: true });
+            })
+          : await api<T>(path, undefined, controller.signal);
+        if (!controller.signal.aborted) {
+          setState({ path, data, complete: true });
+        }
       } catch (e) {
         if (controller.signal.aborted) return;
         if (e instanceof ApiError && e.status === 401) {
+          setState(undefined);
           onExpired();
           return;
         }
         const error = e instanceof Error ? e.message : "请求失败，请重试。";
         const inaccessible = e instanceof ApiError && (e.status === 403 || e.status === 404);
         setState((old) => ({
+          ...(!inaccessible && old?.path === path ? old : {}),
           path,
+          loadingMore: false,
           error,
           status: e instanceof ApiError ? e.status : undefined,
-          data: !inaccessible && old?.path === path ? old.data : undefined,
         }));
       } finally {
         reading = false;
@@ -74,6 +84,7 @@ export function useWorkFeed<T>(
   }, [path, onExpired, revision, load, refreshIntervalMs]);
   return {
     data: state?.path === path ? state?.data : undefined,
+    loadingMore: state?.path === path && state?.loadingMore === true,
     status: state?.path === path ? state?.status : undefined,
     error: state?.path === path ? state?.error : undefined,
     refresh,

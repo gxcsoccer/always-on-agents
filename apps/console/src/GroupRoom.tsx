@@ -273,16 +273,7 @@ export function GroupRoom(props: Props) {
         navigation={navigation}
         title={place.name}
         context={[channel || "群聊", "只读"].join(" · ")}
-        action={
-          <nav className="aoa group-links" aria-label="群内记录">
-            {Array.isArray(workflows.data?.items) && (
-              <Action onClick={() => navigate(path("workflows"))}>工作流</Action>
-            )}
-            {Array.isArray(works.data?.items) && (
-              <Action onClick={() => navigate(path("works"))}>工作</Action>
-            )}
-          </nav>
-        }
+        conversation
       />
       <div className="run-layout group-layout" data-open={target ? true : undefined}>
         <section className="aoa chat group-body">
@@ -370,8 +361,15 @@ export function GroupRoom(props: Props) {
             </div>
           </div>
           <footer className="group-readonly">
-            这里只读。要交办事情，请到
-            {channel ? zhText(channel, "的这个群") : "这个群"}里 @{name}。
+            <span>{place.name} · 这里只读。要交办事情，请到{channel ? zhText(channel, "的这个群") : "这个群"}里 @{name}。</span>
+            <nav className="aoa group-links" aria-label="群内记录">
+              {Array.isArray(workflows.data?.items) && (
+                <Action onClick={() => navigate(path("workflows"))}>工作流</Action>
+              )}
+              {Array.isArray(works.data?.items) && (
+                <Action onClick={() => navigate(path("works"))}>工作</Action>
+              )}
+            </nav>
           </footer>
         </section>
         {target && (

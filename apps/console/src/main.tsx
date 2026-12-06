@@ -37,7 +37,7 @@ import {
   type RunPanel,
 } from "./run-status";
 import { GitHubSettings, MyAuthorizations } from "./ChannelAccess";
-import { Workflows } from "./Workflows";
+import { LinkedWorkPolling, Workflows } from "./Workflows";
 import { workflowPageTitle } from "./workflow-display";
 import { Members } from "./Members";
 import { canManageAgent, roleName, sessionViewer, workspaceRooms, type SessionResponse, type Agent, type Viewer } from "./workspace";
@@ -353,6 +353,8 @@ export function App() {
   const listPage = Number.isSafeInteger(requestedPage) && requestedPage > 0 ? requestedPage : 0;
   const [collapsed, collapse] = useState(false);
   const [drawer, openDrawer] = useState(false);
+  const [webPlaceId, setWebPlaceId] = useState<string | null>(null);
+  const [workflowReadsWorks, setWorkflowReadsWorks] = useState(false);
   const navigate = (to: string, replace = false, state: object | null = null) => {
     if (location.pathname + location.search !== to) {
       const origin = viewer && settingsOrigin(location.pathname + location.search, to, viewer.navigationScope, history.state?.settingsOrigin);
@@ -474,6 +476,8 @@ export function App() {
   const workBadge = useWorkBadge(agent?.id, viewer?.email, refreshIdentity, !inSettings);
   const privateChat = !!agent && !missingAgent && !inSettings && !worksPage && !workflowsPage && !directoryRoute;
   const workId = worksPage ? route.id : undefined;
+  const globalWorkList = !!agent && !missingAgent && worksPage && !workId && !scopedList;
+  const foregroundWorks = privateChat || globalWorkList || workflowReadsWorks;
   const feed = useWorkFeed<{ works: WorkSummary[] }>(
     agent
       ? "agents/" +
@@ -481,9 +485,9 @@ export function App() {
           "/works" +
           (worksPage && !workId && listPage ? "?page=" + listPage : "")
       : null,
-    refreshIdentity,
+    refreshIdentity, undefined, foregroundWorks ? 5_000 : 60_000,
   );
-  const workList = useWorkList({ agent: worksPage && !scopedList && !workId ? agent?.id : undefined,
+  const workList = useWorkList({ agent: globalWorkList ? agent.id : undefined,
     capability: !workBadge ? "pending" : workBadge.unavailable ? "missing" : "available",
     viewer: viewer?.email, channels: agent?.chat_channels ?? [], params, page: listPage, legacy: feed, navigate, expired: refreshIdentity });
   const works = feed.data?.works ?? [];
@@ -591,6 +595,7 @@ export function App() {
       membersPage={membersPage}
       key={viewer.email + "/" + base}
       path={placeId ? placePath(base, undefined, placeId) : directoryRoute ? address : path.replace(/\/$/, "")}
+      webPlaceOpen={directoryIndex ? directoryChannel === "web" : directoryRoute && !!placeId && placeId === webPlaceId}
       rooms={recentRooms}
       works={works}
       recentChannels={recentChannels}
@@ -648,11 +653,11 @@ export function App() {
             : path.startsWith("/a/")
               ? "无法打开此 agent"
               : "我的 agent";
-  const globalWorkList = !!agent && !missingAgent && worksPage && !workId && !scopedList;
   return (
     <Dialog.Root open={drawer} onOpenChange={openDrawer}>
       <div className={"shell" + (collapsed ? " collapsed" : "")}>
         <WorkspaceNavigation.Provider value={navigation}>
+        <LinkedWorkPolling.Provider value={setWorkflowReadsWorks}>
         <WorkspaceChannels.Provider value={agent?.chat_channels ?? []}>
         <aside
           id="workspace-sidebar"
@@ -662,18 +667,21 @@ export function App() {
         >
           {side(collapsed)}
         </aside>
-        <main className="workspace">
-          <Dialog.Portal>
-            <Dialog.Overlay className="overlay" />
-            <Dialog.Content className="aoa drawer">
-              <Dialog.Title className="sr-only">工作台导航</Dialog.Title>
-              <Dialog.Description className="sr-only">切换 agent 或管理账号</Dialog.Description>
-              <Dialog.Close className="drawer-close" aria-label="关闭导航">
-                <WorkbenchIcon name="close" />
-              </Dialog.Close>
-              {side(false, true)}
-            </Dialog.Content>
-          </Dialog.Portal>
+        <Dialog.Portal>
+          <Dialog.Overlay className="overlay" />
+          <Dialog.Content className="aoa drawer" onEscapeKeyDown={event => {
+            // Let the search field return to its navigation row before dismissing the drawer.
+            if (event.target instanceof HTMLInputElement && event.target.matches(".directory-search")) event.preventDefault();
+          }}>
+            <Dialog.Title className="sr-only">工作台导航</Dialog.Title>
+            <Dialog.Description className="sr-only">切换 agent 或管理账号</Dialog.Description>
+            <Dialog.Close className="drawer-close" aria-label="关闭导航">
+              <WorkbenchIcon name="close" />
+            </Dialog.Close>
+            {side(false, true)}
+          </Dialog.Content>
+        </Dialog.Portal>
+        <main className="workspace" data-private-chat={privateChat || undefined}>
           {!(agent && workId) && !globalWorkList && !(agent && workflowsPage && !scopedList) && placeId === null && (
             <WorkspaceToolbar
               navigation={navigation}
@@ -716,6 +724,7 @@ export function App() {
                   viewer={viewer.email}
                   agent={agent.id}
                   placeId={placeId}
+                  onWebPlace={setWebPlaceId}
                   navigation={navigation}
                   expired={refreshIdentity}
                   unavailable={() => openDirectory()}
@@ -958,6 +967,7 @@ export function App() {
           )}
         </main>
         </WorkspaceChannels.Provider>
+        </LinkedWorkPolling.Provider>
         </WorkspaceNavigation.Provider>
       </div>
     </Dialog.Root>

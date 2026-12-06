@@ -322,15 +322,14 @@
   padding: var(--aoa-space-2) var(--aoa-space-3);
   border-radius: var(--aoa-radius-tag) var(--aoa-radius-panel) var(--aoa-radius-panel)
     var(--aoa-radius-panel);
-  background: var(--aoa-selected);
+  background: var(--aoa-canvas);
   font: var(--aoa-type-prose);
   overflow-wrap: anywhere;
   text-wrap: pretty;
 }
 .aoa-bubble--agent {
-  padding: 7px 11px;
   border: 1px solid var(--aoa-line);
-  background: var(--aoa-panel);
+  background: color-mix(in srgb, var(--aoa-panel) 70%, var(--aoa-hover));
 }
 .aoa-bubble--mine {
   border-radius: var(--aoa-radius-panel) var(--aoa-radius-tag) var(--aoa-radius-panel)
@@ -381,10 +380,9 @@
   flex-direction: column;
   gap: var(--aoa-space-2);
   padding: var(--aoa-space-3) var(--aoa-space-3) var(--aoa-space-3) var(--aoa-space-4);
-  border: 1px solid var(--aoa-line);
+  border: 1px solid var(--aoa-control);
   border-radius: var(--aoa-radius-panel);
   background: var(--aoa-panel);
-  box-shadow: var(--aoa-shadow-raise);
 }
 .aoa-composer textarea {
   min-height: 48px;
@@ -560,7 +558,7 @@
 }
 .aoa-panel__row {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   gap: var(--aoa-space-6);
   padding: var(--aoa-space-3) var(--aoa-space-4);
 }

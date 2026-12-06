@@ -377,23 +377,15 @@ export function GitHubSettings({
       beforeHead={params.has("turn") && params.has("scope") && (
         <Action
           className="access-back"
-          onClick={() =>
-            navigate(
-              "/a/" +
-                agent +
-                (/^[a-f0-9]{64}$/.test(params.get("workflow") ?? "")
-                  ? "/workflows/" + params.get("workflow")
-                  : "") +
-                "?" +
-                new URLSearchParams({
-                  turn: params.get("turn")!,
-                  scope: params.get("scope")!,
-                  ...(params.has("workflow") && params.has("cursor")
-                    ? { cursor: params.get("cursor")! }
-                    : {}),
-                }),
-            )
-          }
+          onClick={() => {
+            const workflow = params.get("workflow");
+            const scoped = workflow && /^[a-f0-9]{64}$/.test(workflow);
+            const query = new URLSearchParams(params);
+            for (const key of [...query.keys()]) {
+              if (!(scoped ? ["turn", "scope", "via", "cursor", "kind", "place", "groupPage", "directoryPage"] : ["turn", "scope"]).includes(key)) query.delete(key);
+            }
+            navigate("/a/" + agent + (scoped ? "/workflows/" + workflow : "") + "?" + query);
+          }}
         >
           ← 回到刚才那一轮
         </Action>

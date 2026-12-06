@@ -202,11 +202,26 @@ export class PersonLinks {
       return { status: 201, body: { attempt: id, code: code.match(/.{4}/g)!.join("-"), expires_at: expires } };
     });
   }
+  private canRenew(tenant: string, generation: number) {
+    return this.first("SELECT 1 FROM sqlite_master WHERE name='person_oauth_credentials'") &&
+      this.first(`SELECT 1 FROM person_oauth_credentials c JOIN feishu_apps f
+        ON f.app_id=c.app AND f.tenant=c.tenant AND f.identity_org=c.org
+        WHERE c.tenant=? AND c.generation=? AND c.expires>? AND c.status IN ('active','refreshing','retry','key_unavailable')`,
+        tenant, generation, Date.now());
+  }
+
+  retireUnrenewableOAuth(tenant: string, web: string) {
+    this.storage.transactionSync(() => {
+      const link = this.byWeb(tenant, web);
+      if (link?.oauth && !this.canRenew(tenant, link.generation))
+        this.suspendOAuth(tenant, web, link.generation);
+    });
+  }
+
   status(tenant: string, who: WebPerson): LinkResponse {
     const link = this.byWeb(tenant, who.person);
     if (link && !credentialCurrent(this.sql,tenant,link.generation)) {
-      if (this.first("SELECT 1 FROM sqlite_master WHERE name='person_oauth_credentials'") &&
-          this.first("SELECT 1 FROM person_oauth_credentials c JOIN feishu_apps f ON f.app_id=c.app AND f.tenant=c.tenant AND f.identity_org=c.org WHERE c.generation=? AND c.expires>? AND c.status IN ('active','refreshing','retry','key_unavailable')", link.generation, Date.now()))
+      if (this.canRenew(tenant, link.generation))
         return {status:200, generation:link.generation, body:{linking:"available",link:{state:"temporarily_unconfirmed",display_name:link.name ?? null,linked_at:link.created || null},linked_entry_kinds:[]}};
       return {status:200,generation:link.generation,body:{linking:"available",link:{state:"suspended",reason:"reconnect_required"},linked_entry_kinds:[]}};
     }

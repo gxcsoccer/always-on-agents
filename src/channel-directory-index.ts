@@ -275,7 +275,7 @@ export class ChannelDirectoryIndex {
     });
   }
 
-  /** Start only with this authenticated person's reverse entries. A linked account contributes groups alone. */
+  /** A verified directory admin can also discover group places. Private places still require the primary entry. */
   audiences(
     tenant: string,
     primary: Entry,
@@ -302,9 +302,14 @@ export class ChannelDirectoryIndex {
       SELECT place FROM directory_people WHERE tenant=?1 AND person=?2 AND active=1 AND place>?5 AND (?7 IS NULL OR place=?7)
       UNION SELECT e.place FROM directory_people e JOIN directory_places p ON p.place=e.place
         WHERE e.tenant=?1 AND e.person=?3 AND e.active=1 AND p.channel='feishu_group' AND e.place>?5 AND (?7 IS NULL OR e.place=?7)
-      UNION SELECT place FROM directory_places WHERE ?4 AND ?10 IS NULL AND tenant=?1 AND channel='feishu_group' AND active=1 AND place>?5 AND (?7 IS NULL OR place=?7))
+      UNION SELECT place FROM directory_places WHERE ?4 AND tenant=?1 AND channel='feishu_group' AND active=1 AND place>?5 AND (?7 IS NULL OR place=?7))
       SELECT p.place,p.owner,p.origin,p.channel,p.realm,p.revision,
-      ${generation !== undefined ? "(SELECT max(h.at) FROM directory_people h WHERE h.tenant=?1 AND h.person IN (?2,?3) AND h.place=p.place AND h.active=1)" : "NULL"} AS activity FROM eligible e JOIN directory_places p ON p.place=e.place
+      CASE WHEN ?10 IS NOT NULL THEN coalesce(
+        (SELECT max(h.at) FROM directory_people h WHERE h.tenant=?1 AND h.person IN (?2,?3) AND h.place=p.place AND h.active=1),
+        CASE WHEN ?4 AND p.channel='feishu_group' THEN
+          max(p.changed,coalesce((SELECT max(h.at) FROM directory_people h WHERE h.place=p.place),0))
+        END
+      ) END AS activity FROM eligible e JOIN directory_places p ON p.place=e.place
       WHERE p.tenant=?1 AND p.active=1 AND p.rowid<=?8 AND (p.channel<>'feishu_group' OR p.changed>0
       OR EXISTS(SELECT 1 FROM directory_witnesses w WHERE w.place=p.place)
       OR EXISTS(SELECT 1 FROM directory_people e WHERE e.place=p.place)

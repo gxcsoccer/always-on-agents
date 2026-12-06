@@ -2,6 +2,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
 import type { TimerDetail, TimerRepository, WorkflowDetail } from "../../../src/workflow-types";
+import { App } from "../src/main";
 import { Workflows } from "../src/Workflows";
 
 const detailRef = "a".repeat(64),
@@ -147,6 +148,58 @@ const eventWorkflow: WorkflowDetail = {
     run: { turn_id: "event1", scope: "release" } }],
 };
 
+it("polls works at five seconds for chat, the work list and linked runs, and at sixty for sidebar-only views", async () => {
+  const base = "/a/acme";
+  history.replaceState(null, "", base + "/workflows");
+  vi.useFakeTimers();
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const digest = vi.spyOn(crypto.subtle, "digest").mockResolvedValue(new ArrayBuffer(32));
+  let worksReads = 0;
+  vi.stubGlobal("fetch", async (input: string) => {
+    const url = new URL(input, "http://fixture.invalid");
+    const path = url.pathname.replace("/v1/web/agents/acme/", "");
+    if (url.pathname.endsWith("/session")) return Response.json({ email: "viewer@example.invalid", agents: [{ id: "acme", name: "Acme", role: "member" }] });
+    if (path === "works" && !url.search) { worksReads++; return Response.json({ works: [] }); }
+    if (path === "workflows") return Response.json({ items: [eventWorkflow] });
+    if (path === "workflows/" + eventWorkflow.id) return Response.json(eventWorkflow);
+    if (path === "places") return Response.json({ channels: [] });
+    if (path === "messages") return Response.json({ messages: [], more: false });
+    return Response.json({}, { status: 404 });
+  });
+  const host = document.createElement("div"), root = createRoot(host);
+  const visit = (path: string) => act(async () => {
+    history.pushState(null, "", base + path);
+    window.dispatchEvent(new PopStateEvent("popstate"));
+  });
+  async function expectPoll(interval: number) {
+    const start = worksReads;
+    await act(() => vi.advanceTimersByTimeAsync(interval - 1));
+    expect(worksReads).toBe(start);
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    expect(worksReads).toBe(start + 1);
+  }
+  try {
+    await act(async () => root.render(<App />));
+    expect(worksReads).toBeGreaterThan(0);
+    await expectPoll(60_000);
+    await visit("");
+    await expectPoll(5_000);
+    await visit("/works");
+    await expectPoll(5_000);
+    const workflow = "/workflows/" + eventWorkflow.id;
+    await visit(workflow + "?turn=event1&scope=release");
+    await expectPoll(5_000);
+    await visit(workflow);
+    await expectPoll(60_000);
+  } finally {
+    await act(async () => root.unmount());
+    history.replaceState(null, "", "/");
+    digest.mockRestore();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  }
+});
+
 async function walk(initial: string, run: (view: {
   host: HTMLElement;
   navigation: ReturnType<typeof vi.fn>;
@@ -214,7 +267,7 @@ it("follows a server-projected merge and clears the nested run when switching ti
     const merged = [...host.querySelectorAll("button")].find(b => b.textContent === "查看合并后的处理");
     expect(merged).toBeTruthy();
     await act(async () => merged!.click());
-    expect(navigation).toHaveBeenLastCalledWith(path + "&turn=r3&scope=web", true);
+    expect(navigation).toHaveBeenLastCalledWith(path + "&turn=r3&scope=web&via=r1", true);
     expect(requests.some(r => r.path === "runs/r3")).toBe(true);
     const next = host.querySelector<HTMLAnchorElement>(`a[href*="${secondRef}"]`)!;
     expect(next.getAttribute("href")).toBe(origin + "/" + secondRef + "?kind=timer");
@@ -264,8 +317,29 @@ it("opens a verified event run and follows its server-projected merged run", asy
     const next = [...host.querySelectorAll("button")].find(button => button.textContent === "查看合并后的处理");
     expect(next).toBeTruthy();
     await act(async () => next!.click());
-    expect(navigation).toHaveBeenLastCalledWith(path + "&turn=event2&scope=release", true);
+    expect(navigation).toHaveBeenLastCalledWith(path + "&turn=event2&scope=release&via=event1", true);
     expect(requests.filter(r => r.path.startsWith("runs/")).map(r => r.path))
       .toEqual(["runs/event1", "runs/event2"]);
+  });
+});
+
+it.each([
+  [first.detailRef, "web", "r1", "r3"],
+  [eventWorkflow.id, "release", "event1", "event2"],
+])("restores a merged run after a cold open and preserves its history entry when closed (%s)", async (id, scope, source, target) => {
+  const path = origin + "/" + id;
+  await walk(path + "?" + new URLSearchParams({ turn: target, scope, via: source }), async ({ host, requests, navigation }) => {
+    expect(requests.filter(row => row.path.startsWith("runs/")).map(row => row.path)).toEqual(["runs/" + source, "runs/" + target]);
+    expect(host.querySelector(".detail-records")).not.toBeNull();
+    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="关闭详情"]')!.click());
+    expect(navigation.mock.calls.at(-1)).toEqual([path]);
+  });
+});
+
+it("discards an incorrect merge destination after reading only the verified origin", async () => {
+  const path = origin + "/" + eventWorkflow.id;
+  await walk(path + "?turn=unrelated&scope=release&via=event1", async ({ requests, navigation }) => {
+    expect(requests.filter(row => row.path.startsWith("runs/")).map(row => row.path)).toEqual(["runs/event1"]);
+    expect(navigation).toHaveBeenLastCalledWith(path, true);
   });
 });
