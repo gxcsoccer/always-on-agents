@@ -12,7 +12,7 @@ type Attention = TimerListItem["attention"];
 export type WorkflowRow = WorkflowFeedItem & { attention?: Attention };
 export type WorkflowPage = Page<WorkflowRow> & { requestLimitReached?: true };
 
-export function workflowAttention(row: WorkflowRow): Attention {
+export function workflowAttention(row: Pick<WorkflowRow, "id" | "attention">): Attention {
   return row.attention === undefined ? "other" : row.attention;
 }
 

@@ -28,10 +28,11 @@ function show(query = "", viewer = "member") {
         viewer={viewer}
         expired={expired}
         unavailable={navigate}
-        renderGroup={(verified, fallback) => (
+        renderGroup={(verified, fallback, firstReadAt) => (
           <GroupRoom
             agent="acme"
             fallback={fallback}
+            firstReadAt={firstReadAt}
             place={verified}
             name="安溥"
             viewer={viewer}
@@ -277,4 +278,24 @@ it("keeps the group filter across list pages and renders receiptless work as a p
   expect(row?.querySelector(".template-row-status")?.textContent).toBe("等待中");
   await act(async () => host.querySelector<HTMLButtonElement>("button")!.click());
   expect(navigate).toHaveBeenCalledWith("/a/acme/works?place=group-a&groupPage=page-two");
+});
+
+it("shares the first eight seconds across bindings and group history, with a fresh budget on retry", async () => {
+  vi.useFakeTimers();
+  try {
+    fetcher.mockImplementationOnce(() => new Promise(resolve => {
+      setTimeout(() => resolve(Response.json({ place, items: [] })), 7000);
+    })).mockImplementationOnce(() => new Promise(() => {}))
+      .mockImplementation(async () => Response.json({ items: [] }));
+    await show();
+    await act(() => vi.advanceTimersByTimeAsync(7999));
+    expect(host.querySelector(".place-loading")).not.toBeNull();
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    expect(host.querySelector('[role="alert"]')?.textContent).toBe("暂时无法读取群内记录。");
+    expect(host.querySelector(".workspace-toolbar h1")?.textContent).toBe("会话");
+    await act(() => [...host.querySelectorAll("button")].find(button => button.textContent === "重试")!.click());
+    expect(host.querySelector(".workspace-toolbar h1")?.textContent).toBe(place.name);
+  } finally {
+    vi.useRealTimers();
+  }
 });

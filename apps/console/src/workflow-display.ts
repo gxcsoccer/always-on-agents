@@ -1,3 +1,7 @@
+import type { BindingSummary } from "../../../src/channel-directory-types";
+import { runStatus } from "./run-status";
+import { workflowAttention, type WorkflowRow } from "./workflow-feed";
+import type { Attention } from "./ui/controls";
 import type { WorkflowItem, WorkflowPauseCode } from "../../../src/workflow-types";
 
 export const workflowPageTitle = "工作流";
@@ -50,13 +54,36 @@ export function trigger(item: WorkflowItem, list?: { groupChannel?: string }) {
   return [!detail.length || kind === "mixed" ? triggers[kind] : null, detail.join("、"), repository]
     .filter(Boolean).join(" · ");
 }
-export function usage(item: WorkflowItem) {
-  const limit = item.limits.dailyTokens,
-    used = item.usageToday.tokens;
+function budgetUsage(limit: number, used: number) {
   const percent = limit > 0 ? Math.floor((used / limit) * 100) : null;
   return {
     label: percent === null ? "今日用量" : "今天已用 " + percent + "%",
-    detail: count(used) + " / " + count(limit) + " · " + count(item.usageToday.turns) + " 次运行",
     atLimit: limit > 0 && used >= limit,
   };
+}
+
+export function usage(item: WorkflowItem) {
+  const budget = budgetUsage(item.limits.dailyTokens, item.usageToday.tokens);
+  return { ...budget, detail: count(item.usageToday.tokens) + " / " + count(item.limits.dailyTokens) + " · " + count(item.usageToday.turns) + " 次运行" };
+}
+
+export function workflowListStatus(row: WorkflowRow | BindingSummary): { text: string; attention?: Attention } {
+  const standing = "standing" in row ? row.standing : row.status;
+  if (standing === "stopped") return { text: "已停止" };
+  if (standing === "paused") return { text: "已暂停", attention: "unsure" };
+  if (row.kind === "timer") {
+    const attention = workflowAttention(row) === "viewer" ? "wait" : "unsure";
+    if (row.read?.state === "partly_paused") return { text: "部分仓库暂停检查", attention };
+    if (row.read?.state === "all_paused") {
+      const text = row.read.incomplete ? "可见仓库暂停检查" : attention === "wait" ? "待确认，未检查" : "等待处理，未检查";
+      return { text, attention };
+    }
+    if (row.read?.incomplete) return { text: "部分状态待核实", attention: "unsure" };
+  } else {
+    const budget = "limits" in row ? usage(row) : row.budget && budgetUsage(row.budget.dailyTokens, row.budget.usedToday);
+    if (budget?.atLimit) return { text: budget.label, attention: "unsure" };
+  }
+  const last = "lastRun" in row ? row.lastRun : row.lastTurn;
+  const recent = last && runStatus(last.outcome);
+  return recent?.level ? { text: recent.label, attention: recent.level } : { text: "运行中" };
 }

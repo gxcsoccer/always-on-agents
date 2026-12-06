@@ -4,7 +4,7 @@ import { navigationScope, returnToWork, settingsOrigin } from "./settings-naviga
 import { MissingPage, MissingReturn, missingTitle, missingSummary } from "./MissingPage";
 import { workspacePageAgent, matchConsoleRoute } from "../../../src/web/console-routes";
 import { useWorkBadge } from "./use-work-badge";
-import type { PlaceSearch, PlacesPage, RecentPlaces } from "../../../src/channel-directory-types";
+import type { Place, PlaceSearch, PlacesPage, RecentPlaces } from "../../../src/channel-directory-types";
 import {
   PlaceView,
   PlaceLoading,
@@ -22,7 +22,6 @@ import { flushSync } from "react-dom";
 import { ConversationPage, FormPage, ListPage } from "./ui/templates";
 import { WorkbenchIcon } from "./components/WorkbenchIcon";
 import avatar from "../../../brand/avatars-blob/png/manbo.png";
-import workspaceMark from "../../../brand/logo/aoa-mark-mono.svg";
 import "../../../brand/spec/moon.css";
 import "./style.css";
 import "./components/components.css";
@@ -356,7 +355,7 @@ export function App() {
   const [collapsed, collapse] = useState(false);
   const [drawer, openDrawer] = useState(false);
   const [searchSurface, setSearchSurface] = useState<"desktop" | "drawer" | null>(null);
-  const [webPlaceId, setWebPlaceId] = useState<string | null>(null);
+  const [openPlace, setOpenPlace] = useState<Place | null>(null);
   const [workflowReadsWorks, setWorkflowReadsWorks] = useState(false);
   const navigate = (to: string, replace = false, state: object | null = null) => {
     if (location.pathname + location.search !== to) {
@@ -467,6 +466,9 @@ export function App() {
   const directoryIndex = directoryRoute && placeId === null;
   const channel = params.get("channel");
   const directoryChannel = ["feishu_group", "github", "webhook", "web"].includes(channel ?? "") ? channel : null;
+  const viewedPlace = scopedList ? group.place : directoryRoute && openPlace?.id === placeId ? openPlace : null;
+  const sourceChannel = directoryIndex ? directoryChannel : viewedPlace?.channel;
+  const activeChannel = sourceChannel?.startsWith("feishu_") ? "feishu" : sourceChannel ?? undefined;
   const indexQuery = new URLSearchParams();
   const searchTerm = params.get("q")?.trim() ?? "";
   if (directoryChannel || searchTerm) {
@@ -619,7 +621,7 @@ export function App() {
       membersPage={membersPage}
       key={viewer.email + "/" + base}
       path={placeId ? placePath(base, undefined, placeId) : directoryRoute ? address : path.replace(/\/$/, "")}
-      webPlaceOpen={directoryIndex ? directoryChannel === "web" : directoryRoute && !!placeId && placeId === webPlaceId}
+      activeChannel={activeChannel}
       rooms={recentRooms}
       works={works}
       recentChannels={recentChannels}
@@ -745,12 +747,13 @@ export function App() {
                   viewer={viewer.email}
                   agent={agent.id}
                   placeId={placeId}
-                  onWebPlace={setWebPlaceId}
+                  onPlace={setOpenPlace}
+                  navigate={navigate}
                   navigation={navigation}
                   expired={refreshIdentity}
                   unavailable={() => openDirectory()}
-                  renderGroup={(place, fallback) => (
-                    <GroupRoom place={place} fallback={fallback} agent={agent.id} name={agent.name}
+                  renderGroup={(place, fallback, firstReadAt) => (
+                    <GroupRoom place={place} fallback={fallback} firstReadAt={firstReadAt} agent={agent.id} name={agent.name}
                       viewer={viewer.email} params={params} navigation={navigation}
                       navigate={navigate} expired={refreshIdentity} />
                   )}
@@ -944,7 +947,7 @@ export function App() {
               {!viewer.agents.length && <p>请让管理员添加你的 Gmail，或打开所有者邀请链接。</p>}
               {viewer.agents.map((a) => (
                 <Action className="agent-row" key={a.id} onClick={() => navigate("/a/" + a.id)}>
-                  <img className="brand-mark" src={workspaceMark} alt="" />
+                  <img src={avatar} alt="" />
                   {a.name} <small>{roleName[a.role]}</small>
                 </Action>
               ))}

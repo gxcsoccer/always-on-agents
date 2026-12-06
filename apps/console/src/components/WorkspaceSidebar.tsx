@@ -49,7 +49,7 @@ export function WorkspaceSidebar({
   works,
   directory,
   recentChannels = [],
-  webPlaceOpen = false,
+  activeChannel,
   localBadge,
   showDirectoryNotices = true,
   openDirectory,
@@ -75,7 +75,7 @@ export function WorkspaceSidebar({
   works: WorkSummary[];
   directory: DirectoryRead;
   recentChannels?: RecentPlaces["channels"];
-  webPlaceOpen?: boolean;
+  activeChannel?: string;
   showDirectoryNotices?: boolean;
   openDirectory: (channel: string) => void;
   toggle?: ReactNode;
@@ -102,6 +102,11 @@ export function WorkspaceSidebar({
     if (group.total !== 0 && !channels.some(ch => ch.id === id)) {
       channels.push({ id, name, rooms: [] });
     }
+  }
+  // A deep-linked room can be outside the recent page. Its verified channel still has a rail destination.
+  if (activeChannel && activeChannel !== "web" && !channels.some(group => group.id === activeChannel)) {
+    const name = workspaceChannelName(agent, activeChannel);
+    if (matches(name)) channels.push({ id: activeChannel, name, rooms: [] });
   }
   const pickerLabel = "切换工作台，" + (agent?.name ?? "我的 agent");
   const picker = viewer.agents.length > 0 && (
@@ -226,7 +231,7 @@ export function WorkspaceSidebar({
             label="对话"
             icon={IconMessageCircle}
             compact={compact}
-            current={path === base || webPlaceOpen}
+            current={path === base || activeChannel === "web"}
             onClick={() => navigate(base)}
           />
           {!compact && hasWebChildren && webRooms.map(room => (
@@ -300,7 +305,8 @@ export function WorkspaceSidebar({
   );
 
   function renderChannel(channel: ReturnType<typeof groupRooms>[number]) {
-    const active = channel.rooms.some((room) => room.path === path && path !== base);
+    const selectedChild = channel.rooms.some((room) => room.path === path && path !== base);
+    const active = selectedChild || channel.id === activeChannel;
     const expanded = openGroups[channel.id] ?? (channel.id === "feishu" || active);
     const saved = recentChannels.filter(group =>
       (group.channel.startsWith("feishu_") ? "feishu" : group.channel) === channel.id);
@@ -313,6 +319,7 @@ export function WorkspaceSidebar({
           label={channel.name}
           icon={icon}
           compact={compact}
+          current={active && (compact || !expanded || !selectedChild)}
           expanded={compact ? undefined : expanded}
           end={!compact && <Glyph inline icon={expanded ? IconChevronDown : IconChevronRight} />}
           onClick={() => {

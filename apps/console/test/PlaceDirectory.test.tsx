@@ -302,3 +302,43 @@ it("opens a valid place with no bindings using its handle alone and drops its na
   expect(host.textContent).toContain("此会话暂时不可用");
   expect(host.textContent).not.toContain(place.name);
 });
+
+it("keeps the conversation toolbar while pending and on timeout; retry ignores a late superseded response", async () => {
+  const place = { id: "slow", channel: "feishu_group", name: "DO" };
+  let finish!: (response: Response) => void;
+  http.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+    .mockResolvedValueOnce(ok({ items: [], place }));
+  await act(() => root.render(<PlaceView agent="test" placeId={place.id} viewer="member" navigation={<button>导航</button>}
+    renderGroup={vi.fn()} expired={expired} unavailable={first} />));
+  expect(host.querySelector(".workspace-toolbar")?.textContent).toBe("导航会话");
+  const signal = http.mock.calls[0][1]?.signal;
+  await act(() => vi.advanceTimersByTimeAsync(7999));
+  expect(host.querySelector(".place-loading")).not.toBeNull();
+  await act(() => vi.advanceTimersByTimeAsync(1));
+  expect(signal?.aborted).toBe(true);
+  expect(host.querySelector('[role="alert"]')?.textContent).toBe("暂时无法读取会话。");
+  expect(host.querySelector(".workspace-toolbar")?.textContent).toBe("导航会话");
+  await act(() => [...host.querySelectorAll("button")].find(el => el.textContent === "重试")!.click());
+  expect(host.querySelector("h1")?.textContent).toBe("DO");
+  await act(() => finish(ok({ items: [], place: { ...place, name: "旧的回复" } })));
+  expect(host.querySelector("h1")?.textContent).toBe("DO");
+  expect(http).toHaveBeenCalledTimes(2);
+});
+
+it("opens the same workflow detail from verified place bindings and keeps timers without a detail reference informational", async () => {
+  const place = { id: "release", channel: "feishu_group", name: "发布协作" };
+  const item = { place, standing: "active", lastRun: null };
+  const navigate = vi.fn();
+  http.mockResolvedValueOnce(ok({ place, items: [
+    { ...item, kind: "timer", name: "定时检查", id: "private-id", detailRef: "opaque/one" },
+    { ...item, kind: "workflow", name: "评审提醒", id: "event", standing: "paused" },
+    { ...item, kind: "timer", name: "旧记录", id: "do-not-link" },
+  ] }));
+  await act(() => root.render(<PlaceView agent="test" placeId={place.id} viewer="member" navigation={null}
+    navigate={navigate} expired={expired} unavailable={first} />));
+  const rows = host.querySelectorAll(".template-list-row");
+  expect([...rows].map(el => el.querySelector(".template-row-status")?.textContent)).toEqual(["运行中", "已暂停", "运行中"]);
+  expect([...rows].map(el => el.getAttribute("href"))).toEqual(["/a/test/workflows/opaque%2Fone", "/a/test/workflows/event", null]);
+  await act(() => (rows[0] as HTMLAnchorElement).click());
+  expect(navigate).toHaveBeenCalledWith("/a/test/workflows/opaque%2Fone");
+});

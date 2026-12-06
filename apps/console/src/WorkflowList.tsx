@@ -5,9 +5,9 @@ import { useWorkFeed } from "./WorkFeed";
 import { timeOf } from "./work";
 import { calendarDay } from "./workflow-date";
 import { dateTime, runStatus } from "./run-status";
-import { pauseNotice, trigger, usage, why } from "./workflow-display";
-import { readWorkflowListPage, workflowAttention, workflowDetailRef, type WorkflowPage, type WorkflowRow } from "./workflow-feed";
-import { Button, ListPage, ListRow, TabList, type Attention } from "./ui";
+import { pauseNotice, trigger, usage, why, workflowListStatus } from "./workflow-display";
+import { readWorkflowListPage, workflowDetailRef, type WorkflowPage, type WorkflowRow } from "./workflow-feed";
+import { Button, ListPage, ListRow, TabList } from "./ui";
 import { WorkspaceChannels } from "./workspace";
 
 type Kind = "all" | "timer" | "event";
@@ -34,30 +34,10 @@ function timerSchedule({ nextDueAt, repeatEverySeconds: seconds }: TimerListItem
   }
 }
 
-function listStatus(row: WorkflowRow): { text: string; attention?: Attention } {
-  if (row.status === "stopped") return { text: "已停止" };
-  if (row.status === "paused") return { text: "已暂停", attention: "unsure" };
-  if (row.kind === "timer") {
-    const attention = workflowAttention(row) === "viewer" ? "wait" : "unsure";
-    if (row.read.state === "partly_paused") return { text: "部分仓库暂停检查", attention };
-    if (row.read.state === "all_paused") {
-      const text = row.read.incomplete ? "可见仓库暂停检查" : attention === "wait" ? "待确认，未检查" : "等待处理，未检查";
-      return { text, attention };
-    }
-    if (row.read.incomplete) return { text: "部分状态待核实", attention: "unsure" };
-  } else {
-    const today = usage(row);
-    if (today.atLimit) return { text: today.label, attention: "unsure" };
-  }
-  const last = row.kind === "timer" ? row.lastRun : row.lastTurn;
-  const recent = last && runStatus(last.outcome);
-  return recent?.level ? { text: recent.label, attention: recent.level } : { text: "运行中" };
-}
-
 function priority(row: WorkflowRow) {
   if (row.status === "stopped") return 3;
   if (row.kind === "timer" && row.status === "active" && row.read.pausedCount && row.attention === "viewer") return 0;
-  if (listStatus(row).attention) return 1;
+  if (workflowListStatus(row).attention) return 1;
   return 2;
 }
 
@@ -87,7 +67,7 @@ function listHeading(rows: WorkflowRow[]) {
 }
 
 function rowView(row: WorkflowRow, channel?: string) {
-  const status = listStatus(row);
+  const status = workflowListStatus(row);
   if (row.kind === "timer") {
     const place = row.place;
     const prefix = place?.channel === "feishu_group" ? (channel ?? "") + "群" : place?.channel === "feishu_dm" ? (channel ?? "") + "私聊" : "";
