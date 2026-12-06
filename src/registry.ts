@@ -426,11 +426,17 @@ export class Registry extends DurableObject<Env> {
     // Takings that were given back, by their lease: so that an asking for one of them that arrives late takes nothing.
     this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS leases_returned (lease TEXT PRIMARY KEY, at INTEGER NOT NULL)");
     this.#addColumn("feishu_apps", "transport TEXT NOT NULL DEFAULT 'webhook'");
+    if (ctx.storage.sql.exec("SELECT 1 FROM sqlite_master WHERE name='person_links'").toArray().length)
+      PersonLinks.migrateOAuth(ctx.storage.sql);
     // Pre-renewal credentials used issued for their original consent time; preserve that fence across rotations.
     if (ctx.storage.sql.exec("SELECT 1 FROM sqlite_master WHERE type='table' AND name='person_oauth_credentials'").toArray().length &&
         this.#addColumn("person_oauth_credentials","authorized INTEGER"))
       ctx.storage.sql.exec("UPDATE person_oauth_credentials SET authorized=issued WHERE authorized IS NULL");
     if (ctx.storage.sql.exec("SELECT 1 FROM sqlite_master WHERE name='person_oauth_credentials'").toArray().length) {
+      if (ctx.storage.sql.exec("SELECT 1 FROM person_oauth_credentials WHERE status='quarantined' LIMIT 1").toArray().length) {
+        ctx.storage.transactionSync(()=>this.#links.releaseQuarantined());
+        ctx.waitUntil(this.#seeTo(Date.now()));
+      }
       ctx.storage.sql.exec("UPDATE person_oauth_credentials SET due=issued+86400000 WHERE status IN ('active','pending') AND due>issued+86400000");
       const next = ctx.storage.sql.exec<{at:number|null}>("SELECT min(due) AS at FROM person_oauth_credentials WHERE status='active' AND tenant IN (SELECT value FROM json_each(?))", JSON.stringify((env.PERSON_IDENTITY_LINKING ?? "").split(/[\s,]+/))).one().at;
       if (next !== null && isOn(env,"feishu")) ctx.waitUntil(this.#seeTo(Math.max(Date.now(), next)));
@@ -861,8 +867,14 @@ export class Registry extends DurableObject<Env> {
     await this.#renew.withdraw(tenant,JSON.stringify([app,org,subject]),Math.min(at,Date.now()),refresh);
   }
   async noteIdentityOrganization(tenant:string, app:string, org:string) {
-    if (linkingEnabled(this.env,tenant) && recordVerifiedOrganization(this.ctx.storage.sql,tenant,app,org))
-      await this.#seeTo(Date.now());
+    if (!linkingEnabled(this.env,tenant)) return;
+    const changed=this.ctx.storage.transactionSync(()=>{
+      if (!recordVerifiedOrganization(this.ctx.storage.sql,tenant,app,org)) return false;
+      if (this.ctx.storage.sql.exec("SELECT 1 FROM sqlite_master WHERE name='person_oauth_credentials'").toArray().length)
+        this.#links.releaseQuarantined();
+      return true;
+    });
+    if (changed) await this.#seeTo(Date.now());
   }
   #renewal?: IdentityRenewal;
   get #renew() {return this.#renewal ??= new IdentityRenewal(this.ctx.storage,this.env,this.#links,at=>this.#seeTo(at));}
@@ -1104,15 +1116,17 @@ export class Registry extends DurableObject<Env> {
   }
 
   async webMembers(session: string, tenant: string, change?: MemberChange) {
-    const result=manageMembers(this.ctx.storage, { kind: "session", hash: await digest(session) }, tenant, change);
-    if (change?.action==="remove" && "directory" in result) await this.#seeTo(Date.now());
-    return result;
+    const hash=await digest(session);
+    if (change?.action==="remove") {
+      const viewer=webViewer(this.ctx.storage.sql,hash);
+      if (canManageRole(viewer?.agents.find(agent=>agent.id===tenant)?.role)) await this.#seeTo(Date.now());
+    }
+    return manageMembers(this.ctx.storage, { kind: "session", hash }, tenant, change);
   }
 
   async adminWebMembers(tenant: string, change?: MemberChange) {
-    const result=manageMembers(this.ctx.storage, { kind: "platform" }, tenant, change);
-    if (change?.action==="remove" && "directory" in result) await this.#seeTo(Date.now());
-    return result;
+    // Platform removal is silent and has no identity notice to schedule.
+    return manageMembers(this.ctx.storage, { kind: "platform" }, tenant, change);
   }
 
   async acceptWebOwner(session: string, invite: string) {
