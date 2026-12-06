@@ -12,6 +12,7 @@ import {
   useDirectoryPage,
   placePath,
 } from "./PlaceDirectory";
+import { OAuthChannelSettings, OAuthIdentity, type ChannelConfig } from "./OAuthIdentity";
 import { ChatIdentityPanel } from "./ChatIdentityPanel";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Dialog } from "radix-ui";
@@ -405,12 +406,14 @@ export function App() {
   const agent = viewer?.agents.find((a) => a.id === (route?.agent ?? missingAgent));
   const membersPage = route?.page === "members";
   const settingsHome = route?.page === "settings";
+  const channelSettings = route?.page === "channel-settings";
   const githubSettings = route?.page === "github";
   const authorizations = route?.page === "authorizations";
   const accountSettings = route?.page === "account-settings";
   const inSettings = !!(
     membersPage ||
     settingsHome ||
+    channelSettings ||
     githubSettings ||
     authorizations ||
     accountSettings
@@ -462,6 +465,12 @@ export function App() {
       base + "/works" + (issuesOnly ? "?status=issues&page=" + page : page ? "?page=" + page : ""),
     );
   const canManage = canManageAgent(agent);
+  const oauthChannel = agent?.chat_channels.find(item => item.linking === "oauth");
+  const callbackChannel = params.get("identity_channel");
+  const validCallback = !params.has("identity_attempt") || (callbackChannel === oauthChannel?.id && !!params.get("identity_attempt"));
+  const configuration = useWorkFeed<ChannelConfig>(canManage && agent && oauthChannel && inSettings
+    ? "agents/" + encodeURIComponent(agent.id) + "/identity/oauth/" + encodeURIComponent(oauthChannel.id) + "/config" : null, refreshIdentity);
+  const managedChannel = !configuration.error && configuration.data?.redirect_uri ? oauthChannel : undefined;
   useEffect(() => {
     if (viewer && !invite && path === "/" && viewer.agents.length) {
       const last = viewer.agents.find((a) => a.id === localStorage.getItem("aoa.last-agent"));
@@ -550,6 +559,7 @@ export function App() {
       compact={compact}
       area={area}
       returnAddress={returnToWork(history.state?.settingsOrigin, viewer.navigationScope, agent?.id)}
+      managedChannel={managedChannel}
       membersPage={membersPage}
       key={viewer.email + "/" + base}
       path={placeId ? roomPath(placeId) : directoryRoute ? address : path.replace(/\/$/, "")}
@@ -582,7 +592,7 @@ export function App() {
       </Dialog.Trigger>
     </>
   );
-  const pageHasHeading = Boolean(worksPage || inSettings || workflowsPage);
+  const pageHasHeading = Boolean(worksPage || (inSettings && !(accountSettings && oauthChannel)) || workflowsPage);
   const pageTitle = directoryRoute
     ? "会话目录"
     : workflowsPage
@@ -592,7 +602,7 @@ export function App() {
         : area === "works"
           ? "全部工作"
           : area === "settings"
-            ? githubSettings
+            ? channelSettings ? "设置 · 渠道" : githubSettings
               ? "设置 · 渠道 · GitHub"
               : authorizations
                 ? "设置 · 我的授权"
@@ -712,6 +722,11 @@ export function App() {
               onExpired={refreshIdentity}
               works={works}
             />
+          ) : agent && channelSettings ? (
+            <FormPage headline={managedChannel && managedChannel.id === route.id ? managedChannel.display_name : undefined} contentClassName="workspace-settings-page">
+              {managedChannel && managedChannel.id === route.id && configuration.data ? <OAuthChannelSettings channel={managedChannel} config={configuration.data} /> :
+                canManage && oauthChannel && !configuration.error && !configuration.data ? <p role="status">正在读取渠道设置…</p> : <MissingPage workspace={agent.id} />}
+            </FormPage>
           ) : agent && githubSettings ? (
             <GitHubSettings
               name={agent.name}
@@ -732,7 +747,7 @@ export function App() {
               id={route.id}
             />
           ) : settingsHome || accountSettings ? (
-            <FormPage headline={accountSettings || !agent ? "账号" : "设置"} contentClassName="workspace-settings-page">
+            <FormPage headline={accountSettings && oauthChannel ? null : accountSettings || !agent ? "账号" : "设置"} contentClassName="workspace-settings-page">
               {agent && !accountSettings && (
                 <Panel title="渠道与授权">
                   <PanelRow
@@ -770,7 +785,11 @@ export function App() {
                   />
                 </Panel>
               )}
-              {accountSettings && agent && (
+              {accountSettings && agent && oauthChannel && !validCallback && <Panel inset title="账号关联"><PanelRow title="这次关联请求已过期。" action={<Button onClick={() => navigate(base + "/settings/account", true)}>重新开始关联</Button>} /></Panel>}
+              {accountSettings && agent && oauthChannel && validCallback && <OAuthIdentity
+                key={viewer.email + "/" + agent.id + "/" + (params.get("identity_attempt") ?? "")}
+                channel={oauthChannel} agent={agent.id} onExpired={refreshIdentity} attempt={params.get("identity_attempt")} navigate={navigate} />}
+              {accountSettings && agent && !oauthChannel && (
                 <ChatIdentityPanel
                   configuredChannels={channelNames}
                   key={agent.id}
@@ -780,15 +799,15 @@ export function App() {
                   onExpired={refreshIdentity}
                 />
               )}
-              <Panel title="账号">
+              <Panel inset={!!(accountSettings && oauthChannel)} title={accountSettings && oauthChannel ? "登录" : "账号"}>
                 <PanelRow
                   title={viewer.email}
-                  action={<Button onClick={() => navigate("/account/agents")}>我的 agent</Button>}
+                  action={<Button variant={accountSettings && oauthChannel ? "quiet" : "secondary"} onClick={() => navigate("/account/agents")}>我的 agent</Button>}
                 />
                 <PanelRow
                   title="退出当前账号"
                   action={
-                    <Button disabled={busy} onClick={logout}>
+                    <Button variant={accountSettings && oauthChannel ? "quiet" : "secondary"} disabled={busy} onClick={logout}>
                       退出登录
                     </Button>
                   }

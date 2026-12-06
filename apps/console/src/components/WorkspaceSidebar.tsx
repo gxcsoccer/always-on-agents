@@ -38,6 +38,7 @@ export function WorkspaceSidebar({
   compact,
   area,
   returnAddress,
+  managedChannel,
   membersPage,
   rooms,
   path,
@@ -56,6 +57,7 @@ export function WorkspaceSidebar({
   compact: boolean;
   area: "chat" | "works" | "settings" | "account";
   returnAddress: string;
+  managedChannel?: { id:string; display_name:string };
   membersPage?: boolean;
   rooms: WorkspaceRoom[];
   path: string;
@@ -165,6 +167,9 @@ export function WorkspaceSidebar({
                 current={path === base + "/settings/github"}
                 onClick={() => navigate(base + "/settings/github")}
               />
+              {managedChannel && <SidebarRow label={managedChannel.display_name} icon={IconMessages} compact={compact}
+                current={path === base + "/settings/channels/" + managedChannel.id}
+                onClick={() => navigate(base + "/settings/channels/" + managedChannel.id)} />}
             </div>
             {canManageAgent(agent) && (
               <SidebarRow
