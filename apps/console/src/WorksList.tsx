@@ -3,7 +3,8 @@ import { useEffect, useRef, useState } from "react";
 import { issueRunOutcomes, type Page, type WorkSummary as DirectoryWork } from "../../../src/channel-directory-types";
 import { DirectoryRetry, useDirectoryPage } from "./PlaceDirectory";
 import { RunDetails } from "./RunDetails";
-import { useWorkFeed } from "./WorkFeed";
+import { isFinishedWork, useWorkFeed } from "./WorkFeed";
+import { useMissingWorkCapability } from "./use-missing-work-capability";
 import { runStatus, sameRun, type RunTarget } from "./run-status";
 import { Action, Button, EmptyState, ListRow, TabList, type Attention } from "./ui";
 import { attentionFor, timeOf, WORK_PAGE_SIZE, type WorkSummary } from "./work";
@@ -31,7 +32,7 @@ type ListItem = {
 function legacyMatches(work: WorkSummary, filter: Filter) {
   if (filter === "all") return true;
   if (filter === "issues") return ["fail", "unsure"].includes(attentionFor(work) ?? "");
-  if (filter === "finished") return ["已完成", "已取消", "失败", "失去联系"].includes(work.state);
+  if (filter === "finished") return isFinishedWork(work);
   return ["排队中", "正在启动", "等待启动回执", "进行中"].includes(work.state);
 }
 
@@ -120,6 +121,8 @@ export function useWorkList({
   const [verifiedDirectory, setVerifiedDirectory] = useState<string>();
   const [refusal, setRefusal] = useState<{ identity: string; path: string; until: number }>();
   const [lastCount, setLastCount] = useState<{ identity: string; at: number; value: number | string }>();
+  const { missing, markMissing } = useMissingWorkCapability(viewer, agent);
+  const knownMissing = missing && !cursor;
   const needsCapability = filter !== "all" && !cursor && verifiedDirectory !== identity;
   const probe = needsCapability && capability === "missing";
   const query = new URLSearchParams();
@@ -128,7 +131,11 @@ export function useWorkList({
   const path = agent && !(needsCapability && capability === "pending")
     ? endpoint + (query.size ? "&" + query : "") : null;
   const blocked = refusal?.identity === identity && (refusal.path === path || Date.now() < refusal.until);
-  const request = useDirectoryPage<DirectoryPage>(viewer, blocked ? null : path, expired);
+  const request = useDirectoryPage<DirectoryPage>(viewer, blocked || knownMissing ? null : path, expired);
+  const rootNotFound = path === endpoint && request.status === 404;
+  useEffect(() => {
+    if (rootNotFound) markMissing();
+  }, [rootNotFound, markMissing]);
   useEffect(() => {
     if (path && request.status === 429 && request.retryAt !== undefined) {
       setRefusal({ identity, path, until: request.retryAt });
@@ -142,7 +149,7 @@ export function useWorkList({
       } }
     : request;
   const enabled = Array.isArray(read.data?.items) && !read.status;
-  const fallback = !cursor && !query.size && read.status === 404;
+  const fallback = knownMissing || rootNotFound;
   useEffect(() => {
     if (enabled) setVerifiedDirectory(identity);
     else if (!agent || read.status === 403 || read.status === 404) setVerifiedDirectory(undefined);
@@ -256,7 +263,7 @@ export function useWorkList({
         </div>
       ),
     };
-  const loadingFilter = (!read.data && !read.status) || (probe && enabled);
+  const loadingFilter = !fallback && ((!read.data && !read.status) || (probe && enabled));
   const limited = read.status === 429;
   if (!fallback && !loadingFilter && !limited && (!read.data || !Array.isArray(read.data.items) || read.status)) {
     return {

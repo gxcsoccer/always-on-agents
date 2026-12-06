@@ -299,6 +299,11 @@ it.each([401, 403, 404])("keeps a verified count through transient failure and c
     await act(() => vi.advanceTimersByTimeAsync(60_000));
     expect(host.textContent).toBe("");
     expect(expired).toHaveBeenCalledTimes(status === 401 ? 1 : 0);
+    if (status !== 404) {
+      fetcher.mockResolvedValueOnce(Response.json({ count: 4 }));
+      await act(() => vi.advanceTimersByTimeAsync(60_000));
+      expect(host.textContent).toBe("4");
+    }
   } finally {
     vi.useRealTimers();
   }
@@ -364,4 +369,80 @@ it("keeps calm work rows free of status words and describes the selected finishe
   await show("status=finished");
   expect(host.querySelector("h1")?.textContent).toBe("已经结束的工作");
   expect(host.querySelectorAll(".template-row-status .status-word")).toHaveLength(1);
+});
+
+it("remembers a missing root work directory across visits and filters only within the signed-in workspace", async () => {
+  fetcher.mockImplementation(async () => Response.json({ error: "unavailable" }, { status: 404 }));
+  const visit = (agent: string | undefined, viewer: string | undefined, query = "") =>
+    act(() => root.render(<DirectoryVisit agent={agent} viewer={viewer} query={query} />));
+  function DirectoryVisit({ agent, viewer, query }: { agent?: string; viewer?: string; query: string }) {
+    const list = useWorkList({ agent, viewer, params: new URLSearchParams(query), channels: [], capability: "missing",
+      page: 0, expired, navigate, legacy });
+    return <>{list.content}</>;
+  }
+  await visit("acme", "owner", "status=finished");
+  expect(host.textContent).toContain(row.title);
+  await visit(undefined, "owner");
+  await visit("acme", "owner", "status=finished");
+  expect(host.textContent).toContain(row.title);
+  expect(fetcher).toHaveBeenCalledTimes(1);
+  await visit("other", "owner");
+  await visit("acme", "owner");
+  expect(fetcher).toHaveBeenCalledTimes(2);
+  await visit("acme", "guest");
+  expect(fetcher).toHaveBeenCalledTimes(3);
+  await visit(undefined, undefined);
+  await visit("acme", "guest");
+  expect(fetcher).toHaveBeenCalledTimes(4);
+});
+
+it("continues to fetch the unfiltered directory after filtered or cursor-specific 404s", async () => {
+  fetcher.mockImplementation(async input => url(input).searchParams.size > 1
+    ? new Response(null, { status: 404 }) : Response.json({ items: [groupWork] }));
+  await show("status=finished");
+  expect(host.textContent).toContain("暂时无法读取工作列表");
+  await show("cursor=gone");
+  expect(host.textContent).toContain("返回全部工作");
+  await show();
+  expect(host.textContent).toContain(groupWork.title);
+  expect(fetcher).toHaveBeenCalledTimes(3);
+});
+
+it("stops missing badge probes across timers, settings and workspace switches and probes again after logout", async () => {
+  vi.useFakeTimers();
+  const visit = (agent?: string, viewer?: string, active = true) =>
+    act(() => root.render(<SessionBadge agent={agent} viewer={viewer} active={active} />));
+  function SessionBadge({ agent, viewer, active }: { agent?: string; viewer?: string; active: boolean }) {
+    const badge = useWorkBadge(agent, viewer, expired, active);
+    return <output>{badge?.unavailable ? "unavailable" : ""}</output>;
+  }
+  try {
+    fetcher.mockImplementation(async () => Response.json({ error: "unavailable" }, { status: 404 }));
+    await visit("acme", "owner");
+    await act(() => vi.advanceTimersByTimeAsync(120_000));
+    await visit("acme", "owner", false);
+    await visit("acme", "owner");
+    expect(host.textContent).toBe("unavailable");
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    await visit("other", "owner");
+    await visit("acme", "owner");
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    await visit("acme", "guest");
+    await visit(undefined, undefined);
+    await visit("acme", "guest");
+    expect(fetcher).toHaveBeenCalledTimes(4);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each([401, 403, 503])("can retry the same unfiltered root after a %s response", async status => {
+  fetcher.mockResolvedValueOnce(new Response(null, { status }))
+    .mockResolvedValueOnce(Response.json({ items: [groupWork] }));
+  await show();
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain("暂时无法读取工作列表");
+  expect(expired).toHaveBeenCalledTimes(status === 401 ? 1 : 0);
+  await act(() => [...host.querySelectorAll("button")].find(button => button.textContent === "重试")!.click());
+  expect(host.textContent).toContain(groupWork.title);
+  expect(fetcher).toHaveBeenCalledTimes(2);
 });

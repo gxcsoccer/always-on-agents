@@ -14,7 +14,8 @@ export function useWorkFeed<T>(
   path: string | null,
   onExpired: () => void,
   load?: (path: string, data: undefined, signal: AbortSignal, publish: (data: T) => void) => Promise<T>,
-  refreshIntervalMs = 5000,
+  refreshIntervalMs: number | false = 5000,
+  stopPollingWhen?: (data: T) => boolean,
 ) {
   const [state, setState] = useState<{ path: string; data?: T; complete?: boolean; loadingMore?: boolean; error?: string; status?: number }>();
   const [revision, setRevision] = useState(0);
@@ -32,8 +33,9 @@ export function useWorkFeed<T>(
     let timer: ReturnType<typeof setTimeout>;
     let reading = false;
     let nextFocusReadAt = 0;
+    let settled = false;
     async function read() {
-      if (!path || controller.signal.aborted || document.hidden || reading) return;
+      if (!path || controller.signal.aborted || document.hidden || reading || settled) return;
       clearTimeout(timer);
       reading = true;
       try {
@@ -45,6 +47,7 @@ export function useWorkFeed<T>(
             })
           : await api<T>(path, undefined, controller.signal);
         if (!controller.signal.aborted) {
+          settled = stopPollingWhen?.(data) === true;
           setState({ path, data, complete: true });
         }
       } catch (e) {
@@ -65,7 +68,8 @@ export function useWorkFeed<T>(
         }));
       } finally {
         reading = false;
-        if (!controller.signal.aborted) {
+        if (refreshIntervalMs === false) settled = true;
+        else if (!controller.signal.aborted && !settled) {
           nextFocusReadAt = Date.now() + refreshIntervalMs;
           timer = setTimeout(read, refreshIntervalMs);
         }
@@ -81,7 +85,7 @@ export function useWorkFeed<T>(
       clearTimeout(timer);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [path, onExpired, revision, load, refreshIntervalMs]);
+  }, [path, onExpired, revision, load, refreshIntervalMs, stopPollingWhen]);
   return {
     data: state?.path === path ? state?.data : undefined,
     loadingMore: state?.path === path && state?.loadingMore === true,
@@ -90,6 +94,14 @@ export function useWorkFeed<T>(
     refresh,
     invalidate,
   };
+}
+
+export function isFinishedWork(work: Pick<WorkDetail, "state">) {
+  return ["已完成", "失败", "已取消", "失去联系"].includes(work.state);
+}
+
+export function useWorkDetail(path: string, onExpired: () => void) {
+  return useWorkFeed<WorkDetail>(path, onExpired, undefined, 5000, isFinishedWork);
 }
 
 export function WorkView({
@@ -112,7 +124,7 @@ export function WorkView({
   onExpired: () => void;
 }) {
   const url = "agents/" + encodeURIComponent(agent) + "/works/" + encodeURIComponent(id);
-  const { data, error, status, refresh } = useWorkFeed<WorkDetail>(url, onExpired);
+  const { data, error, status, refresh } = useWorkDetail(url, onExpired);
   return (
     <>
       <WorkspaceToolbar
