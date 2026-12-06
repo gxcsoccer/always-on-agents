@@ -47,22 +47,25 @@ function ConfirmationCard({ record, channel, busy, confirm, cancel }: {
 }) {
   const heading = useRef<HTMLHeadingElement>(null);
   useEffect(() => { heading.current?.focus(); }, []);
+  const [avatarFailed, setAvatarFailed] = useState(false);
   const avatar = channelAvatar(record.chat_avatar_url);
   return <div className="identity-step">
     <h3 tabIndex={-1} ref={heading}>确认关联这两个账号？</h3>
     <PanelValue label="网页账号" value={record.web_account} />
     <PanelValue label={channel + "账号"} value={<span className="aoa-panel__title" style={{ alignItems: "center", flexWrap: "wrap" }}>
-      {avatar && <img src={avatar} alt="" width={24} height={24} style={{ borderRadius: "var(--aoa-radius-pill)" }} referrerPolicy="no-referrer" />}
+      <span className="aoa-avatar" aria-hidden="true">
+        {avatar && !avatarFailed ? <img src={avatar} alt="" width={24} height={24} referrerPolicy="no-referrer" onError={() => setAvatarFailed(true)} /> : Array.from(record.chat_account)[0]}
+      </span>
       {record.chat_account}{record.chat_second_name && <small>{record.chat_second_name}</small>}
     </span>} />
-    <p>请确认这是你本人的{channel}账号。</p>
+    <p style={{ color: "var(--aoa-ink)" }}>请确认这是你本人的{channel}账号。</p>
     <p>关联后，这里会显示你在{channel}中的授权和工作流。你可以撤销自己的授权、停止自己的工作流。私聊记录不会显示。</p>
     <div className="identity-actions"><Button variant="primary" disabled={busy} onClick={confirm}>确认关联</Button><Button variant="quiet" disabled={busy} onClick={cancel}>取消</Button></div>
   </div>;
 }
 
 function Unlink({ name, channel, busy, submit }: { name: string; channel: string; busy: boolean; submit: () => void }) {
-  return <Popover.Root><Popover.Trigger asChild><Button variant="quiet" disabled={busy}>解除关联</Button></Popover.Trigger>
+  return <Popover.Root><Popover.Trigger asChild><Button disabled={busy}>解除关联</Button></Popover.Trigger>
     <Popover.Portal><OverlaySurface><Popover.Content className="aoa-menu identity-step" align="end" sideOffset={4} collisionPadding={12} aria-label="解除账号关联">
       <h3>解除{channel}账号关联？</h3>
       <p>解除后，你将无法从这个网页账号查看「{name}」在{channel}中的授权和工作流。已有授权和工作流会保留。</p>
@@ -153,7 +156,7 @@ export function OAuthIdentity({ agent, channel, attempt, navigate, onExpired }: 
     {view.state === "linked" && <PanelRow title={view.name} description={<>已关联{title}{typeof view.time === "number" && Number.isFinite(view.time) &&
       <small> · {new Date(view.time).toLocaleString("zh-CN", { dateStyle: "medium", timeStyle: "short" })}</small>}</>}
       action={view.generation ? <Unlink name={view.name} channel={channel.display_name} busy={busy} submit={() => void act("unlink")} /> :
-        <Button variant="quiet" onClick={() => refresh(value => value + 1)}>重新核对关联</Button>} />}
+        <Button onClick={() => refresh(value => value + 1)}>重新核对关联</Button>} />}
     {view.state === "confirmation" && <ConfirmationCard record={view.record} channel={channel.display_name} busy={busy} confirm={() => void act("confirm")} cancel={() => void act("cancel")} />}
     {view.state === "error" && <PanelRow title={view.message} action={<Button variant="quiet" onClick={() => { if (attempt) navigate(accountPage, true); else refresh(value => value + 1); }}>重新开始关联</Button>} />}
   </Panel>;
@@ -173,6 +176,7 @@ export function OAuthChannelSettings({ channel, config }: { channel: LinkingChan
       {config.installed && <PanelValue label="安装状态" value="已安装" />}
       <PanelValue label="事件投递" value={<StatusWord level={connected === true ? undefined : "unsure"}>{connected === true && <Glyph inline icon={IconCheck} />}
         {connected === true ? "已连接" : connected === false ? "未连接" : "未知"}</StatusWord>} />
+      {connected == null && <p>暂时无法确认事件是否送达。</p>}
       </div>
     </Panel>
     <Panel inset title="账号关联">

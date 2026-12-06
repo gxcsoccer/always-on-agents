@@ -592,7 +592,7 @@ export function App() {
       </Dialog.Trigger>
     </>
   );
-  const pageHasHeading = Boolean(worksPage || (inSettings && !(accountSettings && oauthChannel)) || workflowsPage);
+  const pageHasHeading = Boolean(worksPage || (inSettings && !channelSettings && !(accountSettings && oauthChannel)) || workflowsPage);
   const pageTitle = directoryRoute
     ? "会话目录"
     : workflowsPage
@@ -602,7 +602,7 @@ export function App() {
         : area === "works"
           ? "全部工作"
           : area === "settings"
-            ? channelSettings ? "设置 · 渠道" : githubSettings
+            ? channelSettings ? "设置 · " + (managedChannel?.id === route?.id ? managedChannel?.display_name ?? "渠道" : "渠道") : githubSettings
               ? "设置 · 渠道 · GitHub"
               : authorizations
                 ? "设置 · 我的授权"
@@ -723,7 +723,7 @@ export function App() {
               works={works}
             />
           ) : agent && channelSettings ? (
-            <FormPage headline={managedChannel && managedChannel.id === route.id ? managedChannel.display_name : undefined} contentClassName="workspace-settings-page">
+            <FormPage headlineInToolbar headline={pageTitle} contentClassName="workspace-settings-page">
               {managedChannel && managedChannel.id === route.id && configuration.data ? <OAuthChannelSettings channel={managedChannel} config={configuration.data} /> :
                 canManage && oauthChannel && !configuration.error && !configuration.data ? <p role="status">正在读取渠道设置…</p> : <MissingPage workspace={agent.id} />}
             </FormPage>
@@ -747,7 +747,7 @@ export function App() {
               id={route.id}
             />
           ) : settingsHome || accountSettings ? (
-            <FormPage headline={accountSettings && oauthChannel ? null : accountSettings || !agent ? "账号" : "设置"} contentClassName="workspace-settings-page">
+            <FormPage headlineInToolbar={!!(accountSettings && oauthChannel)} headline={accountSettings || !agent ? "账号" : "设置"} contentClassName="workspace-settings-page">
               {agent && !accountSettings && (
                 <Panel title="渠道与授权">
                   <PanelRow
@@ -802,12 +802,12 @@ export function App() {
               <Panel inset={!!(accountSettings && oauthChannel)} title={accountSettings && oauthChannel ? "登录" : "账号"}>
                 <PanelRow
                   title={viewer.email}
-                  action={<Button variant={accountSettings && oauthChannel ? "quiet" : "secondary"} onClick={() => navigate("/account/agents")}>我的 agent</Button>}
+                  action={<Button onClick={() => navigate("/account/agents")}>我的 agent</Button>}
                 />
                 <PanelRow
                   title="退出当前账号"
                   action={
-                    <Button variant={accountSettings && oauthChannel ? "quiet" : "secondary"} disabled={busy} onClick={logout}>
+                    <Button disabled={busy} onClick={logout}>
                       退出登录
                     </Button>
                   }

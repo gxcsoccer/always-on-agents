@@ -45,10 +45,10 @@ export function ListPage({ detail, toolbar, ...props }: PageProps & { detail?: R
   return <>{shellHeader}{detail ? <div className="run-layout" data-open>{page}{detail}</div> : page}</>;
 }
 
-export function FormPage(props: PageProps) {
+export function FormPage({ headlineInToolbar, ...props }: PageProps & { headlineInToolbar?: boolean }) {
   return (
     <section className="aoa template-page" data-template="form">
-      <PageContent {...props} />
+      <PageContent {...props} headline={headlineInToolbar ? null : props.headline} />
     </section>
   );
 }

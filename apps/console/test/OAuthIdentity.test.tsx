@@ -1,7 +1,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { OAuthIdentity } from "../src/OAuthIdentity";
+import { OAuthChannelSettings, OAuthIdentity } from "../src/OAuthIdentity";
 
 const channel = { id: "feishu", display_name: "飞书", linking: "oauth" } as const;
 const base = "/v1/web/agents/w/identity/oauth/feishu/";
@@ -72,4 +72,30 @@ it("keeps an expired cancel attempt on the refusal screen until the member resta
   await click("重新开始关联");
   expect(navigate).toHaveBeenCalledWith("/a/w/settings/account", true);
   expect(fetchMock).toHaveBeenCalledTimes(2);
+});
+
+it("falls back to the account initial when the provider avatar fails", async () => {
+  reply({ ...record, chat_avatar_url: "https://sample.invalid/avatar", chat_second_name: "Cheng" });
+  await mount();
+  const image = host.querySelector("img");
+  expect(image?.referrerPolicy).toBe("no-referrer");
+  expect(image?.width).toBe(24);
+  await act(async () => image!.dispatchEvent(new Event("error")));
+  expect(host.querySelector("img")).toBeNull();
+  expect(host.querySelector(".aoa-avatar")?.textContent).toBe("阿");
+  expect(host.textContent).toContain("Cheng");
+});
+it("copies the exact configured redirect URL and explains unknown delivery", async () => {
+  const uri = "https://sample.invalid/v1/identity/feishu/oauth/callback";
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal("navigator", Object.create(window.navigator, { clipboard: { value: { writeText } } }));
+  await act(async () => root.render(<OAuthChannelSettings channel={channel} config={{
+    redirect_uri: uri, installed: true, delivery: { connected: null, observed_at: null },
+  }} />));
+  expect(host.textContent).toContain("暂时无法确认事件是否送达。");
+  const button = host.querySelector<HTMLButtonElement>('button[aria-label="复制"]');
+  expect(button).toBeTruthy();
+  await act(async () => button!.click());
+  expect(writeText).toHaveBeenCalledWith(uri);
+  expect(host.querySelector('button[aria-label="已复制"]')).toBeTruthy();
 });
