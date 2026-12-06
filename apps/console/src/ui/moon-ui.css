@@ -264,6 +264,7 @@
 
 /* ── 对话 ─────────────────────────────────────────── */
 .aoa-msg {
+  min-width: 0;
   display: grid;
   grid-template-columns: 24px minmax(0, 1fr);
   column-gap: var(--aoa-space-3);
@@ -863,6 +864,7 @@
   gap: var(--aoa-space-2);
 }
 .aoa .aoa-statusline button {
+  padding-inline: 0;
   display: inline-flex;
   align-items: center;
   min-height: 28px;
