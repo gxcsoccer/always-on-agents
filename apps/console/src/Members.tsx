@@ -54,8 +54,9 @@ export function Members({
     }
   }
   const failure = useCallback(
-    (e: unknown) => {
-      if (e instanceof ApiError && [401, 403, 404].includes(e.status)) {
+    (e: unknown, operation: "read" | "change") => {
+      // A change may be forbidden for one target while the viewer can still read the directory.
+      if (e instanceof ApiError && (e.status === 401 || e.status === 404 || (operation === "read" && e.status === 403))) {
         setDirectory(undefined);
         setEmail("");
         setForm(undefined);
@@ -78,7 +79,7 @@ export function Members({
           if (signal) setError("");
         }
       } catch (e) {
-        if (!signal?.aborted) failure(e);
+        if (!signal?.aborted) failure(e, "read");
       }
     },
     [url, failure],
@@ -129,7 +130,7 @@ export function Members({
         form.kind === "invite" ? "邀请已保存。对方用这个 Gmail 登录即可加入。" : "成员列表已更新。",
       );
     } catch (e) {
-      failure(e);
+      failure(e, "change");
       if (e instanceof ApiError && e.status === 409) await load();
     } finally {
       setBusy(false);

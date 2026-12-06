@@ -28,11 +28,10 @@ function show(query = "", viewer = "member") {
         viewer={viewer}
         expired={expired}
         unavailable={navigate}
-        renderGroup={(verified, fallback, firstReadAt) => (
+        renderGroup={(verified, fallback) => (
           <GroupRoom
             agent="acme"
             fallback={fallback}
-            firstReadAt={firstReadAt}
             place={verified}
             name="安溥"
             viewer={viewer}
@@ -280,7 +279,7 @@ it("keeps the group filter across list pages and renders receiptless work as a p
   expect(navigate).toHaveBeenCalledWith("/a/acme/works?place=group-a&groupPage=page-two");
 });
 
-it("shares the first eight seconds across bindings and group history, with a fresh budget on retry", async () => {
+it("gives history a full eight seconds after a slow bindings read, with a fresh budget on retry", async () => {
   vi.useFakeTimers();
   try {
     fetcher.mockImplementationOnce(() => new Promise(resolve => {
@@ -288,6 +287,10 @@ it("shares the first eight seconds across bindings and group history, with a fre
     })).mockImplementationOnce(() => new Promise(() => {}))
       .mockImplementation(async () => Response.json({ items: [] }));
     await show();
+    await act(() => vi.advanceTimersByTimeAsync(7000));
+    expect(fetcher.mock.calls.map(([url]) => url)).toEqual([
+      "/v1/web/agents/acme/bindings?place=group-a", "/v1/web/agents/acme/places/group-a/messages",
+    ]);
     await act(() => vi.advanceTimersByTimeAsync(7999));
     expect(host.querySelector(".place-loading")).not.toBeNull();
     await act(() => vi.advanceTimersByTimeAsync(1));
@@ -296,6 +299,51 @@ it("shares the first eight seconds across bindings and group history, with a fre
     await act(() => [...host.querySelectorAll("button")].find(button => button.textContent === "重试")!.click());
     expect(host.querySelector(".workspace-toolbar h1")?.textContent).toBe(place.name);
   } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each([200, 403])("keeps the admitted group visible while refreshing, then applies HTTP %s", async status => {
+  vi.useFakeTimers();
+  const hidden = vi.spyOn(document, "hidden", "get");
+  try {
+    let refreshing = false;
+    let finishBindings!: (res: Response) => void;
+    let finishHistory!: (res: Response) => void;
+    const history = (text: string) => Response.json({
+      items: [{ id: "m1", at: 1, author: "person", kind: "message", text }],
+    });
+    fetcher.mockImplementation(async input => {
+      const url = String(input);
+      if (url.includes("/bindings?")) return refreshing
+        ? new Promise(resolve => { finishBindings = resolve; }) : Response.json({ place, items: [] });
+      if (url.endsWith("/messages")) return refreshing
+        ? new Promise(resolve => { finishHistory = resolve; }) : history("原来的消息");
+      return Response.json({ items: [] });
+    });
+    await show();
+    expect(host.textContent).toContain("原来的消息");
+    refreshing = true;
+    await act(async () => {
+      hidden.mockReturnValue(true);
+      document.dispatchEvent(new Event("visibilitychange"));
+      await vi.advanceTimersByTimeAsync(5 * 60_000);
+      hidden.mockReturnValue(false);
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await act(() => vi.advanceTimersByTimeAsync(9000));
+    expect(host.querySelector(".workspace-toolbar h1")?.textContent).toBe(place.name);
+    expect(host.textContent).toContain("原来的消息");
+    expect(host.querySelector('[role="alert"], .place-loading')).toBeNull();
+    await act(async () => {
+      finishBindings(Response.json({ place, items: [] }));
+      finishHistory(status === 200 ? history("更新后的消息") : new Response(null, { status }));
+    });
+    expect(host.textContent).toContain(status === 200 ? "更新后的消息" : "找不到这个页面");
+    expect(host.textContent).not.toContain("原来的消息");
+    if (status === 403) expect(host.textContent).not.toContain(place.name);
+  } finally {
+    hidden.mockRestore();
     vi.useRealTimers();
   }
 });

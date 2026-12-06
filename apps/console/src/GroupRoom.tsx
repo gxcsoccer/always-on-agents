@@ -50,7 +50,6 @@ type GroupWork = {
 
 type Props = {
   fallback?: ReactNode;
-  firstReadAt?: number;
   place: Place;
   agent: string;
   name: string;
@@ -80,7 +79,6 @@ function useGroupReads(
   { agent, viewer, params, expired }: ReadProps,
   placeId: string | undefined,
   section: View,
-  firstReadAt?: number,
 ) {
   const root = "agents/" + encodeURIComponent(agent);
   const base = "/a/" + encodeURIComponent(agent);
@@ -115,7 +113,7 @@ function useGroupReads(
           "/messages" +
           (older("messages") ? "?" + older("messages") : "")
       : null,
-    expired, { ...placeReadDeadline, firstReadAt },
+    expired, placeReadDeadline,
   );
   // Links appear only after the corresponding scoped list has actually admitted the viewer.
   const list = (suffix: string, view: string) =>
@@ -195,7 +193,6 @@ export function GroupRoom(props: Props) {
     props,
     place.id,
     "messages",
-    props.firstReadAt,
   );
   const latest = useDirectoryPage<Page<GroupMessage>>(props.viewer,
     cursor && history.status === 404 ? "agents/"+encodeURIComponent(agent)+"/places/"+encodeURIComponent(place.id)+"/messages" : null, expired, placeReadDeadline);

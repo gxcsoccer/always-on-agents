@@ -1,6 +1,6 @@
 import { MissingPage } from "./MissingPage";
 import { Action } from "./ui/controls";
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useEffectEvent, useRef, useState, type ReactNode } from "react";
 import type { BindingsPage, Place, PlacesPage } from "../../../src/channel-directory-types";
 import { WorkspaceToolbar } from "./components/WorkspaceToolbar";
 import { api, ApiError } from "./api";
@@ -62,12 +62,12 @@ export function useDirectoryPage<T>(
   viewer: string | undefined,
   path: string | null,
   expired: () => void,
-  { active = true, minInterval = 0, timeoutMs, firstReadAt }: { active?: boolean; minInterval?: number; timeoutMs?: number; firstReadAt?: number } = {},
+  { active = true, minInterval = 0, timeoutMs }: { active?: boolean; minInterval?: number; timeoutMs?: number } = {},
 ) {
-  const initialReadStartedAt = useRef(firstReadAt);
   const lastRead = useRef<{ key: string; revision: number; at: number }>(undefined);
   const key = JSON.stringify([viewer, path]);
   const [state, setState] = useState<DirectoryState<T>>();
+  const hasPage = useEffectEvent((readKey: string) => state?.key === readKey && state.data !== undefined);
   const retainedUntil = state?.key === key && state.viewerQuota && state.verifiedAt !== undefined
     ? state.verifiedAt + quotaDisplayMs : undefined;
   useEffect(() => {
@@ -120,14 +120,12 @@ export function useDirectoryPage<T>(
       const controller = new AbortController();
       pending = controller;
       const verifiedAt = Date.now();
-      if (timeoutMs) {
-        // Bindings and the first group-history read share the visible loading deadline.
-        const remaining = Math.max(0, (initialReadStartedAt.current ?? verifiedAt) + timeoutMs - verifiedAt);
-        initialReadStartedAt.current = undefined;
+      // Only an empty page needs a loading deadline. An admitted page stays visible until its refresh resolves.
+      if (timeoutMs && !hasPage(key)) {
         timeout = setTimeout(() => {
           controller.abort();
           setState({ key, status: 408 });
-        }, remaining);
+        }, timeoutMs);
       }
       hasRead = true;
       try {
@@ -279,7 +277,7 @@ export function PlaceView({
   viewer: string;
   expired: () => void;
   unavailable: () => void;
-  renderGroup?: (place: Place, fallback: ReactNode, firstReadAt?: number) => ReactNode;
+  renderGroup?: (place: Place, fallback: ReactNode) => ReactNode;
   onPlace?: (place: Place | null) => void;
   navigate?: (path: string) => void;
 }) {
@@ -304,7 +302,7 @@ export function PlaceView({
     if (!data) return <PlaceReadState navigation={navigation} read={read} />;
   }
   if (place?.channel === "feishu_group" && place.groupMessages && renderGroup)
-    return renderGroup(place, <PlaceView {...{ agent, placeId, navigation, viewer, expired, unavailable, navigate }} />, read.verifiedAt);
+    return renderGroup(place, <PlaceView {...{ agent, placeId, navigation, viewer, expired, unavailable, navigate }} />);
   const empty = data && !read.status && !data.items.length && !data.incomplete && !data.nextCursor;
   return (
     <>

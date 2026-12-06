@@ -21,7 +21,7 @@ afterEach(async () => {
   vi.unstubAllGlobals();
   vi.useRealTimers();
 });
-const render = () => act(async () => root.render(<Members agent="acme" role="owner" viewerEmail="owner@gmail.com" onExpired={expired} />));
+const render = (role: "admin" | "owner" = "owner") => act(async () => root.render(<Members agent="acme" role={role} viewerEmail="owner@gmail.com" onExpired={expired} />));
 async function tab(label: string) {
   const button = [...host.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find(el => el.textContent === label)!;
   expect(button.disabled).toBe(false);
@@ -63,17 +63,20 @@ it.each([403, 404])("clears a denied directory and retries only on request after
   expect(host.querySelector('[role="alert"]')).toBeNull();
 });
 
-it("closes a sensitive confirmation if its mutation loses permission", async () => {
-  http.mockResolvedValueOnce(Response.json(directory)).mockResolvedValueOnce(denied(403));
-  await render();
+it("keeps the directory and shows the server's action-specific rejection for a mutation 403", async () => {
+  const message = "当前账号不能更改这位成员。";
+  http.mockResolvedValueOnce(Response.json(directory)).mockResolvedValueOnce(Response.json({ error: message }, { status: 403 }));
+  await render("admin");
   await act(async () => button("移除").click());
-  expect(document.querySelector('[role="dialog"]')?.textContent).toContain("sample@gmail.com");
   await act(async () => button("移除成员").click());
+  expect(document.querySelector('[role="dialog"] [role="alert"]')?.textContent).toBe(message);
+  expect(host.querySelector(".member-table")?.textContent).toContain("sample@gmail.com");
   expect(expired).not.toHaveBeenCalled();
-  expect(document.querySelector('[role="dialog"]')).toBeNull();
-  expect(document.body.textContent).not.toContain("sample@gmail.com");
-  expect(host.querySelector('[role="alert"]')).not.toBeNull();
-  expect(http).toHaveBeenCalledTimes(2);
+  expect(http.mock.calls.map(([, init]) => init?.method)).toEqual(["GET", "POST"]);
+  http.mockResolvedValueOnce(denied(403));
+  await act(async () => button("取消").click());
+  expect(host.querySelector(".member-table")).toBeNull();
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain("暂时无法查看成员名单");
 });
 
 it("refreshes the identity when the session expires", async () => {
