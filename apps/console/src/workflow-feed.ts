@@ -1,12 +1,14 @@
 import type { Page } from "../../../src/channel-directory-types";
 import type {
+  TimerDetail,
+  TimerListItem,
   TimerRepository,
   WorkflowFeedDetail,
   WorkflowFeedItem,
 } from "../../../src/workflow-types";
-import { api } from "./api";
+import { api, apiResponse } from "./api";
 
-type Attention = "viewer" | "other" | null;
+type Attention = TimerListItem["attention"];
 export type WorkflowRow = WorkflowFeedItem & { attention?: Attention };
 export type WorkflowPage = Page<WorkflowRow>;
 
@@ -18,10 +20,46 @@ export function workflowDetailRef(row: WorkflowRow): string {
   return row.kind === "timer" ? row.detailRef : row.id;
 }
 
-export function repositoryConfirmation(row: TimerRepository) {
-  if (row.resumeVia === "original_entry") return { via: "original_entry" } as const;
-  if (row.can.resume && row.resume) return { via: "current_entry", facts: row.resume } as const;
+export function timerRepositoryAction(row: TimerRepository) {
+  if (row.next === "resume_here" && row.resume)
+    return { kind: "resume", itemRef: row.resume.itemRef, facts: row.resume } as const;
+  if ((row.next === "request_prompt" || row.next === "reply_to_prompt") && row.itemRef)
+    return { kind: "request-prompt", itemRef: row.itemRef } as const;
   return null;
+}
+
+type TimerActionKind = NonNullable<ReturnType<typeof timerRepositoryAction>>["kind"];
+
+/** Reuse the displayed revision and the key for this user attempt, including after a lost response. */
+export async function submitTimerRepositoryAction(
+  agent: string,
+  timer: TimerDetail,
+  repository: string,
+  intent: TimerActionKind,
+  key: string,
+  signal: AbortSignal,
+): Promise<"queued" | "resumed"> {
+  const row = timer.read.repositories.find((item) => item.repo === repository);
+  const action = row && timerRepositoryAction(row);
+  if (action?.kind !== intent) throw new Error("当前记录无法执行这个操作，请刷新后再试。");
+  const path = [
+    "agents",
+    agent,
+    "workflows",
+    timer.detailRef,
+    "timer-reads",
+    action.itemRef,
+    intent,
+  ]
+    .map(encodeURIComponent)
+    .join("/");
+  const { data, status } = await apiResponse<{ state?: string }>(path, {}, signal, {
+    method: "POST",
+    headers: { "If-Match": '"' + timer.etag + '"', "Idempotency-Key": key },
+  });
+  if (intent === "request-prompt" && status === 202 && data?.state === "queued") return "queued";
+  if (intent === "resume" && status === 200 && data?.state === "resumed") return "resumed";
+  throw new Error("暂时无法确认操作结果，请刷新查看当前状态。");
 }
 
 export function readWorkflowDetail(agent: string, ref: string, signal: AbortSignal) {

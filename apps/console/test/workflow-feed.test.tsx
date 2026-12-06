@@ -1,9 +1,10 @@
 import { afterEach, expect, it, vi } from "vitest";
-import type { TimerDetail } from "../../../src/workflow-types";
+import type { TimerDetail, TimerRepository, WorkflowItem } from "../../../src/workflow-types";
 import {
   readWorkflowDetail,
   readWorkflowPage,
-  repositoryConfirmation,
+  submitTimerRepositoryAction,
+  timerRepositoryAction,
   workflowAttention,
   workflowDetailRef,
   type WorkflowPage,
@@ -15,11 +16,12 @@ const timer: TimerDetail = {
   detailRef: "a".repeat(64),
   name: "每日发布巡检",
   status: "active",
+  attention: "viewer",
   schedule: { nextDueAt: 900_000, repeatEverySeconds: 86_400 },
   isSetter: false,
   setter: null,
   lastRun: null,
-  etag: "visible-revision",
+  etag: "c".repeat(64),
   read: {
     state: "all_paused",
     totalCount: 1,
@@ -34,7 +36,9 @@ const timer: TimerDetail = {
         reason: "awaiting_confirmation",
         firstPausedAt: 100,
         notice: "delivered",
-        resumeVia: "original_entry",
+        next: "reply_to_prompt",
+        itemRef: "b".repeat(64),
+        promptExpiresAt: 1_800_000_000_000,
         can: { resume: false },
         resume: null,
       },
@@ -91,17 +95,156 @@ it("reads an off-page timer directly with its scoped ref and preserves the visib
   expect(detail).toEqual(timer);
 });
 it("uses the list attention hint directly, including a missing hint and explicit null", () => {
-  expect(workflowAttention({ ...timer, isSetter: true })).toBe("other");
+  const event: WorkflowItem = {
+    id: "event",
+    name: "发布",
+    playbook: "",
+    status: "active",
+    generation: 1,
+    scope: { kind: "chat", id: "group", name: "发布" },
+    createdBy: { memberId: "member" },
+    limits: { dailyTokens: 0, hopLimit: 1, windowMs: 1000 },
+    usageToday: { tokens: 0, turns: 0 },
+    trigger: { kind: "event", events: [] },
+    runsAs: { kind: "public" },
+    can: { stop: false },
+  };
+  expect(workflowAttention(event)).toBe("other");
   expect(workflowAttention({ ...timer, attention: null })).toBeNull();
   expect(workflowAttention({ ...timer, attention: "other" })).toBe("other");
   expect(workflowAttention({ ...timer, attention: "viewer" })).toBe("viewer");
 });
-it("keeps original-chat confirmation distinct from a native setter's permitted action", () => {
-  const row = timer.read.repositories[0];
-  expect(repositoryConfirmation(row)).toEqual({ via: "original_entry" });
-  const facts = { itemRef: "b".repeat(64), basis: "public" as const, repoId: 91 };
-  const native = { ...row, resumeVia: undefined, can: { resume: true }, resume: facts };
-  expect(repositoryConfirmation(native)).toEqual({ via: "current_entry", facts });
-  expect(repositoryConfirmation({ ...native, can: { resume: false } })).toBeNull();
-  expect(repositoryConfirmation({ ...native, resume: null })).toBeNull();
+const row = timer.read.repositories[0];
+const facts = { itemRef: "d".repeat(64), basis: "public" as const, repoId: 91 };
+const native: TimerRepository = { ...row, next: "resume_here", resume: facts };
+const detailWith = (repo: TimerRepository): TimerDetail => ({
+  ...timer,
+  read: { ...timer.read, repositories: [repo] },
 });
+const post = (repo = row, intent: "request-prompt" | "resume" = "request-prompt") =>
+  submitTimerRepositoryAction(
+    "acme",
+    detailWith(repo),
+    repo.repo,
+    intent,
+    "one-user-attempt",
+    freshSignal(),
+  );
+
+it.each(["wait_for_delivery", "wait_for_access", "wait_for_other", null] as const)(
+  "offers no mutation when the server says %s even with visible handles",
+  async (next) => {
+    const http = servePages([]);
+    const waiting = { ...native, can: { resume: true }, next };
+    expect(timerRepositoryAction(waiting)).toBeNull();
+    await expect(post(waiting)).rejects.toThrow("当前记录");
+    expect(http).not.toHaveBeenCalled();
+  },
+);
+it.each(["reply_to_prompt", "request_prompt"] as const)(
+  "can request a fresh chat prompt for %s",
+  async (next) => {
+    const http = vi
+      .fn<typeof fetch>()
+      .mockImplementation(async () => Response.json({ state: "queued" }, { status: 202 }));
+    vi.stubGlobal("fetch", http);
+    const prompt = { ...native, next };
+    expect(timerRepositoryAction(prompt)).toEqual({ kind: "request-prompt", itemRef: row.itemRef });
+    expect(await post(prompt)).toBe("queued");
+    expect(await post(prompt)).toBe("queued");
+    expect(http).toHaveBeenCalledTimes(2);
+    for (const [url, init] of http.mock.calls) {
+      expect(url).toBe(
+        "/v1/web/agents/acme/workflows/" +
+          timer.detailRef +
+          "/timer-reads/" +
+          row.itemRef +
+          "/request-prompt",
+      );
+      expect(init).toMatchObject({
+        method: "POST",
+        body: "{}",
+        headers: {
+          "If-Match": '"' + timer.etag + '"',
+          "Idempotency-Key": "one-user-attempt",
+          "X-AOA-Web": "1",
+        },
+      });
+    }
+    await expect(post(prompt, "resume")).rejects.toThrow("当前记录");
+    await expect(post({ ...prompt, itemRef: undefined })).rejects.toThrow("当前记录");
+    expect(http).toHaveBeenCalledTimes(2);
+  },
+);
+it("submits native resume only with matching next and explicit repository facts", async () => {
+  const http = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ state: "resumed" }));
+  vi.stubGlobal("fetch", http);
+  expect(timerRepositoryAction(native)).toEqual({ kind: "resume", itemRef: facts.itemRef, facts });
+  expect(await post(native, "resume")).toBe("resumed");
+  expect(http.mock.calls[0][0]).toBe(
+    "/v1/web/agents/acme/workflows/" +
+      timer.detailRef +
+      "/timer-reads/" +
+      facts.itemRef +
+      "/resume",
+  );
+  await expect(post(native)).rejects.toThrow("当前记录");
+  await expect(post({ ...native, resume: null }, "resume")).rejects.toThrow("当前记录");
+  await expect(
+    submitTimerRepositoryAction("acme", timer, "unlisted", "request-prompt", "k", freshSignal()),
+  ).rejects.toThrow("当前记录");
+  expect(http).toHaveBeenCalledTimes(1);
+});
+it.each([
+  [200, "queued"],
+  [202, "delivered"],
+  [200, "resumed"],
+] as const)(
+  "does not report a successful prompt for an unexpected %i/%s receipt",
+  async (status, state) => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json({ state }, { status })));
+    await expect(post()).rejects.toThrow("暂时无法确认操作结果");
+  },
+);
+it.each([403, 404, 409, 412, 503])(
+  "returns status %i without issuing another request",
+  async (status) => {
+    const http = vi.fn().mockResolvedValue(Response.json({}, { status }));
+    vi.stubGlobal("fetch", http);
+    await expect(post()).rejects.toMatchObject({ status, retryAt: undefined });
+    expect(http).toHaveBeenCalledTimes(1);
+  },
+);
+const now = Date.UTC(2026, 11, 5, 12);
+it.each([
+  ["37", undefined, now + 37_000],
+  ["0", undefined, now],
+  [new Date(now + 13_000).toUTCString(), undefined, now + 13_000],
+  ["5", now + 20_000, now + 20_000],
+  [undefined, now + 9000, now + 9000],
+  ["1.5", undefined, undefined],
+  ["-1", undefined, undefined],
+  ["later", undefined, undefined],
+  [undefined, undefined, undefined],
+] as const)(
+  "propagates the real retry deadline for header %s and body %s",
+  async (header, retry_at, expected) => {
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    try {
+      const http = vi.fn().mockResolvedValue(
+        Response.json(
+          { retry_at },
+          {
+            status: 429,
+            headers: header === undefined ? {} : { "Retry-After": header },
+          },
+        ),
+      );
+      vi.stubGlobal("fetch", http);
+      await expect(post()).rejects.toMatchObject({ status: 429, retryAt: expected });
+      expect(http).toHaveBeenCalledTimes(1);
+    } finally {
+      clock.mockRestore();
+    }
+  },
+);
