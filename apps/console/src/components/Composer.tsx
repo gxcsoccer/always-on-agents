@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { QuoteText } from "../Prose";
 import { WorkbenchIcon } from "./WorkbenchIcon";
 import { IconButton } from "./IconButton";
 
@@ -6,6 +7,7 @@ export function Composer({
   name,
   quote,
   quoteId,
+  quoteMarkdown,
   clearQuote,
   send,
   initial,
@@ -15,6 +17,7 @@ export function Composer({
   name: string;
   quote?: string;
   quoteId?: string;
+  quoteMarkdown?: boolean;
   clearQuote?: () => void;
   send: (text: string, id: string) => Promise<void>;
   initial?: { text: string };
@@ -43,6 +46,10 @@ export function Composer({
       el.style.height = Math.min(220, el.scrollHeight) + "px";
     }
   }, [draft]);
+  function dismissQuote() {
+    clearQuote?.();
+    input.current?.focus({ preventScroll: true });
+  }
   async function post() {
     const text = draft.trim();
     if (!text || attempt.current.busy) return;
@@ -72,6 +79,13 @@ export function Composer({
           ? "aoa aoa-composer-wrap" + (small ? " small" : "")
           : "composer-wrap" + (small ? " small" : "")
       }
+      onKeyDown={(e) => {
+        if (quote && !busy && e.key === "Escape" && !e.nativeEvent.isComposing) {
+          e.preventDefault();
+          e.stopPropagation();
+          dismissQuote();
+        }
+      }}
       onSubmit={(e) => {
         e.preventDefault();
         void post();
@@ -81,8 +95,8 @@ export function Composer({
       <div className={moon ? "aoa-composer" : "composer"}>
         {quote && (
           <div className={moon ? "aoa-composer__quote" : "quote"}>
-            <span>{quote}</span>
-            <IconButton label="取消引用" disabled={busy} onClick={clearQuote}>
+            <span>{quoteMarkdown ? <QuoteText text={quote} /> : quote}</span>
+            <IconButton label="取消引用" disabled={busy} onClick={dismissQuote}>
               <WorkbenchIcon name="close" size={14} />
             </IconButton>
           </div>

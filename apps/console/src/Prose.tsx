@@ -1,9 +1,35 @@
-import { memo } from "react";
+import { memo, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import Markdown, { type Components } from "react-markdown";
 
 import { emphasised } from "../../../src/connectors/markdown";
 
+export function QuoteText({ text }: { text: string }) {
+  return <Markdown skipHtml allowedElements={["code", "strong", "em"]} unwrapDisallowed>{emphasised(text)}</Markdown>;
+}
+
+function CodeBlock({ children }: { children?: ReactNode }) {
+  const pre = useRef<HTMLPreElement>(null);
+  const [overflow, setOverflow] = useState(false);
+  useLayoutEffect(() => {
+    const el = pre.current;
+    if (!el) return;
+    const measure = () => setOverflow(el.scrollWidth > el.clientWidth + 1);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [children]);
+  return (
+    <>
+      <pre ref={pre} role={overflow ? "region" : undefined} tabIndex={overflow ? 0 : undefined}
+        aria-label={overflow ? "代码块，可横向滚动" : undefined}>{children}</pre>
+      {overflow && <small className="code-scroll-hint">横向滚动查看完整代码</small>}
+    </>
+  );
+}
+
 const components: Components = {
+  pre: ({ children }) => <CodeBlock>{children}</CodeBlock>,
   // Reading a report never fetches resources named inside it. Links open only
   // when the reader follows an explicit web address.
   img: ({ alt }) => alt || null,

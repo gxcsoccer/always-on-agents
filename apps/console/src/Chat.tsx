@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useRef, useState } from "react";
+import { Fragment, useLayoutEffect, useRef, useState } from "react";
 import {
   type AcceptedInput,
   elapsed,
@@ -58,18 +58,41 @@ export function Chat({
   const [quote, setQuote] = useState<Message>();
   const [initial, prefill] = useState<{ text: string }>();
   const links = chatWorkLinks(messages, works);
-  const end = useRef<HTMLDivElement>(null);
+  const viewport = useRef<HTMLDivElement>(null);
+  const transcript = useRef<HTMLDivElement>(null);
+  const hasMessages = messages.length + pending.length > 0;
   const pinned = useRef(true);
-  useEffect(() => {
-    if (active && pinned.current) end.current?.scrollIntoView({ block: "nearest" });
-  }, [active, messages.at(-1)?.id, pending.at(-1)?.id]);
+  const lastBottom = useRef(0);
+  useLayoutEffect(() => {
+    const scroller = viewport.current;
+    const content = transcript.current;
+    if (!active || !scroller || !content) return;
+    const follow = () => {
+      if (pinned.current) {
+        scroller.scrollTop = scroller.scrollHeight;
+        lastBottom.current = scroller.scrollTop;
+      }
+    };
+    follow();
+    const observer = new ResizeObserver(follow);
+    observer.observe(scroller);
+    observer.observe(content);
+    return () => observer.disconnect();
+  }, [active, hasMessages]);
   return (
     <section className="aoa chat">
       <div
+        ref={viewport}
         className="chat-scroll"
         onScroll={(e) => {
           const el = e.currentTarget;
-          pinned.current = el.scrollHeight - el.clientHeight - el.scrollTop < 80;
+          const bottom = el.scrollHeight - el.clientHeight;
+          if (bottom - el.scrollTop <= 3) {
+            pinned.current = true;
+            lastBottom.current = el.scrollTop;
+          } else if (el.scrollTop < Math.min(lastBottom.current, bottom) - 3) {
+            pinned.current = false;
+          }
         }}
       >
         {messages.length === 0 && pending.length === 0 ? (
@@ -86,7 +109,7 @@ export function Chat({
             </div>
           </div>
         ) : (
-          <div className="transcript">
+          <div ref={transcript} className="transcript">
             {older}
             {messages.map((m, index) => (
               <Fragment key={m.id}>
@@ -174,7 +197,6 @@ export function Chat({
                 <p className="preserve">{input.text}</p>
               </ChatMessage>
             ))}
-            <div ref={end} />
           </div>
         )}
       </div>
@@ -182,6 +204,7 @@ export function Chat({
         name={name}
         initial={initial}
         quote={quote?.text}
+        quoteMarkdown={quote?.author === "agent"}
         quoteId={quote?.id}
         clearQuote={() => setQuote(undefined)}
         send={async (text, id) => {

@@ -1,3 +1,4 @@
+import { QuoteText } from "../Prose";
 import type { ComponentProps, ReactNode } from "react";
 import { Composer as MessageInput } from "../components/Composer";
 import { type Attention } from "./controls";
@@ -83,7 +84,7 @@ export function Message({
               if (
                 !window.getSelection()?.isCollapsed ||
                 (event.target as Element).closest(
-                  "a, button, input, textarea, summary, [role=button]",
+                  "a, button, input, textarea, summary, pre, [role=button]",
                 )
               )
                 return;
@@ -91,7 +92,7 @@ export function Message({
             })
           }
         >
-          {quote && <div className="aoa-quote">{quote}</div>}
+          {quote && <div className="aoa-quote"><QuoteText text={quote} /></div>}
           {children}
         </div>
         {status && <ReplyStatus {...status} />}
