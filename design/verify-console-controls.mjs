@@ -193,7 +193,7 @@ async function walk(origin, captures, baseline) {
       return { framed:!!el.closest(".aoa-panel"), inset:el.getBoundingClientRect().left-document.querySelector("main").getBoundingClientRect().left };
     });
     assert(!empty.framed && empty.inset>=12 && empty.inset<=40,"Empty binding list should be a quiet line at the content edge");
-    await page.goto(root+"/workflows?place=release");
+    await page.goto(root+"/workflows?place=release&groupPage=older");
     await page.waitForSelector('main p.detail-note:has-text("这里还没有可查看的工作流。")');
     await page.goto(root+"?scope=web&turn="+"b".repeat(32));
     await page.waitForSelector(".detail-records");
@@ -219,6 +219,34 @@ async function walk(origin, captures, baseline) {
     await page.click(side+' button:has-text("全部会话")');
     await page.waitForSelector('main .aoa-panel__row:has-text("发布协作")');
     assert((await page.url()).includes("channel=feishu_group"), "The browse action should filter the directory to this channel");
+  }
+  async function checkLongGroupRows(width, theme) {
+    for (const route of ["?place=release", "/workflows?place=release", "/works?place=release"]) {
+      await page.goto(origin + "/a/acme" + route);
+      const selector = "main .template-list-row";
+      await page.waitForSelector(selector + ':has-text("每个工作日九点检查")');
+      const row = await page.evaluate(selector => {
+        const el = document.querySelector(selector);
+        const title = el.querySelector(".template-row-title");
+        const status = el.querySelector(".status-word");
+        const full = el.getBoundingClientRect();
+        const name = title.getBoundingClientRect();
+        const state = status.getBoundingClientRect();
+        const style = getComputedStyle(title);
+        return {
+          width: full.width, height: full.height, titleWidth: name.width, titleHeight: name.height,
+          line: parseFloat(style.lineHeight), ellipsis: style.textOverflow, status: status.textContent,
+          fullName: title.title === title.textContent,
+          fits: name.right <= state.left + 1 && state.right <= full.right + 1 && el.scrollWidth <= el.clientWidth + 1,
+        };
+      }, selector);
+      assert(row.titleWidth > row.width / 2 && row.titleHeight <= row.line + 1 && row.ellipsis === "ellipsis" &&
+        row.fullName && row.fits && row.height <= 80, "Group row layout at " + width + " on " + route + ": " + JSON.stringify(row));
+      if (route.startsWith("?")) {
+        assert(row.status === "部分状态待核实", "Keep the binding's verification status visible");
+        await snapshot("group-workflow-long-title", width, theme);
+      }
+    }
   }
   async function pointer(selector, type = "mouseMoved") {
     const pt = await page.evaluate(s => {
@@ -491,6 +519,7 @@ async function walk(origin, captures, baseline) {
         assert(await page.evaluate(() => ![...document.querySelectorAll("main button")].some(b => b.textContent === "重试")), "Missing work must not offer retry");
         await checkFidelity(phone);
       }
+      if (!baseline) await checkLongGroupRows(width, theme);
       console.log(width,theme,{contrast,linkWraps:wraps,icon:enabled.icon,hit:enabled.hit});
     }
     if (!baseline) await checkSigninHorizon();

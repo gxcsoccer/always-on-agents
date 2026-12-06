@@ -10,6 +10,13 @@ const places = [privateChat, group, github, web,
 const turn = "b".repeat(32);
 const started = Date.UTC(2026, 11, 6, 2);
 const run = { scope: "web", turn_id: turn, started_at: started, ended_at: started + 7250, outcome: "delivered", reason_code: null };
+// A stored timer instruction can also be its display title.
+const longTitle = "每个工作日九点检查订单、支付和退款三条链路的回归结果，按仓库整理失败用例和对应的构建记录，把需要负责人跟进的事项汇总到发布协作群。遇到无法核实的结果时，保留原始日志和最近一次通过的记录，等发布负责人确认后再发送最终摘要。";
+const groupTimer = {
+  kind: "timer", id: "group-timer", detailRef: "d".repeat(64), name: longTitle, place: group,
+  standing: "active", setter: null, lastRun: null,
+  read: { state: "normal", incomplete: true, totalCount: 0, pausedCount: 0, firstPausedAt: null, notice: "none" },
+};
 const trace = "c".repeat(32);
 const operations = [["inbound", "receive"], ["executor", "sandbox.start"], ["receipt", "send"]];
 export function fidelitySample(url) {
@@ -24,6 +31,13 @@ export function fidelitySample(url) {
     return { items: places, nextCursor: "sample-page-2", notices: ["large_groups_omitted"] };
   }
   if (path === "works/badge") return { count: 3 };
+  if (path === "workflows" && url.searchParams.get("place") === group.id && !url.searchParams.has("cursor")) {
+    return {
+      items: [{ kind: "workflow", id: "release-report", name: longTitle, status: "active",
+        lastTurn: { at: started, outcome: "delivered" } }],
+      nextCursor: "older",
+    };
+  }
   if (path === "workflows") {
     if (url.searchParams.has("place")) return { items: [] };
     return { items: [{
@@ -35,10 +49,15 @@ export function fidelitySample(url) {
   }
   if (path === "bindings") {
     const place = places.find(p => p.id === url.searchParams.get("place"));
-    return place ? { place, items: [] } : undefined;
+    return place ? { place, items: place.id === group.id ? [groupTimer] : [] } : undefined;
   }
   if (path === "places/release/messages") return { items: [] };
-  if (path === "works" && url.searchParams.has("place")) return { items: [] };
+  if (path === "works" && url.searchParams.has("place")) return {
+    items: url.searchParams.get("place") === group.id ? [{
+      id: "daily-report", title: longTitle, place: group, source: "timer", status: "finished",
+      outcome: "delivery_unconfirmed", updatedAt: started, run: { scope: group.id, turn_id: turn },
+    }] : [],
+  };
   if (path === "connectors/github/authorizations") return {
     authorizations: [{ id: "sample-grant", authorization: { state: "active", providerLogin: "release-reviewer",
       kind: "personalOAuth", entryType: "feishu", linkedAt: started, lastUsedAt: started,

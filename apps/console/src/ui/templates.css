@@ -137,7 +137,9 @@
   color: var(--aoa-ink);
 }
 .aoa .template-list-row {
-  grid-template-columns: minmax(0, 1fr) var(--aoa-layout-status-col) var(--aoa-layout-time-col);
+  grid-template-columns: minmax(0, 1fr) var(--aoa-layout-status-col);
+  grid-auto-flow: column;
+  grid-auto-columns: var(--aoa-layout-time-col);
   min-height: var(--aoa-space-row-list);
   background: transparent;
   padding: var(--aoa-space-1) 0;
@@ -149,7 +151,10 @@
 }
 .template-row-title {
   font: var(--aoa-type-row-title);
-  overflow-wrap: anywhere;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .template-list-row [data-with-suffix] {
   display: flex;
@@ -205,7 +210,7 @@ a.template-record:hover {
 }
 @container (max-width:760px) {
   .aoa .template-list-row {
-    grid-template-columns: var(--compact-list-columns, minmax(0, 1fr) auto);
+    grid-template-columns: var(--compact-list-columns, minmax(0, 1fr) fit-content(45%));
     gap: var(--aoa-space-3);
   }
   .template-list-row > .template-time {

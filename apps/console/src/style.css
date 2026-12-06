@@ -1511,7 +1511,7 @@ blockquote {
 .directory-notice p { margin-block: var(--aoa-space-1); }
 .directory-notice button { text-decoration: underline; }
 .aoa-nav[data-muted] .aoa-nav__label { color: var(--aoa-secondary); font: var(--aoa-type-caption); }
-.place-page { align-self: stretch; width: 100%; min-width: 0; overflow: auto; padding: var(--aoa-space-6); }
+.place-page { container-type: inline-size; align-self: stretch; width: 100%; min-width: 0; overflow: auto; padding: var(--aoa-space-6); }
 .place-page .place-history { color: var(--aoa-secondary); margin-bottom: var(--aoa-space-6); }
 @media (pointer: coarse) {
   .aoa .aoa-tabs button { min-height: 44px; min-width: 44px; }

@@ -276,7 +276,11 @@ export function ListRow({
   const content = (
     <>
       <span className="template-row-main">
-        <span className="template-row-title" data-with-suffix={titleSuffix ? true : undefined}>
+        <span
+          className="template-row-title"
+          title={typeof title === "string" ? title : undefined}
+          data-with-suffix={titleSuffix ? true : undefined}
+        >
           {titleSuffix ? <><span>{title}</span><small>{titleSuffix}</small></> : title}
         </span>
         {note && <small>{note}</small>}
@@ -284,7 +288,7 @@ export function ListRow({
       <span className="template-row-status">
         {status && <StatusWord level={attention}>{status}</StatusWord>}
       </span>
-      <span className="template-time">{time}</span>
+      {time != null && <span className="template-time">{time}</span>}
     </>
   );
   if (href) {
