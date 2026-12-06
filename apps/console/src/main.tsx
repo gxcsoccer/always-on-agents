@@ -839,8 +839,11 @@ export function App() {
                     }
                   />
                   {managedChannel && <PanelRow title={managedChannel.display_name}
-                    description={managedChannel.id === "feishu" ? "查看飞书账号授权与应用配置。" : "查看渠道账号授权与应用配置。"}
+                    description={`查看${managedChannel.display_name}账号授权与应用配置。`}
                     action={<Button onClick={() => navigate("/a/" + agent.id + "/settings/channels/" + managedChannel.id)}>查看渠道设置</Button>} />}
+                  {canManage && oauthChannel && configuration.error && configuration.status !== 403 && configuration.status !== 404 &&
+                    <PanelRow title={oauthChannel.display_name} description="暂时无法读取渠道设置。"
+                      action={<Button onClick={configuration.refresh}>再查一次</Button>} />}
                   <PanelRow
                     title="我的授权"
                     description="查看和撤销个人授权"
