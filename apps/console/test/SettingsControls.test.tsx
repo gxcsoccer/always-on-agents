@@ -4,7 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { GitHubSettings } from "../src/ChannelAccess";
 import { WorkspaceSidebar } from "../src/components/WorkspaceSidebar";
 
-const agent = { id: "acme", name: "Acme", role: "member" } as const;
+const agent = { id: "acme", name: "Acme", role: "member", chat_channels: [] } satisfies import("../src/workspace").Agent;
 let host: HTMLDivElement;
 let root: ReturnType<typeof createRoot>;
 beforeEach(() => {
