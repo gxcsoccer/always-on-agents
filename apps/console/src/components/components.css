@@ -336,7 +336,7 @@ svg[data-icon] {
   display: none;
 }
 @media (min-width: 901px) {
-  .shell:not(.collapsed) .workspace-toolbar .chat-all {
+  :is(.workspace[data-private-chat] > .workspace-toolbar, .workspace-toolbar[data-conversation]) {
     display: none;
   }
 }
@@ -346,9 +346,6 @@ svg[data-icon] {
   }
   .workspace-toolbar .mobile-toggle {
     display: inline-grid;
-  }
-  .toolbar-context {
-    display: block;
   }
 }
 @media (max-width: 599px) {

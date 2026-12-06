@@ -17,7 +17,7 @@ import {
   IconMessages,
   IconWorld,
 } from "../ui/icons";
-import { Glyph, IconButton, Sidebar, SidebarRow } from "../ui";
+import { Glyph, Sidebar, SidebarRow } from "../ui";
 import { WorkbenchIcon } from "./WorkbenchIcon";
 import avatar from "../../../../brand/avatars-blob/png/manbo.png";
 import {
@@ -84,10 +84,14 @@ export function WorkspaceSidebar({
   const term = searching ? query.trim().toLocaleLowerCase() : "";
   const matches = (value: string) => value.toLocaleLowerCase().includes(term);
   const filteredWorks = works.filter((work) => matches(work.title));
+  const singleWebRoom = recentChannels.find(group => group.channel === "web")?.total === 1;
+  const showChat = !term || matches("对话") || (singleWebRoom && rooms.some(room =>
+    room.channel === "web" && (matches(room.name) || matches(room.channelName))));
   const channels = groupRooms(
-    rooms.filter((room) => matches(room.name) || matches(room.channelName)),
+    rooms.filter(room => !(singleWebRoom && room.channel === "web") && (matches(room.name) || matches(room.channelName))),
   );
   for (const group of recentChannels) {
+    if (singleWebRoom && group.channel === "web") continue;
     const id = group.channel.startsWith("feishu_") ? "feishu" : group.channel;
     const name = workspaceChannelName(agent, id);
     if (group.total !== 0 && (!term || matches(name)) && !channels.some(ch => ch.id === id)) {
@@ -149,24 +153,25 @@ export function WorkspaceSidebar({
       </DropdownMenu.Root>
     </div>
   );
+  const header = (
+    <>
+      {picker}
+      {managing ? (
+        <SidebarRow label="回到工作" icon={IconArrowLeft} compact={compact} onClick={() => navigate(returnAddress)} />
+      ) : agent && (
+        <SidebarRow label="搜索会话和工作" icon={IconSearch} compact={compact}
+          expanded={searching && !compact} onClick={() => {
+            if (compact) expand();
+            search(compact || !searching);
+            setQuery("");
+          }} />
+      )}
+      {toggle}
+    </>
+  );
   if (managing) {
     return (
-      <Sidebar
-        name="设置"
-        compact={compact}
-        header={
-          <>
-            <SidebarRow
-              label="回到工作"
-              icon={IconArrowLeft}
-              compact={compact}
-              onClick={() => navigate(returnAddress)}
-            />
-            {toggle}
-          </>
-        }
-      >
-        {picker}
+      <Sidebar name="设置" compact={compact} header={header}>
         {agent && (
           <>
             <div className="settings-channels">
@@ -213,24 +218,7 @@ export function WorkspaceSidebar({
   return (
     <Sidebar
       name={agent?.name ?? "工作台"}
-      header={
-        <>
-          {picker}
-          {agent && (
-            <IconButton
-              label="搜索会话和工作"
-              aria-expanded={searching && !compact}
-              icon={IconSearch}
-              onClick={() => {
-                if (compact) expand();
-                search(compact || !searching);
-                setQuery("");
-              }}
-            />
-          )}
-          {toggle}
-        </>
-      }
+      header={header}
       compact={compact}
       onSettings={() => navigate(base + "/settings")}
     >
@@ -254,7 +242,7 @@ export function WorkspaceSidebar({
           }}
         />
       )}
-      {agent && !term && (
+      {agent && showChat && (
         <SidebarRow
           label="对话"
           icon={IconMessageCircle}
@@ -319,7 +307,7 @@ export function WorkspaceSidebar({
         />
       )}
       {channels.filter((c) => c.id === "web").map(renderChannel)}
-      {term && !channels.length && !filteredWorks.length && !matches("工作流") && (
+      {term && !showChat && !channels.length && !filteredWorks.length && !matches("工作流") && (
         <p className="directory-notice">本页没有匹配项。</p>
       )}
       {!compact && showDirectoryNotices && directory.status && (

@@ -41,3 +41,16 @@ it("uses the saved work address when the sidebar return control is clicked", asy
   await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="回到工作"]')!.click());
   expect(navigate).toHaveBeenCalledWith(address);
 });
+
+it.each([1, 2, null])("retains a Web directory entry unless its count is exactly one (%s)", async total => {
+  const web = { channel: "web" as const, name: "我的网页私聊", id: "my-web" };
+  const navigate = vi.fn();
+  await act(async () => root.render(<WorkspaceSidebar viewer={{ email: "review@example.invalid", agents: [agent] }}
+    agent={agent} compact={false} area="chat" returnAddress="/a/acme" path="/a/acme"
+    rooms={[{ channel: "web", channelName: "网页", name: web.name, path: "/a/acme" }]}
+    recentChannels={[{ channel: "web", items: [web], total }]} waitingCount={0} works={[]}
+    directory={{ retry: vi.fn() }} openDirectory={vi.fn()} expand={vi.fn()} navigate={navigate} />));
+  expect(!!host.querySelector('[aria-label="网页"]')).toBe(total !== 1);
+  await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="对话"]')!.click());
+  expect(navigate).toHaveBeenCalledWith("/a/acme");
+});

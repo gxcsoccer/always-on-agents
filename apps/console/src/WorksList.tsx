@@ -103,7 +103,7 @@ export function useWorkList({
   viewer?: string;
   params: URLSearchParams;
   page: number;
-  legacy: ReturnType<typeof useWorkFeed<{ works: WorkSummary[] }>>;
+  legacy: Pick<ReturnType<typeof useWorkFeed<{ works: WorkSummary[] }>>, "data" | "status" | "error" | "refresh">;
   navigate: (url: string) => void;
   expired: () => void;
 }) {

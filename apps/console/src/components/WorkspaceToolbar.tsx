@@ -9,6 +9,7 @@ export function WorkspaceToolbar({
   title,
   context,
   locationOnly = false,
+  conversation = false,
   leading,
   status,
   action,
@@ -18,13 +19,14 @@ export function WorkspaceToolbar({
   title: string;
   context?: string;
   locationOnly?: boolean;
+  conversation?: boolean;
   leading?: ReactNode;
   status?: ReactNode;
   action?: ReactNode;
 }) {
   const Title = locationOnly ? "span" : "h1";
   return (
-    <header className="workspace-toolbar" data-list={list || undefined} data-detail={leading ? true : undefined}>
+    <header className="workspace-toolbar" data-conversation={conversation || undefined} data-list={list || undefined} data-detail={leading ? true : undefined}>
       <div className="toolbar-leading">
         {navigation}
         {leading}

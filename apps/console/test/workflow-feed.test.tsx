@@ -1,3 +1,6 @@
+import { act } from "react";
+import { createRoot } from "react-dom/client";
+import { WorkflowIndex } from "../src/WorkflowList";
 import { afterEach, expect, it, vi } from "vitest";
 import type { TimerDetail, TimerRepository, WorkflowItem } from "../../../src/workflow-types";
 import {
@@ -83,6 +86,55 @@ it("fills the visible list across two-candidate timer pages and keeps incomplete
   expect(http).toHaveBeenCalledTimes(2);
 });
 
+it.each([200, 503, 403])("renders the first visible rows while the continuation is pending (%i)", async status => {
+  const http = servePages([{ items: [timer], nextCursor: "timer.second" }]);
+  let finish!: (response: Response) => void;
+  http.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(<WorkflowIndex agent="acme" params={new URLSearchParams()}
+      navigate={vi.fn()} onExpired={vi.fn()} />));
+    expect(host.querySelector("a")?.textContent).toContain(timer.name);
+    expect(host.querySelector('[role="status"]')?.textContent).toContain("正在读取后续");
+    expect(host.textContent).not.toContain("下一页");
+    await act(async () => finish(Response.json(status === 200 ? {
+      items: [{ ...timer, detailRef: "second", name: "后续工作流" }], nextCursor: "events",
+    } : {}, { status })));
+    if (status === 200) {
+      expect(host.querySelectorAll("a")).toHaveLength(2);
+      expect(host.textContent).toContain("下一页");
+    } else {
+      expect(host.querySelector('[role="alert"]')).not.toBeNull();
+      expect(host.querySelectorAll("a")).toHaveLength(status === 403 ? 0 : 1);
+    }
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
+
+it("ignores a late continuation from a previous workspace", async () => {
+  const http = servePages([{ items: [timer], nextCursor: "timer.more" }]);
+  let finish!: (r: Response) => void;
+  http.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+    .mockResolvedValueOnce(Response.json({ items: [] }));
+  const host = document.createElement("div");
+  const root = createRoot(host), navigate = vi.fn(), onExpired = vi.fn();
+  const show = (agent: string) => act(async () => root.render(<WorkflowIndex agent={agent}
+    params={new URLSearchParams()} navigate={navigate} onExpired={onExpired} />));
+  try {
+    await show("acme");
+    expect(host.textContent).toContain(timer.name);
+    await show("other");
+    expect(http.mock.calls[1][1]?.signal?.aborted).toBe(true);
+    await act(async () => finish(Response.json({ items: [timer] })));
+    expect(host.textContent).toContain("还没有工作流");
+    expect(host.textContent).not.toContain(timer.name);
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
+
 it("leaves the next timer page unopened after the list fills", async () => {
   const next = "timer." + "d".repeat(64);
   const http = servePages([{ items: Array.from({ length: 20 }, (_, i) => ({ ...timer, id: String(i) })), nextCursor: next }]);
@@ -95,7 +147,7 @@ it.each([readWorkflowPage, readWorkflowListPage])("bounds consecutive invisible 
   const http = servePages([...pages, { items: [timer] }]);
   const page = await read("acme", null, freshSignal());
   expect(http).toHaveBeenCalledTimes(10);
-  expect(page).toEqual({ items: [], nextCursor: "timer.10", incomplete: true });
+  expect(page).toEqual({ items: [], nextCursor: "timer.10", ...(read === readWorkflowPage && { incomplete: true }) });
   expect(await read("acme", page.nextCursor!, freshSignal())).toEqual({ items: [timer] });
   expect(http.mock.calls.at(-1)?.[0]).toBe("/v1/web/agents/acme/workflows?cursor=timer.10");
 });
@@ -108,7 +160,8 @@ it("shares one request budget across visible and invisible timer candidate pages
   const page = await readWorkflowListPage("acme", null, freshSignal());
   expect(http).toHaveBeenCalledTimes(10);
   expect(page.items.map(row => row.id)).toEqual(["0", "9"]);
-  expect(page).toMatchObject({ nextCursor: "timer.10", incomplete: true });
+  expect(page.nextCursor).toBe("timer.10");
+  expect(page.incomplete).toBeUndefined();
 });
 
 it("rejects a non-advancing cursor even on nonempty timer pages", async () => {

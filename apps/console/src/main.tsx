@@ -662,7 +662,7 @@ export function App() {
         >
           {side(collapsed)}
         </aside>
-        <main className="workspace">
+        <main className="workspace" data-private-chat={privateChat || undefined}>
           <Dialog.Portal>
             <Dialog.Overlay className="overlay" />
             <Dialog.Content className="aoa drawer">

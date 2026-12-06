@@ -7,7 +7,7 @@
 }
 .template-content {
   width: 100%;
-  max-width: var(--aoa-layout-container);
+  max-width: var(--workspace-content-max, var(--aoa-layout-container));
   min-width: 0;
   container-type: inline-size;
 }
