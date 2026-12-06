@@ -16,6 +16,9 @@ const stages: Record<Stage, string> = {
   receipt: "发送回复",
 };
 const builtInChannels: Record<string, string> = { web: "网页", github: "GitHub", webhook: "Webhook" };
+function revealTechnical(section: HTMLElement | null) {
+  section?.scrollIntoView?.({ block: "nearest" });
+}
 type FocusProps = {
   returnTarget?: () => HTMLElement | null;
   escapeScope?: () => HTMLElement | null;
@@ -126,6 +129,7 @@ export function RunDetails({
     <DetailPanel onClose={close} context={context} returnTarget={returnTarget} escapeScope={escapeScope}
       headline={error ? "暂时无法读取详情" : visible ? <StatusWord level={attention}>{title}</StatusWord> : "正在读取详情…"}
       summary={failedSend && visible?.reason_code === "channel_refused" ? "这一轮结束时，回复仍未送达。" : visible && conclusion?.outcome}
+      footer={visible && <Action aria-expanded={technical} onClick={() => setTechnical(value => !value)}>技术细节</Action>}
     >
       {error && <Button onClick={refresh}>重试</Button>}
       {notice && <p role="status">{notice}</p>}
@@ -161,10 +165,7 @@ export function RunDetails({
           </RecordRow>}
           {!!visible.not_reached.length && <p className="detail-note">还没到：{visible.not_reached.map(s => stages[s]).join("、")}</p>}
         </div>
-        <div className="detail-bottom">
-          <Action aria-expanded={technical} onClick={() => setTechnical(value => !value)}>技术细节</Action>
-        </div>
-        {technical && <section className="detail-technical" aria-label="技术细节">
+        {technical && <section ref={revealTechnical} className="detail-technical" aria-label="技术细节">
           <RecordRow time={visible.ended_at === visible.started_at ? undefined : elapsed(visible, now)}>处理记录</RecordRow>
           {visible.repository && <RecordRow><code>{visible.repository}</code></RecordRow>}
           {visible.root_trace_id && <RecordRow>Trace ID · <code>{visible.root_trace_id}</code></RecordRow>}
@@ -186,10 +187,10 @@ export function RunDetails({
 }
 
 function WorkTrace({ agent, work, onExpired }: { agent: string; work: WorkSummary; onExpired: () => void }) {
-  const {data, error, refresh} = useWorkFeed<WorkDetail>(workPath(agent, work.id), onExpired);
+  const {data, error, status, refresh} = useWorkFeed<WorkDetail>(workPath(agent, work.id), onExpired);
   return <section aria-label={work.title}>
     <h3>{work.title}</h3>
-    {error ? <Button onClick={refresh}>重新读取链路</Button> :
+    {status === 404 ? <p role="status">找不到这件工作</p> : error ? <Button onClick={refresh}>重新读取链路</Button> :
       data ? <TraceView spans={data.trace ?? []} /> : <p role="status">正在读取链路…</p>}
   </section>;
 }
@@ -200,12 +201,13 @@ export function WorkReceipt({ agent, id, close, openWork, onExpired, returnTarge
   agent: string; id: string; close: () => void; openWork: (id:string) => void; onExpired: () => void;
 } & FocusProps) {
   const [technical, setTechnical] = useState(false);
-  const {data, error, refresh} = useWorkFeed<WorkDetail>(workPath(agent, id), onExpired);
+  const {data, error, status, refresh} = useWorkFeed<WorkDetail>(workPath(agent, id), onExpired);
   const work = error ? undefined : data;
   return <DetailPanel returnTarget={returnTarget} escapeScope={escapeScope} context={work?.title} onClose={close}
-    headline={error ? "暂时无法读取详情" : work ? <StatusWord level={attentionFor(work)}>{work.state}</StatusWord> : "正在读取详情…"}
-    summary={work?.decision?.question}>
-    {error && <Button onClick={refresh}>重试</Button>}
+    headline={status === 404 ? "找不到这件工作" : error ? "暂时无法读取详情" : work ? <StatusWord level={attentionFor(work)}>{work.state}</StatusWord> : "正在读取详情…"}
+    summary={work?.decision?.question}
+    footer={work && <Action aria-expanded={technical} onClick={() => setTechnical(value => !value)}>技术细节</Action>}>
+    {error && status !== 404 && <Button onClick={refresh}>重试</Button>}
     {work && <>
       {work.needsMe && <Button onClick={() => openWork(id)}>去确认</Button>}
       <div className="detail-records">
@@ -214,8 +216,7 @@ export function WorkReceipt({ agent, id, close, openWork, onExpired, returnTarge
         </RecordRow>}
         {work.steps.map(step => <RecordRow key={step.id} time={dateTime(step.at)}>{step.summary || step.text || step.label}</RecordRow>)}
       </div>
-      <div className="detail-bottom"><Action aria-expanded={technical} onClick={() => setTechnical(!technical)}>技术细节</Action></div>
-      {technical && <section className="detail-technical" aria-label="技术细节"><TraceView spans={work.trace ?? []} /></section>}
+      {technical && <section ref={revealTechnical} className="detail-technical" aria-label="技术细节"><TraceView spans={work.trace ?? []} /></section>}
     </>}
   </DetailPanel>;
 }

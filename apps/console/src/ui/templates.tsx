@@ -13,11 +13,14 @@ type PageProps = {
   summary?: ReactNode;
   actions?: ReactNode;
   tabs?: ReactNode;
+  beforeHead?: ReactNode;
+  contentClassName?: string;
 };
 
-function PageContent({ children, headline, summary, actions, tabs }: PageProps) {
+function PageContent({ children, headline, summary, actions, tabs, beforeHead, contentClassName }: PageProps) {
   return (
-    <div className="template-content">
+    <div className={["template-content", contentClassName].filter(Boolean).join(" ")}>
+      {beforeHead}
       {headline && (
         <header className="template-head">
           <h1>{headline}</h1>

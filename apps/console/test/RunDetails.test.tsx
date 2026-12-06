@@ -30,7 +30,7 @@ it("keeps unrecorded durations out of the panel and opens the scoped trace in pl
     expect(rows).toContain("在云端运行哨兵测试2 秒");
     expect(rows).not.toMatch(/0 秒|hidden|receive/);
     const address = location.href;
-    await act(async () => host.querySelector<HTMLButtonElement>('.detail-bottom button')!.click());
+    await act(async () => host.querySelector<HTMLButtonElement>('footer.template-detail-footer button')!.click());
     expect(host.querySelector(".detail-technical")?.textContent).toContain("Trace ID · trace");
     expect(location.href).toBe(address);
   } finally {
@@ -70,7 +70,7 @@ it.each([
     expect(host.textContent).not.toContain("发起人未记录");
     if (outcome === "unknown") expect(host.textContent).toContain("记录不足");
     if (refused) {
-      await act(async () => host.querySelector<HTMLButtonElement>(".detail-bottom button")!.click());
+      await act(async () => host.querySelector<HTMLButtonElement>("footer.template-detail-footer button")!.click());
       expect(host.querySelector(".detail-technical")?.textContent).toContain("验收渠道 · 渠道拒绝接收");
     }
   } finally { await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
@@ -88,7 +88,7 @@ it("opens the legacy work receipt with the same status and technical disclosure"
     await act(async () => root.render(<WorkReceipt agent="acme" id="legacy" close={vi.fn()} openWork={vi.fn()} onExpired={vi.fn()} />));
     expect(read.mock.calls[0]?.[0]).toBe("/v1/web/agents/acme/works/legacy");
     expect(host.querySelector('h2 [data-attention="wait"]')?.textContent).toBe("待确认");
-    const button = host.querySelector<HTMLButtonElement>(".detail-bottom button")!;
+    const button = host.querySelector<HTMLButtonElement>("footer.template-detail-footer button")!;
     await act(async () => button.click());
     expect(button.getAttribute("aria-expanded")).toBe("true");
     expect(host.querySelector(".detail-technical")).not.toBeNull();

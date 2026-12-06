@@ -75,10 +75,12 @@ export function Input({
 export function Badge({
   count,
   label,
+  suffix,
   needsAttention = false,
 }: {
   count?: number;
   label: string;
+  suffix?: string;
   needsAttention?: boolean;
 }) {
   return (
@@ -93,7 +95,7 @@ export function Badge({
             : "aoa-badge"
       }
     >
-      {count}
+      {count}{suffix && " " + suffix}
     </span>
   );
 }

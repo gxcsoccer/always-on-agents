@@ -97,15 +97,19 @@ it.each([[false, false], [true, false], [false, true], [true, true]])(
   },
 );
 
-it("marks a workflow once when a paused, exhausted workflow also failed its last run", async () => {
+it.each([
+  ["paused", 10, "已暂停"],
+  ["active", 10, "100%"],
+  ["active", 2, "发送失败"],
+])("marks the current blocker before the previous outcome (%s, %d)", async (standing, tokens, marked) => {
   const item = {
     id: "check",
     name: "检查回执",
     scope: { name: "发布协作" },
     trigger: { kind: "event", events: [] },
-    usageToday: { tokens: 10, turns: 1 },
+    usageToday: { tokens, turns: 1 },
     limits: { dailyTokens: 10 },
-    status: "paused",
+    status: standing,
     lastTurn: { outcome: "send_failed", at: null },
   };
   vi.stubGlobal(
@@ -127,10 +131,10 @@ it("marks a workflow once when a paused, exhausted workflow also failed its last
       ),
     );
     const row = host.querySelector(".workflow-row")!;
-    expect(row.textContent).toContain("已暂停");
-    expect(row.textContent).toContain("今天已用 100%");
+    expect(row.textContent).toContain("发送失败");
+    expect(row.textContent).toContain("今天已用 " + (Number(tokens) * 10) + "%");
     expect(row.querySelectorAll(".status-mark")).toHaveLength(1);
-    expect(row.querySelector("b .status-mark")?.parentElement?.textContent).toBe("发送失败");
+    expect(row.querySelector("b .status-mark")?.parentElement?.textContent).toContain(marked);
   } finally {
     await act(async () => root.unmount());
     vi.unstubAllGlobals();

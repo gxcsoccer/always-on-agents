@@ -270,7 +270,7 @@ svg[data-icon] {
 .workspace-toolbar[data-detail] {
   border-bottom-color: transparent;
 }
-.workspace-toolbar h1 {
+.workspace-toolbar #workspace-title {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -355,7 +355,7 @@ svg[data-icon] {
     padding-inline: 6px 10px;
     gap: 6px;
   }
-  .workspace-toolbar h1 {
+  .workspace-toolbar #workspace-title {
     display: -webkit-box;
     -webkit-line-clamp: 2;
     -webkit-box-orient: vertical;
