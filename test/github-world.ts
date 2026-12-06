@@ -819,7 +819,7 @@ export async function setupGithubWorld() {
   for (const repo of [PUBLIC, PRIVATE]) await registry().linkGithubRepo(repo, TENANT);
 }
 
-export function useGithubInstallation(installation: string) {
+export function useGithubInstallation(installation: string, tenant = TENANT) {
   let key: string;
   // With the App set up, and one installation of the tenant's that covers its two repositories.
   beforeEach(async () => {
@@ -829,7 +829,7 @@ export function useGithubInstallation(installation: string) {
       return `-----BEGIN PRIVATE KEY-----\n${btoa(String.fromCharCode(...der)).replace(/(.{64})/g, "$1\n")}\n-----END PRIVATE KEY-----\n`;
     })();
     Object.assign(env as any, { GITHUB_APP_ID: "4242", GITHUB_APP_PRIVATE_KEY: key });
-    await registry().linkGithubInstallation(installation, TENANT);
+    await registry().linkGithubInstallation(installation, tenant);
     for (const repo of [PUBLIC, PRIVATE]) world.repos.get(repo)!.installation = installation;
   });
   afterEach(() => {
