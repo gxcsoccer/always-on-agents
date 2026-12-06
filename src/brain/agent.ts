@@ -40,6 +40,7 @@ import { webMessages, webQuote, webSessionKey, ensureWebTimeline } from "../web/
 import { workSpan } from "../work-trace";
 import { WORK_PAGE_SIZE, workOrder } from "../web/work-list";
 import { recordWorkSpan, listWorks, workTitle, workRow, workDetail, decisionFor } from "../web/works";
+import { groupConversation } from "./group-conversation";
 import { teamWorkflowsEnabled, type Env } from "../env";
 import { type InboundEvent, type Principal, privateSessionKey, scopeName, isPrivateSession, type Target, type WorkerEventKind } from "../events";
 import { messageText, respond } from "../model/openai";
@@ -1023,6 +1024,10 @@ export class BrainAgent extends DurableObject<Env> {
     const record = this.#store.turns.get(id)!;
     if (result === "stopped") await this.#wakeBy(Date.now());
     return {result, panel:this.#store.turns.panel(record,access.detailed,false,access.audience)};
+  }
+
+  async groupConversation(viewer: ConnectorViewer, realm: string, since: number, mark: {before:number; ceiling:number} | undefined, limit: number) {
+    return groupConversation(this.#store,viewer,realm,since,mark,limit);
   }
 
   async directoryBindings(viewer: ConnectorViewer, origin: string, keys: BindingKey[]) {

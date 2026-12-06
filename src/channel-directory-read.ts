@@ -19,13 +19,13 @@ import {
 } from "./channel-directory-pages";
 import { directoryView } from "./channel-directory-views";
 import { DirectoryQuota, PageCallBudget } from "./channel-directory-budget";
-import type { Place, BindingSummary, Page, PlacesPage, BindingsPage, RecentPlaces, PlaceSearch } from "./channel-directory-types";
+import type { Place, BindingSummary, Page, PlacesPage, BindingsPage, RecentPlaces, PlaceSearch, MessagesPage } from "./channel-directory-types";
 import type { OwnerSummary } from "./brain/directory-bindings";
 import type { DirectoryPilot } from "./channel-directory-config";
 import { registry } from "./registry";
 
 type PageReply =
-  | { status: 200; body: Page<Place | BindingSummary> | PlacesPage | BindingsPage | RecentPlaces | PlaceSearch }
+  | { status: 200; body: Page<Place | BindingSummary> | PlacesPage | BindingsPage | RecentPlaces | PlaceSearch | MessagesPage }
   | { status: 404 | 429 | 503; body: { error: string } };
 const miss = (): PageReply => ({ status: 404, body: { error: "unavailable" } });
 const limited = (error: "directory_viewer_quota" | "directory_proof_limited"): PageReply => ({ status: 429, body: { error } });
@@ -69,7 +69,7 @@ export class DirectoryReads {
     q: DirectoryQuery,
     pilot: DirectoryPilot,
   ): Promise<PageReply> {
-    if (!primary.entry || pilot.mode !== "read") return miss();
+    if (!primary.entry || pilot.mode !== "read" || (q.route === "messages" && !pilot.groupMessages)) return miss();
     const tenant = primary.tenant,
       person = entryKey(primary.entry);
     // A stored counterpart can nominate a pilot seat. It acquires no read privileges until the provider confirms it.
@@ -137,10 +137,10 @@ export class DirectoryReads {
               snapshot,
               person,
               gen,
-              prove: (a) => this.proof(a, viewer, admin, budget, true),
+              prove: (a) => this.proof(a, viewer, admin && !pilot.groupMessages, budget, true),
               current: async () => !budget.exhausted && (await stillCurrent()),
             })
-          : await this.collect(viewer, admin, q, snapshot, handle, budget, stillCurrent, person, gen);
+          : await this.collect(viewer, admin && !pilot.groupMessages, q, snapshot, handle, budget, stillCurrent, person, gen, pilot.groupMessages === true);
         return budget.exhausted ? limited("directory_proof_limited") : answer;
       } catch {
         return budget.exhausted ? limited("directory_proof_limited") : unavailable();
@@ -218,6 +218,7 @@ export class DirectoryReads {
     stillCurrent: () => Promise<boolean>,
     person: string,
     gen: string,
+    groupMessages: boolean,
   ): Promise<PageReply> {
     const { tenant } = viewer,
       p = snapshot.position;
@@ -237,6 +238,35 @@ export class DirectoryReads {
     const current = handle?.parent || (p.inside ? p.parent : null);
     const window = current ? eligible("", 1, current) : [];
     if (current && !window.length) return miss();
+    if (q.route === "messages") {
+      const a = window[0], chat = viewerChatEntry(viewer);
+      if (!handle || handle.child || !a || !chat || a.channel !== "feishu_group" || a.realm !== chat.realm) return miss();
+      const history = this.index.groupHistory(), key = entryKey(chat);
+      const since = history.since(a.place, key);
+      if (snapshot.messages && snapshot.messages.since !== since) return miss();
+      const data = since
+        ? await this.env.BRAIN.getByName(a.owner).groupConversation(viewer, a.realm, since, snapshot.messages, q.limit)
+        : { items: [], before: null, ceiling: 0 };
+      const proof = await this.proof(a, viewer, false, budget);
+      if (budget.exhausted) return limited("directory_proof_limited");
+      if (proof.visibility !== true) {
+        if (proof.visibility === false) {
+          history.boundary(a.place, key, Date.now());
+          this.pages.revoke(tenant, person, a.place);
+        }
+        return miss();
+      }
+      if (!(await stillCurrent()) || history.since(a.place, key) !== since ||
+          !this.pages.resolve(tenant, person, gen, q.place!)) return miss();
+      const admitted = history.start(a.place, key, Date.now());
+      snapshot.guards[a.place] = a.revision;
+      let nextCursor: string | undefined;
+      if (data.before !== null) {
+        snapshot.messages = { since: admitted, before: data.before, ceiling: data.ceiling };
+        nextCursor = this.pages.save(tenant, person, gen, q, snapshot);
+      }
+      return { status: 200, body: { items: data.items, ...(nextCursor && {nextCursor}) } };
+    }
     if (!handle) window.push(...eligible(p.parent, brains + 1 - window.length));
     const groupsAllowed = viewer.linked ? 1 : 2;
     let groups = 0,
@@ -322,6 +352,9 @@ export class DirectoryReads {
       )
         incomplete = true;
       if (allowed) {
+        const chat = viewerChatEntry(viewer);
+        if (groupMessages && a.channel === "feishu_group" && chat?.realm === a.realm)
+          this.index.groupHistory().start(a.place, entryKey(chat), Date.now());
         snapshot.guards[a.place] = a.revision;
         const sources =
           a.channel === "feishu_group"

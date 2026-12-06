@@ -13,7 +13,7 @@ import { personInChat, chatFactsFor } from "../src/connectors/feishu-api";
 import { directoryFixtures } from "./fixtures/channel-directory";
 import { APP, setupGithubWorld, someone } from "./github-world";
 import { call, model, say } from "./helpers";
-import type { Page, Place, BindingSummary, PlaceSearch, RecentPlaces } from "../src/channel-directory-types";
+import type { Page, Place, BindingSummary, PlaceSearch, RecentPlaces, MessagesPage } from "../src/channel-directory-types";
 import { digest } from "../src/web/accounts";
 
 const tenant = "directory-read",
@@ -135,6 +135,70 @@ async function directoryWebSession(linked: boolean) {
   });
   return { Cookie: "__Host-aoa-session=" + token };
 }
+
+
+it("reads only addressed group events after the viewer's proven standing, including other members' questions", async () => {
+  const agent = "group-history", application = "cli_history", room = "pilot-room";
+  const person = {...member, realm:JSON.stringify([application,org])};
+  const scope = agent + ":chat:" + room, brain = env.BRAIN.getByName(scope);
+  const {api_key} = await reg.createTenant(agent,"Pilot");
+  await reg.setFeishuApp(agent,{app_id:application,app_secret:"fixture",transport:"long_connection"});
+  await reg.saveFeishuToken(application,"token",Date.now()+60_000);
+  const groupOrigin = {channel:directoryFixtures.severalGroups.places.items[1].channel,realm:person.realm} as Extract<DirectoryOrigin,{realm:string}>;
+  const asker = {...person,subject:"another-member"};
+  await reg.publishDirectory(scope,[person,asker].map(entry=>({kind:"presence",id:entryKey(entry),rev:1,
+    origin:groupOrigin,person:entry,at:Date.now()})),0);
+  const request = (path: string) => exports.default.fetch(new Request(
+    "https://agent.test/v1/agents/"+agent+"/"+path,
+    {headers:{Authorization:"Bearer "+api_key,"X-Aoa-Viewer":JSON.stringify({entry:person,viewerRole:"member"})}},
+  ));
+  provider(() => members(1));
+  const places = await request("places");
+  expect(places.status).toBe(200);
+  const [place] = (await places.json<Page<Place>>()).items;
+  const path = "places/"+place.id+"/messages";
+  const when = Date.now();
+  await runInDurableObject(brain, (_i,state) => {
+    const db = state.storage.sql;
+    const dest = (id?: string) => JSON.stringify({connector:person.issuer,address:{app_id:application,chat_id:room,...(id&&{message_id:id})}});
+    const insert = (id:string, text:string, written:number, mentioned:boolean, extra:Record<string,unknown>={}) => {
+      db.exec("INSERT INTO inbox(source,source_id,kind,session_key,principal,text,data,reply_to,status,received_at) VALUES(?,?,'message','chat',?,?,?,?,'done',?)",
+        person.issuer,id,JSON.stringify({kind:"human",explicit:true,id:"another-member"}),text,
+        JSON.stringify({group:true,mentioned_agent:mentioned,written_at:written,chat_id:room,origin:{app_id:application,tenant_key:org},...extra}),dest(id),written);
+    };
+    insert("old","before joining",when-60_000,true);
+    insert("ask","check the build",when,true);
+    insert("side","unrelated group message",when,false,{ambient:true});
+    db.exec("INSERT INTO sessions(id,session_key,target,created_at,updated_at) VALUES('session','chat',?,?,?)",dest(),when,when);
+    const subject=person.issuer+":message:";
+    const reply=db.exec<{id:number}>("INSERT INTO outbox(idem,run_id,target,text,status,next_at,created_at,sent_at,authored,receipt) VALUES('msg:answer','run',?,'build passed','sent',0,?,?,1,?) RETURNING id",dest("ask"),when,when+1,JSON.stringify({subject:subject+"answer"})).one().id;
+    db.exec("INSERT INTO said(outbox_id,run_id,session_id,text,sent_at,receipt_subject,restricted,target,in_reply_to) VALUES(?,'run','session','build passed',?,?,0,?,?)",reply,when+1,subject+"answer",dest("ask"),subject+"ask");
+    insert("followup","and the tests?",when+2,false,{replied_directly:true,replies_to:subject+"answer"});
+  });
+  const newest = await request(path+"?limit=2");
+  expect(newest.status).toBe(200);
+  const page=await newest.json<MessagesPage>();
+  expect(page.items.map(row=>row.kind==="message" && row.text)).toEqual(["build passed","and the tests?"]);
+  expect(page.items[1].replyTo).toBe(page.items[0].id);
+  expect(page.nextCursor).toEqual(expect.any(String));
+  const previous=await request(path+"?limit=2&cursor="+page.nextCursor);
+  expect(previous.status, await previous.clone().text()).toBe(200);
+  const oldest=await previous.json<MessagesPage>();
+  expect(oldest.items).toEqual([{kind:"message",author:"person",id:page.items[0].replyTo,at:when,text:"check the build"}]);
+  expect(oldest.nextCursor).toBeUndefined();
+  provider(()=>yes({items:[],has_more:false}));
+  const revoked=await request(path);
+  expect(revoked.status).toBe(404);
+  expect(await revoked.json()).toEqual({error:"unavailable"});
+  await runInDurableObject(reg,(_i,state)=>{
+    const quota = new DirectoryQuota(state.storage.sql);
+    for(let n=0;n<6;n++) quota.start(agent,entryKey(person));
+  });
+  const throttled=await request(path);
+  expect(throttled.status).toBe(429);
+  expect(throttled.headers.get("Retry-After")).toBe("10");
+  expect(await throttled.json()).toEqual({error:"temporarily_unavailable"});
+});
 
 // #407 1.1. Real signed-in console reads and Worker storage; simulated chat transport and model.
 it.runIf(env.RUN_OUTCOMES === "record")("1.1 lists the pilot group and its chat-created timer for the enrolled console admin", async () => {

@@ -4,7 +4,7 @@ import type { ChannelDirectoryIndex } from "./channel-directory-index";
 
 export type Audience = ReturnType<ChannelDirectoryIndex["audiences"]>[number];
 export type DirectoryQuery = {
-  route: "places" | "bindings";
+  route: "places" | "bindings" | "messages";
   kind: BindingKey["kind"] | null;
   place: string | null;
   cursor: string | null;
@@ -28,6 +28,7 @@ export type DirectorySnapshot = {
   position: Position;
   guards: Record<string, number>;
   matches?: { parent: string; child: string }[];
+  messages?: { before: number; ceiling: number; since: number };
 };
 export type PlaceHandle = { parent: string; child: string; rev: number };
 const lifetime = 15 * 60_000;

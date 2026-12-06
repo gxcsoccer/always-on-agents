@@ -10,6 +10,7 @@ export async function directoryRoute(
   env: Env,
   tenant: string,
   route: DirectoryQuery["route"],
+  groupHandle?: string,
 ) {
   if (request.method !== "GET") return apiError(405, "method_not_allowed", "Use GET.");
   // Authenticate before touching a pilot seat. The shared web resolver completes its live link
@@ -30,7 +31,7 @@ export async function directoryRoute(
   if ([...params.keys()].some((key) => !allowed.includes(key) || params.getAll(key).length !== 1))
     return apiError(400, "invalid_filter", "Invalid directory filter.");
   const kind = params.get("kind"),
-    place = params.get("place"),
+    place = groupHandle ?? params.get("place"),
     cursor = params.get("cursor");
   if (
     (cursor !== null && (view === "recent" || cursor.length > 128 || !cursor)) ||

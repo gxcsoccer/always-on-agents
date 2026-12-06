@@ -54,6 +54,14 @@ export default {
         try { return await directoryRoute(request,env,path[directoryBase],collection); }
         catch { return apiJson({error:"temporarily_unavailable"},503); }
       }
+      if (directoryBase > 0 && collection === "places" && path.length === directoryBase + 4 &&
+          path[directoryBase + 3] === "messages") {
+        const pilot = directoryPilot(env,path[directoryBase]);
+        if (pilot?.mode === "read" && pilot.groupMessages) {
+          try { return await directoryRoute(request, env, path[directoryBase], "messages", path[directoryBase + 2]); }
+          catch { return apiJson({error:"temporarily_unavailable"},503); }
+        }
+      }
       // Both URL forms use the same handlers. Keep the original request for authentication.
       if (path[1] === "web" && path[2] === "agents" && ["connectors", "workflows", "runs"].includes(path[4]))
         path.splice(1, 1);
