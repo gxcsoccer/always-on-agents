@@ -1333,13 +1333,11 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
       const native = await nativeResponse.json<TimerDetail>();
       expect(native).toMatchObject({
         isSetter: true,
-        read: { repositories: [{
-          repo: PUBLIC,
-          can: { resume: true },
-          resume: { basis: "public", repoId: world.repos.get(PUBLIC)!.id },
+        read: { state: "all_paused", repositories: [{
+          repo: PUBLIC, can: { resume: false }, next: "request_prompt", resume: null,
         }] },
       });
-      const resume = native.read.repositories[0].resume!;
+      const itemRef = native.read.repositories[0].itemRef!;
       const { browser: peer } = await signedInBrowser();
       await connectSetter(s.f.other, peer);
       const peerResponse = await peer(s.path);
@@ -1348,7 +1346,13 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
         isSetter: false,
         read: { repositories: [{ repo: PUBLIC, resume: null }] },
       });
-      const resumePath = s.path + "/timer-reads/" + resume.itemRef + "/resume";
+      const resumePath = s.path + "/timer-reads/" + itemRef + "/resume";
+      const refused = await original(resumePath, {
+        method: "POST", headers: { "Content-Type": "application/json", "If-Match": '"' + native.etag + '"', "Idempotency-Key": "native-legacy-resume" },
+        body: "{}",
+      });
+      expect(refused.status).toBe(403);
+      expect((await s.detail()).read.state).toBe("all_paused");
       expect(
         (
           await peer(

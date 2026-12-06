@@ -1,3 +1,6 @@
+import { groupRequesterSubject } from "../src/channel-directory-read";
+import { recordedReasonText } from "../src/run-reason-text";
+import { projectWorks } from "../src/brain/directory-works";
 import { consoleTimer } from "../src/brain/console-timer";
 import {cancelTimer, confirmConsoleItem, delivered, noticeIdem, pendings, CONFIRM_FOR_MS} from "../src/brain/reminder-confirm";
 import { env, exports } from "cloudflare:workers";
@@ -761,6 +764,31 @@ it.runIf(env.RUN_OUTCOMES === "record")(
   },
 );
 
+it("keeps the requester in the group organisation and maps only known reasons", () => {
+  const audience = {channel: "feishu_group" as const, realm: member.realm};
+  expect(groupRequesterSubject(audience, member)).toBe(member.subject);
+  expect(groupRequesterSubject(audience, { ...member, realm: JSON.stringify([app, "another-org"]) })).toBeNull();
+  expect(recordedReasonText("paused", "unmapped fixture")).toBeNull();
+  expect(recordedReasonText("paused", "channel_accepted")).toBeNull();
+});
+
+it("withholds the reason with the run link on a group timer whose input has no person", async () => {
+  const chat = "timer-without-attribution";
+  const brain = env.BRAIN.getByName(group(chat));
+  await runInDurableObject(brain, (_i, state) => {
+    const store = new BrainStore(state, "record");
+    const target = JSON.stringify({ connector: "feishu", address: {app_id: app, chat_id: chat} });
+    store.sql.exec("INSERT OR IGNORE INTO directory_destinations VALUES(?,?,?)", app, chat, realm);
+    store.sql.exec("INSERT INTO timers(id,session_key,note,due_at,status,created_at) VALUES('clock','chat','tick',1,'done',1)");
+    store.sql.exec("INSERT INTO timer_where VALUES('clock',?,0)", target);
+    const input = store.rows<{id: number}>("INSERT INTO inbox(source,source_id,kind,session_key,principal,status,received_at) VALUES('timer','tick','timer','chat',?,'done',1) RETURNING id", JSON.stringify({kind: "timer", id: "clock"}))[0].id;
+    const turn = store.turns!.admit("inbound", String(input), {kind: "timer", entry: null}, 1);
+    store.sql.exec("UPDATE turn_runs SET input_ref=? WHERE id=?", input, turn);
+    const rows = projectWorks(store, {tenant, role: "member", entry: member}, originKey({channel: "feishu_group", realm}), [{kind: "turn", id: turn}], 0);
+    expect(rows.map(row => row.work)).toMatchObject([{source: "timer", run: null, reason: null}]);
+  });
+});
+
 it("reads two authorized places, pages by logical work and counts only decisions still addressed to me", async () => {
   const request = await pilotRequest(),
     room = "work-room",
@@ -790,7 +818,12 @@ it("reads two authorized places, pages by logical work and counts only decisions
     })),
     0,
   );
-  provider(() => members(2));
+  const contacts: string[] = [];
+  provider(() => members(2), [], undefined, (url) => {
+    const id = url.pathname.split("/").pop()!;
+    contacts.push(id);
+    return yes({ user: { open_id: id, tenant_key: org, name: "林青" } });
+  });
   const [groupPlace] = (await (await request("places")).json<Page<Place>>()).items;
   const now = Date.now();
   for (const [owner, group] of [
@@ -854,6 +887,8 @@ it("reads two authorized places, pages by logical work and counts only decisions
           );
           db.exec("UPDATE turn_runs SET input_ref=? WHERE id=?", inbound, id);
           turns.link("task", task, id);
+          if (i === 1) db.exec("UPDATE turn_runs SET outcome='paused',reason='budget_exhausted' WHERE id=?", id);
+          if (i === 5) db.exec("UPDATE turn_runs SET reason='private-free-text-fixture' WHERE id=?", id);
         }
         if (i < 3)
           db.exec(
@@ -873,6 +908,11 @@ it("reads two authorized places, pages by logical work and counts only decisions
   const list = await first.json<Page<WorkSummary>>();
   expect(list.items.map((w) => w.id)).toEqual(["work-1", "work-6", "work-5", "work-4", "work-3"]);
   expect(list.items.filter((w) => w.needsMe).map((w) => w.id)).toEqual(["work-1"]);
+  expect(list.items.find((row) => row.id === "work-1")).toMatchObject({
+    requesterName: "你", reason: env.RUN_OUTCOMES === "record" ? "可用额度已用完，工作已暂停。" : null,
+  });
+  expect(list.items.find((row) => row.id === "work-5")?.reason).toBeNull();
+  expect(JSON.stringify(list.items)).not.toContain("private-free-text-fixture");
   expect(new Set(list.items.map((w) => w.place.channel)).size).toBe(2);
   expect(list.nextCursor).toEqual(expect.any(String));
   const scoped = await request("works?view=all&place=" + groupPlace.id);
@@ -886,10 +926,42 @@ it("reads two authorized places, pages by logical work and counts only decisions
     s.storage.sql.exec("UPDATE outbox SET closed='{}' WHERE idem='ask:work-1:1'").toArray(),
   );
   await publish(groupScope);
+  // Optional labels use spare calls only. Give this fixture a fresh quota window.
+  await runInDurableObject(reg, (_i, state) => {
+    state.storage.sql.exec("DELETE FROM directory_quota WHERE tenant=? AND kind='call'", pilotTenant);
+  });
   const later = await request("works?view=all&cursor=" + list.nextCursor);
   expect(later.status, await later.clone().text()).toBe(200);
-  expect(await later.json()).toMatchObject({ items: [{ id: "work-2", needsMe: false }] });
+  expect(await later.json()).toMatchObject({ items: [{ id: "work-2", needsMe: false, requesterName: "林青" }] });
   expect(await (await request("works/badge")).json()).toEqual({ count: 0 });
+  const groupPath = "works?view=all&place=" + groupPlace.id;
+  const foreign = await request(groupPath, other);
+  expect(foreign.status).toBe(404);
+  const lookup = GroupSenderNames.prototype.forPage;
+  const audiences = vi.spyOn(ChannelDirectoryIndex.prototype, "audiences");
+  const changed = vi.spyOn(GroupSenderNames.prototype, "forPage").mockImplementationOnce(async function (...args) {
+    const names = await lookup.apply(this, args);
+    audiences.mockReturnValue([]);
+    return names;
+  });
+  try {
+    const stale = await request("works?view=all&cursor=" + list.nextCursor);
+    expect(changed).toHaveBeenCalledOnce();
+    expect(stale.status).toBe(404);
+    expect(await stale.json()).toEqual(await foreign.clone().json());
+  } finally {
+    changed.mockRestore();
+    audiences.mockRestore();
+  }
+  const before = contacts.length;
+  provider(() => members(0), [], undefined, (url) => {
+    contacts.push(url.pathname);
+    return yes({});
+  });
+  const revoked = await request(groupPath);
+  expect(revoked.status).toBe(404);
+  expect(await revoked.json()).toEqual(await foreign.json());
+  expect(contacts).toHaveLength(before);
 });
 
 it.runIf(env.RUN_OUTCOMES === "record")(
@@ -2492,14 +2564,15 @@ it("lists existing timers, verifies the original place, and resumes just the set
   const id="tmr_fixture_read", target=JSON.stringify({connector:"feishu",address:{app_id:app,chat_id:chat}});
   const other={...member,subject:"ou_other"};
   const repo="fixture/public-timer", hidden="fixture/hidden-timer";
+  const confirmed = {repo,repo_id:79,basis:{kind:"anonymous"},setter:member.subject,place:target,actions:["read"]};
   const delegation={connector:"feishu",origin:{app_id:app,tenant_key:org},person:member.subject,place:target,
-    repos:[repo,hidden],made_from:[],created_at:10,tools:["github_api"],actions:["read","say"]};
+    repos:[repo,hidden],grants:[confirmed],legacy:true,made_from:[],created_at:10,tools:["github_api"],actions:["read","say"]};
   await runInDurableObject(brain,(_i,state)=>{
     const s=new BrainStore(state);
     s.sql.exec("INSERT OR IGNORE INTO sessions(id,session_key,target,created_at,updated_at) VALUES(?,'chat',?,1,1)","session-"+id,target);
     s.sql.exec("INSERT INTO timers(id,due_at,every_s,note,status,created_at,session_key,delegation) VALUES(?, ?,3600,'共同看到的任务','active',10,'chat',?)",id,Date.now()+86400000,JSON.stringify(delegation));
     s.sql.exec("INSERT INTO timer_where(timer_id,target) VALUES(?,?)",id,target);
-    s.setMeta("reminder_pause:"+id+":"+repo,JSON.stringify({why:"set before its items were kept",source:"repository",at:100}));
+    s.setMeta("reminder_pause:"+id+":"+repo,JSON.stringify({why:"cannot read it now",source:"repository",at:100}));
   });
   await reg.noteScope(owner);
   await reg.indexConsoleTimers(owner,[id],true);
@@ -2568,7 +2641,7 @@ it("lists existing timers, verifies the original place, and resumes just the set
   expect(Number(perConversation.headers.get("Retry-After"))).toBeLessThanOrEqual(3480);
   const notice=await runInDurableObject(brain,(_i,state)=>{
     const store=new BrainStore(state);
-    expect(JSON.parse(store.rows<{delegation:string}>("SELECT delegation FROM timers WHERE id=?",id)[0].delegation).grants).toBeUndefined();
+    expect(JSON.parse(store.rows<{delegation:string}>("SELECT delegation FROM timers WHERE id=?",id)[0].delegation).grants).toEqual([confirmed]);
     const queued=pendings(store).filter(p=>p.timer===id && p.state==="asked");
     expect(queued).toHaveLength(1);
     delivered(store,noticeIdem(queued[0].id),"feishu:message:fixture",Date.now());

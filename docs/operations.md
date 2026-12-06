@@ -118,7 +118,7 @@ On a GitHub authorization detail, `affects.workflows[]` carries `id` and `name`.
 
 A timer detail includes `can.stop`. A signed-in web member linked to the setter, or a current agent admin who can see the timer, can post `{}` with the quoted detail version in `If-Match` and an `Idempotency-Key` to `/v1/web/agents/{agent}/timers/{detailRef}/stop`. A changed active timer returns 412. A successful stop cancels future firings and announces the stop once at its original destination. Repeating the same request returns its original receipt.
 
-The timer list verifies the original conversation audience before probing repository visibility. If a paused repository would now be read on a different basis or under a different account, the setter confirms it in that conversation.
+The timer list verifies the original conversation audience before probing repository visibility. If a paused repository would now be read on a different basis or under a different account, the setter confirms it in that conversation. A timer created before per-repository consent was recorded also requires that confirmation.
 
 For POST and DELETE, send `X-AOA-Web: 1` and `Content-Type: application/json`. The browser supplies an `Origin` matching `PUBLIC_ORIGIN`. Preserve each endpoint's concurrency headers, such as `If-Match` and `Idempotency-Key` for revocation and workflow stop. A missing or expired session returns 401, failed CSRF checks return 403, and an inaccessible agent or resource returns 404. An unavailable web sign-in configuration returns 503. Trusted backends use the original `/v1/agents/{agent}` routes with Bearer credentials and `X-Aoa-Viewer`. Requests authenticated by a web session ignore caller-supplied viewer and role assertions.
 

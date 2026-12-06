@@ -295,9 +295,9 @@ export function confirmConsoleItem(store: BrainStore, timer: string, item: Remin
   const row = store.rows<{status:string;every_s:number|null}>("SELECT status,every_s FROM timers WHERE id=?",timer)[0];
   if (!row || !d || !d.repos.includes(item.repo) && !d.grants?.some(g=>g.repo===item.repo) ||
       delegationStands(store,timer,d.created_at)!=="live") return false;
-  // A change of basis requires a confirmation delivered in the original conversation.
+  // Missing or changed consent requires a confirmation delivered in the original conversation.
   const previous = d.grants?.find(grant => grant.repo === item.repo);
-  if (previous && !sameItem(previous, item)) return false;
+  if (!previous || !sameItem(previous, item)) return false;
   const notices = pendings(store).filter(p=>p.timer===timer && p.made===d.created_at && p.item.repo===item.repo);
   const source = row.status==="done" && row.every_s===null ? store.rows<{source_id:string}>(
     "SELECT source_id FROM inbox WHERE source='timer' AND kind='timer' AND json_extract(principal,'$.id')=? AND json_extract(data,'$.redo') IS NULL ORDER BY id LIMIT 1",timer)[0]?.source_id : undefined;

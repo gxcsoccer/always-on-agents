@@ -16,6 +16,8 @@ export const issueRunOutcomes: ReadonlySet<RunOutcome> = new Set([
 ]);
 
 export type WorkSummary = {
+  requesterName: string | null;
+  reason: string | null;
   id: string;
   source: Place["channel"] | "timer";
   place: Place;

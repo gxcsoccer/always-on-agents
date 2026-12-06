@@ -293,7 +293,7 @@ export async function consoleTimer(
         ]);
         proposals.set(itemRef, candidate);
         if (row.session_id && d.connector === "feishu") promptRef = itemRef;
-        if (isSetter && (!prev || sameItem(prev, candidate)))
+        if (isSetter && prev && sameItem(prev, candidate))
           resume = {
             itemRef,
             basis:
