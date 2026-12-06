@@ -1,3 +1,4 @@
+import { pause } from "../src/brain/reminder-confirm";
 import { LinkLookupUnavailable } from "../src/person-links/lookup";
 import { browser, identityPath, setup as setupLink } from "./person-link-fixture";
 import { request as webRequest } from "./web-session";
@@ -1254,6 +1255,24 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
     }
     return { f, browser, chat, group, sourceMessage, timer, path, detail, fireNext, timers };
   }
+
+  it.runIf(env.RUN_OUTCOMES === "record")("offers an origin prompt when the setter’s repository changes from personal to public", async () => {
+    const s = await timerScenario(PRIVATE);
+    const repo = world.repos.get(PRIVATE)!;
+    repo.private = false;
+    repo.visibility = "public";
+    const prior = world.readHook;
+    world.readHook = path => path === "/repos/"+PRIVATE
+      ? Response.json({id:repo.id, full_name:PRIVATE, private:false, visibility:"public"}) : prior?.(path);
+    await runInDurableObject(s.chat.stub, (_i, state) => {
+      pause(new BrainStore(state), s.timer.id, PRIVATE, "would be read another way");
+    });
+    const response = await agentRequest(s.f.key, s.f.member, s.path);
+    expect(response.status).toBe(200);
+    const detail = await response.json<TimerDetail>();
+    expect(detail.read.repositories).toMatchObject([{repo:PRIVATE, can:{resume:false}, resume:null, next:"request_prompt"}]);
+    expect((await s.detail()).read.state).toBe("all_paused");
+  }, 15000);
 
   it.runIf(env.RUN_OUTCOMES === "record")(
     "2.5 shows the legacy pause to a linked viewer and reads at the next firing after the original setter confirms",
