@@ -1,5 +1,5 @@
 import { Input } from "./ui/controls";
-import { Button, TabList } from "./ui";
+import { Button, FormPage, TabList } from "./ui";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Dialog, Tabs } from "radix-ui";
 import type {
@@ -139,7 +139,7 @@ export function Members({
   }
 
   return (
-    <section className="aoa settings-page member-page" aria-labelledby="workspace-title">
+    <FormPage headline="成员" contentClassName="member-page">
       <Tabs.Root
         defaultValue="members"
         className="member-tabs"
@@ -429,6 +429,6 @@ export function Members({
           </Dialog.Portal>
         )}
       </Dialog.Root>
-    </section>
+    </FormPage>
   );
 }

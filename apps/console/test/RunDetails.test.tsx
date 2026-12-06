@@ -1,0 +1,96 @@
+import { act } from "react";
+import { createRoot } from "react-dom/client";
+import { expect, it, vi } from "vitest";
+import { WorkspaceChannels } from "../src/workspace";
+import { WorkReceipt, RunDetails } from "../src/RunDetails";
+
+it("keeps unrecorded durations out of the panel and opens the scoped trace in place", async () => {
+  const host = document.createElement("main");
+  document.body.append(host);
+  host.getBoundingClientRect = () => new DOMRect(0, 0, 1200, 800);
+  const root = createRoot(host);
+  const start = 1796505600000;
+  const steps = [
+    {title:"receive", duration_ms:0, detail_hidden:true, summary:"hidden", evidence:[]},
+    {title:"在云端运行哨兵测试", duration_ms:2400, detail_hidden:false, summary:null, evidence:[]},
+  ].map((s,i) => ({...s,stage:"executor", state:"done",started_at:start,ended_at:start+1000,trace_id:"trace",span_id:"s"+i}));
+  const run = {turn_id:"turn",scope:"web"};
+  const panel = {...run,outcome:"waiting_confirmation",reason_code:"question_shown",wait:{on:{label:"小林"}},requested_by:{label:"你",ref:"self"},
+    origin:{kind:"chat"}, started_at:start,ended_at:null,steps,not_reached:[],deliveries:[],can:{stop:false},root_trace_id:"trace"};
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT",true);
+  vi.stubGlobal("matchMedia",()=>({matches:true,addEventListener:vi.fn(),removeEventListener:vi.fn()}));
+  vi.stubGlobal("fetch",async()=>Response.json(panel));
+  try {
+    await act(async()=>root.render(<RunDetails agent="acme" target={run} works={[]} close={vi.fn()} openMerged={vi.fn()}
+      openRepository={vi.fn()} onExpired={vi.fn()} onRead={vi.fn()} now={start+7000} />));
+    expect(host.querySelector("h2")?.textContent).toBe("等小林确认");
+    expect(host.querySelector("h2 .status-mark")).toBeNull();
+    const rows = host.querySelector(".detail-records")!.textContent;
+    expect(rows).toContain("你发起请求");
+    expect(rows).toContain("在云端运行哨兵测试2 秒");
+    expect(rows).not.toMatch(/0 秒|hidden|receive/);
+    const address = location.href;
+    await act(async () => host.querySelector<HTMLButtonElement>('footer.template-detail-footer button')!.click());
+    expect(host.querySelector(".detail-technical")?.textContent).toContain("Trace ID · trace");
+    expect(location.href).toBe(address);
+  } finally {
+    await act(async()=>root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+it.each([
+  ["chat", "delivered", "channel_accepted", null],
+  ["workflow", "delivered", "channel_accepted", "工作流触发"],
+  ["timer", "delivered", "channel_accepted", "定时任务触发"],
+  ["event", "unknown", "missing_evidence", null],
+  ["chat", "send_failed", "channel_refused", "向验收渠道发送回复"],
+])("uses the recorded origin and receipt for %s / %s", async (kind, outcome, reason_code, first) => {
+  const host = document.createElement("main");
+  host.getBoundingClientRect = () => new DOMRect(0, 0, 1200, 800);
+  document.body.append(host);
+  const root = createRoot(host);
+  const target = {turn_id:"sample", scope:"web"};
+  const refused = outcome === "send_failed";
+  const panel = { ...target, started_at:1000, ended_at:1500, origin:{kind}, requested_by:null,
+    steps:[], deliveries:refused ? [{outbound_ref:"reply",receipt:{channel:"feishu",state:"refused",at:1100},attempts:[]}] : [],
+    not_reached:[], can:{stop:false}, outcome, reason_code };
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("fetch", async () => Response.json(panel));
+  try {
+    await act(async () => root.render(<WorkspaceChannels.Provider value={[{id:"feishu",display_name:"验收渠道"}]}>
+      <RunDetails agent="acme" target={target} works={[]} close={vi.fn()} openMerged={vi.fn()}
+        openRepository={vi.fn()} onRead={vi.fn()} onExpired={vi.fn()} now={2000} />
+    </WorkspaceChannels.Provider>));
+    const rows = host.querySelectorAll(".detail-records .template-record");
+    expect(rows.length).toBe(first ? 1 : 0);
+    if (first) expect(rows[0]?.textContent).toContain(first);
+    expect(!!host.querySelector('.detail-records [data-attention="fail"]')).toBe(refused);
+    expect(host.textContent).not.toContain("发起人未记录");
+    if (outcome === "unknown") expect(host.textContent).toContain("记录不足");
+    if (refused) {
+      await act(async () => host.querySelector<HTMLButtonElement>("footer.template-detail-footer button")!.click());
+      expect(host.querySelector(".detail-technical")?.textContent).toContain("验收渠道 · 渠道拒绝接收");
+    }
+  } finally { await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
+});
+
+it("opens the legacy work receipt with the same status and technical disclosure", async () => {
+  const host = document.createElement("main");
+  host.getBoundingClientRect = () => new DOMRect(0, 0, 1200, 800);
+  document.body.append(host);
+  const root = createRoot(host);
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const read = vi.fn(async (_path: RequestInfo | URL) => Response.json({title:"发布摘要", needsMe:true, state:"待确认", steps:[], trace:[]}));
+  vi.stubGlobal("fetch", read);
+  try {
+    await act(async () => root.render(<WorkReceipt agent="acme" id="legacy" close={vi.fn()} openWork={vi.fn()} onExpired={vi.fn()} />));
+    expect(read.mock.calls[0]?.[0]).toBe("/v1/web/agents/acme/works/legacy");
+    expect(host.querySelector('h2 [data-attention="wait"]')?.textContent).toBe("待确认");
+    const button = host.querySelector<HTMLButtonElement>("footer.template-detail-footer button")!;
+    await act(async () => button.click());
+    expect(button.getAttribute("aria-expanded")).toBe("true");
+    expect(host.querySelector(".detail-technical")).not.toBeNull();
+  } finally { await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
+});

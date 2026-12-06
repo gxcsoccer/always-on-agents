@@ -5,7 +5,7 @@ import { AlertDialog } from "radix-ui";
 import { api, ApiError } from "./api";
 import { chatChannelName } from "./chat-identity";
 import { useWorkFeed } from "./WorkFeed";
-import { Button, PageHeader, Panel, PanelRow, Tabs } from "./ui";
+import { Button, FormPage, Panel, PanelRow, Tabs } from "./ui";
 import { OverlaySurface } from "./ui/Surface";
 import { dateTime } from "./run-status";
 import {
@@ -81,11 +81,7 @@ export function MyAuthorizations({
       />
     );
   return (
-    <section className="aoa settings-page access-page">
-      <PageHeader
-        title="我的授权"
-        description={name + "以你的名义使用 GitHub 时，会用到这里的授权。"}
-      />
+    <FormPage headline="我的授权" summary={name + "以你的名义使用 GitHub 时，会用到这里的授权。"} contentClassName="access-page">
       {identity.status === 503 ||
       (list.status === 503 &&
         (list.error === "chat_verification_unavailable" || identity.data?.link?.state === "linked")) ? (
@@ -162,7 +158,7 @@ export function MyAuthorizations({
           )}
         </Panel>
       )}
-    </section>
+    </FormPage>
   );
 }
 const hiddenImpactNote = "另有未在此列出的提醒或工作流也可能暂停。";
@@ -222,17 +218,14 @@ function AuthorizationDetail({ name, agent, id, onExpired, navigate }: Props & {
   }
   const impact = attempt?.record.affects;
   return (
-    <section className="aoa settings-page access-page">
-      <Action
-        className="access-back"
-        onClick={() => navigate("/a/" + agent + "/settings/authorizations")}
-      >
+    <FormPage
+      headline="GitHub 个人授权"
+      summary={receipt ? undefined : mine?.authorization.providerLogin}
+      contentClassName="access-page"
+      beforeHead={<Action className="access-back" onClick={() => navigate("/a/" + agent + "/settings/authorizations")}>
         ← 我的授权
-      </Action>
-      <PageHeader
-        title="GitHub 个人授权"
-        description={receipt ? undefined : (mine?.authorization.providerLogin ?? undefined)}
-      />
+      </Action>}
+    >
       {error && !confirming && <p role="alert">{error}</p>}
       {receipt ? (
         <Panel title="已撤销本地授权">
@@ -348,7 +341,7 @@ function AuthorizationDetail({ name, agent, id, onExpired, navigate }: Props & {
           </OverlaySurface>
         </AlertDialog.Portal>
       </AlertDialog.Root>
-    </section>
+    </FormPage>
   );
 }
 
@@ -377,8 +370,11 @@ export function GitHubSettings({
   );
   const canView = first.data?.can?.viewMembers === true;
   return (
-    <section className="aoa settings-page access-page">
-      {params.has("turn") && params.has("scope") && (
+    <FormPage
+      headline="GitHub"
+      summary={"查看" + name + "在仓库里可以做哪些事。"}
+      contentClassName="access-page"
+      beforeHead={params.has("turn") && params.has("scope") && (
         <Action
           className="access-back"
           onClick={() =>
@@ -402,7 +398,7 @@ export function GitHubSettings({
           ← 回到刚才那一轮
         </Action>
       )}
-      <PageHeader title="GitHub" description={"查看" + name + "在仓库里可以做哪些事。"} />
+    >
       {canView ? (
         <Tabs
           label="GitHub 设置"
@@ -470,7 +466,7 @@ export function GitHubSettings({
           {ready}
         </>
       )}
-    </section>
+    </FormPage>
   );
 }
 function Readiness({ agent, onExpired, navigate, params }: Props & { params: URLSearchParams }) {

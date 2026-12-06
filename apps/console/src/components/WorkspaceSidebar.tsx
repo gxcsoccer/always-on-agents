@@ -260,6 +260,7 @@ export function WorkspaceSidebar({
               waitingCount > 0 && (
                 <Badge
                   count={waitingCount}
+                  suffix={compact ? undefined : "待确认"}
                   needsAttention
                   label={`当前网页私聊有 ${waitingCount} 件待你处理`}
                 />

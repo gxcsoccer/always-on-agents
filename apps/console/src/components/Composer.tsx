@@ -5,6 +5,7 @@ import { IconButton } from "./IconButton";
 
 export function Composer({
   name,
+  inputId,
   quote,
   quoteId,
   quoteMarkdown,
@@ -15,6 +16,7 @@ export function Composer({
   appearance,
 }: {
   name: string;
+  inputId?: string;
   quote?: string;
   quoteId?: string;
   quoteMarkdown?: boolean;
@@ -101,7 +103,7 @@ export function Composer({
             </IconButton>
           </div>
         )}
-        <textarea
+        <textarea id={inputId}
           rows={2}
           ref={input}
           aria-label={"发给 " + name}

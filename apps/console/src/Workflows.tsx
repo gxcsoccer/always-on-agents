@@ -5,7 +5,7 @@ import { api, ApiError } from "./api";
 import { useWorkFeed } from "./WorkFeed";
 import { RunDetails } from "./RunDetails";
 import { dateTime, runStatus, sameRun, type RunTarget } from "./run-status";
-import { Button, Dialog, Disclosure, Facts, PageHeader, Panel, StatusWord } from "./ui";
+import { Button, Dialog, Disclosure, Facts, ListPage, Panel, StatusWord } from "./ui";
 import type { WorkSummary } from "./work";
 
 import {
@@ -41,8 +41,7 @@ function WorkflowIndex({ agent, params, navigate, onExpired }: Props) {
     "agents/" + agent + "/workflows" + (cursor ? "?" + new URLSearchParams({ cursor }) : "");
   const feed = useWorkFeed<{ items: WorkflowItem[]; nextCursor?: string; incomplete?: true }>(path, onExpired);
   return (
-    <section className="aoa work-list workflow-page">
-      <PageHeader title={workflowPageTitle} />
+    <ListPage headline={workflowPageTitle} contentClassName="workflow-page">
       {feed.error ? (
         <p role="alert">
           暂时无法查看工作流。 <Button onClick={feed.refresh}>再查一次</Button>
@@ -65,8 +64,8 @@ function WorkflowIndex({ agent, params, navigate, onExpired }: Props) {
                 const today = usage(item);
                 const last = item.lastTurn && runStatus(item.lastTurn.outcome);
                 // Mark the one field that best explains why this row needs attention.
-                const paused = item.status === "paused" && !last?.level;
-                const limited = today.atLimit && !paused && !last?.level;
+                const paused = item.status === "paused";
+                const limited = today.atLimit && !paused;
                 return (
                   <TextLink
                     className="workflow-row"
@@ -96,7 +95,7 @@ function WorkflowIndex({ agent, params, navigate, onExpired }: Props) {
                     </span>
                     <span>
                       <span className="workflow-mobile-label">最近运行</span>
-                      <b><StatusWord level={last?.level}>{last?.label ?? "还没有运行"}</StatusWord></b>
+                      <b><StatusWord level={paused || limited ? undefined : last?.level}>{last?.label ?? "还没有运行"}</StatusWord></b>
                       {item.lastTurn?.at != null && <small title={dateTime(item.lastTurn.at)}>{dateTime(item.lastTurn.at)}</small>}
                     </span>
                   </TextLink>
@@ -121,7 +120,7 @@ function WorkflowIndex({ agent, params, navigate, onExpired }: Props) {
           </div>
         </>
       )}
-    </section>
+    </ListPage>
   );
 }
 
@@ -235,37 +234,25 @@ function WorkflowView({ agent, id, params, navigate, onExpired, works }: Props &
   const linked = new Set(turns.filter((t) => sameRun(t.run, run)).map((t) => t.workId));
   return (
     <div className="run-layout" data-open={!!run || undefined}>
-      <section className="aoa work-list workflow-page">
-        <Action className="access-back" onClick={() => navigate(base + baseQuery)}>
-          ← {workflowPageTitle}
-        </Action>
+      <ListPage
+        contentClassName="workflow-page"
+        headline={error ? "工作流" : item?.name ?? (detail && "view" in detail ? "私聊里的工作流" : "工作流")}
+        summary={!error && (item ? [state(item), why(item)].filter(Boolean).join(" · ") : detail && "view" in detail ? "状态 · " + state(detail) : undefined)}
+        actions={stopControl}
+        beforeHead={<Action className="access-back" onClick={() => navigate(base + baseQuery)}>← {workflowPageTitle}</Action>}
+      >
         {notice && <p role="status">{notice}</p>}
         {error ? (
           <p role="alert">
             暂时无法查看这个工作流。 <Button onClick={refresh}>再查一次</Button>
           </p>
         ) : detail && "view" in detail ? (
-          <div className="workflow-heading">
-            <div>
-              <PageHeader title="私聊里的工作流" description={"状态 · " + state(detail)} />
-              <p className="workflow-note">这条工作流设在私聊里，这里只显示状态。</p>
-            </div>
-            {stopControl}
-          </div>
+          <p className="workflow-note">这条工作流设在私聊里，这里只显示状态。</p>
         ) : !item ? (
           <p role="status">正在读取详情…</p>
         ) : (
           <>
-            <div className="workflow-heading">
-              <div>
-                <PageHeader
-                  title={item.name}
-                  description={[state(item), why(item)].filter(Boolean).join(" · ")}
-                />
-                {pauseNotice(item) && <small>{pauseNotice(item)}</small>}
-              </div>
-              {stopControl}
-            </div>
+            {pauseNotice(item) && <small>{pauseNotice(item)}</small>}
             <section className="workflow-rules">
               <h2>运行规则</h2>
               <Facts
@@ -320,16 +307,18 @@ function WorkflowView({ agent, id, params, navigate, onExpired, works }: Props &
             </Panel>
           </>
         )}
-      </section>
+      </ListPage>
       {run && item && (
         <RunDetails
           key={JSON.stringify(run)}
           agent={agent}
           target={run}
+          returnTarget={() => triggerRef.current}
+          escapeScope={() => triggerRef.current}
           works={works.filter((w) => linked.has(w.id))}
           openMerged={(r) => openRun(r, true)}
           close={() => navigate(base + "/" + id + baseQuery, true)}
-          openTechnical={(work) => navigate("/a/" + agent + "/works/" + work + "?view=trace")}
+          context={item.name}
           openRepository={(repository) =>
             navigate(
               "/a/" +

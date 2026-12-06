@@ -1,5 +1,5 @@
 import { Action } from "./ui/controls";
-import { Filters } from "./ui";
+import { Filters, ListPage } from "./ui";
 import { useEffect, useRef, useState } from "react";
 import { WorkbenchIcon } from "./components/WorkbenchIcon";
 import { Prose } from "./Prose";
@@ -403,7 +403,7 @@ export function WorkList({
   const current = Math.min(page, Math.max(0, pages - 1));
   const start = current * WORK_PAGE_SIZE;
   return (
-    <section className="aoa work-list" aria-labelledby="workspace-title">
+    <ListPage headline="全部工作">
       <div className="work-list-filters">
         <Filters
           label="工作筛选"
@@ -465,6 +465,6 @@ export function WorkList({
           </IconButton>
         </nav>
       )}
-    </section>
+    </ListPage>
   );
 }
