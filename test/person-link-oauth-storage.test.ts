@@ -14,13 +14,19 @@ it("binds encrypted tokens to the workspace, generation, purpose and key version
     IdentityTokenKeys.load({ PERSON_LINK_TOKEN_KEYS: JSON.stringify({ active, keys: values }) });
   const old = await ring("a"),
     fresh = await ring("b");
-  const binding: TokenBinding = { tenant: "workspace", generation: 1, purpose: "refresh" };
+  const binding: TokenBinding = {
+    tenant: "workspace",
+    web: "member-a",
+    generation: 1,
+    purpose: "refresh",
+  };
   const sealed = await old.encrypt("credential", binding);
   expect(sealed.value).not.toContain("credential");
   expect(await fresh.decrypt(sealed, binding)).toBe("credential");
   const rotated = await fresh.encrypt("next", binding);
   expect(rotated.kid).toBe("b");
   for (const other of [
+    { ...binding, web: "member-b" },
     { ...binding, tenant: "two" },
     { ...binding, generation: 2 },
     { ...binding, purpose: "access" as const },
