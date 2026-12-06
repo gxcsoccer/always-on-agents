@@ -2443,6 +2443,9 @@ it.each(["setter", "peer", "admin", "suspended", "removed", "not enrolled", "fin
     expect(unknown.status).toBe(404);
     expect(await hidden.json()).toEqual(await unknown.json());
     expect((await stop(current.etag, row.ref, true, "")).status).toBe(428);
+    // A malformed stop is refused the same way for an unknown or foreign timer, so it reveals nothing.
+    expect((await stop(current.etag, "0".repeat(64), true, "")).status).toBe(428);
+    expect((await stop(current.etag, foreign.ref, true, "")).status).toBe(428);
     expect((await stop("0".repeat(64))).status).toBe(412);
     const control = await runInDurableObject(brain, (_i,state) => {
       const store = new BrainStore(state);

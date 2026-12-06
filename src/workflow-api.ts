@@ -71,13 +71,14 @@ function mutationPrecondition(request: Request) {
 export async function stopTimerApi(request: Request, viewer: ConnectorViewer, env: Env, ref: string) {
   if (!/^[a-f0-9]{64}$/.test(ref) || viewer.entry?.issuer !== "web") return invisible();
   if (request.method !== "POST") return apiError(405,"method_not_allowed","Use POST.");
-  const [candidate] = await registry(env).consoleTimerCandidates(viewer.tenant, ref, true);
-  if (!candidate) return invisible();
+  // Malformed requests are refused before the lookup, so their answer never reveals whether a timer exists.
   const precondition = mutationPrecondition(request);
   if (precondition instanceof Response) return precondition;
   const body = await request.json().catch(() => null);
   if (!body || typeof body !== "object" || Array.isArray(body) || Object.keys(body).length)
     return apiError(400, "invalid_request", "Supply an empty JSON object.");
+  const [candidate] = await registry(env).consoleTimerCandidates(viewer.tenant, ref, true);
+  if (!candidate) return invisible();
   const outcome = await env.BRAIN.getByName(candidate.scope).consoleStopTimer(viewer, candidate.timer, precondition.version, precondition.key);
   if (outcome === "missing") return invisible();
   if (outcome === "forbidden") return apiError(403,"forbidden","Only the setter or an agent admin can stop this timer.");
