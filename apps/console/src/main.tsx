@@ -353,6 +353,7 @@ export function App() {
   const listPage = Number.isSafeInteger(requestedPage) && requestedPage > 0 ? requestedPage : 0;
   const [collapsed, collapse] = useState(false);
   const [drawer, openDrawer] = useState(false);
+  const [webPlaceId, setWebPlaceId] = useState<string | null>(null);
   const navigate = (to: string, replace = false, state: object | null = null) => {
     if (location.pathname + location.search !== to) {
       const origin = viewer && settingsOrigin(location.pathname + location.search, to, viewer.navigationScope, history.state?.settingsOrigin);
@@ -591,6 +592,7 @@ export function App() {
       membersPage={membersPage}
       key={viewer.email + "/" + base}
       path={placeId ? placePath(base, undefined, placeId) : directoryRoute ? address : path.replace(/\/$/, "")}
+      webPlaceOpen={directoryIndex ? directoryChannel === "web" : directoryRoute && !!placeId && placeId === webPlaceId}
       rooms={recentRooms}
       works={works}
       recentChannels={recentChannels}
@@ -716,6 +718,7 @@ export function App() {
                   viewer={viewer.email}
                   agent={agent.id}
                   placeId={placeId}
+                  onWebPlace={setWebPlaceId}
                   navigation={navigation}
                   expired={refreshIdentity}
                   unavailable={() => openDirectory()}

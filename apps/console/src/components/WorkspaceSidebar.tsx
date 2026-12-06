@@ -15,7 +15,6 @@ import {
   IconUsers,
   IconUser,
   IconMessages,
-  IconWorld,
 } from "../ui/icons";
 import { Glyph, Sidebar, SidebarRow } from "../ui";
 import { WorkbenchIcon } from "./WorkbenchIcon";
@@ -48,6 +47,7 @@ export function WorkspaceSidebar({
   works,
   directory,
   recentChannels = [],
+  webPlaceOpen = false,
   localBadge,
   showDirectoryNotices = true,
   openDirectory,
@@ -69,6 +69,7 @@ export function WorkspaceSidebar({
   works: WorkSummary[];
   directory: DirectoryRead;
   recentChannels?: RecentPlaces["channels"];
+  webPlaceOpen?: boolean;
   showDirectoryNotices?: boolean;
   openDirectory: (channel: string) => void;
   toggle?: ReactNode;
@@ -84,14 +85,16 @@ export function WorkspaceSidebar({
   const term = searching ? query.trim().toLocaleLowerCase() : "";
   const matches = (value: string) => value.toLocaleLowerCase().includes(term);
   const filteredWorks = works.filter((work) => matches(work.title));
-  const singleWebRoom = recentChannels.find(group => group.channel === "web")?.total === 1;
-  const showChat = !term || matches("对话") || (singleWebRoom && rooms.some(room =>
-    room.channel === "web" && (matches(room.name) || matches(room.channelName))));
-  const channels = groupRooms(
-    rooms.filter(room => !(singleWebRoom && room.channel === "web") && (matches(room.name) || matches(room.channelName))),
-  );
+  const roomMatches = (room: WorkspaceRoom) => matches(room.name) || matches(room.channelName);
+  const webRooms = rooms.filter(room => room.channel === "web");
+  const webTotal = recentChannels.find(group => group.channel === "web")?.total;
+  const hasWebChildren = (webTotal ?? webRooms.length) > 1;
+  const showAllWeb = hasWebChildren && (webTotal == null || webTotal > webRooms.length);
+  const chatMatches = matches("对话");
+  const showChat = chatMatches || webRooms.some(roomMatches);
+  const channels = groupRooms(rooms.filter(room => room.channel !== "web" && roomMatches(room)));
   for (const group of recentChannels) {
-    if (singleWebRoom && group.channel === "web") continue;
+    if (group.channel === "web") continue;
     const id = group.channel.startsWith("feishu_") ? "feishu" : group.channel;
     const name = workspaceChannelName(agent, id);
     if (group.total !== 0 && (!term || matches(name)) && !channels.some(ch => ch.id === id)) {
@@ -243,13 +246,22 @@ export function WorkspaceSidebar({
         />
       )}
       {agent && showChat && (
-        <SidebarRow
-          label="对话"
-          icon={IconMessageCircle}
-          compact={compact}
-          current={path === base}
-          onClick={() => navigate(base)}
-        />
+        <div className="directory-group">
+          <SidebarRow
+            label="对话"
+            icon={IconMessageCircle}
+            compact={compact}
+            current={path === base || webPlaceOpen}
+            onClick={() => navigate(base)}
+          />
+          {!compact && hasWebChildren && webRooms.filter(room => chatMatches || roomMatches(room)).map(room => (
+            <SidebarRow sub key={room.path} label={room.name} onClick={() => navigate(room.path)} />
+          ))}
+          {!compact && !term && showAllWeb && (
+            <SidebarRow sub muted label={webTotal == null ? "全部会话 ›" : `全部 ${webTotal} 个会话 ›`}
+              onClick={() => openDirectory("web")} />
+          )}
+        </div>
       )}
       {agent && (!term || filteredWorks.length > 0) && (
         <div className="directory-group">
@@ -296,7 +308,8 @@ export function WorkspaceSidebar({
             <DirectoryScope read={directory} />
           </section>
         )}
-      {channels.filter((c) => c.id !== "feishu" && c.id !== "web").map(renderChannel)}
+      {channels.filter((c) => c.id === "github").map(renderChannel)}
+      {channels.filter((c) => c.id === "webhook").map(renderChannel)}
       {agent && (!term || matches("工作流")) && (
         <SidebarRow
           label="工作流"
@@ -306,7 +319,6 @@ export function WorkspaceSidebar({
           onClick={() => navigate(base + "/workflows")}
         />
       )}
-      {channels.filter((c) => c.id === "web").map(renderChannel)}
       {term && !showChat && !channels.length && !filteredWorks.length && !matches("工作流") && (
         <p className="directory-notice">本页没有匹配项。</p>
       )}
@@ -323,14 +335,7 @@ export function WorkspaceSidebar({
       (group.channel.startsWith("feishu_") ? "feishu" : group.channel) === channel.id);
     const exact = saved.length > 0 && saved.every(group => group.total !== null);
     const total = exact ? saved.reduce((sum, group) => sum + (group.total ?? 0), 0) : null;
-    const icon =
-      channel.id === "web"
-        ? IconWorld
-        : channel.id === "github"
-          ? IconBrandGithub
-          : channel.id === "webhook"
-            ? IconWebhook
-            : IconMessages;
+    const icon = channel.id === "github" ? IconBrandGithub : channel.id === "webhook" ? IconWebhook : IconMessages;
     return (
       <div className="directory-group" key={channel.id}>
         <SidebarRow

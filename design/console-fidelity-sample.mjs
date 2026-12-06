@@ -3,7 +3,10 @@ const group = { id: "release", name: "发布协作", channel: "feishu_group" };
 const privateChat = { id: "my-feishu", name: "我的飞书私聊", channel: "feishu_dm" };
 const github = { id: "repo", name: "acme/click", channel: "github" };
 const web = { id: "web-room", name: "我的网页私聊", channel: "web" };
-const places = [privateChat, group, github, web];
+const places = [privateChat, group, github, web,
+  { id: "web-release", name: "发布交接", channel: "web" },
+  { id: "web-regression", name: "回归讨论", channel: "web" },
+];
 const turn = "b".repeat(32);
 const started = Date.UTC(2026, 11, 6, 2);
 const run = { scope: "web", turn_id: turn, started_at: started, ended_at: started + 7250, outcome: "delivered", reason_code: null };
@@ -14,7 +17,7 @@ export function fidelitySample(url) {
   if (path === "places") {
     if (url.searchParams.get("view") === "recent") return {
       channels: ["feishu_dm", "feishu_group", "github", "webhook", "web"].map(channel => ({
-        channel, items: places.filter(p => p.channel === channel), total: ["github", "feishu_group"].includes(channel) ? null : places.filter(p => p.channel === channel).length,
+        channel, items: places.filter(p => p.channel === channel).slice(0, Number(url.searchParams.get("limit") || 2)), total: ["github", "feishu_group"].includes(channel) ? null : places.filter(p => p.channel === channel).length,
       })), notices: ["large_groups_omitted"],
     };
     if (url.searchParams.get("view") === "search") return { items: places.filter(p => p.channel === url.searchParams.get("channel")), canContinue: false };

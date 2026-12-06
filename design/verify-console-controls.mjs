@@ -75,6 +75,19 @@ async function walk(origin, captures, baseline) {
       await page.goto(root+"/"+path);
       await title(name, headline);
     }
+    if (!baseline) {
+      await page.goto(root + "?place=web-regression");
+      await page.waitForSelector('main #workspace-title:has-text("回归讨论")');
+      if (phone) await page.click('main button[aria-label="打开导航"]');
+      const nav = phone ? '[role="dialog"]' : "aside.sidebar";
+      await page.waitForSelector(nav + ' button[aria-label="对话"][aria-current="page"]');
+      assert(!(await page.evaluate(sel => !!document.querySelector(sel + ' button[aria-label="网页"]'), nav)),
+        "Web place deep links select Chat as their only sidebar section");
+      await page.click(nav + ' button[aria-label="全部 3 个会话 ›"]');
+      await page.waitForSelector('main .aoa-panel__row:has-text("回归讨论")');
+      await page.click('main .aoa-panel__row button >> nth=2');
+      await page.waitForSelector('main #workspace-title:has-text("回归讨论")');
+    }
     await page.goto(root+"?place=removed");
     await page.waitForSelector('main h1:text-is("找不到这个页面")');
     const missing = await page.evaluate(() => {

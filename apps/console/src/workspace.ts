@@ -45,21 +45,10 @@ export function workspaceRooms(
   pathFor: (id: string) => string,
 ): WorkspaceRoom[] {
   if (!agent) return [];
-  const web = places.find((p) => p.channel === "web");
-  const rooms = places
-    .filter((p) => p.channel !== "web")
-    .map((place) => {
-      const channel = place.channel.startsWith("feishu_") ? "feishu" : place.channel;
-      const channelName = workspaceChannelName(agent, channel);
-      return { channel, channelName, name: place.name, path: pathFor(place.id) };
-    });
-  rooms.push({
-    channel: "web",
-    channelName: "网页",
-    name: web?.name ?? "我的网页对话",
-    path: "/a/" + agent.id,
+  return places.map(place => {
+    const channel = place.channel.startsWith("feishu_") ? "feishu" : place.channel;
+    return { channel, channelName: workspaceChannelName(agent, channel), name: place.name, path: pathFor(place.id) };
   });
-  return rooms;
 }
 
 export function groupRooms(rooms: WorkspaceRoom[]) {

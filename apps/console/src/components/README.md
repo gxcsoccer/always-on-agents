@@ -10,7 +10,7 @@ The table below describes the existing workbench components, available at `/comp
 
 | Component | Used in | Contract |
 | --- | --- | --- |
-| WorkspaceSidebar | Signed-in workspace | Chat opens the viewer’s web conversation. The directory shows a Web group when additional conversations may be available. All work lists recent shortcuts. Settings in the footer contains account actions and, for managers, membership controls. |
+| WorkspaceSidebar | Signed-in workspace | Chat opens the viewer’s web conversation. When the viewer has several, their recent conversations appear under Chat, with a link to the full list when more are available. Web place links select Chat. All work lists recent shortcuts. Settings in the footer contains account actions and, for managers, membership controls. |
 | WorkspaceToolbar | All signed-in pages | Use one page title, with optional work status and page action. Web chat and group conversations show the toolbar at drawer widths. Group work and workflow links sit beside the read-only notice. |
 | SidebarToggle | Desktop toolbar and component gallery | A single Tabler split-pane glyph uses a circular keyboard outline. Its tooltip names the current action and shows ⇧⌘S on Mac or Ctrl+Shift+S on other desktop platforms. |
 | TabList / SectionTabs | Members, work detail and evidence | Members and work detail use the shared Moon tab list. Evidence retains SectionTabs. Both expose unavailable reasons and support arrow-key navigation. |

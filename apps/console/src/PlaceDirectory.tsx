@@ -240,6 +240,7 @@ export function PlaceView({
   expired,
   unavailable,
   renderGroup,
+  onWebPlace,
 }: {
   agent: string;
   placeId: string;
@@ -248,6 +249,7 @@ export function PlaceView({
   expired: () => void;
   unavailable: () => void;
   renderGroup?: (place: Place, fallback: ReactNode) => ReactNode;
+  onWebPlace?: (id: string | null) => void;
 }) {
   const [cursor, setCursor] = useState("");
   const query = new URLSearchParams({ place: placeId });
@@ -259,6 +261,11 @@ export function PlaceView({
   );
   const data = read.data;
   const place = data?.place;
+  useEffect(() => {
+    if (place?.channel !== "web" || !onWebPlace) return;
+    onWebPlace(placeId);
+    return () => onWebPlace(null);
+  }, [place?.channel, placeId, onWebPlace]);
   if (renderGroup && !cursor) {
     if (!placeId || read.status === 403 || read.status === 404 || (data && !place))
       return <MissingPage workspace={agent} navigation={navigation} />;

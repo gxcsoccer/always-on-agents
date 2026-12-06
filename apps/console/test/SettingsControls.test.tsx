@@ -2,6 +2,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { GitHubSettings } from "../src/ChannelAccess";
+import { workspaceRooms } from "../src/workspace";
 import { WorkspaceSidebar } from "../src/components/WorkspaceSidebar";
 
 const agent = { id: "acme", name: "Acme", role: "member", chat_channels: [] } satisfies import("../src/workspace").Agent;
@@ -42,15 +43,47 @@ it("uses the saved work address when the sidebar return control is clicked", asy
   expect(navigate).toHaveBeenCalledWith(address);
 });
 
-it.each([1, 2, null])("retains a Web directory entry unless its count is exactly one (%s)", async total => {
-  const web = { channel: "web" as const, name: "我的网页私聊", id: "my-web" };
-  const navigate = vi.fn();
-  await act(async () => root.render(<WorkspaceSidebar viewer={{ email: "review@example.invalid", agents: [agent] }}
-    agent={agent} compact={false} area="chat" returnAddress="/a/acme" path="/a/acme"
-    rooms={[{ channel: "web", channelName: "网页", name: web.name, path: "/a/acme" }]}
-    recentChannels={[{ channel: "web", items: [web], total }]} waitingCount={0} works={[]}
-    directory={{ retry: vi.fn() }} openDirectory={vi.fn()} expand={vi.fn()} navigate={navigate} />));
-  expect(!!host.querySelector('[aria-label="网页"]')).toBe(total !== 1);
-  await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="对话"]')!.click());
-  expect(navigate).toHaveBeenCalledWith("/a/acme");
+it.each([
+  { total: 0, count: 0, children: false, all: null },
+  { total: 1, count: 1, children: false, all: null },
+  { total: 2, count: 2, children: true, all: null },
+  { total: 4, count: 2, children: true, all: "全部 4 个会话 ›" },
+  { total: null, count: 2, children: true, all: "全部会话 ›" },
+])("groups only visible web conversations under Chat ($total total, $count recent)", async ({ total, count, children, all }) => {
+  const base = "/a/acme";
+  const web = ["回归讨论", "发布交接"].slice(0, count).map((name, i) => ({ channel: "web" as const, name, id: "web-" + i }));
+  const others = [
+    { channel: "webhook", name: "发布系统", id: "hook" }, { channel: "github", name: "acme/ui", id: "repo" },
+    { channel: "feishu_group", name: "发布协作", id: "group" },
+  ] as const;
+  const rooms = workspaceRooms(agent, [...web, ...others], id => base + "?place=" + id);
+  const navigate = vi.fn(), openDirectory = vi.fn();
+  const row = (label: string) => host.querySelector<HTMLButtonElement>(`[aria-label="${label}"]`);
+  const render = async (compact: boolean) => act(async () => root.render(
+    <WorkspaceSidebar viewer={{ email: "review@example.invalid", agents: [agent] }}
+      agent={agent} compact={compact} area="chat" returnAddress={base} path={base + "?place=older"}
+      webPlaceOpen rooms={rooms} recentChannels={[{ channel: "web", items: web, total }]}
+      waitingCount={0} works={[]} directory={{ retry: vi.fn() }} openDirectory={openDirectory} expand={vi.fn()} navigate={navigate} />
+  ));
+  await render(false);
+  expect(row("网页")).toBeNull();
+  const top = [...host.querySelectorAll(".aoa-sidebar__items .aoa-nav:not(.aoa-nav--sub)")].map(el => el.getAttribute("aria-label"));
+  expect(top).toEqual(["对话", "全部工作", "聊天渠道", "GitHub", "Webhook", "工作流"]);
+  expect(row("对话")?.getAttribute("aria-current")).toBe("page");
+  expect(!!row("回归讨论")).toBe(children);
+  if (children) {
+    expect(row("对话")!.parentElement?.contains(row("发布交接"))).toBe(true);
+    await act(async () => row("发布交接")!.click());
+    expect(navigate).toHaveBeenCalledWith(base + "?place=web-1");
+  }
+  if (all) {
+    await act(async () => row(all)!.click());
+    expect(openDirectory).toHaveBeenCalledWith("web");
+  } else expect(host.textContent).not.toContain("会话 ›");
+  await render(true);
+  expect(row("回归讨论")).toBeNull();
+  expect(row("网页")).toBeNull();
+  expect(row("对话")?.getAttribute("aria-current")).toBe("page");
+  await act(async () => row("对话")!.click());
+  expect(navigate).toHaveBeenCalledWith(base);
 });
