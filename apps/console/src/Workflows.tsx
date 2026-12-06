@@ -1,12 +1,13 @@
 import { Action } from "./ui/controls";
-import { useEffect, useRef, useState } from "react";
-import type { WorkflowDetailResponse } from "../../../src/workflow-types";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import type { WorkflowDetailResponse, WorkflowFeedDetail } from "../../../src/workflow-types";
+import { TimerPanel } from "./TimerPanel";
 import { api, ApiError } from "./api";
 import { useWorkFeed } from "./WorkFeed";
 import { WorkflowIndex } from "./WorkflowList";
 import { RunDetails } from "./RunDetails";
 import { dateTime, runStatus, sameRun, type RunTarget } from "./run-status";
-import { Button, Dialog, Disclosure, Facts, ListPage, Panel, StatusWord } from "./ui";
+import { Button, Dialog, DetailPanel, Disclosure, Facts, ListPage, Panel, StatusWord } from "./ui";
 import type { WorkSummary } from "./work";
 
 import {
@@ -23,23 +24,40 @@ import {
 type Props = {
   agent: string;
   id?: string;
+  toolbar?: ReactNode;
   params: URLSearchParams;
   navigate: (path: string, replace?: boolean) => void;
   onExpired: () => void;
   works: WorkSummary[];
 };
 export function Workflows(props: Props) {
-  return props.id ? (
-    <WorkflowView key={props.id} {...props} id={props.id} />
-  ) : (
-    <WorkflowIndex {...props} />
+  const { agent, id, params, navigate, onExpired } = props;
+  const base = "/a/" + agent + "/workflows";
+  const feed = useWorkFeed<WorkflowFeedDetail>(id ? "agents/" + agent + "/workflows/" + id : null, onExpired);
+  const query = new URLSearchParams(params);
+  query.delete("turn");
+  query.delete("scope");
+  const close = () => navigate(base + (query.size ? "?" + query : ""));
+  const row = () => document.querySelector<HTMLElement>('main a[href^="' + base + '/' + id + '"]');
+  if (id && feed.data && feed.data.kind !== "timer" && !feed.error)
+    return <>{props.toolbar}<WorkflowView key={id} {...props} id={id} detail={feed.data} refresh={feed.refresh} invalidate={feed.invalidate} /></>;
+  return (
+    <div className="run-layout" data-open={!!id || undefined}>
+      <div className="workspace" style={{ flex: 1 }}>{props.toolbar}<WorkflowIndex {...props} /></div>
+      {id && (feed.data?.kind === "timer" && !feed.error ? (
+        <TimerPanel key={id} {...props} timer={feed.data} close={close} row={row} refresh={feed.refresh} invalidate={feed.invalidate} />
+      ) : (
+        <DetailPanel headline="工作流" onClose={close} returnTarget={row} escapeScope={row}>
+          {feed.error ? <p role="alert">暂时无法查看这个工作流。 <Button onClick={feed.refresh}>再查一次</Button></p> : <p role="status">正在读取详情…</p>}
+        </DetailPanel>
+      ))}
+    </div>
   );
 }
-function WorkflowView({ agent, id, params, navigate, onExpired, works }: Props & { id: string }) {
+function WorkflowView({ agent, id, params, navigate, onExpired, works, detail, refresh, invalidate }: Props & { id: string; detail: WorkflowDetailResponse; refresh: () => void; invalidate: () => void }) {
   const path = "agents/" + agent + "/workflows/" + id,
     base = "/a/" + agent + "/workflows";
-  const { data: detail, error, refresh, invalidate } = useWorkFeed<WorkflowDetailResponse>(path, onExpired);
-  const item = detail && !error && !("view" in detail) ? detail : undefined;
+  const item = !("view" in detail) ? detail : undefined;
   const [busy, setBusy] = useState(false),
     [notice, setNotice] = useState("");
   const attempt = useRef<{ version: string; key: string } | null>(null);
@@ -79,7 +97,7 @@ function WorkflowView({ agent, id, params, navigate, onExpired, works }: Props &
     navigate(base + "/" + id + "?" + baseline, replace);
   }
   async function stop() {
-    if (error || !detail?.can.stop || !attempt.current || controller.current) return;
+    if (!detail.can.stop || !attempt.current || controller.current) return;
     const request = attempt.current,
       c = new AbortController();
     controller.current = c;
@@ -125,7 +143,7 @@ function WorkflowView({ agent, id, params, navigate, onExpired, works }: Props &
       }
     }
   }
-  const stopControl = detail?.can.stop && !error && (
+  const stopControl = detail.can.stop && (
     <div className="workflow-stop">
       <Dialog
         title="停止这个工作流？"
@@ -155,20 +173,14 @@ function WorkflowView({ agent, id, params, navigate, onExpired, works }: Props &
     <div className="run-layout" data-open={!!run || undefined}>
       <ListPage
         contentClassName="workflow-page"
-        headline={error ? "工作流" : item?.name ?? (detail && "view" in detail ? "私聊里的工作流" : "工作流")}
-        summary={!error && (item ? [state(item), why(item)].filter(Boolean).join(" · ") : detail && "view" in detail ? "状态 · " + state(detail) : undefined)}
+        headline={item?.name ?? "私聊里的工作流"}
+        summary={item ? [state(item), why(item)].filter(Boolean).join(" · ") : "状态 · " + state(detail)}
         actions={stopControl}
         beforeHead={<Action className="access-back" onClick={() => navigate(base + baseQuery)}>← {workflowPageTitle}</Action>}
       >
         {notice && <p role="status">{notice}</p>}
-        {error ? (
-          <p role="alert">
-            暂时无法查看这个工作流。 <Button onClick={refresh}>再查一次</Button>
-          </p>
-        ) : detail && "view" in detail ? (
+        {!item ? (
           <p className="workflow-note">这条工作流设在私聊里，这里只显示状态。</p>
-        ) : !item ? (
-          <p role="status">正在读取详情…</p>
         ) : (
           <>
             {pauseNotice(item) && <small>{pauseNotice(item)}</small>}

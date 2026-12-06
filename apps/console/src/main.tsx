@@ -653,7 +653,7 @@ export function App() {
               {side(false, true)}
             </Dialog.Content>
           </Dialog.Portal>
-          {!(agent && workId) && !globalWorkList && placeId === null && (
+          {!(agent && workId) && !globalWorkList && !(agent && workflowsPage && !scopedList) && placeId === null && (
             <WorkspaceToolbar
               navigation={navigation}
               title={missingAgent ? agent?.name ?? "工作台" : pageTitle}
@@ -736,6 +736,7 @@ export function App() {
               key={viewer.email + "/" + agent.id}
               agent={agent.id}
               id={route.id}
+              toolbar={<WorkspaceToolbar navigation={navigation} title={workflowPageTitle} locationOnly />}
               params={params}
               navigate={navigate}
               onExpired={refreshIdentity}

@@ -300,11 +300,13 @@ export function RecordRow({
   time,
   level,
   href,
+  onOpen,
 }: {
   children: ReactNode;
   time?: ReactNode;
   level?: Attention;
   href?: string;
+  onOpen?: () => void;
 }) {
   const content = (
     <>
@@ -313,7 +315,9 @@ export function RecordRow({
     </>
   );
   return href ? (
-    <TextLink className="template-record" href={href}>
+    <TextLink className="template-record" href={href} onClick={e => {
+      if (onOpen && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) { e.preventDefault(); onOpen(); }
+    }}>
       {content}
     </TextLink>
   ) : (
