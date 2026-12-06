@@ -19,7 +19,7 @@ import { scopeName } from "./events";
 import type { MemberChange } from "./web/member-types";
 import { applyInvitations, manageMembers } from "./web/members";
 import { LinkLookupUnavailable, liveChatName } from "./person-links/directory";
-import { lookupRecord } from "./person-links/lookup-record";
+import { credentialCurrent, lookupRecord } from "./person-links/lookup-record";
 import { decodeChat, linkingEnabled, type ChatPerson } from "./person-links/types";
 import { problem, unavailable, type BrowserAction, type ChatAction, type LinkResponse } from "./person-links/flow-types";
 import { isOn } from "./connectors/off";
@@ -903,19 +903,10 @@ export class Registry extends DurableObject<Env> {
     const sql = this.ctx.storage.sql;
     const before = lookupRecord(sql, tenant, authenticated);
     if (!before) return null;
-    const credential=this.identityCredentialCurrent(tenant,before.counterpart.generation);
+    const credential=credentialCurrent(sql,tenant,before.counterpart.generation);
     if (!credential || (credential==="code" && !await liveChatName(this.env, before.chat))) return null;
     const current = lookupRecord(sql, tenant, authenticated);
-    return current?.counterpart.generation === before.counterpart.generation && this.identityCredentialCurrent(tenant,current.counterpart.generation) ? current.counterpart : null;
-  }
-
-  private identityCredentialCurrent(tenant:string,generation:number) {
-    const sql=this.ctx.storage.sql;
-    if (!sql.exec("SELECT 1 FROM sqlite_master WHERE type='table' AND name='person_oauth_credentials'").toArray().length) return "code";
-    const row=sql.exec<{status:string;due:number;expires:number;org:string;pin:string|null}>(`SELECT c.status,c.due,c.expires,c.org,f.identity_org AS pin
-      FROM person_oauth_credentials c LEFT JOIN feishu_apps f ON f.app_id=c.app AND f.tenant=c.tenant
-      WHERE c.tenant=? AND c.generation=?`,tenant,generation).toArray()[0];
-    return !row ? "code" : (row.status==="active" && row.org===row.pin && row.due>Date.now() && row.expires>Date.now());
+    return current?.counterpart.generation === before.counterpart.generation && credentialCurrent(sql,tenant,current.counterpart.generation) ? current.counterpart : null;
   }
 
   async hasWebMember(tenant: string, person: string): Promise<boolean> {
