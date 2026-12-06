@@ -268,3 +268,81 @@ it("reuses the workspace sidebar on a return from settings and isolates the next
     vi.useRealTimers();
   }
 });
+
+function Badge({ agent = "acme", viewer = "owner", active = true }: {
+  agent?: string; viewer?: string; active?: boolean;
+}) {
+  const result = useWorkBadge(agent, viewer, expired, active);
+  return <output>{result?.data && "count" in result.data ? result.data.count : ""}</output>;
+}
+
+it("encodes the agent as one path segment when reading the works badge", async () => {
+  fetcher.mockResolvedValueOnce(Response.json({ count: 3 }));
+  await act(() => root.render(<Badge agent="a/b #team" />));
+  expect(String(fetcher.mock.calls[0][0])).toBe("/v1/web/agents/a%2Fb%20%23team/works/badge");
+});
+
+it.each([401, 403, 404])("keeps a verified count through transient failure and clears it on %s", async status => {
+  vi.useFakeTimers();
+  try {
+    fetcher.mockResolvedValueOnce(Response.json({ count: 3 }))
+      .mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockResolvedValueOnce(new Response(null, { status: 429 }))
+      .mockResolvedValueOnce(new Response(null, { status }));
+    await act(() => root.render(<Badge />));
+    await act(() => vi.advanceTimersByTimeAsync(60_000));
+    expect(host.textContent).toBe("3");
+    await act(() => vi.advanceTimersByTimeAsync(60_000));
+    expect(host.textContent).toBe("3");
+    await act(() => vi.advanceTimersByTimeAsync(60_000));
+    expect(host.textContent).toBe("");
+    expect(expired).toHaveBeenCalledTimes(status === 401 ? 1 : 0);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each(["seconds", "date", "body"])("honours the badge %s retry deadline across a return from settings", async kind => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date("2026-10-01T00:00:00Z"));
+  try {
+    const deadline = Date.now() + 125_000;
+    fetcher.mockResolvedValueOnce(Response.json(kind === "body" ? { retry_at: deadline } : {}, {
+      status: 429, headers: kind === "body" ? {} : { "Retry-After": kind === "date" ? new Date(deadline).toUTCString() : "125" },
+    })).mockResolvedValueOnce(Response.json({ count: 2 }));
+    await act(() => root.render(<Badge />));
+    await act(() => root.render(<Badge active={false} />));
+    await act(() => vi.advanceTimersByTimeAsync(60_000));
+    await act(() => root.render(<Badge />));
+    await act(() => vi.advanceTimersByTimeAsync(64_999));
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(host.textContent).toBe("2");
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("drops the badge count for another viewer or workspace, and for an unfinished count", async () => {
+  vi.useFakeTimers();
+  try {
+    fetcher.mockResolvedValueOnce(Response.json({ count: 3 }))
+      .mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockResolvedValueOnce(Response.json({ count: 2 }))
+      .mockResolvedValueOnce(Response.json({ pending: true }))
+      .mockResolvedValueOnce(new Response(null, { status: 429 }));
+    await act(() => root.render(<Badge />));
+    expect(host.textContent).toBe("3");
+    await act(() => root.render(<Badge viewer="member" />));
+    expect(host.textContent).toBe("");
+    await act(() => root.render(<Badge agent="other" viewer="member" />));
+    expect(host.textContent).toBe("2");
+    await act(() => vi.advanceTimersByTimeAsync(60_000));
+    expect(host.textContent).toBe("");
+    await act(() => root.render(<Badge viewer="member" />));
+    expect(host.textContent).toBe("");
+  } finally {
+    vi.useRealTimers();
+  }
+});

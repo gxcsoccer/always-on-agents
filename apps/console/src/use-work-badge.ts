@@ -1,45 +1,61 @@
 import { useEffect, useRef, useState } from "react";
-import { api, ApiError } from "./api";
+import { api, ApiError, retryDeadline } from "./api";
 
 import type { Badge as WorkBadge } from "../../../src/channel-directory-types";
 type BadgeRead = { key: string; data?: WorkBadge; unavailable?: boolean };
 
 export function useWorkBadge(agent: string | undefined, viewer: string | undefined, expired: () => void, active = true) {
   const key = JSON.stringify([agent, viewer]);
-  const lastRead = useRef<{ key: string; at: number }>(undefined);
+  const nextRead = useRef<{ key: string; at: number }>(undefined);
   const [result, setResult] = useState<BadgeRead>();
   useEffect(() => {
     if (!agent || !viewer) {
-      lastRead.current = undefined;
+      nextRead.current = undefined;
       setResult(undefined);
       return;
     }
     if (!active) return;
+    const endpoint = "agents/" + encodeURIComponent(agent) + "/works/badge";
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
     let reading = false;
-    let next = lastRead.current?.key === key ? lastRead.current.at + 60_000 : 0;
+    let next = nextRead.current?.key === key ? nextRead.current.at : 0;
+    function schedule() {
+      // Long HTTP-date backoffs can exceed the browser's signed 32-bit timer limit.
+      timer = setTimeout(read, Math.min(2_147_483_647, Math.max(0, next - Date.now())));
+    }
     async function read() {
       clearTimeout(timer);
       if (document.hidden || reading || controller.signal.aborted) return;
       if (Date.now() < next) {
-        timer = setTimeout(read, next - Date.now());
+        schedule();
         return;
       }
       reading = true;
+      let retryAt = 0;
       try {
-        const data = await api<WorkBadge>("agents/" + agent + "/works/badge", undefined, controller.signal);
+        const data = await api<WorkBadge>(endpoint, undefined, controller.signal);
         if (controller.signal.aborted) return;
         setResult({ key, data });
       } catch (e) {
         if (controller.signal.aborted) return;
-        setResult({ key, unavailable: e instanceof ApiError && e.status === 404 });
-        if (e instanceof ApiError && e.status === 401) expired();
+        const status = e instanceof ApiError ? e.status : undefined;
+        if (e instanceof ApiError) {
+          retryAt = Math.max(e.retryAt ?? 0, retryDeadline(e.retryAfterHeader?.trim()) ?? 0);
+        }
+        if (status === 401 || status === 403 || status === 404) {
+          setResult({ key, unavailable: status === 404 });
+          if (status === 401) expired();
+        } else {
+          setResult(previous => ({ key, data: previous?.key === key ? previous.data : undefined }));
+        }
       } finally {
         reading = false;
-        if (!controller.signal.aborted) lastRead.current = { key, at: Date.now() };
-        next = Date.now() + 60_000;
-        if (!controller.signal.aborted && !document.hidden) timer = setTimeout(read, 60_000);
+        if (!controller.signal.aborted) {
+          next = Math.max(Date.now() + 60_000, retryAt);
+          nextRead.current = { key, at: next };
+          if (!document.hidden) schedule();
+        }
       }
     }
     void read();
