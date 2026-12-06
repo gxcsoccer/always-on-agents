@@ -1,7 +1,7 @@
 .identity-section .aoa-panel__row { flex-wrap:wrap; }
 .identity-section .aoa-panel__note { max-inline-size:32em; margin-block-start:var(--aoa-space-1); }
 .identity-step { max-width: min(var(--radix-popover-content-available-width), var(--aoa-layout-input-max)); padding:var(--aoa-space-4); }
-.identity-step h3 { margin:0; font:var(--aoa-type-body-strong); }
+.identity-step h3 { width:fit-content; max-width:100%; margin:0; font:var(--aoa-type-body-strong); }
 .identity-step p,.identity-problem { margin:var(--aoa-space-2) 0; color:var(--aoa-secondary); font:var(--aoa-type-body); }
 .identity-code-row { display:flex; align-items:center; flex-wrap:wrap; gap:var(--aoa-space-3); margin:var(--aoa-space-4) 0 var(--aoa-space-2); }
 .identity-step .run-facts strong { font:var(--aoa-type-body-strong); }

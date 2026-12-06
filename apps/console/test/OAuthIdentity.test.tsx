@@ -114,14 +114,16 @@ it("explains a rate-limited start and returns to the account without another POS
   expect(navigate).not.toHaveBeenCalled();
 });
 
-it("shows only the channel-specific temporary state and rereads the identity after the retry interval", async () => {
+it.each([{}, { display_name: "上次关联的姓名", linked_at: 1 }])("shows stored link details when supplied and rereads the temporary identity: %o", async stored => {
   vi.useFakeTimers();
   try {
-    reply({ linking: "available", link: { state: "temporarily_unconfirmed" }, linked_entry_kinds: [] });
+    reply({ linking: "available", link: { state: "temporarily_unconfirmed", ...stored }, linked_entry_kinds: [] });
     await act(async () => root.render(<OAuthIdentity agent="w" attempt={null}
       channel={{ ...channel, display_name: "团队聊天" }} navigate={navigate} />));
     expect(host.textContent).toContain("暂时无法确认你的团队聊天账号，系统会自动重试，无需操作。");
     expect(host.querySelector("button")).toBeNull();
+    expect(host.textContent?.includes("上次关联的姓名")).toBe("display_name" in stored);
+    expect(host.textContent?.includes("1970")).toBe("linked_at" in stored);
     reply({ linking: "available", link: { state: "linked", display_name: "阿澄", linked_at: 1 }, linked_entry_kinds: ["feishu"] });
     await act(async () => vi.advanceTimersByTimeAsync(30_000));
     expect(host.textContent).toContain("阿澄");

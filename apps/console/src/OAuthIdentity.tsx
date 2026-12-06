@@ -26,7 +26,8 @@ const refusal = {
   limited: "关联请求过于频繁，请稍后再试。",
   not_ready: "这个工作台的聊天渠道还没准备好，请稍后再试。",
 } as const;
-type View = { state: "loading" | "none" | "suspended" | "temporarily_unconfirmed" } |
+type View = { state: "loading" | "none" | "suspended" } |
+  { state: "temporarily_unconfirmed"; name?: string | null; time?: number | null } |
   { state: "linked"; name: string; time?: number | null; generation?: number } |
   { state: "confirmation"; record: Confirmation } | { state: "error"; message: string };
 
@@ -113,7 +114,8 @@ export function OAuthIdentity({ agent, channel, attempt, navigate, onExpired }: 
           setView({ state: "linked", name: link.display_name || title, time: link.linked_at,
             generation });
         } else if (link?.state === "temporarily_unconfirmed") {
-          setView({ state: link.state });
+          const stored: { display_name?: string | null; linked_at?: number | null } & typeof link = link;
+          setView({ state: link.state, name: stored.display_name, time: stored.linked_at });
           retry = setTimeout(check, 30_000);
         } else if (link?.state === "pending" || link?.state === "none") {
           setView({ state: "none" });
@@ -172,16 +174,18 @@ export function OAuthIdentity({ agent, channel, attempt, navigate, onExpired }: 
       }
     } finally { if (!controller.signal.aborted && !departing.current) setBusy(false); }
   }
+  const hasStoredLink = view.state === "linked" || (view.state === "temporarily_unconfirmed" && (view.name || typeof view.time === "number"));
   return <Panel inset title="账号关联">
     {view.state === "loading" && <p className="identity-step" role="status">正在核对账号…</p>}
     {view.state === "none" && <PanelRow title={title} description="尚未关联" action={<Button disabled={busy} onClick={() => void act("start")}>关联{title}</Button>} />}
-    {view.state === "temporarily_unconfirmed" && <PanelRow title={title}
-      description={"暂时无法确认你的" + channel.display_name + "账号，系统会自动重试，无需操作。"} />}
+
     {view.state === "suspended" && <PanelRow title="需要重新关联" description={channel.display_name + "那边的授权已失效。重新关联后，这里会恢复显示你的授权和工作流。"}
       action={<Button disabled={busy} onClick={() => void act("start")}>重新关联</Button>} />}
-    {view.state === "linked" && <PanelRow title={view.name} description={<>已关联{title}{typeof view.time === "number" && Number.isFinite(view.time) &&
-      <small> · {new Date(view.time).toLocaleString("zh-CN", { dateStyle: "medium", timeStyle: "short" })}</small>}</>}
-      action={view.generation ? <Unlink name={view.name} channel={channel.display_name} busy={busy} submit={() => void act("unlink")} /> :
+    {(view.state === "linked" || view.state === "temporarily_unconfirmed") && <PanelRow title={view.name || title}
+      description={<>{hasStoredLink && <>已关联{title}{typeof view.time === "number" && Number.isFinite(view.time) &&
+        <small> · {new Date(view.time).toLocaleString("zh-CN", { dateStyle: "medium", timeStyle: "short" })}</small>}</>}
+        {view.state === "temporarily_unconfirmed" && <>{hasStoredLink && <br />}暂时无法确认你的{channel.display_name}账号，系统会自动重试，无需操作。</>}</>}
+      action={view.state === "temporarily_unconfirmed" ? undefined : view.generation ? <Unlink name={view.name} channel={channel.display_name} busy={busy} submit={() => void act("unlink")} /> :
         <Button onClick={() => refresh(value => value + 1)}>重新核对关联</Button>} />}
     {view.state === "confirmation" && <ConfirmationCard record={view.record} channel={channel.display_name} busy={busy} confirm={() => void act("confirm")} cancel={() => void act("cancel")} />}
     {view.state === "error" && <PanelRow title={view.message} action={<Button variant="quiet" onClick={() => { if (attempt) navigate(accountPage, true); else refresh(value => value + 1); }}>重新开始关联</Button>} />}
@@ -201,7 +205,7 @@ export function OAuthChannelSettings({ channel, config }: { channel: LinkingChan
       <div className="identity-step">
       {config.installed && <PanelValue label="安装状态" value="已安装" />}
       <PanelValue label="事件投递" value={<StatusWord level={connected === true ? undefined : "unsure"}>{connected === true && <Glyph inline icon={IconCheck} />}
-        {connected === true ? "已连接" : connected === false ? "未连接" : "未知"}</StatusWord>} />
+        {connected === true ? "正常" : connected === false ? "异常" : "未知"}</StatusWord>} />
       {connected == null && <p>暂时无法确认事件是否送达。</p>}
       </div>
     </Panel>
