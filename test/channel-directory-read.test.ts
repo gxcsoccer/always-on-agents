@@ -11,6 +11,9 @@ import { entryKey, originKey, type DirectoryOrigin } from "../src/channel-direct
 import { DirectoryQuota, PageCallBudget } from "../src/channel-directory-budget";
 import { personInChat, chatFactsFor } from "../src/connectors/feishu-api";
 import { directoryFixtures } from "./fixtures/channel-directory";
+import { APP, setupGithubWorld, someone } from "./github-world";
+import { call, model, say } from "./helpers";
+import type { Page, Place, BindingSummary } from "../src/channel-directory-types";
 import { digest } from "../src/web/accounts";
 
 const tenant = "directory-read",
@@ -112,7 +115,7 @@ beforeEach(async () => {
 });
 afterEach(() => vi.unstubAllGlobals());
 
-async function linkedWebSession() {
+async function directoryWebSession(linked: boolean) {
   const hash = await digest(token);
   await runInDurableObject(reg, (_i, s) => {
     s.storage.sql.exec(
@@ -121,6 +124,7 @@ async function linkedWebSession() {
     );
     s.storage.sql.exec("INSERT INTO web_members(tenant,sub,role) VALUES(?,'sub','member')", tenant);
     s.storage.sql.exec("INSERT OR REPLACE INTO web_sessions VALUES(?,'sub',?)", hash, Date.now() + 60_000);
+    if (!linked) return;
     new PersonLinks(s.storage);
     s.storage.sql.exec(
       "INSERT INTO person_links(tenant,web,chat,generation,person_key,created) VALUES(?,?,?,1,'fixture-person',0)",
@@ -132,9 +136,34 @@ async function linkedWebSession() {
   return { Cookie: "__Host-aoa-session=" + token };
 }
 
+// #407 1.1. Real signed-in console reads and Worker storage; simulated chat transport and model.
+it.runIf(env.RUN_OUTCOMES === "record")("1.1 lists the pilot group and its chat-created timer for the enrolled console admin", async () => {
+  await setupGithubWorld();
+  const cookie = await directoryWebSession(false);
+  await reg.setConnectorAdmins(tenant, [web]);
+  try {
+    const sender = someone(tenant, { ...APP, tenant, app_id: app }, org);
+    const chat = sender.at("oc_pilot_timer");
+    model.replies([call("set_timer", { delay_seconds: 3600, repeat_every_seconds: 3600, note: "查看进度" })], [say("")]);
+    await chat.saysViaFeishu("每小时查看一次进度");
+    provider(() => members(3));
+    const places = await get("places", cookie, true);
+    expect(places.status).toBe(200);
+    const place = (await places.json<Page<Place>>()).items.find(item => item.channel === "feishu_group");
+    expect(place).toMatchObject({ name: "试点群" });
+    const bindings = await get("bindings?place=" + encodeURIComponent(place!.id), cookie, true);
+    expect(bindings.status).toBe(200);
+    expect((await bindings.json<Page<BindingSummary>>()).items).toEqual([
+      expect.objectContaining({ kind: "timer", standing: "active", place }),
+    ]);
+  } finally {
+    await reg.setConnectorAdmins(tenant, []);
+  }
+});
+
 it("returns 503 without a partial directory when the signed-in viewer's identity lookup is unavailable", async () => {
   await dm(web);
-  const cookie = await linkedWebSession();
+  const cookie = await directoryWebSession(true);
   const paths: string[] = [];
   vi.stubGlobal("fetch", async (input: string | URL | Request) => {
     paths.push(new URL(input instanceof Request ? input.url : input).pathname);
@@ -151,7 +180,7 @@ it("returns 503 without a partial directory when the signed-in viewer's identity
 
 it("returns the native 404 and performs no registry writes after the read switch is turned off", async () => {
   await dm();
-  const cookie = await linkedWebSession();
+  const cookie = await directoryWebSession(true);
   const enabled = await (await get("places")).json<{ items: { id: string }[] }>();
   expect(enabled.items).toHaveLength(1);
   const writes = () =>
@@ -262,7 +291,7 @@ it("issues scoped opaque handles, admits 100 and silently omits a group of 101 a
   expect(calls).toHaveLength(6);
   expect(calls.filter((x) => x.endsWith("/members"))).toHaveLength(2);
   const github = page.items.find((p: any) => p.channel === "github");
-  expect(await (await get("bindings?place=" + github.id)).json()).toEqual({ items: [] });
+  expect(await (await get("bindings?place=" + github.id)).json()).toEqual({ items: [], place: github });
   expect(
     Object.values(directoryFixtures).every(
       (f) => JSON.stringify(f.places.notices) === JSON.stringify(["large_groups_omitted"]),
@@ -292,7 +321,7 @@ it("uses an opaque server cursor, hides counterpart-private IDs and invalidates 
   await dm(web);
   await dm();
   await seen("oc_linked");
-  const cookie = await linkedWebSession();
+  const cookie = await directoryWebSession(true);
   provider(() => members(100));
   const first = await (await get("places?limit=1", cookie, true)).json<any>();
   expect(first.items).toHaveLength(1);
