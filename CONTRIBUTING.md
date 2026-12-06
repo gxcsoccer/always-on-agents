@@ -23,6 +23,8 @@ CI also runs the full suite with `github-read`, `github-read-shadow`, `github-wr
 
 A deployment may only turn on a combination of `CONNECTOR_DECLARATIONS`, `TEAM_WORKFLOWS` and `RUN_OUTCOMES` that has its own CI job. Each switch can pass on its own and still fail in combination with the others. If a rollout needs a combination that CI doesn't run, add the job to `.github/workflows/ci.yml` first, and say which deployed combination it matches.
 
+A pull request's checks only cover the base it was built on. Pushes to the integration branch run CI too. After merging pull requests there, wait for the run on the new tip to complete green before the next merge. Otherwise, before merging, confirm that the pull request's base is the current tip. A deploy candidate is always a tip whose run on that exact commit has completed green, verified through the API.
+
 ### Timing Workers tests
 
 Set `AOA_TEST_TIMINGS` to a JSON report path to record Vitest's wall time for each test. The shared Brain alarm helper and the GitHub and Feishu history fixtures also log start and end timestamps for their alarm and storage RPCs. These spans include the round trip to the object. Both clocks are milliseconds. For example, this prints the 20 slowest cases from a fresh three-worker run.
