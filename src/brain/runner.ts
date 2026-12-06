@@ -725,8 +725,7 @@ export class Runner {
         const outside = this.#b.outside.delete(call.call_id);
         if (!this.#stillActive(runId)) return;
         // A call denied by the runner supplies no outside data. Preserve the delivered web reply.
-        if (allowed && call.name !== "send_message" && !isWebReadTool(call.name) && webReadTurn(this.#b.env, this.#s, runId)
-            && (outside || !JSON.parse(output)?.error)) {
+        if (allowed && call.name !== "send_message" && !isWebReadTool(call.name) && webReadTurn(this.#b.env, this.#s, runId)) {
           this.#s.sql.exec("INSERT INTO web_repository_turns(run,other_tool) VALUES(?,1) ON CONFLICT(run) DO UPDATE SET other_tool=1", runId);
         }
         this.append(run.session_id, runId, { type: "function_call_output", call_id: call.call_id, output }, outside);

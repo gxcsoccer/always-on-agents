@@ -204,24 +204,33 @@ describe.runIf(githubDispatchModes(config.CONNECTOR_DECLARATIONS).webPublicRead)
       expect(result).toMatchObject({ outcome: "read", result: { candidates: names } });
     });
 
-    it("keeps scrubbed messages from mixed-tool turns out of the web history fallback", async () => {
-      const web = await chat("mixed");
-      world.readHook = (path) =>
-        path === "/search/repositories" ? Response.json({ items: [], total_count: 0 }) : undefined;
-      model.replies(
-        [call("set_timer", { delay_seconds: 600, note: "以后提醒", repeat_every_seconds: null })],
-        [lookup("needle")],
-        ...done("本轮也设置了提醒"),
-      );
-      await web.send("十分钟后提醒我，然后查看 needle 仓库");
-      expect(
-        await rowsOf(web.brain, "SELECT public_read,other_tool FROM web_repository_turns WHERE public_read=1"),
-      ).toContainEqual({ public_read: 1, other_tool: 1 });
-      expect(await rowsOf(web.brain, "SELECT text FROM said WHERE text='本轮也设置了提醒'")).toHaveLength(1);
-      expect((await web.messages()).filter((m) => m.author === "agent").map((m) => m.text)).not.toContain(
-        "本轮也设置了提醒",
-      );
-    });
+    it.each(["timer", "missing memory"] as const)(
+      "keeps the scrubbed answer private after an executed %s tool",
+      async (mode) => {
+        const web = await chat(mode === "timer" ? "mixed-timer" : "mixed-error");
+        world.readHook = (path) =>
+          path === "/search/repositories" ? Response.json({ items: [], total_count: 0 }) : undefined;
+        const other =
+          mode === "timer"
+            ? call("set_timer", { delay_seconds: 600, note: "以后提醒", repeat_every_seconds: null })
+            : call("memory_read", { path: "missing-note" });
+        const answer = "仓库查询已完成。";
+        model.replies([other], [lookup("needle")], ...done(answer));
+        await web.send(
+          mode === "timer" ? "十分钟后提醒我，然后查看 needle 仓库" : "读一下 missing-note，然后查看 needle 仓库",
+        );
+        if (mode === "missing memory") {
+          expect(modelCalls.flatMap((log) => toolOutputs(log))).toContainEqual({
+            error: "no memory file at missing-note",
+          });
+        }
+        expect(
+          await rowsOf(web.brain, "SELECT public_read,other_tool FROM web_repository_turns WHERE public_read=1"),
+        ).toEqual([{ public_read: 1, other_tool: 1 }]);
+        expect(await rowsOf(web.brain, "SELECT text FROM said WHERE text=?", answer)).toHaveLength(1);
+        expect((await web.messages()).filter((m) => m.author === "agent").map((m) => m.text)).not.toContain(answer);
+      },
+    );
 
     it("drops an in-flight anonymous result when a non-member event joins the run", async () => {
       const web = await chat("changed-basis"),
