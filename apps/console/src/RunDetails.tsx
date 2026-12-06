@@ -1,10 +1,12 @@
-import { useEffect, useRef, useState } from "react";
+import { useContext, useEffect, useRef, useState } from "react";
 import type { AttemptReceipt, Stage } from "../../../src/run-panel";
 import { api, ApiError } from "./api";
 import { useWorkFeed } from "./WorkFeed";
 import { Action, Button, DetailPanel, Dialog, Disclosure, RecordRow, StatusWord } from "./ui";
 import { TraceView } from "./components/TraceView";
 import { dateTime, displayName, duration, elapsed, runStatus, verdict, type RunPanel, type RunTarget } from "./run-status";
+import { WorkspaceChannels } from "./workspace";
+import { attentionFor } from "./work";
 import type { WorkDetail, WorkSummary } from "./work";
 
 const stages: Record<Stage, string> = {
@@ -13,18 +15,17 @@ const stages: Record<Stage, string> = {
   executor: "执行任务",
   receipt: "发送回复",
 };
-const channels: Record<string, string> = {
-  web: "网页",
-  feishu: "飞书",
-  github: "GitHub",
-  webhook: "Webhook",
+const builtInChannels: Record<string, string> = { web: "网页", github: "GitHub", webhook: "Webhook" };
+type FocusProps = {
+  returnTarget?: () => HTMLElement | null;
+  escapeScope?: () => HTMLElement | null;
 };
 const receiptWords = { accepted: "渠道已接收", refused: "渠道拒绝接收", unconfirmed: "送达未确认" };
 
-function receiptText(receipt: AttemptReceipt | null) {
+function receiptText(receipt: AttemptReceipt | null, channels: Record<string, string>) {
   if (!receipt) return "尚无回执";
   const channel =
-    receipt.channel === "unknown" ? null : (channels[receipt.channel] ?? receipt.channel);
+    receipt.channel === "unknown" ? null : channels[receipt.channel];
   return [channel, receiptWords[receipt.state], dateTime(receipt.at)].filter(Boolean).join(" · ");
 }
 export function RunDetails({
@@ -33,6 +34,8 @@ export function RunDetails({
   works,
   context,
   askedHere,
+  returnTarget,
+  escapeScope,
   openWork,
   openRepository,
   openMerged,
@@ -53,7 +56,9 @@ export function RunDetails({
   onExpired: () => void;
   onRead: (scope: string, panel: RunPanel) => void;
   now: number;
-}) {
+} & FocusProps) {
+  const configured = useContext(WorkspaceChannels);
+  const channels = { ...builtInChannels, ...Object.fromEntries(configured.map(c => [c.id, c.display_name])) };
   const url = "agents/" + encodeURIComponent(agent) + "/runs/" + encodeURIComponent(target.turn_id);
   const scope = "?scope=" + encodeURIComponent(target.scope);
   const { data: panel, error, refresh } = useWorkFeed<RunPanel>(url + scope, onExpired);
@@ -111,12 +116,14 @@ export function RunDetails({
     visible?.outcome === "partial" || visible?.outcome === "incomplete" ? "unsure" : conclusion?.level;
   const steps = visible?.steps.filter(step => !["receive", "send", "process work"].includes(step.title) || (!step.detail_hidden && step.summary));
   const actor = displayName(visible?.requested_by ?? null);
-  const requester = actor ?? (askedHere ? "你" : undefined);
+  const origin = visible?.origin?.kind;
+  const requester = actor ?? (askedHere && origin === "chat" ? "你" : undefined);
+  const first = requester ? requester + "发起请求" : origin === "workflow" ? "工作流触发" : origin === "timer" ? "定时任务触发" : undefined;
   const refused = visible?.deliveries.find(delivery => delivery.receipt?.state === "refused")?.receipt;
   const failedSend = visible?.outcome === "send_failed" && !steps?.some(step => step.state === "problem");
   const failedChannel = refused && channels[refused.channel];
   return (
-    <DetailPanel onClose={close} context={context}
+    <DetailPanel onClose={close} context={context} returnTarget={returnTarget} escapeScope={escapeScope}
       headline={error ? "暂时无法读取详情" : visible ? <StatusWord level={attention}>{title}</StatusWord> : "正在读取详情…"}
       summary={failedSend && visible?.reason_code === "channel_refused" ? "这一轮结束时，回复仍未送达。" : visible && conclusion?.outcome}
     >
@@ -140,7 +147,7 @@ export function RunDetails({
             <Button onClick={() => openMerged({turn_id:visible.merged_into!, scope:target.scope})}>查看合并后的处理</Button>}
         </div>
         <div className="detail-records">
-          <RecordRow time={dateTime(visible.started_at)}>{requester ? requester + "发起请求" : "发起人未记录"}</RecordRow>
+          {first && <RecordRow time={dateTime(visible.started_at)}>{first}</RecordRow>}
           {steps?.map(step => <RecordRow key={step.trace_id + "/" + step.span_id}
             level={step.state === "problem" ? "fail" : step.state === "active" && waiting && wait?.ref === "self" ? "wait" : undefined}
             time={step.duration_ms !== null && step.duration_ms > 0 ? duration(step.duration_ms) : undefined}>
@@ -166,9 +173,9 @@ export function RunDetails({
             {step.title} · <code>{step.span_id}</code>
           </RecordRow>)}
           {visible.deliveries.map((d, i) => <div key={d.outbound_ref}>
-            <RecordRow>{visible.deliveries.length > 1 && "回复 " + (i + 1) + " · "}{receiptText(d.receipt)}</RecordRow>
+            <RecordRow>{visible.deliveries.length > 1 && "回复 " + (i + 1) + " · "}{receiptText(d.receipt, channels)}</RecordRow>
             {d.attempts.length > 1 && <Disclosure label={d.attempts.length + " 次投递"}>
-              {d.attempts.map((a, j) => <p key={a.attempt_ref}>第 {j + 1} 次 · {receiptText(a.receipt)}</p>)}
+              {d.attempts.map((a, j) => <p key={a.attempt_ref}>第 {j + 1} 次 · {receiptText(a.receipt, channels)}</p>)}
             </Disclosure>}
           </div>)}
           {works.map(work => <WorkTrace key={work.id} agent={agent} work={work} onExpired={onExpired} />)}
@@ -189,13 +196,14 @@ function WorkTrace({ agent, work, onExpired }: { agent: string; work: WorkSummar
 
 const workPath = (agent: string, id: string) => "agents/" + encodeURIComponent(agent) + "/works/" + encodeURIComponent(id);
 
-export function WorkReceipt({ agent, id, close, openWork, onExpired }: {
+export function WorkReceipt({ agent, id, close, openWork, onExpired, returnTarget, escapeScope }: {
   agent: string; id: string; close: () => void; openWork: (id:string) => void; onExpired: () => void;
-}) {
+} & FocusProps) {
+  const [technical, setTechnical] = useState(false);
   const {data, error, refresh} = useWorkFeed<WorkDetail>(workPath(agent, id), onExpired);
   const work = error ? undefined : data;
-  return <DetailPanel context={work?.title} onClose={close}
-    headline={error ? "暂时无法读取详情" : work?.state ?? "正在读取详情…"}
+  return <DetailPanel returnTarget={returnTarget} escapeScope={escapeScope} context={work?.title} onClose={close}
+    headline={error ? "暂时无法读取详情" : work ? <StatusWord level={attentionFor(work)}>{work.state}</StatusWord> : "正在读取详情…"}
     summary={work?.decision?.question}>
     {error && <Button onClick={refresh}>重试</Button>}
     {work && <>
@@ -206,7 +214,8 @@ export function WorkReceipt({ agent, id, close, openWork, onExpired }: {
         </RecordRow>}
         {work.steps.map(step => <RecordRow key={step.id} time={dateTime(step.at)}>{step.summary || step.text || step.label}</RecordRow>)}
       </div>
-      <Disclosure label="技术细节"><TraceView spans={work.trace ?? []} /></Disclosure>
+      <div className="detail-bottom"><Action aria-expanded={technical} onClick={() => setTechnical(!technical)}>技术细节</Action></div>
+      {technical && <section className="detail-technical" aria-label="技术细节"><TraceView spans={work.trace ?? []} /></section>}
     </>}
   </DetailPanel>;
 }

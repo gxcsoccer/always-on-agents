@@ -1,5 +1,5 @@
 import { Action, TextLink, IconButton } from "./controls";
-import { useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { WorkbenchIcon } from "../components/WorkbenchIcon";
 import { Dialog } from "radix-ui";
 import { StatusMark, StatusWord } from "./status";
@@ -60,14 +60,9 @@ type DetailProps = PageProps & {
   context?: ReactNode;
   footer?: ReactNode;
   accountability?: ReactNode;
+  returnTarget?: () => HTMLElement | null;
+  escapeScope?: () => HTMLElement | null;
 };
-const sideMedia = () => window.matchMedia("(min-width: 601px)");
-function subscribeSide(change: () => void) {
-  const media = sideMedia();
-  media.addEventListener("change", change);
-  return () => media.removeEventListener("change", change);
-}
-const isSideSheet = () => sideMedia().matches;
 function dockMedia() {
   const width = getComputedStyle(document.documentElement).getPropertyValue("--aoa-bp-dock").trim();
   return window.matchMedia("(min-width: " + width + ")");
@@ -88,6 +83,8 @@ export function DetailPanel({
   accountability,
   context,
   onClose,
+  returnTarget,
+  escapeScope,
 }: DetailProps) {
   const id = useId();
   const [opener] = useState(() =>
@@ -96,20 +93,32 @@ export function DetailPanel({
       : null,
   );
   const docked = useSyncExternalStore(subscribeDock, isDocked, neverDock);
-  const sideSheet = useSyncExternalStore(subscribeSide, isSideSheet, neverDock);
+  const anchor = useRef<HTMLSpanElement>(null);
+  const [fitsSheet, setFitsSheet] = useState<boolean>();
+  useLayoutEffect(() => {
+    const host = anchor.current?.parentElement;
+    if (!host) return;
+    // A sheet needs at least 360px while the adjacent page keeps 480px.
+    const measure = () => setFitsSheet(host.getBoundingClientRect().width >= 840);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(host);
+    return () => observer.disconnect();
+  }, []);
+  const sideSheet = fitsSheet ?? false;
   const panelBody = useRef<HTMLDivElement>(null);
-  const replyTrigger = useRef<HTMLElement | null>(null);
-  const findReply = () => document.querySelector<HTMLElement>(".chat-round[data-selected] .aoa-statusline button");
+  const lastTarget = useRef<HTMLElement | null>(null);
   useEffect(() => {
-    replyTrigger.current = findReply() ?? replyTrigger.current;
+    lastTarget.current = returnTarget?.() ?? lastTarget.current;
   });
   useEffect(() => {
-    if (docked || sideSheet) panelBody.current?.focus({ preventScroll: true });
-  }, [docked, sideSheet]);
+    if (sideSheet) panelBody.current?.focus({ preventScroll: true });
+  }, [sideSheet]);
   const restoreFocus = () => {
-    if (replyTrigger.current?.isConnected) {
-      replyTrigger.current.focus({ preventScroll: true });
-      if (document.activeElement === replyTrigger.current) return;
+    const target = returnTarget?.() ?? lastTarget.current;
+    if (target?.isConnected) {
+      target.focus({ preventScroll: true });
+      if (document.activeElement === target) return;
     }
     if (opener?.isConnected && opener !== document.body && !opener.closest("[hidden], [inert]")) {
       opener.focus({ preventScroll: true });
@@ -126,14 +135,17 @@ export function DetailPanel({
     }
   };
   const close = () => {
-    replyTrigger.current = findReply() ?? replyTrigger.current;
+    lastTarget.current = returnTarget?.() ?? lastTarget.current;
     onClose();
-    if (docked || sideSheet) requestAnimationFrame(restoreFocus);
+    if (sideSheet) requestAnimationFrame(restoreFocus);
   };
   useEffect(() => {
-    if (!docked && !sideSheet) return;
+    if (!sideSheet) return;
     function onKey(event: KeyboardEvent) {
-      if (event.key !== "Escape" || event.defaultPrevented || document.querySelector('[role="alertdialog"],[role="dialog"],[role="menu"]')) return;
+      if (event.key !== "Escape" || event.defaultPrevented || !(event.target instanceof Element)) return;
+      if (event.target.closest('[role="alertdialog"],[role="dialog"],[role="menu"],input,textarea,[contenteditable="true"]')) return;
+      if (!panelBody.current?.parentElement?.contains(event.target) && !escapeScope?.()?.contains(event.target)) return;
+      event.preventDefault();
       close();
     }
     document.addEventListener("keydown", onKey);
@@ -161,8 +173,11 @@ export function DetailPanel({
       {footer && <footer className="template-detail-footer">{footer}</footer>}
     </>
   );
-  if (docked || sideSheet)
-    return (
+  const marker = <span hidden ref={anchor} />;
+  if (fitsSheet === undefined) return marker;
+  if (sideSheet)
+    return (<>
+      {marker}
       <aside
         className={docked ? "aoa template-detail" : "aoa template-detail template-detail-sheet"}
         data-template="detail"
@@ -170,8 +185,9 @@ export function DetailPanel({
       >
         {content}
       </aside>
-    );
-  return (
+    </>);
+  return (<>
+    {marker}
     <Dialog.Root
       open
       onOpenChange={(open) => {
@@ -200,7 +216,7 @@ export function DetailPanel({
         </OverlaySurface>
       </Dialog.Portal>
     </Dialog.Root>
-  );
+  </>);
 }
 
 type RowProps = {

@@ -1,3 +1,4 @@
+import { createContext } from "react";
 import type { Place } from "../../../src/channel-directory-types";
 import type { MemberRole } from "../../../src/web/member-types";
 export type Agent = {
@@ -69,3 +70,5 @@ export function groupRooms(rooms: WorkspaceRoom[]) {
   }
   return [...groups.values()];
 }
+
+export const WorkspaceChannels = createContext<Agent["chat_channels"]>([]);
