@@ -10,6 +10,14 @@ export interface Viewer {
   email: string;
   agents: Agent[];
 }
+type SessionAgent = Omit<Agent, "chat_channels"> & Partial<Pick<Agent, "chat_channels">>;
+export type SessionResponse = { email: string; agents: SessionAgent[] };
+
+/** Older session responses predate workspace channel metadata. Normalize once on receipt. */
+export function sessionViewer(session: SessionResponse): Viewer {
+  return { ...session, agents: session.agents.map(agent => ({ ...agent, chat_channels: agent.chat_channels ?? [] })) };
+}
+
 export const roleName: Record<MemberRole, string> = {
   owner: "所有者",
   admin: "管理员",

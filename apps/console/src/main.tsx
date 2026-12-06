@@ -30,7 +30,7 @@ import { GitHubSettings, MyAuthorizations } from "./ChannelAccess";
 import { Workflows } from "./Workflows";
 import { workflowPageTitle } from "./workflow-display";
 import { Members } from "./Members";
-import { canManageAgent, roleName, workspaceRooms, type Agent, type Viewer } from "./workspace";
+import { canManageAgent, roleName, sessionViewer, workspaceRooms, type SessionResponse, type Agent, type Viewer } from "./workspace";
 import { Login } from "./Login";
 import { api, ApiError } from "./api";
 
@@ -362,7 +362,7 @@ function App() {
   }, [drawer]);
   const load = useCallback(async () => {
     try {
-      setViewer(await api<Viewer>("session"));
+      setViewer(sessionViewer(await api<SessionResponse>("session")));
       setError("");
     } catch (e) {
       if (e instanceof ApiError && e.status === 401) {
