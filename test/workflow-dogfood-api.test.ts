@@ -1285,7 +1285,8 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
             reason: "legacy_basis_missing",
             notice: "none",
             can: { resume: false },
-            resumeVia: "original_entry",
+            next: "request_prompt",
+            itemRef: expect.any(String),
             resume: null,
           },
         ],
@@ -1331,17 +1332,32 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
       );
       expect(linkedResult.status).toBe(403);
       expect((await s.detail()).read.state).toBe("all_paused");
-      const result = await original(resumePath, {
-        method: "POST",
-        headers: {
-          "If-Match": nativeResponse.headers.get("ETag")!,
-          "Idempotency-Key": "trial-resume",
-          "Content-Type": "application/json",
-        },
-        body: "{}",
+      const before = world.sent.length;
+      const item = d.read.repositories[0];
+      const prompt = await s.browser(
+        s.path + "/timer-reads/" + item.itemRef + "/request-prompt",
+        "POST",
+        { "If-Match": '"' + d.etag + '"', "Idempotency-Key": "ask-original-setter" },
+        {},
+      );
+      expect(prompt.status).toBe(202);
+      expect(await prompt.json()).toEqual({ state: "queued" });
+      await rest(s.chat.stub);
+      const notices = world.sent.slice(before);
+      expect(notices).toHaveLength(1);
+      expect([s.group, "reply:" + s.sourceMessage]).toContain(notices[0].to);
+      expect(notices[0].content.text).toContain(PUBLIC);
+      expect(notices[0].content.text).toMatch(/公开访问|public access/);
+      expect((await s.detail()).read).toMatchObject({
+        state: "all_paused",
+        repositories: [{ next: "reply_to_prompt", resume: null }],
       });
-      expect(result.status).toBe(200);
-      expect(await result.json()).toEqual({ state: "resumed" });
+      const noticeId = sentMessageId(before);
+      model.replies([call("confirm_reminder", { notice: null })], [say("")]);
+      await s.f.other.at(s.group).saysViaFeishu("确认恢复读取。", noticeId);
+      expect((await s.detail()).read.state).toBe("all_paused");
+      model.replies([call("confirm_reminder", { notice: null })], [say("")]);
+      await s.chat.saysViaFeishu("确认，按这条消息恢复读取。", noticeId);
       expect((await s.detail()).read).toMatchObject({
         state: "normal",
         repositories: [{ repo: PUBLIC, state: "normal", resume: null }],
