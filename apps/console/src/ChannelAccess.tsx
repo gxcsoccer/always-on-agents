@@ -1,3 +1,4 @@
+import { zhText } from "./zh-text";
 import { Action, TextLink, Input } from "./ui/controls";
 import type { WebIdentityResponse } from "../../../src/person-identity";
 import { useEffect, useRef, useState } from "react";
@@ -81,7 +82,7 @@ export function MyAuthorizations({
       />
     );
   return (
-    <FormPage headline="我的授权" summary={name + "以你的名义使用 GitHub 时，会用到这里的授权。"} contentClassName="access-page">
+    <FormPage aria-labelledby="workspace-title" summary={zhText(name, "以你的名义使用 GitHub 时，会用到这里的授权。")} contentClassName="access-page">
       {identity.status === 503 ||
       (list.status === 503 &&
         (list.error === "chat_verification_unavailable" || identity.data?.link?.state === "linked")) ? (
@@ -128,7 +129,7 @@ export function MyAuthorizations({
           ) : identity.data?.link?.state === "linked" ? (
             <PanelRow
               title="你现在没有 GitHub 授权"
-              description={"需要时，" + name + "会在" + channel + "里给你一张授权卡片。"}
+              description={zhText("需要时，", name, "会在", channel, "里给你一张授权卡片。")}
             />
           ) : !identity.error &&
             identity.data?.linking === "available" &&
@@ -233,7 +234,7 @@ function AuthorizationDetail({ name, agent, id, onExpired, navigate }: Props & {
             title={receipt.pending ? "正在通知受影响的工作" : "撤销已完成"}
             description={
               <>
-                {receipt.pending ? "部分工作尚未确认暂停。" : name + "已停止使用这项授权。"}
+                {receipt.pending ? "部分工作尚未确认暂停。" : zhText(name, "已停止使用这项授权。")}
                 {receipt.affects.hasHiddenDependents && <><br />{hiddenImpactNote}</>}
               </>
             }
@@ -296,7 +297,7 @@ function AuthorizationDetail({ name, agent, id, onExpired, navigate }: Props & {
             <AlertDialog.Content className="aoa-dialog access-confirm">
               <AlertDialog.Title>撤销这项 GitHub 授权？</AlertDialog.Title>
               <AlertDialog.Description>
-                {name}将停止使用
+                {zhText(name, "将停止使用")}
                 {attempt?.record.authorization.providerLogin
                   ? " " + attempt.record.authorization.providerLogin + " "
                   : "你的 GitHub 账号"}
@@ -370,9 +371,8 @@ export function GitHubSettings({
   );
   const canView = first.data?.can?.viewMembers === true;
   return (
-    <FormPage
-      headline="GitHub"
-      summary={"查看" + name + "在仓库里可以做哪些事。"}
+    <FormPage aria-labelledby="workspace-title"
+      summary={zhText("查看", name, "在仓库里可以做哪些事。")}
       contentClassName="access-page"
       beforeHead={params.has("turn") && params.has("scope") && (
         <Action
@@ -426,7 +426,7 @@ export function GitHubSettings({
                         key={row.id}
                         title={row.authorization.providerLogin ?? "GitHub 账号"}
                         description={[
-                          row.authorization.member?.subject,
+                          row.authorization.member ? "群成员" : null,
                           grantState(row.authorization.state),
                           row.authorization.lastUsedAt === null
                             ? null
@@ -482,83 +482,81 @@ function Readiness({ agent, onExpired, navigate, params }: Props & { params: URL
   const rows = feed.data?.actions ?? [];
   return (
     <div className="access-ready">
-      <form
-        onSubmit={(e) => {
-          e.preventDefault();
-          const next = new URLSearchParams(params);
-          if (input.trim()) next.set("repository", input.trim());
-          else next.delete("repository");
-          if (selected === input.trim()) feed.refresh();
-          else navigate("/a/" + agent + "/settings/github" + (next.size ? "?" + next : ""));
-        }}
-      >
-        <label className="aoa-field-target">
-          仓库
-          <Input
-            insideLabel
-            aria-label="仓库"
-            className="aoa-input"
-            placeholder="owner/name"
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-          />
-        </label>
-        <Button type="submit">查看</Button>
-      </form>
-      {feed.error ? (
-        <ReadProblem status={feed.status} retry={feed.refresh} resource />
-      ) : !feed.data ? (
-        <p role="status">正在读取仓库权限…</p>
-      ) : !selected ? (
-        <p>输入仓库名，查看这里可用的操作和触发条件。</p>
-      ) : (
-        <>
-          <p>
-            {rows.filter((row) => row.state === "ready").length} 项已就绪，共 {rows.length} 项。
-          </p>
-          {readinessGroups.map((title) => {
-            const group = rows.filter((row) => groupFor(row) === title);
-            if (!group.length) return null;
-            return (
-              <Panel key={title} title={title + " · " + group.length}>
-                {group.map((row) => {
-                  const link = safeFixLink(row.fixLink);
-                  const missing = missingRequirements(row);
-                  return (
-                    <PanelRow
-                      key={row.action}
-                      title={row.label["zh-CN"] ?? row.label.en}
-                      description={[
-                        reasonText[row.reason] ?? "暂时无法确认。",
-                        missing.length ? "仍需 " + missing.join("、") : null,
-                        row.observedAt !== null ? "核对于 " + dateTime(row.observedAt) : null,
-                      ]
-                        .filter(Boolean)
-                        .join(" ")}
-                      action={
-                        link ? (
-                          <TextLink standalone href={link} target="_blank" rel="noreferrer">
-                            去 GitHub 设置 ↗
-                          </TextLink>
-                        ) : (
-                          row.reason === "personal_authorization_not_checked" && (
-                            <Button
-                              onClick={() => navigate("/a/" + agent + "/settings/authorizations")}
-                            >
-                              我的授权
-                            </Button>
-                          )
-                        )
-                      }
-                    />
-                  );
-                })}
-              </Panel>
-            );
-          })}
-          {!rows.length && <p>这个仓库暂无可用操作记录。</p>}
-        </>
-      )}
+      <div className="aoa-panel access-query">
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            const next = new URLSearchParams(params);
+            if (input.trim()) next.set("repository", input.trim());
+            else next.delete("repository");
+            if (selected === input.trim()) feed.refresh();
+            else navigate("/a/" + agent + "/settings/github" + (next.size ? "?" + next : ""));
+          }}
+        >
+          <label className="aoa-field-target">
+            仓库
+            <Input
+              insideLabel
+              aria-label="仓库"
+              className="aoa-input"
+              placeholder="owner/name"
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+            />
+          </label>
+          <Button type="submit">查看</Button>
+        </form>
+        {feed.error ? (
+          <ReadProblem status={feed.status} retry={feed.refresh} resource />
+        ) : !feed.data ? (
+          <p role="status">正在读取仓库权限…</p>
+        ) : !selected ? (
+          <p>输入仓库名，查看这里可用的操作和触发条件。</p>
+        ) : (
+          <p>{rows.filter((row) => row.state === "ready").length} 项已就绪，共 {rows.length} 项。</p>
+        )}
+      </div>
+      {selected && feed.data && !feed.error && readinessGroups.map((title) => {
+        const group = rows.filter((row) => groupFor(row) === title);
+        if (!group.length) return null;
+        return (
+          <Panel key={title} title={title + " · " + group.length}>
+            {group.map((row) => {
+              const link = safeFixLink(row.fixLink);
+              const missing = missingRequirements(row);
+              return (
+                <PanelRow
+                  key={row.action}
+                  title={row.label["zh-CN"] ?? row.label.en}
+                  description={[
+                    reasonText[row.reason] ?? "暂时无法确认。",
+                    missing.length ? "仍需 " + missing.join("、") : null,
+                    row.observedAt !== null ? "核对于 " + dateTime(row.observedAt) : null,
+                  ]
+                    .filter(Boolean)
+                    .join(" ")}
+                  action={
+                    link ? (
+                      <TextLink standalone href={link} target="_blank" rel="noreferrer">
+                        去 GitHub 设置 ↗
+                      </TextLink>
+                    ) : (
+                      row.reason === "personal_authorization_not_checked" && (
+                        <Button
+                          onClick={() => navigate("/a/" + agent + "/settings/authorizations")}
+                        >
+                          我的授权
+                        </Button>
+                      )
+                    )
+                  }
+                />
+              );
+            })}
+          </Panel>
+        );
+      })}
+      {selected && feed.data && !feed.error && !rows.length && <p>这个仓库暂无可用操作记录。</p>}
     </div>
   );
 }

@@ -340,7 +340,8 @@ function checkRoutes(tree, report, { legacy = new Map(), capture = false, routeC
         wrongRoute ||
         wrongChat ||
         attrs.some((prop) => prop.name?.text === "standalone") ||
-        (name !== "ConversationPage" && !has("headline")) ||
+        (name !== "ConversationPage" && !has("headline") &&
+          !(["ListPage", "FormPage"].includes(name) && attr(node, "aria-labelledby") === "workspace-title")) ||
         (name === "DetailPanel" && !has("onClose"))
       )
         issue(node);

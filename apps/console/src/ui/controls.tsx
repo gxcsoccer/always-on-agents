@@ -86,6 +86,7 @@ export function Badge({
   return (
     <span
       role="img"
+      data-nav-count={count !== undefined || undefined}
       aria-label={label}
       className={
         count === undefined

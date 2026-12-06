@@ -1,5 +1,5 @@
 import { useContext, useEffect, useRef, useState } from "react";
-import type { AttemptReceipt, Stage } from "../../../src/run-panel";
+import type { AttemptReceipt, PanelStep, Stage } from "../../../src/run-panel";
 import { api, ApiError } from "./api";
 import { useWorkFeed } from "./WorkFeed";
 import { Action, Button, DetailPanel, Dialog, Disclosure, RecordRow, StatusWord } from "./ui";
@@ -15,6 +15,10 @@ const stages: Record<Stage, string> = {
   executor: "执行任务",
   receipt: "发送回复",
 };
+function stepLabel(step: PanelStep) {
+  // Some providers record a display label, while older runs contain only an operation key.
+  return /\p{Script=Han}/u.test(step.title) ? step.title : stages[step.stage];
+}
 const builtInChannels: Record<string, string> = { web: "网页", github: "GitHub", webhook: "Webhook" };
 function revealTechnical(section: HTMLElement | null) {
   section?.scrollIntoView?.({ block: "nearest" });
@@ -155,7 +159,7 @@ export function RunDetails({
           {steps?.map(step => <RecordRow key={step.trace_id + "/" + step.span_id}
             level={step.state === "problem" ? "fail" : step.state === "active" && waiting && wait?.ref === "self" ? "wait" : undefined}
             time={step.duration_ms !== null && step.duration_ms > 0 ? duration(step.duration_ms) : undefined}>
-            {step.title}
+            {stepLabel(step)}
             {!step.detail_hidden && step.summary && step.summary !== step.title && <small className="detail-reason">{step.summary}</small>}
             {!step.detail_hidden && step.evidence.map((e, index) =>
               <small key={index} className="detail-evidence">{e.kind === "repository" ? <code>{e.label}</code> : e.label}{e.kind === "count" && " " + e.value + (e.total === undefined ? "" : "/" + e.total)}</small>)}
@@ -171,7 +175,7 @@ export function RunDetails({
           {visible.root_trace_id && <RecordRow>Trace ID · <code>{visible.root_trace_id}</code></RecordRow>}
           {visible.steps.map(step => <RecordRow key={step.trace_id + "/" + step.span_id}
             time={step.duration_ms !== null && step.duration_ms > 0 ? duration(step.duration_ms) : undefined}>
-            {step.title} · <code>{step.span_id}</code>
+            {stepLabel(step)} {step.title !== stepLabel(step) && <code>{step.title}</code>} · <code>{step.span_id}</code>
           </RecordRow>)}
           {visible.deliveries.map((d, i) => <div key={d.outbound_ref}>
             <RecordRow>{visible.deliveries.length > 1 && "回复 " + (i + 1) + " · "}{receiptText(d.receipt, channels)}</RecordRow>

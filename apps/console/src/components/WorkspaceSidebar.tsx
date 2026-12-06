@@ -17,7 +17,7 @@ import {
   IconMessages,
   IconWorld,
 } from "../ui/icons";
-import { Badge, Glyph, IconButton, Sidebar, SidebarRow } from "../ui";
+import { Glyph, IconButton, Sidebar, SidebarRow } from "../ui";
 import { WorkbenchIcon } from "./WorkbenchIcon";
 import avatar from "../../../../brand/avatars-blob/png/manbo.png";
 import {
@@ -29,6 +29,7 @@ import {
   type Viewer,
 } from "../workspace";
 
+import type { RecentPlaces } from "../../../../src/channel-directory-types";
 import type { WorkSummary } from "../work";
 import { DirectoryNotice, DirectoryScope, type DirectoryRead } from "../PlaceDirectory";
 
@@ -44,7 +45,8 @@ export function WorkspaceSidebar({
   waitingCount,
   works,
   directory,
-  directoryCursor,
+  recentChannels = [],
+  localBadge,
   showDirectoryNotices = true,
   openDirectory,
   toggle,
@@ -59,12 +61,13 @@ export function WorkspaceSidebar({
   membersPage?: boolean;
   rooms: WorkspaceRoom[];
   path: string;
-  waitingCount: number;
+  waitingCount: number | "100+";
+  localBadge?: boolean;
   works: WorkSummary[];
   directory: DirectoryRead;
-  directoryCursor?: string;
+  recentChannels?: RecentPlaces["channels"];
   showDirectoryNotices?: boolean;
-  openDirectory: (cursor?: string) => void;
+  openDirectory: (channel: string) => void;
   toggle?: ReactNode;
   expand: () => void;
   navigate: (path: string) => void;
@@ -74,13 +77,20 @@ export function WorkspaceSidebar({
   const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({});
   const [searching, search] = useState(false);
   const [query, setQuery] = useState("");
-  const [full, setFull] = useState<string[]>([]);
+  const badgeLabel = (localBadge ? "当前网页私聊有 " : "有 ") + waitingCount + " 件待你处理";
   const term = searching ? query.trim().toLocaleLowerCase() : "";
   const matches = (value: string) => value.toLocaleLowerCase().includes(term);
   const filteredWorks = works.filter((work) => matches(work.title));
   const channels = groupRooms(
     rooms.filter((room) => matches(room.name) || matches(room.channelName)),
   );
+  for (const group of recentChannels) {
+    const id = group.channel.startsWith("feishu_") ? "feishu" : group.channel;
+    const name = id === "feishu" ? "飞书" : id === "github" ? "GitHub" : id === "webhook" ? "Webhook" : "网页";
+    if (group.total !== 0 && (!term || matches(name)) && !channels.some(ch => ch.id === id)) {
+      channels.push({ id, name, rooms: [] });
+    }
+  }
   const pickerLabel = "切换工作台，" + (agent?.name ?? "我的 agent");
   const picker = viewer.agents.length > 0 && (
     <div className="side-top">
@@ -255,15 +265,10 @@ export function WorkspaceSidebar({
             compact={compact}
             current={path === base + "/works"}
             onClick={() => navigate(base + "/works")}
-            hint={waitingCount > 0 ? `当前网页私聊有 ${waitingCount} 件待你处理` : undefined}
+            hint={!!waitingCount ? badgeLabel : undefined}
             end={
-              waitingCount > 0 && (
-                <Badge
-                  count={waitingCount}
-                  suffix={compact ? undefined : "待确认"}
-                  needsAttention
-                  label={`当前网页私聊有 ${waitingCount} 件待你处理`}
-                />
+              !!waitingCount && (
+                <span className="nav-count" data-nav-count aria-hidden="true">{waitingCount}</span>
               )
             }
           />
@@ -311,13 +316,8 @@ export function WorkspaceSidebar({
       {term && !channels.length && !filteredWorks.length && !matches("工作流") && (
         <p className="directory-notice">本页没有匹配项。</p>
       )}
-      {!compact && showDirectoryNotices && (
-        <DirectoryNotice
-          read={directory}
-          cursor={directoryCursor}
-          first={() => openDirectory()}
-          next={openDirectory}
-        />
+      {!compact && showDirectoryNotices && directory.status && (
+        <DirectoryNotice read={directory} />
       )}
     </Sidebar>
   );
@@ -325,11 +325,10 @@ export function WorkspaceSidebar({
   function renderChannel(channel: ReturnType<typeof groupRooms>[number]) {
     const active = channel.rooms.some((room) => room.path === path && path !== base);
     const expanded = !!term || (openGroups[channel.id] ?? (channel.id === "feishu" || active));
-    const all = !!term || full.includes(channel.id);
-    const shown = all
-      ? channel.rooms
-      : channel.rooms.filter((room, i) => i < 3 || room.path === path);
-    const exact = !directoryCursor && !directory.data?.nextCursor && !directory.data?.incomplete;
+    const saved = recentChannels.filter(group =>
+      (group.channel.startsWith("feishu_") ? "feishu" : group.channel) === channel.id);
+    const exact = saved.length > 0 && saved.every(group => group.total !== null);
+    const total = exact ? saved.reduce((sum, group) => sum + (group.total ?? 0), 0) : null;
     const icon =
       channel.id === "web"
         ? IconWorld
@@ -352,7 +351,7 @@ export function WorkspaceSidebar({
           }}
         />
         {expanded &&
-          shown.map((room) => (
+          channel.rooms.map((room) => (
             <SidebarRow
               key={room.path}
               sub
@@ -362,15 +361,10 @@ export function WorkspaceSidebar({
               onClick={() => navigate(room.path)}
             />
           ))}
-        {expanded && !compact && !term && channel.rooms.length > 3 && (
-          <SidebarRow
-            sub
-            label={
-              all ? "收起会话" : exact ? `全部 ${channel.rooms.length} 个会话 ›` : "展开本页会话 ›"
-            }
-            onClick={() =>
-              setFull((ids) => (all ? ids.filter((id) => id !== channel.id) : [...ids, channel.id]))
-            }
+        {expanded && !compact && !term && saved.length > 0 && total !== 0 && (
+          <SidebarRow sub muted
+            label={total === null ? "全部会话 ›" : `全部 ${total} 个会话 ›`}
+            onClick={() => openDirectory(channel.id)}
           />
         )}
         {!compact && showDirectoryNotices && channel.id === "feishu" && (
