@@ -336,6 +336,7 @@ it.each(["GitHub operation", "workflow grant"] as const)("counts an open %s ques
     const sql = state.storage.sql;
     sql.exec("INSERT INTO outbox(idem,target,text,status,next_at,created_at) VALUES(?,?,'question','pending',?,?)", id, target, at - 1000, at - 1000);
     if (workflow) {
+      sql.exec("INSERT INTO meta(key,value) VALUES('workflow-grant-prompt:obsolete','invalid')");
       sql.exec("CREATE TABLE IF NOT EXISTS team_workflows(tenant TEXT,kind TEXT,id TEXT,value TEXT NOT NULL,PRIMARY KEY(tenant,kind,id))");
       sql.exec("INSERT INTO team_workflows VALUES(?,'definition','wf',?)", tenant, JSON.stringify({ active: { state: "paused", generation: 1 } }));
       sql.exec("INSERT INTO meta(key,value) VALUES('workflow-grant-prompt:wf',?)", JSON.stringify({ id: "wf", idem: id, generation: 1, expires: at + 60_000 }));

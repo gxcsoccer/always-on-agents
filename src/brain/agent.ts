@@ -2142,7 +2142,7 @@ export class BrainAgent extends DurableObject<Env> {
            AND NOT EXISTS (SELECT 1 FROM outbox WHERE idem=c.id||':result')
          UNION ALL
          SELECT json_extract(value,'$.idem'), 'workflow' FROM meta
-         WHERE key GLOB 'workflow-grant-prompt:*' AND json_extract(value,'$.expires')>?
+         WHERE key GLOB 'workflow-grant-prompt:*' AND json_valid(value) AND json_extract(value,'$.expires')>?
        ) q JOIN outbox o ON o.idem=q.idem WHERE o.status='sent' AND o.closed IS NULL AND ${inPrivateChat}`,
       key, who.app, who.org, who.subject, now, now, who.app, room, who.subject,
     );
