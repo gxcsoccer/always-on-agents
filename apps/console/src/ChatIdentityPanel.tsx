@@ -10,6 +10,7 @@ import type {
 import { api, ApiError, apiResponse } from "./api";
 import {
   challengeView,
+  chatChannelName,
   identityView,
   remainingTime,
   retryDelay,
@@ -18,20 +19,12 @@ import {
 import { Button, Dialog, Facts, Panel, PanelRow } from "./ui";
 
 const pollInterval = 3000;
-const scopeNote =
-  "关联后，这里会显示你在聊天中的授权和工作流。你可以撤销自己的授权、停止自己的工作流。私聊记录不会显示。";
 const finished = {
   expired: "关联码已过期",
   refused: "聊天端已拒绝关联",
   cancelled: "此次关联已取消",
 };
 
-const announcements: Partial<Record<IdentityView["state"], string>> = {
-  ...finished,
-  waiting: "等待聊天端确认。",
-  awaiting_browser: "飞书端已确认，请核对聊天账号。",
-  linked: "已关联飞书身份。",
-};
 
 async function readIdentity(path: string, signal: AbortSignal): Promise<IdentityView> {
   const read = async () => {
@@ -50,13 +43,23 @@ export function ChatIdentityPanel({
   agent,
   name,
   focus,
+  configuredChannels,
   onExpired,
 }: {
   agent: string;
   name: string;
   focus: boolean;
+  configuredChannels?: readonly string[];
   onExpired: () => void;
 }) {
+  const channel = chatChannelName(configuredChannels);
+  const account = channel + "账号";
+  const announcements: Partial<Record<IdentityView["state"], string>> = {
+    ...finished,
+    waiting: "等待" + channel + "端确认。",
+    awaiting_browser: channel + "端已确认，请核对" + account + "。",
+    linked: "已关联" + account + "。",
+  };
   const path = "agents/" + encodeURIComponent(agent) + "/identity";
   const [view, setView] = useState<IdentityView>({ state: "loading" });
   const [busy, setBusy] = useState(false);
@@ -236,18 +239,18 @@ export function ChatIdentityPanel({
   }
   const canRespond = !!active && active.expires > now && !busy;
   return (
-    <div className="identity-section" tabIndex={-1} ref={section} aria-label="聊天身份">
+    <div className="identity-section" tabIndex={-1} ref={section} aria-label={account}>
       <span className="sr-only" role="status" aria-live="polite" aria-atomic="true">
         {codeAttempt ? "关联码已准备好。" : announcements[view.state]}
       </span>
-      <Panel title="聊天身份">
-        {view.state === "loading" && <PanelRow title="正在读取聊天身份…" />}
+      <Panel title={account}>
+        {view.state === "loading" && <PanelRow title={"正在读取" + account + "…"} />}
         {(view.state === "error" || view.state === "unverified") && (
           <PanelRow
             title={
               view.state === "unverified"
-                ? "暂时无法确认聊天身份"
-                : "暂时无法核对聊天身份"
+                ? "暂时无法确认你的" + account
+                : "暂时无法核对你的" + account
             }
             action={
               <Button disabled={busy} onClick={refresh}>
@@ -256,25 +259,25 @@ export function ChatIdentityPanel({
             }
           />
         )}
-        {view.state === "unavailable" && <PanelRow title="当前工作台尚未开放聊天身份关联" />}
+        {view.state === "unavailable" && <PanelRow title={"这个工作台还没有开放网页账号和" + account + "的关联"} />}
         {view.state === "none" && (
           <PanelRow
-            title="尚未关联聊天身份"
-            description={scopeNote}
+            title={"先关联你的" + account}
+            description={"关联后，这里会显示你在" + channel + "中的授权和工作流。你可以撤销自己的授权、停止自己的工作流。私聊记录不会显示。"}
             action={
               <Button disabled={busy} onClick={issue}>
-                关联聊天身份
+                {"关联" + account}
               </Button>
             }
           />
         )}
         {view.state === "waiting" && (
           <div className="identity-step">
-            <h3 ref={codeHeading} tabIndex={-1}>{view.code ? "把关联码发给" + name : "等待聊天端确认"}</h3>
+            <h3 ref={codeHeading} tabIndex={-1}>{view.code ? "把关联码发给" + name  : "等待" + channel + "端确认"}</h3>
             <p>
               {view.code
-                ? "在飞书里打开和" + name + "的一对一聊天，发送下面的关联码，再按提示回复「确认」。"
-                : "如果已发送关联码，请在飞书私聊中确认。获取新码后，旧码会失效。"}
+                ? "在" + channel + "里打开和" + name + "的一对一聊天，发送下面的关联码，再按提示回复「确认」。"
+                : "如果已发送关联码，请在和" + name + "的私聊中确认。获取新码后，旧码会失效。"}
             </p>
             {view.code && view.expires > now && (
               <>
@@ -293,7 +296,7 @@ export function ChatIdentityPanel({
             )}
             <div className="identity-actions">
               <span className="identity-time">
-                {view.code && "等待你在飞书里发送… · "}
+                {view.code && "等待你在" + channel + "里发送… · "}
                 {view.expires > now
                   ? remainingTime(view.expires, now) + " 后过期"
                   : "正在核对有效期…"}
@@ -312,8 +315,8 @@ export function ChatIdentityPanel({
         {view.state === "awaiting_browser" && (
           <div className="identity-step">
             <h3>是这个账号吗？</h3>
-            <Facts values={{ 飞书账号: <strong>{view.name}</strong> }} />
-            <p>确认后，这个工作台会显示这个账号在聊天里的授权和工作流。</p>
+            <Facts values={{ [account]: <strong>{view.name}</strong> }} />
+            <p>确认后，这个工作台会显示这个账号在{channel}里的授权和工作流。</p>
             <div className="identity-actions">
               <Button variant="primary" disabled={!canRespond} onClick={() => respond("confirm")}>
                 确认
@@ -328,16 +331,16 @@ export function ChatIdentityPanel({
         {view.state === "linked" && (
           <PanelRow
             title={view.name}
-            description="已关联飞书身份"
+            description={"已关联" + account}
             action={
               view.generation ? (
                 <Dialog
                   trigger={<Button disabled={busy}>解除关联</Button>}
-                  title="解除聊天身份关联？"
+                  title={"解除" + account + "关联？"}
                   description={
                     "解除后，你将无法从这个网页账号查看「" +
                     view.name +
-                    "」在聊天中的授权和工作流。已有授权和工作流会保留。"
+                    "」在" + channel + "中的授权和工作流。已有授权和工作流会保留。"
                   }
                   confirm="解除关联"
                   irreversible

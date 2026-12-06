@@ -2,6 +2,7 @@ import type { WebIdentityResponse } from "../../../src/person-identity";
 import { useEffect, useRef, useState } from "react";
 import { AlertDialog } from "radix-ui";
 import { api, ApiError } from "./api";
+import { chatChannelName } from "./chat-identity";
 import { useWorkFeed } from "./WorkFeed";
 import { Button, PageHeader, Panel, PanelRow, Tabs } from "./ui";
 import { OverlaySurface } from "./ui/Surface";
@@ -58,7 +59,10 @@ export function MyAuthorizations({
   onExpired,
   navigate,
   id,
-}: { id?: string } & Props) {
+  configuredChannels,
+}: { id?: string; configuredChannels?: readonly string[] } & Props) {
+  const channel = chatChannelName(configuredChannels);
+  const account = channel + "账号";
   const list = useWorkFeed(id ? null : grants(agent), onExpired, myAuthorizations);
   const identity = useWorkFeed<WebIdentityResponse>(
     id ? null : root(agent) + "/identity",
@@ -86,7 +90,7 @@ export function MyAuthorizations({
         (list.error === "chat_verification_unavailable" || identity.data?.link?.state === "linked")) ? (
         <Panel title="GitHub">
           <PanelRow
-            title="暂时无法确认聊天身份"
+            title={"暂时无法确认你的" + account}
             action={
               <Button
                 onClick={() => {
@@ -123,35 +127,35 @@ export function MyAuthorizations({
       ) : (
         <Panel title="GitHub">
           {!identity.data && !identity.error ? (
-            <PanelRow title="正在核对聊天身份…" />
+            <PanelRow title={"正在核对你的" + account + "…"} />
           ) : identity.data?.link?.state === "linked" ? (
             <PanelRow
               title="你现在没有 GitHub 授权"
-              description={"需要时，" + name + "会在飞书里给你一张授权卡片。"}
+              description={"需要时，" + name + "会在" + channel + "里给你一张授权卡片。"}
             />
           ) : !identity.error &&
             identity.data?.linking === "available" &&
             (identity.data.link?.state === "none" || identity.data.link?.state === "pending") ? (
             <PanelRow
-              title={identity.data.link.state === "pending" ? "聊天身份正在关联" : "先关联聊天身份"}
-              description="关联后，可以在这里查看你在聊天中授予的权限。"
+              title={identity.data.link.state === "pending" ? account + "正在关联" : "先关联你的" + account}
+              description={"关联后，可以在这里查看你在" + channel + "里授予的权限。"}
               action={
                 <Button
                   onClick={() => navigate("/a/" + agent + "/settings/account?section=identity")}
                 >
-                  {identity.data.link.state === "pending" ? "继续关联" : "关联聊天身份"}
+                  {identity.data.link.state === "pending" ? "继续关联" : "关联" + account}
                 </Button>
               }
             />
           ) : identity.data?.linking === "unavailable" ? (
             <PanelRow
-              title="暂时无法查看你的 GitHub 授权"
-              description="此工作台尚未开放聊天身份关联，无法核对哪些授权属于你。"
+              title="这里还看不到你的 GitHub 授权"
+              description="这个工作台还没有开放网页账号和聊天账号的关联，所以无法确认哪些授权是你的。"
             />
           ) : (
             <PanelRow
               title="暂时无法核对你的授权"
-              description="当前无法核对网页账号对应的聊天身份。"
+              description={"当前无法核对网页账号对应的" + account + "。"}
               action={<Button onClick={identity.refresh}>再查一次</Button>}
             />
           )}

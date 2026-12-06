@@ -4,8 +4,8 @@ import { expect, it, vi } from "vitest";
 import { MyAuthorizations } from "../src/ChannelAccess";
 
 it.each([
-  [{ linking: "unavailable", link: null }, "暂时无法查看你的 GitHub 授权"],
-  [{ linking: "available", link: { state: "none" } }, "先关联聊天身份"],
+  [{ linking: "unavailable", link: null }, "这里还看不到你的 GitHub 授权"],
+  [{ linking: "available", link: { state: "none" } }, "先关联你的聊天账号"],
   [{ linking: "available", link: { state: "pending" } }, "继续关联"],
   [{ linking: "available", link: { state: "linked" } }, "你现在没有 GitHub 授权"],
 ] as const)("reports the evidence available for the current viewer", async (identity, expected) => {
@@ -32,9 +32,9 @@ it.each([
   ["pending", false, 200, 200, "自己的账号"],
   ["linked", false, 200, 200, "自己的账号"],
   ["none", true, 500, 200, "暂时无法核对你的授权"],
-  ["linked", true, 503, 200, "暂时无法确认聊天身份"],
-  ["linked", false, 503, 200, "暂时无法确认聊天身份"],
-  ["linked", true, 200, 503, "暂时无法确认聊天身份"],
+  ["linked", true, 503, 200, "暂时无法确认你的聊天账号"],
+  ["linked", false, 503, 200, "暂时无法确认你的聊天账号"],
+  ["linked", true, 200, 503, "暂时无法确认你的聊天账号"],
   ["none", false, 500, 200, "自己的账号"],
 ] as const)("renders verified grants and distinguishes read failures", async (state, empty, identityStatus, listStatus, expected) => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
