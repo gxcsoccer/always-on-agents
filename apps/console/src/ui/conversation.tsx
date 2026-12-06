@@ -1,4 +1,4 @@
-import { Glyph, IconUser } from "./icons";
+import { Glyph, IconUser, WorkbenchIcon } from "./icons";
 import { QuoteText } from "../Prose";
 import { Action, TextLink } from "./controls";
 import { StatusWord } from "./status";
@@ -51,6 +51,7 @@ export function Message({
   actions,
   selected,
   onOpenDetails,
+  onQuoteReply,
   children,
 }: {
   speaker: "agent" | "mine" | "member";
@@ -64,6 +65,7 @@ export function Message({
   actions?: ReactNode;
   selected?: boolean;
   onOpenDetails?: (source: HTMLElement) => void;
+  onQuoteReply?: () => void;
   children: ReactNode;
 }) {
   return (
@@ -82,6 +84,11 @@ export function Message({
           {name}
           {time && <time className="aoa-msg__meta">{time}</time>}
           {triggerLabel && <small className="aoa-msg__meta">{triggerLabel}</small>}
+          {onQuoteReply && (
+            <Action className="message-reply" aria-label="引用回复" onClick={onQuoteReply}>
+              <WorkbenchIcon name="reply" /> 回复
+            </Action>
+          )}
         </div>
         <div
           className={"aoa-bubble aoa-bubble--" + speaker}

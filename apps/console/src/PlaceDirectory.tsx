@@ -1,11 +1,11 @@
 import { MissingPage } from "./MissingPage";
 import { Action } from "./ui/controls";
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useEffectEvent, useRef, useState, type ReactNode } from "react";
 import type { BindingsPage, Place, PlacesPage } from "../../../src/channel-directory-types";
 import { WorkspaceToolbar } from "./components/WorkspaceToolbar";
 import { api, ApiError } from "./api";
-import { state as workflowState } from "./workflow-display";
-import { Button, Panel, PanelRow } from "./ui";
+import { workflowListStatus } from "./workflow-display";
+import { Button, ListRow, Panel } from "./ui";
 
 export const placeKinds: Record<Place["channel"], string> = {
   feishu_group: "飞书群",
@@ -56,15 +56,18 @@ export function directoryQuotaSnapshot<T>(
       now >= previous.verifiedAt + quotaDisplayMs || !path.split("?")[0].endsWith("/places")) return {};
   return { data: previous.data, verifiedAt: previous.verifiedAt };
 }
+export const placeReadDeadline = { timeoutMs: 8000 };
+
 export function useDirectoryPage<T>(
   viewer: string | undefined,
   path: string | null,
   expired: () => void,
-  { active = true, minInterval = 0 }: { active?: boolean; minInterval?: number } = {},
+  { active = true, minInterval = 0, timeoutMs }: { active?: boolean; minInterval?: number; timeoutMs?: number } = {},
 ) {
   const lastRead = useRef<{ key: string; revision: number; at: number }>(undefined);
   const key = JSON.stringify([viewer, path]);
   const [state, setState] = useState<DirectoryState<T>>();
+  const hasPage = useEffectEvent((readKey: string) => state?.key === readKey && state.data !== undefined);
   const retainedUntil = state?.key === key && state.viewerQuota && state.verifiedAt !== undefined
     ? state.verifiedAt + quotaDisplayMs : undefined;
   useEffect(() => {
@@ -97,25 +100,34 @@ export function useDirectoryPage<T>(
     }
     setState((previous) => previous?.key === key ? previous : undefined);
     if (!active) return;
-    const controller = new AbortController();
-    let reading = false;
+    let disposed = false;
+    let pending: AbortController | undefined;
+    let timeout: ReturnType<typeof setTimeout>;
     let retryAfter = 0;
     let hasRead = false;
     let hiddenAt: number | undefined;
     async function read() {
       if (
         document.hidden ||
-        reading ||
-        controller.signal.aborted ||
+        pending ||
+        disposed ||
         !path ||
         Date.now() < retryAfter
       )
         return;
       const previous = lastRead.current;
       if (previous?.key === key && previous.revision === revision && Date.now() < previous.at + minInterval) return;
-      reading = true;
-      hasRead = true;
+      const controller = new AbortController();
+      pending = controller;
       const verifiedAt = Date.now();
+      // Only an empty page needs a loading deadline. An admitted page stays visible until its refresh resolves.
+      if (timeoutMs && !hasPage(key)) {
+        timeout = setTimeout(() => {
+          controller.abort();
+          setState({ key, status: 408 });
+        }, timeoutMs);
+      }
+      hasRead = true;
       try {
         const data = await api<T>(path, undefined, controller.signal);
         if (!controller.signal.aborted) setState({ key, data, verifiedAt });
@@ -132,7 +144,8 @@ export function useDirectoryPage<T>(
         if (status === 401) expired();
       } finally {
         if (minInterval && !controller.signal.aborted) lastRead.current = { key, revision, at: Date.now() };
-        reading = false;
+        clearTimeout(timeout);
+        pending = undefined;
       }
     }
     function onVisibility() {
@@ -146,10 +159,12 @@ export function useDirectoryPage<T>(
     void read();
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
-      controller.abort();
+      disposed = true;
+      clearTimeout(timeout);
+      pending?.abort();
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [key, path, viewer, revision, expired, active, minInterval]);
+  }, [key, path, viewer, revision, expired, active, minInterval, timeoutMs]);
   return { ...(state?.key === key ? state : {}), retry };
 }
 export type DirectoryRead = ReturnType<typeof useDirectoryPage<PlacesPage>>;
@@ -232,6 +247,19 @@ export function PlaceLoading() {
   </div>;
 }
 
+export function PlaceReadState({ navigation, read, message = "暂时无法读取会话。" }: {
+  navigation: ReactNode;
+  read: Pick<DirectoryRead, "status" | "retryAt" | "retrying" | "retry">;
+  message?: string;
+}) {
+  return <>
+    <WorkspaceToolbar title="会话" navigation={navigation} list />
+    {read.status
+      ? <div className="place-page"><p role="alert">{message}</p><DirectoryRetry read={read} /></div>
+      : <PlaceLoading />}
+  </>;
+}
+
 export function PlaceView({
   agent,
   placeId,
@@ -240,7 +268,8 @@ export function PlaceView({
   expired,
   unavailable,
   renderGroup,
-  onWebPlace,
+  onPlace,
+  navigate,
 }: {
   agent: string;
   placeId: string;
@@ -249,34 +278,36 @@ export function PlaceView({
   expired: () => void;
   unavailable: () => void;
   renderGroup?: (place: Place, fallback: ReactNode) => ReactNode;
-  onWebPlace?: (id: string | null) => void;
+  onPlace?: (place: Place | null) => void;
+  navigate?: (path: string) => void;
 }) {
   const [cursor, setCursor] = useState("");
   const query = new URLSearchParams({ place: placeId });
   if (cursor) query.set("cursor", cursor);
   const read = useDirectoryPage<BindingsPage>(
     viewer,
-    placeId ? "agents/" + agent + "/bindings?" + query : null,
-    expired,
+    placeId ? "agents/" + encodeURIComponent(agent) + "/bindings?" + query : null,
+    expired, placeReadDeadline,
   );
   const data = read.data;
   const place = data?.place;
   useEffect(() => {
-    if (place?.channel !== "web" || !onWebPlace) return;
-    onWebPlace(placeId);
-    return () => onWebPlace(null);
-  }, [place?.channel, placeId, onWebPlace]);
+    if (!place || place.id !== placeId || !onPlace) return;
+    onPlace(place);
+    return () => onPlace(null);
+  }, [place, placeId, onPlace]);
   if (renderGroup && !cursor) {
     if (!placeId || read.status === 403 || read.status === 404 || (data && !place))
       return <MissingPage workspace={agent} navigation={navigation} />;
-    if (!data && !read.status) return <PlaceLoading />;
+    if (!data) return <PlaceReadState navigation={navigation} read={read} />;
   }
   if (place?.channel === "feishu_group" && place.groupMessages && renderGroup)
-    return renderGroup(place, <PlaceView {...{ agent, placeId, navigation, viewer, expired, unavailable }} />);
+    return renderGroup(place, <PlaceView {...{ agent, placeId, navigation, viewer, expired, unavailable, navigate }} />);
   const empty = data && !read.status && !data.items.length && !data.incomplete && !data.nextCursor;
   return (
     <>
       <WorkspaceToolbar
+        list
         navigation={navigation}
         title={place?.name ?? "会话"}
         context={place ? placeKinds[place.channel] + " · 只读" : undefined}
@@ -304,17 +335,15 @@ export function PlaceView({
                 <p role="status">正在读取工作流…</p>
               ) : (
                 <>
-                  {data.items.map((item) => (
-                    <PanelRow
-                      key={JSON.stringify([item.kind, item.id])}
-                      title={item.name}
-                      description={
-                        (item.kind === "timer" ? "定时" : "事件触发") +
-                        " · " +
-                        workflowState({ status: item.standing })
-                      }
-                    />
-                  ))}
+                  {data.items.map(item => {
+                    const ref = item.kind === "timer" ? item.detailRef : item.id;
+                    const href = ref ? "/a/" + encodeURIComponent(agent) + "/workflows/" + encodeURIComponent(ref) : undefined;
+                    const status = workflowListStatus(item);
+                    return <ListRow key={JSON.stringify([item.kind, item.id])}
+                      title={item.name} note={item.kind === "timer" ? "定时" : "事件触发"}
+                      status={status.text} attention={status.attention} href={href}
+                      onOpen={href && navigate ? () => navigate(href) : undefined} />;
+                  })}
                   {data.incomplete && (
                     <p>
                       部分工作流暂时无法确认。 <DirectoryRetry read={read} />

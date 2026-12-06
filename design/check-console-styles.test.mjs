@@ -275,6 +275,13 @@ test("CLI compares budgets and unmigrated routes with git, including when the re
     config.selectorCounts["ui/templates.css"] = 3;
     save();
     assert.match(run().stderr, /exceeds merge-base/);
+    config.sharedControls["ui/templates.css"] = [{ component: "DetailPanel", gallery: "detail-panel" }];
+    write("apps/console/src/preview/MoonGallery.tsx", 'const demo = <DetailPanel data-control-case="detail-panel" />;');
+    write("apps/console/src/ui/templates.css", ".one{} .aoa-field:focus-visible{} .template-detail-bar > span{}");
+    save();
+    assert.equal(run().status, 0);
+    write("apps/console/src/ui/templates.css", ".one{} .aoa-field:focus-visible{} .template-detail-bar .unrelated{}");
+    assert.match(run().stderr, /exceeds merge-base/);
     delete config.routeChrome["p[role=alert]"];
     save();
     assert.match(run().stderr, /shell exemption/);

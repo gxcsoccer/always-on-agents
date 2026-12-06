@@ -1,4 +1,5 @@
 import { stopConsoleTimer, consoleTimer, timerDependants, requestTimerPrompt, resumeTimer, type TimerResumeInput } from "./console-timer";
+import { consoleTimerBatch, timerCandidates, type TimerCandidate } from "./console-timer-list";
 import { projectBindings, type BindingKey } from "./directory-bindings";
 import { BrainChannelDirectory } from "./channel-directory";
 import { directoryPilot, worksMode } from "../channel-directory-config";
@@ -1127,6 +1128,14 @@ export class BrainAgent extends DurableObject<Env> {
 
   async consoleTimerIds(after: string) {
     return this.#store.rows<{id: string}>("SELECT id FROM timers WHERE id>? AND json_extract(data,'$.task_id') IS NULL ORDER BY id LIMIT 64", after).map(row => row.id);
+  }
+
+  async consoleTimerPageCandidates(viewer: ConnectorViewer, ids: string[]) {
+    return timerCandidates(this.#store, viewer, ids);
+  }
+
+  async consoleTimerBatch(viewer: ConnectorViewer, candidates: TimerCandidate[]) {
+    return consoleTimerBatch(this.env, this.#store, viewer, candidates);
   }
 
   async consoleTimerView(viewer: ConnectorViewer, id:string, detail:boolean) {

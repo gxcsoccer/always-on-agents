@@ -3,7 +3,8 @@ import { useEffect, useRef, useState } from "react";
 import { issueRunOutcomes, type Page, type WorkSummary as DirectoryWork } from "../../../src/channel-directory-types";
 import { DirectoryRetry, useDirectoryPage } from "./PlaceDirectory";
 import { RunDetails } from "./RunDetails";
-import { useWorkFeed } from "./WorkFeed";
+import { isFinishedWork, useWorkFeed } from "./WorkFeed";
+import type { WorkCapability } from "./use-missing-work-capability";
 import { runStatus, sameRun, type RunTarget } from "./run-status";
 import { Action, Button, EmptyState, ListRow, TabList, type Attention } from "./ui";
 import { attentionFor, timeOf, WORK_PAGE_SIZE, type WorkSummary } from "./work";
@@ -31,12 +32,13 @@ type ListItem = {
 function legacyMatches(work: WorkSummary, filter: Filter) {
   if (filter === "all") return true;
   if (filter === "issues") return ["fail", "unsure"].includes(attentionFor(work) ?? "");
-  if (filter === "finished") return ["已完成", "已取消", "失败", "失去联系"].includes(work.state);
+  if (filter === "finished") return isFinishedWork(work);
   return ["排队中", "正在启动", "等待启动回执", "进行中"].includes(work.state);
 }
 
-function listUrl(base: string, filter: Filter, page = 0, cursor?: string, run?: RunTarget) {
+function listUrl(base: string, filter: Filter, page = 0, cursor?: string, run?: RunTarget, term?: string) {
   const query = new URLSearchParams();
+  if (term) query.set("q", term);
   if (filter !== "all") query.set("status", filter);
   if (page) query.set("page", String(page));
   if (cursor) query.set("cursor", cursor);
@@ -90,6 +92,7 @@ export function useWorkList({
   agent,
   channels,
   capability,
+  workDirectory,
   viewer,
   params,
   page,
@@ -99,6 +102,7 @@ export function useWorkList({
 }: {
   agent?: string;
   channels: Agent["chat_channels"];
+  workDirectory: WorkCapability;
   capability: "pending" | "available" | "missing";
   viewer?: string;
   params: URLSearchParams;
@@ -110,11 +114,18 @@ export function useWorkList({
   const base = "/a/" + encodeURIComponent(agent ?? "") + "/works";
   const endpoint = "agents/" + encodeURIComponent(agent ?? "") + "/works?view=all";
   const filter = filters.find((tab) => tab.value === params.get("status"))?.value ?? "all";
+  const searchText = params.get("q")?.trim() ?? "";
+  const term = searchText.normalize("NFC").toLocaleLowerCase();
+  const matchesTerm = (title: string, place: string) => (title + " " + place).normalize("NFC").toLocaleLowerCase().includes(term);
+  const resultUrl = (category: Filter, page?: number, pageCursor?: string, run?: RunTarget) =>
+    listUrl(base, category, page, pageCursor, run, searchText);
   const cursor = params.get("cursor") || undefined;
   const identity = JSON.stringify([viewer, agent]);
   const [verifiedDirectory, setVerifiedDirectory] = useState<string>();
   const [refusal, setRefusal] = useState<{ identity: string; path: string; until: number }>();
   const [lastCount, setLastCount] = useState<{ identity: string; at: number; value: number | string }>();
+  const { missing, markMissing } = workDirectory;
+  const knownMissing = missing && !cursor;
   const needsCapability = filter !== "all" && !cursor && verifiedDirectory !== identity;
   const probe = needsCapability && capability === "missing";
   const query = new URLSearchParams();
@@ -123,7 +134,11 @@ export function useWorkList({
   const path = agent && !(needsCapability && capability === "pending")
     ? endpoint + (query.size ? "&" + query : "") : null;
   const blocked = refusal?.identity === identity && (refusal.path === path || Date.now() < refusal.until);
-  const request = useDirectoryPage<DirectoryPage>(viewer, blocked ? null : path, expired);
+  const request = useDirectoryPage<DirectoryPage>(viewer, blocked || knownMissing ? null : path, expired);
+  const rootNotFound = path === endpoint && request.status === 404;
+  useEffect(() => {
+    if (rootNotFound) markMissing();
+  }, [rootNotFound, markMissing]);
   useEffect(() => {
     if (path && request.status === 429 && request.retryAt !== undefined) {
       setRefusal({ identity, path, until: request.retryAt });
@@ -137,13 +152,13 @@ export function useWorkList({
       } }
     : request;
   const enabled = Array.isArray(read.data?.items) && !read.status;
-  const fallback = !cursor && !query.size && read.status === 404;
+  const fallback = knownMissing || rootNotFound;
   useEffect(() => {
     if (enabled) setVerifiedDirectory(identity);
     else if (!agent || read.status === 403 || read.status === 404) setVerifiedDirectory(undefined);
   }, [enabled, agent, identity, read.status]);
   const rows = legacy.data?.works ?? [];
-  const legacyFiltered = rows.filter((row) => legacyMatches(row, filter));
+  const legacyFiltered = rows.filter((row) => legacyMatches(row, filter) && matchesTerm(row.title, row.place));
   const pages = Math.ceil(legacyFiltered.length / WORK_PAGE_SIZE);
   const current = Math.min(page, Math.max(0, pages - 1));
   const visible = read.data?.items ?? [];
@@ -157,7 +172,7 @@ export function useWorkList({
     );
   const selectedRun = selected && selected.run;
   const listRef = useRef<HTMLDivElement>(null);
-  const selectedHref = selectedRun ? listUrl(base, filter, 0, cursor, selectedRun) : undefined;
+  const selectedHref = selectedRun ? resultUrl(filter, 0, cursor, selectedRun) : undefined;
   const selectedRow = () =>
     Array.from(listRef.current?.querySelectorAll<HTMLAnchorElement>("a[href]") ?? [])
       .find((link) => link.getAttribute("href") === selectedHref) ?? null;
@@ -209,7 +224,7 @@ export function useWorkList({
         updatedAt: work.updatedAt,
         href: base + "/" + encodeURIComponent(work.id),
       }))
-    : visible.filter(work => !(checkingPrivate && work.place.channel === "web")).map((work) => {
+    : visible.filter(work => matchesTerm(work.title, work.place.name) && !(checkingPrivate && work.place.channel === "web")).map((work) => {
         const channelId = work.source.startsWith("feishu_") ? "feishu" : work.source;
         const source =
           channels.find((channel) => channel.id === channelId)?.display_name ??
@@ -238,7 +253,7 @@ export function useWorkList({
           href: personal
             ? base + "/" + encodeURIComponent(personal.id)
             : work.run
-              ? listUrl(base, filter, 0, cursor, work.run)
+              ? resultUrl(filter, 0, cursor, work.run)
               : undefined,
         };
       });
@@ -251,7 +266,7 @@ export function useWorkList({
         </div>
       ),
     };
-  const loadingFilter = (!read.data && !read.status) || (probe && enabled);
+  const loadingFilter = !fallback && ((!read.data && !read.status) || (probe && enabled));
   const limited = read.status === 429;
   if (!fallback && !loadingFilter && !limited && (!read.data || !Array.isArray(read.data.items) || read.status)) {
     return {
@@ -266,7 +281,7 @@ export function useWorkList({
     };
   }
   return {
-    headline: !enabled && !fallback ? null : headline,
+    headline: !enabled && !fallback ? null : term ? "查找工作 · " + searchText : headline,
     summary: "这里显示你有权查看的会话和运行记录。",
     detail: selectedRun && agent && (
       <RunDetails
@@ -277,7 +292,7 @@ export function useWorkList({
         target={selectedRun}
         works={[]}
         context={selected.title}
-        close={() => navigate(listUrl(base, filter, 0, cursor))}
+        close={() => navigate(resultUrl(filter, 0, cursor))}
         onExpired={expired}
         now={live ? now : Date.now()}
       />
@@ -289,7 +304,7 @@ export function useWorkList({
             {legacy.error} <Action onClick={legacy.refresh}>重试</Action>
           </p>
         )}
-        <Tabs.Root value={filter} onValueChange={(value) => navigate(listUrl(base, value as Filter))}>
+        <Tabs.Root value={filter} onValueChange={(value) => navigate(resultUrl(value as Filter))}>
           <TabList label="工作筛选" items={tabs} />
           <Tabs.Content ref={listRef} className={selectedRun ? "works-results work-list-rows work-list-rows-open" : "works-results work-list-rows"} value={filter}>
             {(loadingFilter || (checkingPrivate && !legacy.error)) && <p role="status">正在读取工作…</p>}
@@ -316,7 +331,7 @@ export function useWorkList({
                 部分记录暂时无法确认。 <DirectoryRetry read={read} />
               </p>
             )}
-            {!limited && !loadingFilter && !checkingPrivate && !items.length && !(enabled && read.data?.incomplete) && (
+            {!limited && !loadingFilter && !checkingPrivate && !items.length && !(enabled && read.data?.incomplete) && (term ? <p>这一页没有匹配的工作。</p> : (
               <EmptyState
                 title={filter === "all" ? "还没有工作" : "当前筛选下没有工作"}
                 reason={filter === "all" ? "在对话里，把第一件事交给它。" : "可以查看其他状态的工作。"}
@@ -330,10 +345,10 @@ export function useWorkList({
                   </Button>
                 }
               />
-            )}
+            ))}
             {fallback && pages > 1 && (
               <nav className="list-pager" aria-label="工作分页">
-                <Button disabled={!current} onClick={() => navigate(listUrl(base, filter, current - 1))}>
+                <Button disabled={!current} onClick={() => navigate(resultUrl(filter, current - 1))}>
                   上一页
                 </Button>
                 <span>
@@ -341,7 +356,7 @@ export function useWorkList({
                 </span>
                 <Button
                   disabled={current + 1 >= pages}
-                  onClick={() => navigate(listUrl(base, filter, current + 1))}
+                  onClick={() => navigate(resultUrl(filter, current + 1))}
                 >
                   下一页
                 </Button>
@@ -349,9 +364,9 @@ export function useWorkList({
             )}
             {enabled && (cursor || read.data?.nextCursor) && (
               <nav className="list-pager" aria-label="工作分页">
-                {cursor && <Button onClick={() => navigate(listUrl(base, filter))}>返回第一页</Button>}
+                {cursor && <Button onClick={() => navigate(resultUrl(filter))}>返回第一页</Button>}
                 {read.data?.nextCursor && (
-                  <Button onClick={() => navigate(listUrl(base, filter, 0, read.data?.nextCursor))}>
+                  <Button onClick={() => navigate(resultUrl(filter, 0, read.data?.nextCursor))}>
                     下一页
                   </Button>
                 )}

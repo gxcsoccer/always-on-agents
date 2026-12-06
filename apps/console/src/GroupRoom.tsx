@@ -6,7 +6,7 @@ import avatar from "../../../brand/avatars-blob/png/manbo.png";
 import { MissingPage } from "./MissingPage";
 import { WorkspaceChannels } from "./workspace";
 import { WorkspaceToolbar } from "./components/WorkspaceToolbar";
-import { useDirectoryPage, DirectoryRetry, PlaceLoading } from "./PlaceDirectory";
+import { useDirectoryPage, DirectoryRetry, PlaceReadState, placeReadDeadline } from "./PlaceDirectory";
 import { dayOf, timeOf } from "./work";
 import { Prose } from "./Prose";
 import { RunDetails } from "./RunDetails";
@@ -18,7 +18,7 @@ import {
   type RunTarget,
   type WebRunReference,
 } from "./run-status";
-import { state as standing } from "./workflow-display";
+import { workflowListStatus } from "./workflow-display";
 import { Action, ListRow, Message } from "./ui";
 
 // The view reads the representations served by the group-history and cross-place works endpoints.
@@ -113,7 +113,7 @@ function useGroupReads(
           "/messages" +
           (older("messages") ? "?" + older("messages") : "")
       : null,
-    expired,
+    expired, placeReadDeadline,
   );
   // Links appear only after the corresponding scoped list has actually admitted the viewer.
   const list = (suffix: string, view: string) =>
@@ -123,12 +123,12 @@ function useGroupReads(
   const workflows = useDirectoryPage<Page<WorkflowItem>>(
     viewer,
     section === "works" ? null : list("/workflows?" + filter, "workflows"),
-    expired,
+    expired, placeReadDeadline,
   );
   const works = useDirectoryPage<Page<GroupWork>>(
     viewer,
     section === "workflows" ? null : list("/works?view=all&" + filter, "works"),
-    expired,
+    expired, placeReadDeadline,
   );
   const read = section === "messages" ? history : section === "workflows" ? workflows : works;
   const lost =
@@ -160,7 +160,7 @@ export function useGroupList(props: ReadProps, id: string | null, section: "work
           "/bindings?" +
           new URLSearchParams({ place: id })
       : null,
-    props.expired,
+    props.expired, placeReadDeadline,
   );
   const place = bindings.data?.place;
   const reads = useGroupReads(
@@ -195,7 +195,7 @@ export function GroupRoom(props: Props) {
     "messages",
   );
   const latest = useDirectoryPage<Page<GroupMessage>>(props.viewer,
-    cursor && history.status === 404 ? "agents/"+encodeURIComponent(agent)+"/places/"+encodeURIComponent(place.id)+"/messages" : null, expired);
+    cursor && history.status === 404 ? "agents/"+encodeURIComponent(agent)+"/places/"+encodeURIComponent(place.id)+"/messages" : null, expired, placeReadDeadline);
   const requested = {
     turn_id: params.get("turn") ?? "",
     scope: params.get("scope") ?? "",
@@ -247,25 +247,13 @@ export function GroupRoom(props: Props) {
     if (stale) navigate(path("messages"), true);
   }, [stale]);
   if (history.status === 404) {
-    if (stale || (cursor && !latest.status && !latest.data)) return <PlaceLoading />;
+    if (stale || (cursor && !latest.status && !latest.data)) return <PlaceReadState navigation={navigation} read={latest} />;
     if (cursor && latest.status && latest.status !== 404 && latest.status !== 403)
-      return (
-        <div className="place-page">
-          <p role="alert">暂时无法读取群内记录。</p>
-          <DirectoryRetry read={latest} />
-        </div>
-      );
+      return <PlaceReadState navigation={navigation} read={latest} message="暂时无法读取群内记录。" />;
     if ((!cursor || latest.status === 404) && props.fallback) return <>{props.fallback}</>;
   }
   if (lost || unsupported) return <MissingPage workspace={agent} navigation={navigation} />;
-  if (history.status)
-    return (
-      <div className="place-page">
-        <p role="alert">暂时无法读取群内记录。</p>
-        <DirectoryRetry read={history} />
-      </div>
-    );
-  if (!available) return <PlaceLoading />;
+  if (!available) return <PlaceReadState navigation={navigation} read={history} message="暂时无法读取群内记录。" />;
 
   return (
     <>
@@ -273,7 +261,7 @@ export function GroupRoom(props: Props) {
         navigation={navigation}
         title={place.name}
         context={[channel || "群聊", "只读"].join(" · ")}
-        conversation
+        list
       />
       <div className="run-layout group-layout" data-open={target ? true : undefined}>
         <section className="aoa chat group-body">
@@ -414,7 +402,7 @@ export function GroupListRows({
             key={item.id}
             title={item.name}
             note="工作流"
-            status={standing(item)}
+            status={workflowListStatus(item).text}
             time={item.lastTurn?.at != null ? dateTime(item.lastTurn.at) : undefined}
             href={path("workflows", undefined, cursor, item.id)}
             onOpen={() => navigate(path("workflows", undefined, cursor, item.id))}

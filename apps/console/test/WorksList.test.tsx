@@ -4,6 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { useWorkList } from "../src/WorksList";
 import { ListPage } from "../src/ui";
 import { useDirectoryPage } from "../src/PlaceDirectory";
+import { useMissingWorkCapabilities } from "../src/use-missing-work-capability";
 import { useWorkBadge } from "../src/use-work-badge";
 import { WORK_PAGE_SIZE, type WorkSummary } from "../src/work";
 
@@ -52,7 +53,9 @@ function Works({ query, viewer, rows, capability = "available" }: {
   query: string; viewer: string; rows?: WorkSummary[]; capability?: "available" | "pending" | "missing";
 }) {
   const params = new URLSearchParams(query);
+  const { directory: workDirectory } = useMissingWorkCapabilities(viewer, "acme");
   const page = useWorkList({
+    workDirectory,
     agent: "acme",
     capability,
     channels: [{ id: "feishu", display_name: "工作消息" }],
@@ -247,7 +250,8 @@ it("reuses the workspace sidebar on a return from settings and isolates the next
   const recent = "agents/acme/places?view=recent&limit=2";
   function Sidebar({ viewer, active }: { viewer: string; active: boolean }) {
     const rooms = useDirectoryPage<{ label: string }>(viewer, recent, expired, { active, minInterval: 60_000 });
-    useWorkBadge("acme", viewer, expired, active);
+    const { badge } = useMissingWorkCapabilities(viewer, "acme");
+    useWorkBadge("acme", viewer, expired, badge, active);
     return <span>{active && rooms.data?.label}</span>;
   }
   const render = (viewer: string, active: boolean) => act(() => root.render(<Sidebar viewer={viewer} active={active} />));
@@ -274,7 +278,8 @@ it("reuses the workspace sidebar on a return from settings and isolates the next
 function Badge({ agent = "acme", viewer = "owner", active = true }: {
   agent?: string; viewer?: string; active?: boolean;
 }) {
-  const result = useWorkBadge(agent, viewer, expired, active);
+  const { badge } = useMissingWorkCapabilities(viewer, agent);
+  const result = useWorkBadge(agent, viewer, expired, badge, active);
   return <output>{result?.data && "count" in result.data ? result.data.count : ""}</output>;
 }
 
@@ -299,6 +304,11 @@ it.each([401, 403, 404])("keeps a verified count through transient failure and c
     await act(() => vi.advanceTimersByTimeAsync(60_000));
     expect(host.textContent).toBe("");
     expect(expired).toHaveBeenCalledTimes(status === 401 ? 1 : 0);
+    if (status !== 404) {
+      fetcher.mockResolvedValueOnce(Response.json({ count: 4 }));
+      await act(() => vi.advanceTimersByTimeAsync(60_000));
+      expect(host.textContent).toBe("4");
+    }
   } finally {
     vi.useRealTimers();
   }
@@ -364,4 +374,122 @@ it("keeps calm work rows free of status words and describes the selected finishe
   await show("status=finished");
   expect(host.querySelector("h1")?.textContent).toBe("已经结束的工作");
   expect(host.querySelectorAll(".template-row-status .status-word")).toHaveLength(1);
+});
+
+it("remembers a missing root work directory across visits and filters only within the signed-in workspace", async () => {
+  fetcher.mockImplementation(async () => Response.json({ error: "unavailable" }, { status: 404 }));
+  const visit = (agent: string | undefined, viewer: string | undefined, query = "") =>
+    act(() => root.render(<DirectoryVisit agent={agent} viewer={viewer} query={query} />));
+  function DirectoryVisit({ agent, viewer, query }: { agent?: string; viewer?: string; query: string }) {
+    const { directory: workDirectory } = useMissingWorkCapabilities(viewer, agent);
+    const list = useWorkList({ workDirectory, agent, viewer, params: new URLSearchParams(query), channels: [], capability: "missing",
+      page: 0, expired, navigate, legacy });
+    return <>{list.content}</>;
+  }
+  await visit("acme", "owner", "status=finished");
+  expect(host.textContent).toContain(row.title);
+  await visit(undefined, "owner");
+  await visit("acme", "owner", "status=finished");
+  expect(host.textContent).toContain(row.title);
+  expect(fetcher).toHaveBeenCalledTimes(1);
+  await visit("other", "owner");
+  await visit("acme", "owner");
+  expect(fetcher).toHaveBeenCalledTimes(2);
+  await visit("acme", "guest");
+  expect(fetcher).toHaveBeenCalledTimes(3);
+  await visit(undefined, undefined);
+  await visit("acme", "guest");
+  expect(fetcher).toHaveBeenCalledTimes(4);
+});
+
+it("continues to fetch the unfiltered directory after filtered or cursor-specific 404s", async () => {
+  fetcher.mockImplementation(async input => url(input).searchParams.size > 1
+    ? new Response(null, { status: 404 }) : Response.json({ items: [groupWork] }));
+  await show("status=finished");
+  expect(host.textContent).toContain("暂时无法读取工作列表");
+  await show("cursor=gone");
+  expect(host.textContent).toContain("返回全部工作");
+  await show();
+  expect(host.textContent).toContain(groupWork.title);
+  expect(fetcher).toHaveBeenCalledTimes(3);
+});
+
+it("stops missing badge probes across timers, settings and workspace switches and probes again after logout", async () => {
+  vi.useFakeTimers();
+  const visit = (agent?: string, viewer?: string, active = true) =>
+    act(() => root.render(<SessionBadge agent={agent} viewer={viewer} active={active} />));
+  function SessionBadge({ agent, viewer, active }: { agent?: string; viewer?: string; active: boolean }) {
+    const capabilities = useMissingWorkCapabilities(viewer, agent);
+    const badge = useWorkBadge(agent, viewer, expired, capabilities.badge, active);
+    return <output>{badge?.unavailable ? "unavailable" : ""}</output>;
+  }
+  try {
+    fetcher.mockImplementation(async () => Response.json({ error: "unavailable" }, { status: 404 }));
+    await visit("acme", "owner");
+    await act(() => vi.advanceTimersByTimeAsync(120_000));
+    await visit("acme", "owner", false);
+    await visit("acme", "owner");
+    expect(host.textContent).toBe("unavailable");
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    await visit("other", "owner");
+    await visit("acme", "owner");
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    await visit("acme", "guest");
+    await visit(undefined, undefined);
+    await visit("acme", "guest");
+    expect(fetcher).toHaveBeenCalledTimes(4);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each([401, 403, 503])("can retry the same unfiltered root after a %s response", async status => {
+  fetcher.mockResolvedValueOnce(new Response(null, { status }))
+    .mockResolvedValueOnce(Response.json({ items: [groupWork] }));
+  await show();
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain("暂时无法读取工作列表");
+  expect(expired).toHaveBeenCalledTimes(status === 401 ? 1 : 0);
+  await act(() => [...host.querySelectorAll("button")].find(button => button.textContent === "重试")!.click());
+  expect(host.textContent).toContain(groupWork.title);
+  expect(fetcher).toHaveBeenCalledTimes(2);
+});
+
+it.each(["badge", "directory"] as const)("remembers the missing %s endpoint when its readers remount and still reads the other endpoint", async missingEndpoint => {
+  const reads = { badge: 0, directory: 0 };
+  fetcher.mockImplementation(async input => {
+    const endpoint = url(input).pathname.endsWith("/badge") ? "badge" : "directory";
+    reads[endpoint]++;
+    if (endpoint === missingEndpoint) return Response.json({ error: "unavailable" }, { status: 404 });
+    return Response.json(endpoint === "badge" ? { count: 3 } : { items: [groupWork] });
+  });
+  function Session({ visible }: { visible: boolean }) {
+    const capabilities = useMissingWorkCapabilities("owner", "acme");
+    return visible ? <Readers {...capabilities} /> : null;
+  }
+  function Readers({ directory: workDirectory, badge }: ReturnType<typeof useMissingWorkCapabilities>) {
+    const result = useWorkBadge("acme", "owner", expired, badge);
+    const list = useWorkList({ workDirectory, agent: "acme", viewer: "owner", channels: [], params: new URLSearchParams(),
+      capability: result?.unavailable ? "missing" : "available", page: 0, expired, navigate, legacy });
+    return <>{list.content}<output>{result?.data && "count" in result.data ? result.data.count : ""}</output></>;
+  }
+  await act(() => root.render(<Session visible />));
+  expect(reads).toEqual({ badge: 1, directory: 1 });
+  await act(() => root.render(<Session visible={false} />));
+  await act(() => root.render(<Session visible />));
+  expect(reads[missingEndpoint]).toBe(1);
+  expect(reads[missingEndpoint === "badge" ? "directory" : "badge"]).toBe(2);
+  expect(host.textContent).toContain(missingEndpoint === "badge" ? groupWork.title : row.title);
+});
+
+it("keeps the typed case and offers the next page when a filtered page has no match", async () => {
+  fetcher.mockImplementation(async input => Response.json(url(input).searchParams.has("cursor")
+    ? { items: [{ ...groupWork, title: "Check pull request" }] } : { items: [groupWork], nextCursor: "next" }));
+  await show("q=PuLl");
+  expect(host.querySelector("h1")?.textContent).toBe("查找工作 · PuLl");
+  expect(host.textContent).toContain("这一页没有匹配的工作。");
+  await act(() => [...host.querySelectorAll("button")].find(button => button.textContent === "下一页")!.click());
+  const next = new URL(navigate.mock.lastCall![0], "http://fixture.invalid");
+  expect(next.searchParams.get("q")).toBe("PuLl");
+  await show(next.search);
+  expect(host.querySelector(".template-list-row")?.textContent).toContain("Check pull request");
 });

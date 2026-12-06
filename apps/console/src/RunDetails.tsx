@@ -1,13 +1,13 @@
 import { useContext, useEffect, useRef, useState } from "react";
 import type { AttemptReceipt, PanelStep, Stage } from "../../../src/run-panel";
 import { api, ApiError } from "./api";
-import { useWorkFeed } from "./WorkFeed";
+import { useWorkDetail, useWorkFeed } from "./WorkFeed";
 import { Action, Button, DetailPanel, Dialog, Disclosure, RecordRow, StatusWord } from "./ui";
 import { TraceView } from "./components/TraceView";
 import { dateTime, displayName, duration, elapsed, runStatus, verdict, type RunPanel, type RunTarget } from "./run-status";
 import { WorkspaceChannels } from "./workspace";
 import { attentionFor } from "./work";
-import type { WorkDetail, WorkSummary } from "./work";
+import type { WorkSummary } from "./work";
 
 const stages: Record<Stage, string> = {
   inbound: "接收请求",
@@ -193,7 +193,7 @@ export function RunDetails({
 }
 
 function WorkTrace({ agent, work, onExpired }: { agent: string; work: WorkSummary; onExpired: () => void }) {
-  const {data, error, status, refresh} = useWorkFeed<WorkDetail>(workPath(agent, work.id), onExpired);
+  const {data, error, status, refresh} = useWorkDetail(workPath(agent, work.id), onExpired);
   return <section aria-label={work.title}>
     <h3>{work.title}</h3>
     {status === 404 ? <p role="status">找不到这件工作</p> : error ? <Button onClick={refresh}>重新读取链路</Button> :
@@ -207,7 +207,7 @@ export function WorkReceipt({ agent, id, close, openWork, onExpired, returnTarge
   agent: string; id: string; close: () => void; openWork: (id:string) => void; onExpired: () => void;
 } & FocusProps) {
   const [technical, setTechnical] = useState(false);
-  const {data, error, status, refresh} = useWorkFeed<WorkDetail>(workPath(agent, id), onExpired);
+  const {data, error, status, refresh} = useWorkDetail(workPath(agent, id), onExpired);
   const work = error ? undefined : data;
   return <DetailPanel returnTarget={returnTarget} escapeScope={escapeScope} context={work?.title} onClose={close}
     headline={status === 404 ? "找不到这件工作" : error ? "暂时无法读取详情" : work ? <StatusWord level={attentionFor(work)}>{work.state}</StatusWord> : "正在读取详情…"}

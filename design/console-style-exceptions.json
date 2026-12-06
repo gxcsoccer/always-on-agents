@@ -30,11 +30,19 @@
   "sharedControls": {
     "ui/templates.css": [
       {
+        "component": "DetailPanel",
+        "gallery": "detail-panel"
+      },
+      {
         "component": "ListRow",
         "gallery": "controls"
       }
     ],
     "ui/moon-ui.css": [
+      {
+        "component": "CommandPalette",
+        "gallery": "controls"
+      },
       {
         "component": "Input",
         "gallery": "controls"
@@ -75,13 +83,13 @@
   },
   "selectorCounts": {
     "ChatIdentityPanel.css": 16,
-    "components/components.css": 109,
+    "components/components.css": 106,
     "preview/gallery.css": 20,
     "preview/preview.css": 15,
-    "style.css": 488,
-    "ui/moon-ui.css": 256,
+    "style.css": 474,
+    "ui/moon-ui.css": 281,
     "ui/status.css": 11,
-    "ui/templates.css": 51
+    "ui/templates.css": 50
   },
   "routeChrome": {
     "Dialog.Portal": "Hosts the mobile navigation drawer outside the route content.",

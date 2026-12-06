@@ -7,6 +7,7 @@ import {
   IconDots,
   IconMessages,
   IconWebhook,
+  IconSearch,
 } from "../ui/icons";
 import agentAvatar from "../../../../brand/avatars-blob/png/manbo.png";
 import {
@@ -15,6 +16,8 @@ import {
   Banner,
   Button,
   Composer,
+  CommandPalette,
+  DetailPanel,
   Dialog,
   EmptyState,
   Filters,
@@ -554,6 +557,24 @@ function StepsExample() {
     />
   );
 }
+function DetailPanelExample() {
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <Button onClick={() => setOpen(true)}>查看定时工作流详情</Button>
+      {open && (
+        <DetailPanel data-control-case="detail-panel"
+          context="每周核对 always-on-agents、release-tooling 和 client-integration 的发布候选版本，检查默认分支的合并队列、各端回归测试与预发环境的部署回执，再按服务列出生产环境灰度结果、待处理的回滚和未关闭的问题，将报告发回发布协作群并提醒对应仓库的维护者复核"
+          focusTitle
+          headline="正在运行"
+          onClose={() => setOpen(false)}
+        >
+          <p>每周五 11:00 检查发布结果。</p>
+        </DetailPanel>
+      )}
+    </>
+  );
+}
 function ControlsSample() {
   const [scope, setScope] = useState("mine");
   return (
@@ -562,7 +583,10 @@ function ControlsSample() {
       <Input disabled aria-label="不可编辑的搜索" placeholder="暂不可用" />
       <Segment data-control-case="controls" label="工作范围" value={scope} onChange={setScope}
         options={[{ value: "mine", label: "与我有关" }, { value: "all", label: "全部" }]} />
-      <IconButton data-control-case="controls" label="会话" shortcut="⌘K" icon={IconMessages} />
+      <CommandPalette data-control-case="controls" label="搜索会话和工作"
+        trigger={<IconButton data-control-case="controls" label="搜索会话和工作" icon={IconSearch} />}
+        groups={[{ label: "工作", recentLabel: "最近工作", items: [{ id: "all", title: "汇总发布结果", detail: "发布协作", icon: IconFileText }] }]}
+        empty="暂无最近工作。" noMatch="没有匹配的工作。" onSelect={setScope} />
       <IconButton label="发送" className="aoa-send" icon={IconMessages} />
       <IconButton disabled label="不可用的上一项" icon={IconMessages} />
       <Action data-control-case="controls" type="button" onClick={() => setScope("mine")}>重置筛选</Action>
@@ -617,6 +641,7 @@ const examples: { id: string; label: string; render: () => ReactNode }[] = [
     ),
   },
   { id: "panel", label: "设置面板", render: () => <SettingsSample /> },
+  { id: "detail-panel", label: "详情栏", render: () => <DetailPanelExample /> },
   { id: "dialog", label: "确认弹窗", render: () => <DialogExample /> },
   { id: "feedback", label: "横幅、菜单与提示", render: () => <FeedbackExample /> },
   {

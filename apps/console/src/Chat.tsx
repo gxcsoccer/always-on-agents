@@ -12,7 +12,6 @@ import { Prose } from "./Prose";
 import { attentionFor, dayOf, type WorkSummary } from "./work";
 import { chatWorkLinks } from "./chat-work";
 import { Button, Composer, Message as ChatMessage, ReplyStatus } from "./ui";
-import { WorkbenchIcon } from "./components/WorkbenchIcon";
 const clock = new Intl.DateTimeFormat("zh-CN", {
   hour: "2-digit",
   minute: "2-digit",
@@ -212,31 +211,19 @@ export function Chat({
                         }
                       : undefined
                   }
+                  onQuoteReply={() => setQuote(m)}
                   actions={
-                    <>
-                      {(!m.run || !openRun) &&
-                        links
-                          .get(m.id)
-                          ?.map(({ work, label }, _, siblings) => (
-                            <ReplyStatus
-                              key={work.id}
-                              label={work.state}
-                              level={attentionFor(work)}
-                              context={siblings.length > 1 ? work.title : undefined}
-                              detailLabel={label + "，" + work.title}
-                              onDetails={() => openWork(work.id)}
-                            />
-                          ))}
-                      <div className="reply-actions">
-                        <Action
-                          className="message-reply"
-                          aria-label="引用回复"
-                          onClick={() => setQuote(m)}
-                        >
-                          <WorkbenchIcon name="reply" size={14} /> 回复
-                        </Action>
-                      </div>
-                    </>
+                    (!m.run || !openRun) &&
+                    links.get(m.id)?.map(({ work, label }, _, siblings) => (
+                      <ReplyStatus
+                        key={work.id}
+                        label={work.state}
+                        level={attentionFor(work)}
+                        context={siblings.length > 1 ? work.title : undefined}
+                        detailLabel={label + "，" + work.title}
+                        onDetails={() => openWork(work.id)}
+                      />
+                    ))
                   }
                 >
                   {m.author === "agent" ? (

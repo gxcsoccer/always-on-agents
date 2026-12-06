@@ -62,7 +62,7 @@ it.each([
   const render = async (compact: boolean) => act(async () => root.render(
     <WorkspaceSidebar viewer={{ email: "review@example.invalid", agents: [agent] }}
       agent={agent} compact={compact} area="chat" returnAddress={base} path={base + "?place=older"}
-      webPlaceOpen rooms={rooms} recentChannels={[{ channel: "web", items: web, total }]}
+      activeChannel="web" rooms={rooms} recentChannels={[{ channel: "web", items: web, total }]}
       waitingCount={0} works={[]} directory={{ retry: vi.fn() }} openDirectory={openDirectory} expand={vi.fn()} navigate={navigate} />
   ));
   await render(false);
@@ -86,4 +86,34 @@ it.each([
   expect(row("对话")?.getAttribute("aria-current")).toBe("page");
   await act(async () => row("对话")!.click());
   expect(navigate).toHaveBeenCalledWith(base);
+});
+
+it("opens an empty search from Settings without listing navigation entries as results", async () => {
+  await act(async () => root.render(<WorkspaceSidebar viewer={{ email: "review@example.invalid", agents: [agent] }}
+    agent={agent} compact area="settings" returnAddress="/a/acme" rooms={[]} path="/a/acme/settings"
+    waitingCount={0} works={[]} directory={{ retry: vi.fn() }} openDirectory={vi.fn()} expand={vi.fn()} navigate={vi.fn()} />));
+  await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="搜索会话和工作"]')!.click());
+  const dialog = document.querySelector('[role="dialog"]')!;
+  expect(dialog.querySelector('[role="status"]')?.textContent).toBe("暂无最近会话或工作。");
+  expect(dialog.querySelector('[role="option"]')).toBeNull();
+  expect(host.querySelector("nav input")).toBeNull();
+});
+
+it("selects the verified source in the compact rail, including rooms outside the recent page", async () => {
+  const base = "/a/acme";
+  const rooms = workspaceRooms(agent, [{ channel: "feishu_group", name: "最近群", id: "group" }], id => base + "?place=" + id);
+  const render = (compact: boolean, id: string, activeChannel?: string) => act(() => root.render(
+    <WorkspaceSidebar viewer={{ email: "member", agents: [agent] }} agent={agent} area="chat"
+      returnAddress={base} path={base + "?place=" + id} compact={compact} activeChannel={activeChannel} rooms={rooms}
+      waitingCount={0} works={[]} directory={{ retry: vi.fn() }} openDirectory={vi.fn()} expand={vi.fn()} navigate={vi.fn()} />,
+  ));
+  const current = () => [...host.querySelectorAll('[aria-current="page"]')].map(row => row.getAttribute("aria-label"));
+  await render(false, "group", "feishu");
+  expect(current()).toEqual(["最近群"]);
+  await render(true, "group", "feishu");
+  expect(current()).toEqual(["聊天渠道"]);
+  await render(true, "deep", "github");
+  expect(current()).toEqual(["GitHub"]);
+  await render(true, "unverified");
+  expect(current()).toEqual([]);
 });

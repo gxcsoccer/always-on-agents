@@ -34,6 +34,10 @@ export interface WorkspaceRoom {
   path: string;
 }
 
+export function usesCommandKey() {
+  return /Mac|iPhone|iPad|iPod/.test(navigator.platform);
+}
+
 export function workspaceChannelName(agent: Agent | undefined, id: string) {
   return agent?.chat_channels.find(channel => channel.id === id)?.display_name ||
     (id === "github" ? "GitHub" : id === "webhook" ? "Webhook" : id === "web" ? "网页" : "聊天渠道");

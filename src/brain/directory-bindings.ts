@@ -32,7 +32,7 @@ export async function projectBindings(
     if (kind === "timer") {
       const origin = timerRoom(s, id);
       if (!admits(origin)) continue;
-      const projected = await consoleTimer(env,s,viewer,id,false,requestedOrigin);
+      const projected = await consoleTimer(env,s,viewer,id,false,{ directoryOrigin: requestedOrigin });
       if (!projected || projected === "unavailable") continue;
       const { name, setter, status: standing, lastRun, detailRef, schedule, isSetter, attention, read } = projected.item;
       rows.push({ kind, id, name, setter, standing, lastRun, detailRef, schedule, isSetter, attention, read });

@@ -272,9 +272,7 @@ svg[data-icon] {
 }
 .workspace-toolbar #workspace-title {
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
   font: var(--aoa-type-body-strong);
   letter-spacing: -0.015em;
 }
@@ -290,6 +288,8 @@ svg[data-icon] {
 }
 .toolbar-context {
   display: none;
+  flex: none;
+  max-width: 45%;
   min-width: 0;
   overflow: hidden;
   white-space: nowrap;
@@ -299,7 +299,7 @@ svg[data-icon] {
 }
 .workspace-toolbar[data-list] {
   min-height: var(--aoa-layout-toolbar);
-  padding-block: 0;
+  padding-block: var(--aoa-space-1);
 }
 .workspace-toolbar :is(.to-chat, .work-crumb, .chat-all) {
   display: inline-flex;
@@ -360,14 +360,6 @@ svg[data-icon] {
     padding-inline: 6px 10px;
     gap: 6px;
   }
-  .workspace-toolbar #workspace-title {
-    display: -webkit-box;
-    -webkit-line-clamp: 2;
-    -webkit-box-orient: vertical;
-    white-space: normal;
-    overflow-wrap: anywhere;
-    font: var(--aoa-type-body-strong);
-  }
   .workspace-toolbar :is(.work-crumb, .to-chat) {
     justify-content: center;
     min-width: 32px;
@@ -380,17 +372,13 @@ svg[data-icon] {
     display: none;
   }
 }
+.drawer .aoa-sidebar__head .aoa-iconbtn { width: 44px; height: 44px; }
 @media (pointer: coarse) {
-
-  .drawer .side-top {
-    margin-right: 48px;
-  }
   .workspace-toolbar button,
-  .drawer :is(.nav, .menu-trigger, .side-work button, .drawer-close) {
+  .drawer :is(.nav, .menu-trigger, .side-work button) {
     min-height: 44px;
   }
-  .workspace-toolbar :is(.to-chat, .work-crumb),
-  .drawer-close {
+  .workspace-toolbar :is(.to-chat, .work-crumb) {
     min-width: 44px;
   }
 }

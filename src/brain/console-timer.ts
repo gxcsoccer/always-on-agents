@@ -22,6 +22,7 @@ import { directoryPilot } from "../channel-directory-config";
 import { registry } from "../registry";
 import { timerDetailRef } from "../timer-console-index";
 import { originKey } from "../channel-directory-index";
+import { timerTitle } from "./timer-title";
 import { timerRuns } from "./binding-runs";
 import { timerRoom } from "./channel-directory";
 import { delegationOf, delegationStands } from "./delegation";
@@ -95,7 +96,7 @@ export function timerSnapshot(s: BrainStore, id: string) {
 }
 
 /** A timer name and its public reference have the same audience as its detail. */
-async function timerAudience(
+export async function timerAudience(
   env: Env, viewer: ConnectorViewer, scope: ReturnType<BrainStore["scope"]>,
   origin: NonNullable<ReturnType<typeof timerRoom>>, authority: Awaited<ReturnType<typeof workflowViewer>> | undefined,
   named: { name?: string } = {}, requireMembership = false, cached = false,
@@ -163,14 +164,17 @@ export async function consoleTimer(
   viewer: ConnectorViewer,
   id: string,
   detail: boolean,
-  directoryOrigin?: string,
-  action = false,
+  { directoryOrigin, action = false, withoutRepositoryProbes = false }: {
+    directoryOrigin?: string; action?: boolean; withoutRepositoryProbes?: boolean;
+  } = {},
 ) {
   const scope = s.scope(),
     snap = timerSnapshot(s, id);
   if (viewer.tenant !== scope.tenant || !viewer.entry || !snap) return;
   const { row, origin, summary, lapse } = snap;
   const directory = directoryOrigin !== undefined && directoryOrigin === originKey(origin);
+  if (directoryOrigin !== undefined && !directory) return;
+  if (withoutRepositoryProbes && summary?.repositories.length) return "unavailable" as const;
   const authority =
     !directory || summary?.repositories.length ? await workflowViewer(env, viewer) : undefined;
   const named: { name?: string } = {};
@@ -381,7 +385,7 @@ export async function consoleTimer(
     kind: "timer" as const,
     id,
     detailRef: refs,
-    name: row.note.slice(0, 160) || "定时任务",
+    name: timerTitle(row.note, data.title ?? data.summary),
     status:
       row.status === "active"
         ? ("active" as const)
@@ -420,7 +424,7 @@ export async function consoleTimer(
   const stoppable = row.status === "active" || row.status === "paused" ||
     (row.status === "done" && stillOwed(s, id));
   const exposed: TimerDetail = {
-    ...item, can: { stop: !!stopAs && stoppable }, recentRuns: runs.filter(row => row !== null),
+    ...item, ...(detail && { instruction: row.note }), can: { stop: !!stopAs && stoppable }, recentRuns: runs.filter(row => row !== null),
     etag, read: { ...read, repositories },
   };
   return {
@@ -513,7 +517,7 @@ export async function resumeTimer(
   viewer: ConnectorViewer,
   input: TimerResumeInput,
 ) {
-  const view = await consoleTimer(env, s, viewer, input.id, true, undefined, true);
+  const view = await consoleTimer(env, s, viewer, input.id, true, { action: true });
   if (view === "unavailable") return view;
   if (!view) return "missing";
   if (!view.item.isSetter) return "forbidden";
@@ -565,7 +569,7 @@ export async function requestTimerPrompt(
       },
 ) {
   const chat = "session" in request;
-  const view = await consoleTimer(env, s, viewer, id, true, undefined, true);
+  const view = await consoleTimer(env, s, viewer, id, true, { action: true });
   if (view === "unavailable") return view;
   if (!view) return "missing";
   if (!view.owner || (chat && !view.item.isSetter)) return "forbidden";

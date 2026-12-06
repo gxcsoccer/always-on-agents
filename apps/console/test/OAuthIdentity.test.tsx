@@ -252,14 +252,17 @@ it.each([200, 503])("keeps the linked member visible until an unlink is confirme
 });
 
 
-function settingsSession(role: "member" | "admin", status: number) {
+function settingsSession(role: "member" | "admin", status: number | (() => number)) {
   vi.spyOn(crypto.subtle, "digest").mockResolvedValue(new ArrayBuffer(32));
   const http = vi.fn(async (url: string) => {
     if (url.endsWith("/session")) return Response.json({ email: "lin@example.invalid", agents: [{
       id: "acme", name: "Acme", role, chat_channels: [{ ...channel, display_name: "团队聊天" }],
     }] });
-    if (url.endsWith("/config")) return Response.json(status === 200
-      ? { redirect_uri: "https://example.invalid/callback", installed: true } : { error: "unavailable" }, { status });
+    if (url.endsWith("/config")) {
+      const code = typeof status === "function" ? status() : status;
+      return Response.json(code === 200
+        ? { redirect_uri: "https://example.invalid/callback", installed: true } : { error: "unavailable" }, { status: code });
+    }
     if (url.includes("/confirmation?")) return Response.json(record);
     return Response.json({ items: [], channels: [], works: [], messages: [] });
   });
@@ -291,5 +294,22 @@ it("removes callback parameters from history and still reads the exact confirmat
     expect(history.state).toEqual({ keep: 1 });
     expect(http.mock.calls.some(([url]) => url.endsWith("/confirmation?attempt=sample"))).toBe(true);
     expect(host.textContent).toContain("确认关联这两个账号？");
+  } finally { history.replaceState(null, "", "/"); }
+});
+
+it("recovers the channel settings action on the overview and uses the configured channel name", async () => {
+  let status = 503;
+  const http = settingsSession("admin", () => status);
+  history.replaceState(null, "", "/a/acme/settings");
+  try {
+    await act(async () => root.render(<App />));
+    expect(host.querySelector("main")?.textContent).toContain("暂时无法读取渠道设置。");
+    status = 200;
+    await click("再查一次");
+    expect(host.querySelector("main")?.textContent).toContain("查看团队聊天账号授权与应用配置。");
+    expect(host.querySelector("main")?.textContent).toContain("查看渠道设置");
+    expect(http.mock.calls.filter(([url]) => url.endsWith("/config"))).toHaveLength(2);
+    await click("查看渠道设置");
+    expect(location.pathname).toBe("/a/acme/settings/channels/feishu");
   } finally { history.replaceState(null, "", "/"); }
 });

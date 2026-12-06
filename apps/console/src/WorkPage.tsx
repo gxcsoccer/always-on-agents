@@ -15,24 +15,13 @@ import {
   type WorkDetail,
 } from "./work";
 
-const evidenceTabs = [
-  { value: "步骤" },
-  { value: "改动", field: "changes", unavailable: "此步骤没有文件改动" },
-  { value: "计划", field: "plan", unavailable: "此步骤没有计划记录" },
-  { value: "产出", field: "outputs", unavailable: "此步骤没有产出记录" },
-] as const;
-
-function evidenceFor(step?: Step) {
-  return evidenceTabs.map((item) => ({
-    value: item.value,
-    unavailable: "field" in item && !step?.[item.field]?.length ? item.unavailable : undefined,
-  }));
-}
+const evidenceTabs = [{ value: "步骤" }, { value: "改动" }, { value: "计划" }, { value: "产出" }];
 
 function Evidence({ step, tab }: { step?: Step; tab: string }) {
   const [file, chooseFile] = useState(0);
   if (!step) return <p className="empty">还没有步骤记录。</p>;
-  if (tab === "步骤")
+  if (tab === "步骤") {
+    const detail = step.text?.trim() ? step.text : "这一步没有详细记录。";
     return (
       <section className="evidence">
         <div className="evidence-heading">
@@ -44,13 +33,14 @@ function Evidence({ step, tab }: { step?: Step; tab: string }) {
         </div>
         <div className="evidence-paper">
           {step.actor === "你" ? (
-            <p className="preserve">{step.text}</p>
+            <p className="preserve">{detail}</p>
           ) : (
-            <Prose text={step.text || "这一步没有详细记录。"} />
+            <Prose text={detail} />
           )}
         </div>
       </section>
     );
+  }
   if (tab === "改动") {
     const files = step.changes ?? [];
     if (!files.length) return <p className="empty">这一步没有可查看的文件改动。</p>;
@@ -111,13 +101,11 @@ function Bench({
   follow: () => void;
 }) {
   const dragStart = useRef(0);
-  const tabs = evidenceFor(steps[position]);
-  const current = tabs.some((item) => item.value === tab && !item.unavailable) ? tab : "步骤";
   return (
     <aside className="bench" aria-label="工作台">
-      <Tabs.Root className="bench-tabs" value={current} onValueChange={setTab}>
-        <SectionTabs label="工作台" items={tabs} />
-        {tabs.map(({ value: name }) => (
+      <Tabs.Root className="bench-tabs" value={tab} onValueChange={setTab}>
+        <SectionTabs label="工作台" items={evidenceTabs} />
+        {evidenceTabs.map(({ value: name }) => (
           <Tabs.Content className="bench-body" value={name} key={name}>
             <Evidence key={steps[position]?.id} tab={name} step={steps[position]} />
           </Tabs.Content>

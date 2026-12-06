@@ -3,8 +3,9 @@ import { Action } from "./ui/controls";
 import { navigationScope, returnToWork, settingsOrigin } from "./settings-navigation";
 import { MissingPage, MissingReturn, missingTitle, missingSummary } from "./MissingPage";
 import { workspacePageAgent, matchConsoleRoute } from "../../../src/web/console-routes";
+import { useMissingWorkCapabilities } from "./use-missing-work-capability";
 import { useWorkBadge } from "./use-work-badge";
-import type { PlaceSearch, PlacesPage, RecentPlaces } from "../../../src/channel-directory-types";
+import type { Place, PlaceSearch, PlacesPage, RecentPlaces } from "../../../src/channel-directory-types";
 import {
   PlaceView,
   PlaceLoading,
@@ -18,6 +19,7 @@ import { OAuthChannelSettings, OAuthIdentity, type ChannelConfig } from "./OAuth
 import { ChatIdentityPanel } from "./ChatIdentityPanel";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Dialog } from "radix-ui";
+import { flushSync } from "react-dom";
 import { ConversationPage, FormPage, ListPage } from "./ui/templates";
 import { WorkbenchIcon } from "./components/WorkbenchIcon";
 import avatar from "../../../brand/avatars-blob/png/manbo.png";
@@ -40,7 +42,7 @@ import { GitHubSettings, MyAuthorizations } from "./ChannelAccess";
 import { LinkedWorkPolling, Workflows } from "./Workflows";
 import { workflowPageTitle } from "./workflow-display";
 import { Members } from "./Members";
-import { canManageAgent, roleName, sessionViewer, workspaceRooms, type SessionResponse, type Agent, type Viewer } from "./workspace";
+import { canManageAgent, roleName, sessionViewer, usesCommandKey, workspaceRooms, type SessionResponse, type Agent, type Viewer } from "./workspace";
 import { Login } from "./Login";
 import { api, ApiError } from "./api";
 
@@ -353,7 +355,8 @@ export function App() {
   const listPage = Number.isSafeInteger(requestedPage) && requestedPage > 0 ? requestedPage : 0;
   const [collapsed, collapse] = useState(false);
   const [drawer, openDrawer] = useState(false);
-  const [webPlaceId, setWebPlaceId] = useState<string | null>(null);
+  const [searchSurface, setSearchSurface] = useState<"desktop" | "drawer" | null>(null);
+  const [openPlace, setOpenPlace] = useState<Place | null>(null);
   const [workflowReadsWorks, setWorkflowReadsWorks] = useState(false);
   const navigate = (to: string, replace = false, state: object | null = null) => {
     if (location.pathname + location.search !== to) {
@@ -362,11 +365,13 @@ export function App() {
       if (replace) history.replaceState(entry, "", to);
       else history.pushState(entry, "", to);
     }
+    setSearchSurface(null);
     setAddress(to);
     openDrawer(false);
   };
   useEffect(() => {
     const back = () => {
+      setSearchSurface(null);
       setAddress(location.pathname + location.search);
       openDrawer(false);
     };
@@ -374,14 +379,14 @@ export function App() {
     return () => window.removeEventListener("popstate", back);
   }, []);
   useEffect(() => {
-    if (!drawer) return;
     const narrow = matchMedia("(max-width: 900px)");
-    const closeOnDesktop = () => {
+    const resized = () => {
+      setSearchSurface(null);
       if (!narrow.matches) openDrawer(false);
     };
-    narrow.addEventListener("change", closeOnDesktop);
-    return () => narrow.removeEventListener("change", closeOnDesktop);
-  }, [drawer]);
+    narrow.addEventListener("change", resized);
+    return () => narrow.removeEventListener("change", resized);
+  }, []);
   const load = useCallback(async () => {
     setError("");
     try {
@@ -408,6 +413,25 @@ export function App() {
   const route = matchConsoleRoute(path);
   const missingAgent = !route ? workspacePageAgent(path) : undefined;
   const agent = viewer?.agents.find((a) => a.id === (route?.agent ?? missingAgent));
+  useEffect(() => {
+    setSearchSurface(null);
+    if (!agent) return;
+    const commandKey = usesCommandKey();
+    const shortcut = (event: KeyboardEvent) => {
+      const modifier = commandKey ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
+      if (!modifier || event.defaultPrevented || event.isComposing || event.repeat || event.altKey || event.shiftKey ||
+        event.key.toLowerCase() !== "k") return;
+      if (document.querySelector('[role="alertdialog"], [role="menu"], [role="dialog"]:not(.drawer,.aoa-command)')) return;
+      event.preventDefault();
+      if (matchMedia("(max-width: 900px)").matches) {
+        // Mount the mobile trigger first so closing the nested dialog returns focus to it.
+        flushSync(() => openDrawer(true));
+        setSearchSurface("drawer");
+      } else setSearchSurface("desktop");
+    };
+    window.addEventListener("keydown", shortcut);
+    return () => window.removeEventListener("keydown", shortcut);
+  }, [agent?.id, viewer?.email]);
   const membersPage = route?.page === "members";
   const settingsHome = route?.page === "settings";
   const channelSettings = route?.page === "channel-settings";
@@ -445,10 +469,15 @@ export function App() {
   const directoryIndex = directoryRoute && placeId === null;
   const channel = params.get("channel");
   const directoryChannel = ["feishu_group", "github", "webhook", "web"].includes(channel ?? "") ? channel : null;
+  const viewedPlace = scopedList ? group.place : directoryRoute && openPlace?.id === placeId ? openPlace : null;
+  const sourceChannel = directoryIndex ? directoryChannel : viewedPlace?.channel;
+  const activeChannel = sourceChannel?.startsWith("feishu_") ? "feishu" : sourceChannel ?? undefined;
   const indexQuery = new URLSearchParams();
-  if (directoryChannel) {
+  const searchTerm = directoryIndex ? params.get("q")?.trim() ?? "" : "";
+  if (directoryChannel || searchTerm) {
     indexQuery.set("view", "search");
-    indexQuery.set("channel", directoryChannel);
+    if (directoryChannel) indexQuery.set("channel", directoryChannel);
+    if (searchTerm) indexQuery.set("q", searchTerm);
     if (!directoryCursor && params.has("continue")) indexQuery.set("continue", "1");
   }
   if (directoryCursor) indexQuery.set("cursor", directoryCursor);
@@ -460,7 +489,7 @@ export function App() {
   const recent = useDirectoryPage<RecentPlaces>(
     viewer?.email,
     agent ? "agents/" + encodeURIComponent(agent.id) + "/places?view=recent&limit=2" : null,
-    refreshIdentity, { active: !inSettings, minInterval: 60_000 },
+    refreshIdentity, { active: !inSettings || searchSurface !== null, minInterval: 60_000 },
   );
   const recentChannels = recent.data?.channels ?? [];
   const recentRooms = workspaceRooms(agent, recentChannels.flatMap(ch => ch.items), id => placePath(base, undefined, id));
@@ -471,9 +500,10 @@ export function App() {
   const places = directory.data ? [...privateRooms, ...directory.data.items] : [];
   const rooms = workspaceRooms(agent, places, roomPath).filter(room => !directoryChannel ||
     room.channel === (directoryChannel === "feishu_group" ? "feishu" : directoryChannel));
-  const openDirectory = (cursor?: string, selectedChannel = directoryChannel) =>
-    navigate(placePath(base, cursor, undefined, selectedChannel));
-  const workBadge = useWorkBadge(agent?.id, viewer?.email, refreshIdentity, !inSettings);
+  const openDirectory = (cursor?: string) =>
+    navigate(placePath(base, cursor, undefined, directoryChannel) + (searchTerm ? "&" + new URLSearchParams({ q: searchTerm }) : ""));
+  const { badge: badgeCapability, directory: workDirectory } = useMissingWorkCapabilities(viewer?.email, agent?.id);
+  const workBadge = useWorkBadge(agent?.id, viewer?.email, refreshIdentity, badgeCapability, !inSettings);
   const privateChat = !!agent && !missingAgent && !inSettings && !worksPage && !workflowsPage && !directoryRoute;
   const workId = worksPage ? route.id : undefined;
   const globalWorkList = !!agent && !missingAgent && worksPage && !workId && !scopedList;
@@ -487,7 +517,7 @@ export function App() {
       : null,
     refreshIdentity, undefined, foregroundWorks ? 5_000 : 60_000,
   );
-  const workList = useWorkList({ agent: globalWorkList ? agent.id : undefined,
+  const workList = useWorkList({ workDirectory, agent: globalWorkList ? agent.id : undefined,
     capability: !workBadge ? "pending" : workBadge.unavailable ? "missing" : "available",
     viewer: viewer?.email, channels: agent?.chat_channels ?? [], params, page: listPage, legacy: feed, navigate, expired: refreshIdentity });
   const works = feed.data?.works ?? [];
@@ -501,7 +531,7 @@ export function App() {
   const callbackChannel = params.get("identity_channel");
   const validCallback = !params.has("identity_attempt") || (callbackChannel === oauthChannel?.id && !!params.get("identity_attempt"));
   const configuration = useWorkFeed<ChannelConfig>(canManage && agent && oauthChannel && inSettings
-    ? "agents/" + encodeURIComponent(agent.id) + "/identity/oauth/" + encodeURIComponent(oauthChannel.id) + "/config" : null, refreshIdentity);
+    ? "agents/" + encodeURIComponent(agent.id) + "/identity/oauth/" + encodeURIComponent(oauthChannel.id) + "/config" : null, refreshIdentity, undefined, false);
   const managedChannel = !configuration.error && configuration.data?.redirect_uri ? oauthChannel : undefined;
   useEffect(() => {
     if (viewer && !invite && path === "/" && viewer.agents.length) {
@@ -595,7 +625,8 @@ export function App() {
       membersPage={membersPage}
       key={viewer.email + "/" + base}
       path={placeId ? placePath(base, undefined, placeId) : directoryRoute ? address : path.replace(/\/$/, "")}
-      webPlaceOpen={directoryIndex ? directoryChannel === "web" : directoryRoute && !!placeId && placeId === webPlaceId}
+      activeChannel={activeChannel}
+      workDirectory={workDirectory}
       rooms={recentRooms}
       works={works}
       recentChannels={recentChannels}
@@ -604,9 +635,14 @@ export function App() {
       } }}
       localBadge={workBadge?.unavailable}
       showDirectoryNotices={!directoryIndex}
-      openDirectory={id => openDirectory(undefined, id === "feishu" ? "feishu_group" : id)}
+      openDirectory={id => navigate(placePath(base, undefined, undefined, id === "feishu" ? "feishu_group" : id))}
+      expired={refreshIdentity}
+      searchReadStatus={recent.status || feed.error ? "部分记录暂时无法加载。" :
+        !recent.data || !feed.data ? "正在读取最近记录…" : undefined}
+      searchOpen={searchSurface === (mobile ? "drawer" : "desktop")}
+      onSearchOpenChange={value => setSearchSurface(value ? mobile ? "drawer" : "desktop" : null)}
       toggle={
-        !mobile && (
+        mobile ? <Dialog.Close asChild><IconButton label="关闭导航"><WorkbenchIcon name="sidebar" /></IconButton></Dialog.Close> : (
           <SidebarToggle
             controls="workspace-sidebar"
             expanded={!collapsed}
@@ -640,16 +676,14 @@ export function App() {
           ? "全部工作"
           : area === "settings"
             ? channelSettings ? "设置 · " + (managedChannel?.id === route?.id ? managedChannel?.display_name ?? "渠道" : "渠道") : githubSettings
-              ? "设置 · 渠道 · GitHub"
+              ? "设置 · GitHub"
               : authorizations
                 ? "设置 · 我的授权"
                 : accountSettings
                   ? "设置 · 账号"
                   : settingsHome
                     ? "设置"
-                    : canManage
-                      ? "成员"
-                      : "成员管理"
+                    : "设置 · 成员"
             : path.startsWith("/a/")
               ? "无法打开此 agent"
               : "我的 agent";
@@ -669,15 +703,9 @@ export function App() {
         </aside>
         <Dialog.Portal>
           <Dialog.Overlay className="overlay" />
-          <Dialog.Content className="aoa drawer" onEscapeKeyDown={event => {
-            // Let the search field return to its navigation row before dismissing the drawer.
-            if (event.target instanceof HTMLInputElement && event.target.matches(".directory-search")) event.preventDefault();
-          }}>
+          <Dialog.Content className="aoa drawer">
             <Dialog.Title className="sr-only">工作台导航</Dialog.Title>
             <Dialog.Description className="sr-only">切换 agent 或管理账号</Dialog.Description>
-            <Dialog.Close className="drawer-close" aria-label="关闭导航">
-              <WorkbenchIcon name="close" />
-            </Dialog.Close>
             {side(false, true)}
           </Dialog.Content>
         </Dialog.Portal>
@@ -724,7 +752,8 @@ export function App() {
                   viewer={viewer.email}
                   agent={agent.id}
                   placeId={placeId}
-                  onWebPlace={setWebPlaceId}
+                  onPlace={setOpenPlace}
+                  navigate={navigate}
                   navigation={navigation}
                   expired={refreshIdentity}
                   unavailable={() => openDirectory()}
@@ -737,7 +766,8 @@ export function App() {
               </ConversationPage>
             ) : (
               <ListPage aria-labelledby="workspace-title">
-                <Panel title="会话">
+                <Panel title={searchTerm ? "查找会话 · " + searchTerm : "会话"}>
+                  {searchTerm && directory.data && !rooms.length && <p>本页没有匹配的会话。</p>}
                   {rooms.map((room) => (
                     <PanelRow
                       key={room.path}
@@ -750,7 +780,7 @@ export function App() {
                 </Panel>
                 {directory.data?.canContinue && !directory.data.nextCursor && (
                   <Action onClick={() => params.has("continue") && !directoryCursor ? directory.retry()
-                    : navigate(placePath(base, undefined, undefined, directoryChannel) + "&continue=1")}>继续查找</Action>
+                    : navigate(placePath(base, undefined, undefined, directoryChannel) + "&continue=1" + (searchTerm ? "&" + new URLSearchParams({q:searchTerm}) : ""))}>继续查找</Action>
                 )}
                 <DirectoryScope read={directory} />
                 <DirectoryNotice
@@ -801,8 +831,6 @@ export function App() {
             <FormPage aria-labelledby="workspace-title" contentClassName="workspace-settings-page">
               {agent && !accountSettings && (
                 <Panel title="渠道与授权">
-                  {managedChannel && <PanelRow title={managedChannel.display_name}
-                    action={<Button onClick={() => navigate("/a/" + agent.id + "/settings/channels/" + managedChannel.id)}>查看渠道设置</Button>} />}
                   <PanelRow
                     title="GitHub"
                     description="查看仓库里可用的操作"
@@ -812,6 +840,12 @@ export function App() {
                       </Button>
                     }
                   />
+                  {managedChannel && <PanelRow title={managedChannel.display_name}
+                    description={`查看${managedChannel.display_name}账号授权与应用配置。`}
+                    action={<Button onClick={() => navigate("/a/" + agent.id + "/settings/channels/" + managedChannel.id)}>查看渠道设置</Button>} />}
+                  {canManage && oauthChannel && configuration.error && configuration.status !== 403 && configuration.status !== 404 &&
+                    <PanelRow title={oauthChannel.display_name} description="暂时无法读取渠道设置。"
+                      action={<Button onClick={configuration.refresh}>再查一次</Button>} />}
                   <PanelRow
                     title="我的授权"
                     description="查看和撤销个人授权"

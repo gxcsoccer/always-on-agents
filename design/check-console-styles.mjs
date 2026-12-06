@@ -497,10 +497,12 @@ export function budgetProblem(name, count, previous, documentedGrowth = 0) {
 // A selector may grow only on a demonstrated control. Enumerate every class in the
 // selector so an unrelated descendant cannot consume a control's allowance.
 const controlRoots = {
+  CommandPalette: ["aoa-command", "aoa-command-overlay", "aoa-command-field", "aoa-command-list", "aoa-command-empty"],
   Input: ["aoa-field", "aoa-field-target", "aoa-input"], Button: ["aoa-btn", "aoa-btn--primary"],
   Action: ["aoa-action"], IconButton: ["aoa-iconbtn", "aoa-send", "shortcut-tooltip"],
   TextLink: ["aoa-link", "aoa-link--standalone"], Segment: ["aoa-segment", "aoa-seg"],
   SidebarRow: ["aoa-nav"], WorkRows: ["aoa-row"], ListRow: ["template-list-row"],
+  DetailPanel: ["template-detail-bar"],
 };
 function selectorInventory(sheet) {
   const entries = new Map();

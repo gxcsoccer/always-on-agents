@@ -171,7 +171,10 @@ export function DetailPanel({
   const content = (
     <>
       <div className="template-detail-bar">
-        <span id={id + "-label"} ref={titleElement} tabIndex={focusTitle ? -1 : undefined}>详情{context && <small className="detail-context">{context}</small>}</span>
+        <span id={id + "-label"} ref={titleElement} tabIndex={focusTitle ? -1 : undefined}>
+          详情
+          {context && <small className="detail-context">{context}</small>}
+        </span>
         <IconButton onClick={close} label="关闭详情" onKeyDownCapture={(event) => {
           if (focusTitle && event.key === "Escape") {
             event.preventDefault();
@@ -267,15 +270,21 @@ export function ListRow({
   const content = (
     <>
       <span className="template-row-main">
-        <span className="template-row-title" data-with-suffix={titleSuffix ? true : undefined}>
+        <span
+          className="template-row-title"
+          title={typeof title === "string" ? title : undefined}
+          data-with-suffix={titleSuffix ? true : undefined}
+        >
           {titleSuffix ? <><span>{title}</span><small>{titleSuffix}</small></> : title}
         </span>
         {note && <small>{note}</small>}
       </span>
-      <span className="template-row-status">
-        {status && <StatusWord level={attention}>{status}</StatusWord>}
+      <span data-row-meta="">
+        <span className="template-row-status">
+          {status && <StatusWord level={attention}>{status}</StatusWord>}
+        </span>
+        {time != null && <span className="template-time">{time}</span>}
       </span>
-      <span className="template-time">{time}</span>
     </>
   );
   if (href) {
