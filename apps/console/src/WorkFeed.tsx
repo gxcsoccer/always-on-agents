@@ -15,7 +15,7 @@ export function useWorkFeed<T>(
   onExpired: () => void,
   load?: (path: string, data: undefined, signal: AbortSignal, publish: (data: T) => void) => Promise<T>,
   refreshIntervalMs: number | false = 5000,
-  stopPollingWhen?: (data: T) => boolean,
+  isTerminal?: (data: T) => boolean,
 ) {
   const [state, setState] = useState<{ path: string; data?: T; complete?: boolean; loadingMore?: boolean; error?: string; status?: number }>();
   const [revision, setRevision] = useState(0);
@@ -33,11 +33,12 @@ export function useWorkFeed<T>(
     let timer: ReturnType<typeof setTimeout>;
     let reading = false;
     let nextFocusReadAt = 0;
-    let settled = false;
+    let finalReadsRemaining: number | undefined;
     async function read() {
-      if (!path || controller.signal.aborted || document.hidden || reading || settled) return;
+      if (!path || controller.signal.aborted || document.hidden || reading || finalReadsRemaining === 0) return;
       clearTimeout(timer);
       reading = true;
+      if (finalReadsRemaining !== undefined) finalReadsRemaining--;
       try {
         const data = load
           ? await load(path, undefined, controller.signal, partial => {
@@ -47,7 +48,9 @@ export function useWorkFeed<T>(
             })
           : await api<T>(path, undefined, controller.signal);
         if (!controller.signal.aborted) {
-          settled = stopPollingWhen?.(data) === true;
+          // Delivery summaries and trace spans can arrive on separate writes after the task ends.
+          if (isTerminal?.(data)) finalReadsRemaining ??= 2;
+          else finalReadsRemaining = undefined;
           setState({ path, data, complete: true });
         }
       } catch (e) {
@@ -68,8 +71,8 @@ export function useWorkFeed<T>(
         }));
       } finally {
         reading = false;
-        if (refreshIntervalMs === false) settled = true;
-        else if (!controller.signal.aborted && !settled) {
+        if (refreshIntervalMs === false) finalReadsRemaining = 0;
+        else if (!controller.signal.aborted && finalReadsRemaining !== 0) {
           nextFocusReadAt = Date.now() + refreshIntervalMs;
           timer = setTimeout(read, refreshIntervalMs);
         }
@@ -85,7 +88,7 @@ export function useWorkFeed<T>(
       clearTimeout(timer);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [path, onExpired, revision, load, refreshIntervalMs, stopPollingWhen]);
+  }, [path, onExpired, revision, load, refreshIntervalMs, isTerminal]);
   return {
     data: state?.path === path ? state?.data : undefined,
     loadingMore: state?.path === path && state?.loadingMore === true,
@@ -159,7 +162,7 @@ export function WorkView({
         <>
           {error && (
             <p role="alert" className="notice">
-              {error}
+              {error} <Action onClick={refresh}>重试</Action>
             </p>
           )}
           <WorkPage

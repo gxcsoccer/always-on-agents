@@ -1,14 +1,13 @@
 import { useEffect, useRef, useState } from "react";
-import { useMissingWorkCapability } from "./use-missing-work-capability";
+import type { WorkCapability } from "./use-missing-work-capability";
 import { api, ApiError, retryDeadline } from "./api";
 
 import type { Badge as WorkBadge } from "../../../src/channel-directory-types";
 type BadgeRead = { key: string; data?: WorkBadge; unavailable?: boolean };
 
-export function useWorkBadge(agent: string | undefined, viewer: string | undefined, expired: () => void, active = true): BadgeRead | undefined {
+export function useWorkBadge(agent: string | undefined, viewer: string | undefined, expired: () => void, { missing, markMissing }: WorkCapability, active = true): BadgeRead | undefined {
   const key = JSON.stringify([agent, viewer]);
   const nextRead = useRef<{ key: string; at: number }>(undefined);
-  const { missing, markMissing } = useMissingWorkCapability(viewer, agent);
   const [result, setResult] = useState<BadgeRead>();
   useEffect(() => {
     if (!agent || !viewer) {

@@ -1,18 +1,28 @@
 import { useCallback, useEffect, useState } from "react";
 
-// The application keeps each reader mounted across routes. Forget its probes on
-// account changes, but remember each workspace while this viewer is signed in.
 export type WorkCapability = { missing: boolean; markMissing: () => void };
+type Endpoint = "badge" | "directory";
+type Cache = { viewer?: string; badge: string[]; directory: string[] };
 
-export function useMissingWorkCapability(viewer: string | undefined, agent: string | undefined): WorkCapability {
-  const [cache, setCache] = useState(() => ({ viewer, agents: [] as string[] }));
+const emptyCache = (viewer?: string): Cache => ({ viewer, badge: [], directory: [] });
+
+// The signed-in application owns both probes. Older servers may implement just
+// one endpoint, so a missing badge cannot disable directory reads or vice versa.
+export function useMissingWorkCapabilities(viewer: string | undefined, agent: string | undefined) {
+  const [cache, setCache] = useState(() => emptyCache(viewer));
   useEffect(() => {
-    setCache(previous => previous.viewer === viewer ? previous : { viewer, agents: [] });
+    setCache(previous => previous.viewer === viewer ? previous : emptyCache(viewer));
   }, [viewer]);
-  const markMissing = useCallback(() => {
+  const markMissing = useCallback((endpoint: Endpoint) => {
     if (!agent || !viewer) return;
-    setCache(previous => previous.viewer !== viewer || previous.agents.includes(agent)
-      ? previous : { viewer, agents: [...previous.agents, agent] });
+    setCache(previous => previous.viewer !== viewer || previous[endpoint].includes(agent)
+      ? previous : { ...previous, [endpoint]: [...previous[endpoint], agent] });
   }, [viewer, agent]);
-  return { missing: !!agent && cache.viewer === viewer && cache.agents.includes(agent), markMissing };
+  const markBadgeMissing = useCallback(() => markMissing("badge"), [markMissing]);
+  const markDirectoryMissing = useCallback(() => markMissing("directory"), [markMissing]);
+  const matches = cache.viewer === viewer && !!agent;
+  return {
+    badge: { missing: matches && cache.badge.includes(agent), markMissing: markBadgeMissing },
+    directory: { missing: matches && cache.directory.includes(agent), markMissing: markDirectoryMissing },
+  };
 }

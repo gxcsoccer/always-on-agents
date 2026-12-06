@@ -3,7 +3,7 @@ import { Action } from "./ui/controls";
 import { navigationScope, returnToWork, settingsOrigin } from "./settings-navigation";
 import { MissingPage, MissingReturn, missingTitle, missingSummary } from "./MissingPage";
 import { workspacePageAgent, matchConsoleRoute } from "../../../src/web/console-routes";
-import { useMissingWorkCapability } from "./use-missing-work-capability";
+import { useMissingWorkCapabilities } from "./use-missing-work-capability";
 import { useWorkBadge } from "./use-work-badge";
 import type { Place, PlaceSearch, PlacesPage, RecentPlaces } from "../../../src/channel-directory-types";
 import {
@@ -500,7 +500,8 @@ export function App() {
     room.channel === (directoryChannel === "feishu_group" ? "feishu" : directoryChannel));
   const openDirectory = (cursor?: string, selectedChannel = directoryChannel) =>
     navigate(placePath(base, cursor, undefined, selectedChannel) + (searchTerm ? "&" + new URLSearchParams({ q: searchTerm }) : ""));
-  const workBadge = useWorkBadge(agent?.id, viewer?.email, refreshIdentity, !inSettings);
+  const { badge: badgeCapability, directory: workDirectory } = useMissingWorkCapabilities(viewer?.email, agent?.id);
+  const workBadge = useWorkBadge(agent?.id, viewer?.email, refreshIdentity, badgeCapability, !inSettings);
   const privateChat = !!agent && !missingAgent && !inSettings && !worksPage && !workflowsPage && !directoryRoute;
   const workId = worksPage ? route.id : undefined;
   const globalWorkList = !!agent && !missingAgent && worksPage && !workId && !scopedList;
@@ -514,7 +515,6 @@ export function App() {
       : null,
     refreshIdentity, undefined, foregroundWorks ? 5_000 : 60_000,
   );
-  const workDirectory = useMissingWorkCapability(viewer?.email, agent?.id);
   const workList = useWorkList({ workDirectory, agent: globalWorkList ? agent.id : undefined,
     capability: !workBadge ? "pending" : workBadge.unavailable ? "missing" : "available",
     viewer: viewer?.email, channels: agent?.chat_channels ?? [], params, page: listPage, legacy: feed, navigate, expired: refreshIdentity });

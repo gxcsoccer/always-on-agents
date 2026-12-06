@@ -4,7 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { useWorkList } from "../src/WorksList";
 import { ListPage } from "../src/ui";
 import { useDirectoryPage } from "../src/PlaceDirectory";
-import { useMissingWorkCapability } from "../src/use-missing-work-capability";
+import { useMissingWorkCapabilities } from "../src/use-missing-work-capability";
 import { useWorkBadge } from "../src/use-work-badge";
 import { WORK_PAGE_SIZE, type WorkSummary } from "../src/work";
 
@@ -53,7 +53,7 @@ function Works({ query, viewer, rows, capability = "available" }: {
   query: string; viewer: string; rows?: WorkSummary[]; capability?: "available" | "pending" | "missing";
 }) {
   const params = new URLSearchParams(query);
-  const workDirectory = useMissingWorkCapability(viewer, "acme");
+  const { directory: workDirectory } = useMissingWorkCapabilities(viewer, "acme");
   const page = useWorkList({
     workDirectory,
     agent: "acme",
@@ -250,7 +250,8 @@ it("reuses the workspace sidebar on a return from settings and isolates the next
   const recent = "agents/acme/places?view=recent&limit=2";
   function Sidebar({ viewer, active }: { viewer: string; active: boolean }) {
     const rooms = useDirectoryPage<{ label: string }>(viewer, recent, expired, { active, minInterval: 60_000 });
-    useWorkBadge("acme", viewer, expired, active);
+    const { badge } = useMissingWorkCapabilities(viewer, "acme");
+    useWorkBadge("acme", viewer, expired, badge, active);
     return <span>{active && rooms.data?.label}</span>;
   }
   const render = (viewer: string, active: boolean) => act(() => root.render(<Sidebar viewer={viewer} active={active} />));
@@ -277,7 +278,8 @@ it("reuses the workspace sidebar on a return from settings and isolates the next
 function Badge({ agent = "acme", viewer = "owner", active = true }: {
   agent?: string; viewer?: string; active?: boolean;
 }) {
-  const result = useWorkBadge(agent, viewer, expired, active);
+  const { badge } = useMissingWorkCapabilities(viewer, agent);
+  const result = useWorkBadge(agent, viewer, expired, badge, active);
   return <output>{result?.data && "count" in result.data ? result.data.count : ""}</output>;
 }
 
@@ -379,7 +381,7 @@ it("remembers a missing root work directory across visits and filters only withi
   const visit = (agent: string | undefined, viewer: string | undefined, query = "") =>
     act(() => root.render(<DirectoryVisit agent={agent} viewer={viewer} query={query} />));
   function DirectoryVisit({ agent, viewer, query }: { agent?: string; viewer?: string; query: string }) {
-    const workDirectory = useMissingWorkCapability(viewer, agent);
+    const { directory: workDirectory } = useMissingWorkCapabilities(viewer, agent);
     const list = useWorkList({ workDirectory, agent, viewer, params: new URLSearchParams(query), channels: [], capability: "missing",
       page: 0, expired, navigate, legacy });
     return <>{list.content}</>;
@@ -417,7 +419,8 @@ it("stops missing badge probes across timers, settings and workspace switches an
   const visit = (agent?: string, viewer?: string, active = true) =>
     act(() => root.render(<SessionBadge agent={agent} viewer={viewer} active={active} />));
   function SessionBadge({ agent, viewer, active }: { agent?: string; viewer?: string; active: boolean }) {
-    const badge = useWorkBadge(agent, viewer, expired, active);
+    const capabilities = useMissingWorkCapabilities(viewer, agent);
+    const badge = useWorkBadge(agent, viewer, expired, capabilities.badge, active);
     return <output>{badge?.unavailable ? "unavailable" : ""}</output>;
   }
   try {
@@ -449,4 +452,31 @@ it.each([401, 403, 503])("can retry the same unfiltered root after a %s response
   await act(() => [...host.querySelectorAll("button")].find(button => button.textContent === "重试")!.click());
   expect(host.textContent).toContain(groupWork.title);
   expect(fetcher).toHaveBeenCalledTimes(2);
+});
+
+it.each(["badge", "directory"] as const)("remembers the missing %s endpoint when its readers remount and still reads the other endpoint", async missingEndpoint => {
+  const reads = { badge: 0, directory: 0 };
+  fetcher.mockImplementation(async input => {
+    const endpoint = url(input).pathname.endsWith("/badge") ? "badge" : "directory";
+    reads[endpoint]++;
+    if (endpoint === missingEndpoint) return Response.json({ error: "unavailable" }, { status: 404 });
+    return Response.json(endpoint === "badge" ? { count: 3 } : { items: [groupWork] });
+  });
+  function Session({ visible }: { visible: boolean }) {
+    const capabilities = useMissingWorkCapabilities("owner", "acme");
+    return visible ? <Readers {...capabilities} /> : null;
+  }
+  function Readers({ directory: workDirectory, badge }: ReturnType<typeof useMissingWorkCapabilities>) {
+    const result = useWorkBadge("acme", "owner", expired, badge);
+    const list = useWorkList({ workDirectory, agent: "acme", viewer: "owner", channels: [], params: new URLSearchParams(),
+      capability: result?.unavailable ? "missing" : "available", page: 0, expired, navigate, legacy });
+    return <>{list.content}<output>{result?.data && "count" in result.data ? result.data.count : ""}</output></>;
+  }
+  await act(() => root.render(<Session visible />));
+  expect(reads).toEqual({ badge: 1, directory: 1 });
+  await act(() => root.render(<Session visible={false} />));
+  await act(() => root.render(<Session visible />));
+  expect(reads[missingEndpoint]).toBe(1);
+  expect(reads[missingEndpoint === "badge" ? "directory" : "badge"]).toBe(2);
+  expect(host.textContent).toContain(missingEndpoint === "badge" ? groupWork.title : row.title);
 });
