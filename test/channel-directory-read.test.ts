@@ -2263,6 +2263,54 @@ it.each([false, true])(
   15000,
 );
 
+it("keeps an unlinked web admin's workspace directory separate from personal recents and the work badge", async () => {
+  const cookie = await directoryWebSession(false);
+  await reg.setConnectorAdmins(tenant, [web]);
+  try {
+    await dm(web);
+    await repositories("oc_workspace_directory", 1);
+    await seen("oc_second_room", { ...member, subject: "ou_other" });
+    const calls: string[] = [];
+    namedGroups(calls);
+    const recent = await get("places?view=recent&limit=2", cookie, true);
+    expect(recent.status).toBe(200);
+    const page = await recent.json<RecentPlaces>();
+    expect(page.channels.filter(ch => ch.channel === "github" || ch.channel === "feishu_group")
+      .map(ch => [ch.items, ch.total])).toEqual([[[], null], [[], null]]);
+    expect(page.channels.find(ch => ch.channel === "web")?.items).toHaveLength(1);
+    expect(page.incomplete).toBeUndefined();
+    expect(calls).toEqual([]);
+
+    const full = await get("places", cookie, true);
+    expect(full.status).toBe(200);
+    expect((await full.json<Page<Place>>()).items).toEqual(expect.arrayContaining([
+      expect.objectContaining({channel: "feishu_group", name: "群-oc_workspace_directory"}),
+      expect.objectContaining({channel: "feishu_group", name: "群-oc_second_room"}),
+      expect.objectContaining({channel: "github", name: "org/repo-00"}),
+    ]));
+    const badge = await get("works/badge", cookie, true);
+    expect(badge.status).toBe(404);
+    expect(await badge.json()).toEqual({error: "unavailable"});
+  } finally {
+    await reg.setConnectorAdmins(tenant, []);
+  }
+});
+
+it("serves the enabled work badge to an unlinked web admin with no group participation", async () => {
+  await pilotRequest();
+  const cookie = await directoryWebSession(false, pilotTenant);
+  await reg.setConnectorAdmins(pilotTenant, [webSeat]);
+  try {
+    const response = await exports.default.fetch(new Request(
+      "https://agent.test/v1/web/agents/" + pilotTenant + "/works/badge", {headers: cookie},
+    ));
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({count: 0});
+  } finally {
+    await reg.setConnectorAdmins(pilotTenant, []);
+  }
+});
+
 it("keeps admin discovery without viewer participation out of both new views while preserving legacy discovery", async () => {
   await seen("oc_unrelated", { ...member, subject: "ou_another" });
   const calls: string[] = [],
