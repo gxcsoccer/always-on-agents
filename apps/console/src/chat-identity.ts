@@ -22,6 +22,11 @@ export type IdentityView =
   | { state: "waiting"; attempt: string; expires: number; code?: string }
   | { state: "awaiting_browser"; attempt: string; expires: number; name: string };
 
+export function identityGeneration(etag: string | null): number | undefined {
+  const generation = Number(/^"(\d+)"$/.exec(etag ?? "")?.[1]);
+  return Number.isSafeInteger(generation) && generation > 0 ? generation : undefined;
+}
+
 export function identityView(
   identity: WebIdentityResponse,
   etag: string | null,
@@ -34,11 +39,10 @@ export function identityView(
     case "pending":
       return "resume";
     case "linked": {
-      const generation = Number(/^"(\d+)"$/.exec(etag ?? "")?.[1]);
       return {
         state: "linked",
         name: identity.link.display_name,
-        generation: Number.isSafeInteger(generation) && generation > 0 ? generation : undefined,
+        generation: identityGeneration(etag),
       };
     }
     default:

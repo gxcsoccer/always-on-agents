@@ -14,6 +14,7 @@ import {
   useDirectoryPage,
   placePath,
 } from "./PlaceDirectory";
+import { OAuthChannelSettings, OAuthIdentity, type ChannelConfig } from "./OAuthIdentity";
 import { ChatIdentityPanel } from "./ChatIdentityPanel";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Dialog } from "radix-ui";
@@ -407,12 +408,23 @@ export function App() {
   const agent = viewer?.agents.find((a) => a.id === (route?.agent ?? missingAgent));
   const membersPage = route?.page === "members";
   const settingsHome = route?.page === "settings";
+  const channelSettings = route?.page === "channel-settings";
   const githubSettings = route?.page === "github";
   const authorizations = route?.page === "authorizations";
   const accountSettings = route?.page === "account-settings";
+  useEffect(() => {
+    if (!accountSettings || address !== location.pathname + location.search) return;
+    const url = new URL(location.href);
+    if (!url.searchParams.has("identity_attempt") && !url.searchParams.has("identity_channel")) return;
+    // Retain the callback in this render's route state only, never in browser history.
+    url.searchParams.delete("identity_attempt");
+    url.searchParams.delete("identity_channel");
+    history.replaceState(history.state, "", url.pathname + url.search + url.hash);
+  }, [address, accountSettings]);
   const inSettings = !!(
     membersPage ||
     settingsHome ||
+    channelSettings ||
     githubSettings ||
     authorizations ||
     accountSettings
@@ -481,6 +493,12 @@ export function App() {
   const openWork = (id: string) => navigate("/a/" + agent!.id + "/works/" + encodeURIComponent(id));
   const allWorks = () => navigate("/a/" + agent!.id + "/works");
   const canManage = canManageAgent(agent);
+  const oauthChannel = agent?.chat_channels.find(item => item.linking === "oauth");
+  const callbackChannel = params.get("identity_channel");
+  const validCallback = !params.has("identity_attempt") || (callbackChannel === oauthChannel?.id && !!params.get("identity_attempt"));
+  const configuration = useWorkFeed<ChannelConfig>(canManage && agent && oauthChannel && inSettings
+    ? "agents/" + encodeURIComponent(agent.id) + "/identity/oauth/" + encodeURIComponent(oauthChannel.id) + "/config" : null, refreshIdentity);
+  const managedChannel = !configuration.error && configuration.data?.redirect_uri ? oauthChannel : undefined;
   useEffect(() => {
     if (viewer && !invite && path === "/" && viewer.agents.length) {
       const last = viewer.agents.find((a) => a.id === localStorage.getItem("aoa.last-agent"));
@@ -569,6 +587,7 @@ export function App() {
       compact={compact}
       area={area}
       returnAddress={returnToWork(history.state?.settingsOrigin, viewer.navigationScope, agent?.id)}
+      managedChannel={managedChannel}
       membersPage={membersPage}
       key={viewer.email + "/" + base}
       path={placeId ? placePath(base, undefined, placeId) : directoryRoute ? address : path.replace(/\/$/, "")}
@@ -602,7 +621,10 @@ export function App() {
       </IconButton>
     </Dialog.Trigger>
   );
-  const pageHasHeading = Boolean(workflowsPage || (worksPage && (workId || workList.headline)) || (route?.id && authorizations));
+  const validChannel = !!(canManage && oauthChannel && oauthChannel.id === route?.id);
+  const channelMissing = channelSettings && (!validChannel || configuration.status === 403 || configuration.status === 404 ||
+    (!configuration.error && !!configuration.data && !managedChannel));
+  const pageHasHeading = Boolean(channelMissing || workflowsPage || (worksPage && (workId || workList.headline)) || (route?.id && authorizations));
   const pageTitle = directoryRoute
     ? "会话目录"
     : workflowsPage
@@ -612,7 +634,7 @@ export function App() {
         : area === "works"
           ? "全部工作"
           : area === "settings"
-            ? githubSettings
+            ? channelSettings ? "设置 · " + (managedChannel?.id === route?.id ? managedChannel?.display_name ?? "渠道" : "渠道") : githubSettings
               ? "设置 · 渠道 · GitHub"
               : authorizations
                 ? "设置 · 我的授权"
@@ -740,6 +762,13 @@ export function App() {
               onExpired={refreshIdentity}
               works={works}
             />
+          ) : agent && channelSettings ? (
+            <FormPage aria-labelledby="workspace-title" contentClassName="workspace-settings-page">
+              {managedChannel && managedChannel.id === route.id && configuration.data ? <OAuthChannelSettings channel={managedChannel} config={configuration.data} /> :
+                channelMissing ? <MissingPage workspace={agent.id} /> :
+                configuration.error ? <PanelRow title="现在查不了，请稍后再试。" action={<Button onClick={configuration.refresh}>再查一次</Button>} /> :
+                <p role="status">正在读取渠道设置…</p>}
+            </FormPage>
           ) : agent && githubSettings ? (
             <GitHubSettings
               name={agent.name}
@@ -763,6 +792,8 @@ export function App() {
             <FormPage aria-labelledby="workspace-title" contentClassName="workspace-settings-page">
               {agent && !accountSettings && (
                 <Panel title="渠道与授权">
+                  {managedChannel && <PanelRow title={managedChannel.display_name}
+                    action={<Button onClick={() => navigate("/a/" + agent.id + "/settings/channels/" + managedChannel.id)}>查看渠道设置</Button>} />}
                   <PanelRow
                     title="GitHub"
                     description="查看仓库里可用的操作"
@@ -798,7 +829,11 @@ export function App() {
                   />
                 </Panel>
               )}
-              {accountSettings && agent && (
+              {accountSettings && agent && oauthChannel && !validCallback && <Panel inset title="账号关联"><PanelRow title="这次关联请求已过期。" action={<Button onClick={() => navigate(base + "/settings/account", true)}>重新开始关联</Button>} /></Panel>}
+              {accountSettings && agent && oauthChannel && validCallback && <OAuthIdentity
+                key={viewer.email + "/" + agent.id + "/" + (params.get("identity_attempt") ?? "")}
+                channel={oauthChannel} agent={agent.id} onExpired={refreshIdentity} attempt={params.get("identity_attempt")} navigate={navigate} />}
+              {accountSettings && agent && !oauthChannel && (
                 <ChatIdentityPanel
                   configuredChannels={channelNames}
                   key={agent.id}
@@ -808,7 +843,7 @@ export function App() {
                   onExpired={refreshIdentity}
                 />
               )}
-              <Panel title="账号">
+              <Panel inset={!!(accountSettings && oauthChannel)} title={accountSettings && oauthChannel ? "登录" : "账号"}>
                 <PanelRow
                   title={viewer.email}
                   action={<Button onClick={() => navigate("/account/agents")}>我的 agent</Button>}
