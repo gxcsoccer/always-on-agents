@@ -482,7 +482,7 @@ export function App() {
           "/works" +
           (worksPage && !workId && listPage ? "?page=" + listPage : "")
       : null,
-    refreshIdentity,
+    refreshIdentity, undefined, 60_000,
   );
   const workList = useWorkList({ agent: worksPage && !scopedList && !workId ? agent?.id : undefined,
     capability: !workBadge ? "pending" : workBadge.unavailable ? "missing" : "available",

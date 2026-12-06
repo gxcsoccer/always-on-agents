@@ -41,6 +41,7 @@ export function RunDetails({
   works,
   context,
   askedHere,
+  verifyingMerge,
   returnTarget,
   escapeScope,
   openWork,
@@ -53,6 +54,7 @@ export function RunDetails({
 }: {
   context?: string;
   askedHere?: boolean;
+  verifyingMerge?: boolean;
   openWork?: (id: string) => void;
   openRepository?: (repository: string) => void;
   agent: string;
@@ -74,8 +76,8 @@ export function RunDetails({
   const [submitted, setSubmitted] = useState<RunPanel>();
   const [notice, setNotice] = useState("");
   useEffect(() => {
-    if (panel) onRead?.(target.scope, panel);
-  }, [panel, target.scope, onRead]);
+    if (panel && !error) onRead?.(target.scope, panel);
+  }, [panel, error, target.scope, onRead]);
   const stopController = useRef<AbortController | null>(null);
   useEffect(() => () => stopController.current?.abort(), []);
   const confirmedRevision = useRef<number>(0);
@@ -113,7 +115,7 @@ export function RunDetails({
       }
     }
   }
-  const visible = error ? undefined : panel;
+  const visible = error || verifyingMerge ? undefined : panel;
   const conclusion = visible && verdict(visible);
   const wait = visible?.wait?.on ?? visible?.subject;
   const who = displayName(wait ?? null);

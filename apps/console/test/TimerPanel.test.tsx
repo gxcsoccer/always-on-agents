@@ -214,7 +214,7 @@ it("follows a server-projected merge and clears the nested run when switching ti
     const merged = [...host.querySelectorAll("button")].find(b => b.textContent === "查看合并后的处理");
     expect(merged).toBeTruthy();
     await act(async () => merged!.click());
-    expect(navigation).toHaveBeenLastCalledWith(path + "&turn=r3&scope=web", true);
+    expect(navigation).toHaveBeenLastCalledWith(path + "&turn=r3&scope=web&via=r1", true);
     expect(requests.some(r => r.path === "runs/r3")).toBe(true);
     const next = host.querySelector<HTMLAnchorElement>(`a[href*="${secondRef}"]`)!;
     expect(next.getAttribute("href")).toBe(origin + "/" + secondRef + "?kind=timer");
@@ -264,8 +264,29 @@ it("opens a verified event run and follows its server-projected merged run", asy
     const next = [...host.querySelectorAll("button")].find(button => button.textContent === "查看合并后的处理");
     expect(next).toBeTruthy();
     await act(async () => next!.click());
-    expect(navigation).toHaveBeenLastCalledWith(path + "&turn=event2&scope=release", true);
+    expect(navigation).toHaveBeenLastCalledWith(path + "&turn=event2&scope=release&via=event1", true);
     expect(requests.filter(r => r.path.startsWith("runs/")).map(r => r.path))
       .toEqual(["runs/event1", "runs/event2"]);
+  });
+});
+
+it.each([
+  [first.detailRef, "web", "r1", "r3"],
+  [eventWorkflow.id, "release", "event1", "event2"],
+])("restores a merged run after a cold open and preserves its history entry when closed (%s)", async (id, scope, source, target) => {
+  const path = origin + "/" + id;
+  await walk(path + "?" + new URLSearchParams({ turn: target, scope, via: source }), async ({ host, requests, navigation }) => {
+    expect(requests.filter(row => row.path.startsWith("runs/")).map(row => row.path)).toEqual(["runs/" + source, "runs/" + target]);
+    expect(host.querySelector(".detail-records")).not.toBeNull();
+    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="关闭详情"]')!.click());
+    expect(navigation.mock.calls.at(-1)).toEqual([path]);
+  });
+});
+
+it("discards an incorrect merge destination after reading only the verified origin", async () => {
+  const path = origin + "/" + eventWorkflow.id;
+  await walk(path + "?turn=unrelated&scope=release&via=event1", async ({ requests, navigation }) => {
+    expect(requests.filter(row => row.path.startsWith("runs/")).map(row => row.path)).toEqual(["runs/event1"]);
+    expect(navigation).toHaveBeenLastCalledWith(path, true);
   });
 });
