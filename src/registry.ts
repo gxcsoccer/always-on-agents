@@ -1104,15 +1104,17 @@ export class Registry extends DurableObject<Env> {
   }
 
   async webMembers(session: string, tenant: string, change?: MemberChange) {
-    const result=manageMembers(this.ctx.storage, { kind: "session", hash: await digest(session) }, tenant, change);
-    if (change?.action==="remove" && "directory" in result) await this.#seeTo(Date.now());
-    return result;
+    const hash=await digest(session);
+    if (change?.action==="remove") {
+      const viewer=webViewer(this.ctx.storage.sql,hash);
+      if (canManageRole(viewer?.agents.find(agent=>agent.id===tenant)?.role)) await this.#seeTo(Date.now());
+    }
+    return manageMembers(this.ctx.storage, { kind: "session", hash }, tenant, change);
   }
 
   async adminWebMembers(tenant: string, change?: MemberChange) {
-    const result=manageMembers(this.ctx.storage, { kind: "platform" }, tenant, change);
-    if (change?.action==="remove" && "directory" in result) await this.#seeTo(Date.now());
-    return result;
+    // Platform removal is silent and has no identity notice to schedule.
+    return manageMembers(this.ctx.storage, { kind: "platform" }, tenant, change);
   }
 
   async acceptWebOwner(session: string, invite: string) {

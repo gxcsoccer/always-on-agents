@@ -252,3 +252,36 @@ it("queues no notice of any kind when the system removes a linked member",async(
     expect(sql.exec("SELECT actor_kind,actor_ref FROM person_link_audit WHERE tenant=? AND action='membership_removed'",tenant).toArray()).toEqual([{actor_kind:"system",actor_ref:"platform"}]);
   });
 });
+
+
+it("sweeps pending-only legacy storage without creating a link for an absent member",async()=>{
+  await runInDurableObject(env.REGISTRY.getByName("attempt-only-upgrade"),(_,ctx)=>{
+    const sql=ctx.storage.sql;
+    sql.exec("INSERT INTO web_accounts(sub,person,email) VALUES ('present','web/current','current@example.test')");
+    sql.exec("INSERT INTO web_members(tenant,sub,role) VALUES ('partial','present','owner')");
+    for(const [id,web] of [["orphan","web/former"],["valid","web/current"]]){
+      sql.exec("INSERT INTO person_oauth_attempts(id,state_hash,tenant,web,session,app,org,expires) VALUES (?,?,'partial',?,'session','app','org',?)",id,id,web,Date.now()+60_000);
+    }
+    expect(sql.exec("SELECT 1 FROM sqlite_master WHERE name='person_links'").toArray()).toEqual([]);
+    migrateMembership(ctx.storage);
+    expect(sql.exec("SELECT id FROM person_oauth_attempts").toArray()).toEqual([{id:"valid"}]);
+    expect(sql.exec("SELECT actor_ref,action FROM person_link_audit").toArray()).toEqual([{actor_ref:"sweep",action:"orphaned_membership"}]);
+    expect(sql.exec("SELECT 1 FROM sqlite_master WHERE name='person_links'").toArray()).toEqual([]);
+  });
+});
+
+it("arms notice delivery before committing a web administrator removal",async()=>{
+  const tenant="identity-permission",owner=await browser(tenant),sub="notice-commit",email=sub+"@gmail.com";
+  await reg().adminWebMembers(tenant,{action:"invite",email,role:"member"});
+  await member(sub,email);
+  await runInDurableObject(reg(),async(instance,ctx)=>{
+    const sql=ctx.storage.sql;
+    const {id}=sql.exec<{id:string}>("SELECT grant_id AS id FROM web_members WHERE tenant=? AND sub=?",tenant,sub).one();
+    await ctx.storage.setAlarm(Date.now()+600_000);
+    const scheduling=vi.spyOn(ctx.storage,"setAlarm").mockRejectedValueOnce(Error("alarm unavailable"));
+    try {
+      await expect(instance.webMembers(owner.cookie.split("=")[1],tenant,{action:"remove",id})).rejects.toThrow("alarm unavailable");
+      expect(sql.exec("SELECT 1 FROM web_members WHERE tenant=? AND sub=?",tenant,sub).toArray()).toHaveLength(1);
+    } finally { scheduling.mockRestore(); }
+  });
+});

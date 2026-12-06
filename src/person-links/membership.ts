@@ -1,3 +1,5 @@
+export const identityAuditSchema = `CREATE TABLE IF NOT EXISTS person_link_audit (seq INTEGER PRIMARY KEY AUTOINCREMENT, tenant TEXT NOT NULL,
+        person_key TEXT NOT NULL, previous_generation INTEGER, chat_ref TEXT, actor_kind TEXT NOT NULL, actor_ref TEXT NOT NULL, action TEXT NOT NULL, at INTEGER NOT NULL)`;
 const artifacts = ["person_links","person_link_attempts","person_oauth_attempts","person_oauth_credentials","person_oauth_relink"];
 const present = (sql:SqlStorage, name:string) =>
   sql.exec("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",name).toArray().length > 0;
@@ -14,8 +16,9 @@ function clearOrphan(sql:SqlStorage, tenant:string, web:string, source:"sweep"|"
   if (!sql.exec("SELECT 1 FROM web_members WHERE tenant=? LIMIT 1",tenant).toArray().length ||
       sql.exec("SELECT 1 FROM web_accounts a JOIN web_members m ON m.sub=a.sub WHERE m.tenant=? AND a.person=?",tenant,web).toArray().length)
     return false;
-  const row=sql.exec<{person_key:string;generation:number}>(
-    "SELECT person_key,generation FROM person_links WHERE tenant=? AND web=?",tenant,web).toArray()[0];
+  const row=present(sql,"person_links") ? sql.exec<{person_key:string;generation:number}>(
+    "SELECT person_key,generation FROM person_links WHERE tenant=? AND web=?",tenant,web).toArray()[0] : undefined;
+  if (!present(sql,"person_link_audit")) sql.exec(identityAuditSchema);
   sql.exec(`INSERT INTO person_link_audit(tenant,person_key,actor_kind,actor_ref,action,at,previous_generation)
     VALUES(?,?,'system',?,'orphaned_membership',?,?)`,tenant,row?.person_key ?? crypto.randomUUID(),source,Date.now(),row?.generation ?? null);
   eraseIdentityRows(sql,tenant,web);
@@ -38,12 +41,13 @@ export function cleanOrphanLink(storage:DurableObjectStorage, tenant:string, fie
 export function migrateMembership(storage:DurableObjectStorage) {
   const sql=storage.sql;
   try {
-    if (!present(sql,"person_links") || !present(sql,"person_link_audit") || !present(sql,"web_accounts") ||
+    const installed=artifacts.filter(table=>present(sql,table));
+    if (!installed.length || !present(sql,"web_accounts") ||
         !present(sql,"web_members") || !sql.exec("SELECT 1 FROM web_members LIMIT 1").toArray().length) return;
     sql.exec("CREATE TABLE IF NOT EXISTS registry_migrations (name TEXT PRIMARY KEY)");
     if (sql.exec("SELECT 1 FROM registry_migrations WHERE name='person_link_membership'").toArray().length) return;
     storage.transactionSync(()=>{
-      const sources=artifacts.filter(table=>present(sql,table)).map(table=>`SELECT tenant,web FROM ${table}`);
+      const sources=installed.map(table=>`SELECT tenant,web FROM ${table}`);
       const rows=sql.exec<{tenant:string;web:string}>(`SELECT tenant,web FROM (${sources.join(" UNION ")}) i WHERE NOT EXISTS
         (SELECT 1 FROM web_accounts a JOIN web_members m ON m.sub=a.sub WHERE m.tenant=i.tenant AND a.person=i.web)`).toArray();
       let complete=true;

@@ -1,4 +1,4 @@
-import { cleanOrphanLink, eraseIdentityRows } from "./membership";
+import { cleanOrphanLink, eraseIdentityRows, identityAuditSchema } from "./membership";
 import { credentialCurrent } from "./lookup-record";
 import type { Entry } from "../connectors/declarations";
 import type { WebIdentityResponse } from "../person-identity";
@@ -62,8 +62,7 @@ export class PersonLinks {
       CREATE INDEX IF NOT EXISTS person_link_attempt_expiry ON person_link_attempts(expires);
       CREATE TABLE IF NOT EXISTS person_links (tenant TEXT NOT NULL, web TEXT NOT NULL, person_key TEXT NOT NULL,
         handle TEXT UNIQUE, chat TEXT, name TEXT, generation INTEGER NOT NULL UNIQUE, created INTEGER NOT NULL, PRIMARY KEY(tenant,web), UNIQUE(tenant,chat));
-      CREATE TABLE IF NOT EXISTS person_link_audit (seq INTEGER PRIMARY KEY AUTOINCREMENT, tenant TEXT NOT NULL,
-        person_key TEXT NOT NULL, previous_generation INTEGER, chat_ref TEXT, actor_kind TEXT NOT NULL, actor_ref TEXT NOT NULL, action TEXT NOT NULL, at INTEGER NOT NULL);
+      ${identityAuditSchema};
       CREATE TABLE IF NOT EXISTS person_link_rates (bucket TEXT PRIMARY KEY, count INTEGER NOT NULL, until_at INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS person_link_rates_expiry ON person_link_rates(until_at);
       CREATE TABLE IF NOT EXISTS person_link_events (id TEXT PRIMARY KEY, expires INTEGER NOT NULL, pass INTEGER NOT NULL DEFAULT 0, message_ref TEXT);
