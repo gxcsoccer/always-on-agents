@@ -439,9 +439,12 @@ export class PersonLinks {
     this.writeLink(tenant,web,key,chat,name,generation,seq,true);
   }
 
-  releaseQuarantined() {
+  releaseQuarantined(installation?: {tenant:string; app:string}) {
     const rows=this.sql.exec<{tenant:string;web:string;generation:number}>(
-      "SELECT tenant,web,generation FROM person_oauth_credentials WHERE status='quarantined'").toArray();
+      "SELECT tenant,web,generation FROM person_oauth_credentials WHERE status='quarantined'" +
+        (installation ? " AND tenant=? AND app=?" : ""),
+      ...(installation ? [installation.tenant,installation.app] : []),
+    ).toArray();
     for (const row of rows) this.suspendOAuth(row.tenant,row.web,row.generation);
   }
   suspendOAuth(tenant:string,web:string,generation:number) {
