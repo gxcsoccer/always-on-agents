@@ -115,7 +115,7 @@ GitHub 授权详情的 `recentUses` 含使用时间 `at` 和运行引用 `run: {
 
 GitHub 授权详情通过 `affects.workflows[]` 返回可见工作流的 `id` 和 `name`。可见的 `affects.timers[]` 还含 `detailRef`，用于打开 `workflows/{detailRef}`。无权查看的依赖统一用 `hasHiddenDependents: true` 表示。旧数据仍在建立索引时，`affects.incomplete: true` 表示之后再读可能看到更多条目。
 
-定时任务列表先校验查看者能否访问原会话，再查询仓库可见性。暂停的仓库若改用其他读取方式或账号，设置者须在原会话中重新确认。
+定时任务列表先校验查看者能否访问原会话，再查询仓库可见性。暂停的仓库若改用其他读取方式或账号，设置者须在原会话中重新确认。旧定时缺少该仓库的授权记录时，也须由设置者在原会话中确认。
 
 POST 和 DELETE 都要发送 `X-AOA-Web: 1` 和 `Content-Type: application/json`，浏览器提供与 `PUBLIC_ORIGIN` 一致的 `Origin`。继续按接口要求发送并发控制头，例如撤销授权和停止工作流所需的 `If-Match` 和 `Idempotency-Key`。会话缺失或过期返回 401，CSRF 校验失败返回 403，无权访问的 agent 或资源返回 404，当前来源未配置网页登录返回 503。可信后端继续在 `/v1/agents/{agent}` 使用 Bearer 和 `X-Aoa-Viewer`。使用网页会话时，服务端忽略客户端声明的访问身份和角色。
 
