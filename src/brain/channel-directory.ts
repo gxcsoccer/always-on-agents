@@ -148,7 +148,7 @@ export class BrainChannelDirectory {
     else BrainChannelDirectory.stopWorks(store);
     if (!store.meta("directory_capturing")) {
       sql.exec(
-        "INSERT OR IGNORE INTO directory_outbox(kind,id) SELECT kind,id FROM directory_published",
+        "INSERT OR IGNORE INTO directory_outbox(kind,id) SELECT kind,id FROM directory_published WHERE kind IN ('timer','workflow')",
       );
       store.setMeta("directory_capturing", "1");
     }

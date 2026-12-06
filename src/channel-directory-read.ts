@@ -318,7 +318,7 @@ export class DirectoryReads {
         if (
           (badge && !work.needsMe) ||
           (q.channel && work.source !== q.channel) ||
-          (q.status && !(q.status === work.status || (q.status === "issues" && issue)))
+          (!q.cursor && q.status && !(q.status === work.status || (q.status === "issues" && issue)))
         )
           continue;
         const order = batch.find((k) => k.kind === key.kind && k.id === key.id)!;
