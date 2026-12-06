@@ -12,7 +12,7 @@ export type RenewableIdentity = {
   issued: number;
   expires: number;
 };
-type Rotation = Pick<RenewableIdentity, "issued" | "expires" | "refresh">;
+type Rotation = {refresh:string; issued:number; expires:number|null};
 
 export function renewalDue(issued: number, expires: number) {
   return issued + Math.min(86_400_000, Math.floor((expires - issued) / 2));
@@ -62,27 +62,19 @@ export async function identify(
     throw new ProviderFailure("uncertain");
   }
   // A failed exchange revokes the link only when Feishu identifies an unusable user grant.
-  if (response.status >= 400 && response.status < 500 &&
+  if (response.status === 400 &&
       typeof token?.code === "number" && [20008, 20010, 20026, 20037, 20064, 20066, 20073].includes(token.code))
     throw new ProviderFailure("invalid");
-  const lifetime = token?.refresh_token_expires_in;
-  if (
-    !response.ok ||
-    token?.code !== 0 ||
-    typeof token.scope !== "string" ||
-    !token.scope.split(/\s+/).includes("offline_access") ||
-    typeof token.access_token !== "string" ||
-    !token.access_token ||
-    typeof token.refresh_token !== "string" ||
-    !token.refresh_token ||
-    typeof lifetime !== "number" ||
-    !Number.isSafeInteger(lifetime) ||
-    lifetime <= 0 ||
-    !Number.isSafeInteger(issued + lifetime * 1000)
-  )
+  if (!response.ok || token?.code !== 0 || typeof token.refresh_token !== "string" || !token.refresh_token)
     throw new ProviderFailure("uncertain");
-  const rotation = { refresh: token.refresh_token, issued, expires: issued + lifetime * 1000 };
-  await saveRotation?.(rotation);
+  const lifetime = token.refresh_token_expires_in;
+  const expires = typeof lifetime === "number" && Number.isSafeInteger(lifetime) && lifetime > 0 &&
+    Number.isSafeInteger(issued + lifetime * 1000) ? issued + lifetime * 1000 : null;
+  // A successful rotation consumes the old refresh token even if another response field is missing.
+  await saveRotation?.({refresh: token.refresh_token, issued, expires});
+  if (!expires || typeof token.scope !== "string" || !token.scope.split(/\s+/).includes("offline_access") ||
+      typeof token.access_token !== "string" || !token.access_token)
+    throw new ProviderFailure("uncertain");
   let info;
   try {
     const found = await fetch(API + "/authen/v1/user_info", {
@@ -141,6 +133,8 @@ export async function identify(
     name: label(who.name) ?? "飞书账号",
     secondName: label(who.en_name),
     avatar,
-    ...rotation,
+    refresh: token.refresh_token,
+    issued,
+    expires,
   };
 }
