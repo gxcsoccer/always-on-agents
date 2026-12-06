@@ -9,6 +9,12 @@ const places = [privateChat, group, github, web,
 ];
 const turn = "b".repeat(32);
 const started = Date.UTC(2026, 11, 6, 2);
+const timer = {
+  kind: "timer", id: "sample", detailRef: "a".repeat(64), name: "每日检查", status: "active",
+  isSetter: true, setter: { name: "我" }, place: group, attention: "viewer", lastRun: null,
+  schedule: { nextDueAt: started, repeatEverySeconds: 86400 },
+  read: { state: "all_paused", firstPausedAt: started, totalCount: 1, pausedCount: 1, notice: "delivered" },
+};
 const run = { scope: "web", turn_id: turn, started_at: started, ended_at: started + 7250, outcome: "delivered", reason_code: null };
 const trace = "c".repeat(32);
 const operations = [["inbound", "receive"], ["executor", "sandbox.start"], ["receipt", "send"]];
@@ -26,13 +32,13 @@ export function fidelitySample(url) {
   if (path === "works/badge") return { count: 3 };
   if (path === "workflows") {
     if (url.searchParams.has("place")) return { items: [] };
-    return { items: [{
-      kind: "timer", id: "sample", detailRef: "a".repeat(64), name: "每日检查", status: "active",
-      isSetter: true, setter: { name: "我" }, place: group, attention: "viewer", lastRun: null,
-      schedule: { nextDueAt: started, repeatEverySeconds: 86400 },
-      read: { state: "all_paused", firstPausedAt: started, totalCount: 1, pausedCount: 1, notice: "delivered" },
-    }] };
+    return { items: [timer] };
   }
+  if (path === "workflows/" + timer.detailRef) return {
+    ...timer, can: { stop: false }, etag: "sample", recentRuns: [], instruction: "用 github_read 查看当天的发布结果。",
+    read: { ...timer.read, repositories: [{ repo: "acme/click", state: "paused", reason: "awaiting_confirmation",
+      firstPausedAt: started, notice: "delivered", can: { resume: false }, next: "wait_for_other", resume: null }] },
+  };
   if (path === "bindings") {
     const place = places.find(p => p.id === url.searchParams.get("place"));
     return place ? { place, items: [] } : undefined;

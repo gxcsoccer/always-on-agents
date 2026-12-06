@@ -70,7 +70,7 @@ export function readWorkflowDetail(agent: string, ref: string, signal: AbortSign
   );
 }
 
-// The server may return only two candidates, or none visible to the viewer, per request.
+// A bounded proof window can still end before the viewer has a full page.
 const maxPageRequests = 10;
 
 async function readWorkflowPages(

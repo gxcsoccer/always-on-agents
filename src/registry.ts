@@ -1,4 +1,4 @@
-import { timerDetailRef } from "./timer-console-index";
+import { timerDetailRef, timerWindowSize } from "./timer-console-index";
 import { IdentityTokenKeys } from "./person-links/oauth-keys";
 import { migrateMembership } from "./person-links/membership";
 import { IdentityRenewal, scheduledRenewal } from "./person-links/oauth-refresh";
@@ -764,6 +764,16 @@ export class Registry extends DurableObject<Env> {
   async consoleTimerCandidates(tenant: string, after: string, exact = false) {
     return this.ctx.storage.sql.exec<{ scope: string; ref: string; timer: string }>(
       "SELECT scope,ref,timer FROM console_timer_refs WHERE tenant=? AND ref " + (exact ? "=" : ">") + " ? ORDER BY ref LIMIT 3", tenant, after,
+    ).toArray();
+  }
+
+  async listTimerCandidates(viewer: ConnectorViewer, after: string) {
+    if (!viewer.entry) return [];
+    return this.ctx.storage.sql.exec<{ scope: string; ref: string; timer: string }>(
+      `SELECT scope,ref,timer FROM console_timer_refs WHERE tenant=? AND ref>?
+       AND (scope=? OR (? AND instr(scope,tenant || ':chat:')=1)) ORDER BY ref LIMIT ?`,
+      viewer.tenant, after, viewer.tenant + ":user:" + viewer.entry.subject,
+      Number(viewer.role === "agentAdmin" || viewer.entry.issuer === "feishu" || viewer.linked?.entry.issuer === "feishu"), timerWindowSize + 1,
     ).toArray();
   }
 
