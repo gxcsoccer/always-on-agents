@@ -1,7 +1,30 @@
 {
-  "exceptions": [],
+  "exceptions": [
+    "style.css | .side-work svg.attention | color: var(--aoa-accent) | reserved paint",
+    "style.css | .attention | color: var(--aoa-accent) | reserved paint",
+    "style.css | .report-prose a | color: var(--aoa-accent) | reserved paint",
+    "style.css | .decision button[aria-pressed=\"true\"] | border-color: var(--aoa-accent) | reserved paint",
+    "style.css | .decision button[aria-pressed=\"true\"] | background: var(--aoa-accent-soft) | reserved paint",
+    "style.css | .field-error | color: var(--aoa-diff-del) | reserved paint",
+    "style.css | .invite-controls input[aria-invalid=\"true\"] | border-color: var(--aoa-diff-del) | reserved paint",
+    "style.css | .member-table .pending | color: var(--aoa-accent) | reserved paint",
+    "style.css | .aoa .workflow-stop-button.aoa-btn--danger | color: var(--aoa-diff-del) | reserved paint",
+    "ui/moon-ui.css | .aoa ::selection | background: var(--aoa-accent-soft) | reserved paint",
+    "ui/moon-ui.css | .aoa .aoa-btn--danger | color: var(--aoa-diff-del) | reserved paint"
+  ],
   "selectorCounts": {
-    "style.css": 479,
-    "components/components.css": 104
+    "ChatIdentityPanel.css": 16,
+    "components/components.css": 112,
+    "preview/gallery.css": 20,
+    "preview/preview.css": 15,
+    "style.css": 513,
+    "ui/moon-ui.css": 210,
+    "ui/status.css": 12,
+    "ui/templates.css": 48
+  },
+  "routeChrome": {
+    "Dialog.Portal": "Hosts the mobile navigation drawer outside the route content.",
+    "WorkspaceToolbar": "Owns workspace navigation above the active page.",
+    "p[role=alert]": "Announces a workspace read error alongside the active page."
   }
 }

@@ -64,6 +64,19 @@ it("opens the run panel once even when the reply also has a work result, and pre
     await act(async () => actions[0].click());
     expect(openRun.mock.calls[0][0]).toEqual(run);
     expect(openWork).not.toHaveBeenCalled();
+    const failed = { ...run, outcome: "send_failed", reason_code: "channel_refused" } as const;
+    await render(
+      { ...request, run: failed },
+      { ...reply, run: failed },
+      { ...reply, id: "last", seq: 2, run: failed },
+    );
+    expect(host.querySelectorAll(".aoa-statusline")).toHaveLength(1);
+    expect(
+      Array.from(host.querySelectorAll("article"))
+        .at(-1)
+        ?.querySelector(".status-word")
+        ?.getAttribute("data-attention"),
+    ).toBe("fail");
     await render({ ...reply, run: null });
     await act(async () =>
       host.querySelector<HTMLButtonElement>('button[aria-label="查看工作结果，回归摘要"]')!.click(),

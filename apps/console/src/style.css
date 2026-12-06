@@ -823,7 +823,7 @@ blockquote {
   color: var(--aoa-secondary);
 }
 .side-work svg.attention {
-  color: var(--aoa-ink);
+  color: var(--aoa-accent);
 }
 .side-work button small {
   flex: none;
@@ -855,7 +855,7 @@ blockquote {
   padding: 2px 0;
 }
 .attention {
-  color: var(--aoa-ink);
+  color: var(--aoa-accent);
 }
 .meta-row {
   justify-content: space-between;
@@ -1090,7 +1090,7 @@ blockquote {
   margin-top: 0;
 }
 .report-prose a {
-  color: var(--aoa-ink);
+  color: var(--aoa-accent);
   text-underline-offset: 3px;
 }
 .report-prose :not(pre) > code {
@@ -1259,8 +1259,8 @@ blockquote {
   border: 1px solid var(--aoa-line);
 }
 .decision button[aria-pressed="true"] {
-  border-color: var(--aoa-ink);
-  background: var(--aoa-selected);
+  border-color: var(--aoa-accent);
+  background: var(--aoa-accent-soft);
 }
 .decision small {
   display: block;
@@ -1293,11 +1293,11 @@ blockquote {
   margin-left: 8px;
 }
 .field-error {
-  color: var(--aoa-ink);
+  color: var(--aoa-diff-del);
   font: var(--aoa-type-note);
 }
 .invite-controls input[aria-invalid="true"] {
-  border-color: var(--aoa-ink);
+  border-color: var(--aoa-diff-del);
 }
 .list-pager {
   display: flex;
@@ -1414,7 +1414,7 @@ blockquote {
     display: none;
   }
   .member-table .pending {
-    color: var(--aoa-ink);
+    color: var(--aoa-accent);
   }
   .row-actions button {
     min-height: 32px;
@@ -1555,7 +1555,7 @@ blockquote {
 .run-layout .workflow-page { margin-inline:auto; }
 
 .workflow-heading { display:flex; align-items:flex-start; justify-content:space-between; flex-wrap:wrap; gap:var(--aoa-space-3); }
-.aoa .workflow-stop-button.aoa-btn--danger { color:var(--aoa-ink); border:1px solid currentColor; background:transparent; }
+.aoa .workflow-stop-button.aoa-btn--danger { color:var(--aoa-diff-del); border:1px solid currentColor; background:transparent; }
 .workflow-rules h2 { margin:0; font:var(--aoa-type-body-strong); }
 .workflow-rules .fact-disclosure { color:var(--aoa-secondary); font:var(--aoa-type-caption); margin-block-start:var(--aoa-space-3); }
 .workflow-mobile-label { display:none; }

@@ -12,7 +12,7 @@
   box-sizing: border-box;
 }
 .aoa ::selection {
-  background: var(--aoa-selected);
+  background: var(--aoa-accent-soft);
 }
 .aoa :focus-visible {
   outline: 2px solid var(--aoa-focus);
@@ -228,14 +228,14 @@
   white-space: nowrap;
 }
 .aoa-pagehead h1 {
-  font: var(--aoa-type-title);
-  letter-spacing: -0.01em;
+  font: var(--aoa-type-decision);
+  letter-spacing: normal;
 }
 .aoa-pagehead p {
-  margin-top: var(--aoa-space-1);
+  margin-top: var(--aoa-space-2);
   max-width: var(--aoa-layout-measure);
   color: var(--aoa-secondary);
-  font: var(--aoa-type-note);
+  font: var(--aoa-type-body);
 }
 .aoa-section {
   display: flex;
@@ -877,7 +877,7 @@
   outline: none;
 }
 .aoa .aoa-btn--danger {
-  color: var(--aoa-ink);
+  color: var(--aoa-diff-del);
   border-color: var(--aoa-control);
 }
 .aoa-scrim {

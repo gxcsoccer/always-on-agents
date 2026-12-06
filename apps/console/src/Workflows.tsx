@@ -4,7 +4,7 @@ import { api, ApiError } from "./api";
 import { useWorkFeed } from "./WorkFeed";
 import { RunDetails } from "./RunDetails";
 import { dateTime, runStatus, sameRun, type RunTarget } from "./run-status";
-import { Button, Dialog, Disclosure, Facts, PageHeader, Panel } from "./ui";
+import { Button, Dialog, Disclosure, Facts, PageHeader, Panel, StatusWord } from "./ui";
 import type { WorkSummary } from "./work";
 
 import {
@@ -80,20 +80,20 @@ function WorkflowIndex({ agent, params, navigate, onExpired }: Props) {
                     {pauseNotice(item) && <small title={pauseNotice(item)}>{pauseNotice(item)}</small>}
                   </span>
                   <span>
-                    <b data-level={item.status === "paused" ? "unsure" : undefined}>
+                    <StatusWord level={item.status === "paused" ? "unsure" : undefined}>
                       {state(item)}
-                    </b>
+                    </StatusWord>
                     {why(item) && <small title={why(item)}>{why(item)}</small>}
                   </span>
                   <span>
-                    <b data-level={usage(item).atLimit ? "unsure" : undefined}>
+                    <StatusWord level={usage(item).atLimit ? "unsure" : undefined}>
                       {usage(item).label}
-                    </b>
+                    </StatusWord>
                     <small title={usage(item).detail}>{usage(item).detail}</small>
                   </span>
                   <span>
                     <span className="workflow-mobile-label">最近运行</span>
-                    <b>{item.lastTurn ? runStatus(item.lastTurn.outcome).label : "还没有运行"}</b>
+                    <StatusWord level={item.lastTurn && runStatus(item.lastTurn.outcome).level}>{item.lastTurn ? runStatus(item.lastTurn.outcome).label : "还没有运行"}</StatusWord>
                     {item.lastTurn?.at != null && <small title={dateTime(item.lastTurn.at)}>{dateTime(item.lastTurn.at)}</small>}
                   </span>
                 </a>
@@ -271,10 +271,10 @@ function WorkflowView({ agent, id, params, navigate, onExpired, works }: Props &
                   运行身份: identity(item),
                   创建人: item.createdBy.name,
                   今日用量: (
-                    <span data-level={usage(item).atLimit ? "unsure" : undefined}>
+                    <StatusWord level={usage(item).atLimit ? "unsure" : undefined}>
                       {usage(item).label}
                       <small>{usage(item).detail}</small>
-                    </span>
+                    </StatusWord>
                   ),
                   停止时间: item.stoppedAt != null ? dateTime(item.stoppedAt) : null,
                   停止人: item.stoppedBy?.name,
@@ -287,7 +287,7 @@ function WorkflowView({ agent, id, params, navigate, onExpired, works }: Props &
                 turns.map((t, i) => (
                   <div className="aoa-panel__row" key={i}>
                     <div className="aoa-panel__main">
-                      <b data-level={runStatus(t.outcome).level}>{runStatus(t.outcome).label}</b>
+                      <StatusWord level={runStatus(t.outcome).level}>{runStatus(t.outcome).label}</StatusWord>
                       <small>
                         {[
                           t.at === null ? null : dateTime(t.at),

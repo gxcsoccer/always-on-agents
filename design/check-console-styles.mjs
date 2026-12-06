@@ -1,3 +1,5 @@
+import { execFileSync } from "node:child_process";
+import selectorParser from "postcss-selector-parser";
 import { readdirSync, readFileSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -26,12 +28,23 @@ function inspect(report, file, context, property, value, line) {
   const statusPaint = names.some((name) =>
     /^--aoa-(?:accent(?:-dot|-soft)?|dot|warn(?:-soft)?|diff-del(?:-bg)?)$/.test(name),
   );
-  // Code-diff deletion samples and focus outlines have independent semantics in D49.
+  // A literal diff deletion and the focus treatment have their own semantics.
   const diff =
-    context.split(",").every((selector) => /\.diff-del\b/.test(selector)) &&
+    context.split(",").every((selector) => selector.trim() === ".diff-del") &&
     !names.some((name) => /^--aoa-(?:accent|dot|warn)/.test(name));
-  if (statusPaint && relative(root, file) !== "ui/status.css" && !diff)
-    report(relative(root, file) + " | " + context + " | use the shared status component", line);
+  const misplacedFocus =
+    names.includes("--aoa-focus") &&
+    !(
+      context
+        .split(",")
+        .every((selector) => /:focus(?:-visible|-within)?(?![\w-])/.test(selector)) &&
+      /^(?:outline(?:-color)?|box-shadow|border-color)$/.test(property)
+    );
+  if (misplacedFocus || (statusPaint && relative(root, file) !== "ui/status.css" && !diff))
+    report(
+      [relative(root, file), context, property + ": " + value, "reserved paint"].join(" | "),
+      line,
+    );
   const unknown = names.some((name) => name.startsWith("--aoa-") && !tokens.has(name));
   const literal = colorFunctions.test(visible) || names.some((name) => namedColors.has(name));
   const scaled = /^(?:font|font-size|font-weight|border(?:-[\w-]+)?-radius|z-index)$/.test(
@@ -63,6 +76,22 @@ function inspectScript(report, file, source) {
         relative(root, file) + " | console copy | use the workspace agent name",
         tree.getLineAndCharacterOfPosition(node.getStart()).line + 1,
       );
+    }
+    if (
+      ts.isCallExpression(node) &&
+      ts.isPropertyAccessExpression(node.expression) &&
+      node.expression.name.text === "setProperty"
+    ) {
+      const [property, value] = node.arguments;
+      if (property && value && ts.isStringLiteralLike(property) && ts.isStringLiteralLike(value))
+        inspect(
+          report,
+          file,
+          "setProperty",
+          property.text,
+          value.text,
+          tree.getLineAndCharacterOfPosition(node.getStart(tree)).line + 1,
+        );
     }
     if (ts.isPropertyAssignment(node) || ts.isJsxAttribute(node)) {
       const name = node.name.getText(tree).replace(/^["']|["']$/g, "");
@@ -112,13 +141,18 @@ export function selectorCount(sheet) {
   let count = 0;
   sheet.walkRules((rule) => {
     if (rule.parent?.type === "atrule" && rule.parent.name.endsWith("keyframes")) return;
-    count += rule.selectors.length;
+    const list = selectorParser().astSync(rule.selector);
+    count += list.nodes.length;
+    list.walkPseudos((pseudo) => {
+      // Count each additional alternative, including nested :is(), :not(), :has() and :where().
+      if (pseudo.nodes?.length > 1) count += pseudo.nodes.length - 1;
+    });
   });
   return count;
 }
 
 const templates = new Set(["ListPage", "FormPage", "DetailPanel", "ConversationPage"]);
-function checkRoutes(tree, report) {
+function checkRoutes(tree, report, { legacy = new Map(), capture = false, routeChrome = {} } = {}) {
   const app = tree.statements.find(
     (node) => ts.isFunctionDeclaration(node) && node.name?.text === "App",
   );
@@ -130,6 +164,14 @@ function checkRoutes(tree, report) {
     );
   function branches(node, accept) {
     if (ts.isParenthesizedExpression(node)) return branches(node.expression, accept);
+    if (ts.isJsxFragment(node)) {
+      for (const child of node.children) {
+        if (ts.isJsxText(child) && !child.text.trim()) continue;
+        const expr = ts.isJsxExpression(child) ? child.expression : child;
+        if (expr) branches(expr, accept);
+      }
+      return;
+    }
     if (ts.isConditionalExpression(node)) {
       branches(node.whenTrue, accept);
       branches(node.whenFalse, accept);
@@ -146,7 +188,23 @@ function checkRoutes(tree, report) {
     (node.openingElement ?? node).attributes?.properties.find((p) => p.name?.text === name)
       ?.initializer?.text;
   function route(node) {
-    if (!templates.has(tag(node))) issue(node);
+    const name = tag(node);
+    if (templates.has(name)) {
+      const attrs = (node.openingElement ?? node).attributes.properties;
+      const has = (key) => attrs.some((prop) => prop.name?.text === key && prop.initializer);
+      if (
+        attrs.some((prop) => prop.name?.text === "standalone") ||
+        (name !== "ConversationPage" && !has("headline")) ||
+        (name === "DetailPanel" && !has("onClose"))
+      )
+        issue(node);
+      return;
+    }
+    // Preserve an existing unmigrated leaf exactly. A new or changed leaf must use the template.
+    const key = node.getText(tree);
+    if (capture) legacy.set(key, (legacy.get(key) ?? 0) + 1);
+    else if (legacy.get(key) > 0) legacy.set(key, legacy.get(key) - 1);
+    else issue(node);
   }
   function shell(node) {
     if (tag(node) === "main" && attr(node, "className") === "workspace") {
@@ -155,8 +213,17 @@ function checkRoutes(tree, report) {
         const expr = ts.isJsxExpression(child) ? child.expression : child;
         if (expr)
           branches(expr, (leaf) => {
-            if (["Dialog.Portal", "WorkspaceToolbar"].includes(tag(leaf))) return;
-            if (tag(leaf) === "p" && attr(leaf, "role") === "alert") return;
+            const chrome =
+              tag(leaf) === "p" && attr(leaf, "role") === "alert" ? "p[role=alert]" : tag(leaf);
+            if (Object.hasOwn(routeChrome, chrome)) {
+              // Keep the drawer, toolbar and error announcement limited to their existing
+              // subtree. A screen inserted under an exempt tag still needs a template.
+              const signature = "chrome:" + leaf.getText(tree);
+              if (capture) legacy.set(signature, (legacy.get(signature) ?? 0) + 1);
+              else if (legacy.get(signature) > 0) legacy.set(signature, legacy.get(signature) - 1);
+              else issue(leaf);
+              return;
+            }
             route(leaf);
           });
       }
@@ -176,11 +243,12 @@ function checkRoutes(tree, report) {
   visit(app.body);
 }
 
-export function checkSource(file, source, report, budgets = {}) {
+export function checkSource(file, source, report, budgets, routes) {
   if (file.endsWith(".css")) {
     const sheet = postcss.parse(source, { from: file });
     const name = relative(root, file);
-    if (Object.hasOwn(budgets, name)) {
+    if (budgets && !Object.hasOwn(budgets, name)) report(name + " | missing stylesheet budget", 1);
+    if (budgets && Object.hasOwn(budgets, name)) {
       const count = selectorCount(sheet);
       if (count !== budgets[name])
         report(
@@ -209,47 +277,107 @@ export function checkSource(file, source, report, budgets = {}) {
       checkRoutes(
         ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX),
         report,
+        routes,
       );
   }
 }
 
-function walk(folder, report, budgets) {
+function* sources(folder) {
   for (const entry of readdirSync(folder, { withFileTypes: true })) {
     const file = join(folder, entry.name);
-    if (entry.isDirectory()) {
-      walk(file, report, budgets);
-      continue;
+    if (entry.isDirectory()) yield* sources(file);
+    else if (/\.(css|[jt]sx?)$/.test(entry.name)) yield file;
+  }
+}
+function git(...args) {
+  return execFileSync("git", args, {
+    cwd: root,
+    encoding: "utf8",
+    maxBuffer: 8 * 1024 * 1024,
+  }).trimEnd();
+}
+const prefix = "apps/console/src/";
+function previousBudgetFiles(base) {
+  const paths = git(
+    "ls-tree",
+    "-r",
+    "--full-tree",
+    "--name-only",
+    base,
+    "--",
+    ":(top)apps/console/src",
+  ).split("\n");
+  return paths.filter((path) => path.endsWith(".css")).map((path) => path.slice(prefix.length));
+}
+export function budgetProblem(name, count, previous) {
+  if (previous === undefined)
+    return /^ui\/[A-Za-z0-9-]+\.css$/.test(name) ? null : name + " | new stylesheets belong in ui/";
+  return count > previous ? name + " | exceeds merge-base selector count " + previous : null;
+}
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const config = JSON.parse(
+    readFileSync(new URL("console-style-exceptions.json", import.meta.url), "utf8"),
+  );
+  const { exceptions, selectorCounts, routeChrome } = config;
+  // PR CI supplies the immutable base SHA. Local checks use the integration tracking ref.
+  const base = git("merge-base", "HEAD", process.env.AOA_STYLE_BASE || "origin/github-integration");
+  const previous = new Set(previousBudgetFiles(base));
+  const legacy = new Map(),
+    problems = [],
+    allowed = new Set(exceptions);
+  const routeTree = ts.createSourceFile(
+    "main.tsx",
+    git("show", base + ":" + prefix + "main.tsx"),
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.TSX,
+  );
+  const chrome = ["Dialog.Portal", "WorkspaceToolbar", "p[role=alert]"];
+  if (
+    !routeChrome ||
+    Object.keys(routeChrome).length !== chrome.length ||
+    !chrome.every((key) => typeof routeChrome[key] === "string" && routeChrome[key].trim())
+  )
+    throw Error("Document each shell exemption and its reason in routeChrome.");
+  checkRoutes(routeTree, () => {}, { capture: true, legacy, routeChrome });
+  const seen = new Set();
+  for (const file of sources(root)) {
+    const name = relative(root, file);
+    const priorPaint = new Set();
+    if (name.endsWith(".css")) {
+      seen.add(name);
+      const budget = selectorCounts?.[name];
+      if (!Number.isInteger(budget) || budget < 0)
+        problems.push("Missing selector budget for " + name);
+      let prior;
+      if (previous.has(name)) {
+        const source = git("show", base + ":" + prefix + name);
+        prior = selectorCount(postcss.parse(source));
+        checkSource(file, source, (entry) => priorPaint.add(entry));
+      }
+      const issue = budgetProblem(name, budget, prior);
+      if (issue) problems.push(issue);
     }
-    if (!/\.(css|[jt]sx?)$/.test(entry.name)) continue;
     checkSource(
       file,
       readFileSync(file, "utf8"),
-      (entry, line) => report(file, entry, line),
-      budgets,
+      (entry, line) => {
+        if (
+          !entry.endsWith(" | reserved paint") ||
+          !priorPaint.has(entry) ||
+          !allowed.delete(entry)
+        )
+          problems.push(file + ":" + line + " " + entry);
+      },
+      selectorCounts,
+      { legacy, routeChrome },
     );
   }
-}
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const { exceptions, selectorCounts } = JSON.parse(
-    readFileSync(new URL("console-style-exceptions.json", import.meta.url), "utf8"),
-  );
-  const allowed = new Set(exceptions);
-  const problems = [];
-  for (const path of ["style.css", "components/components.css"]) {
-    if (!Number.isInteger(selectorCounts?.[path]) || selectorCounts[path] < 0) {
-      problems.push("Missing selector budget for " + path);
-    }
-  }
-  walk(
-    root,
-    (file, entry, line) => {
-      if (!allowed.delete(entry)) problems.push(file + ":" + line + " " + entry);
-    },
-    selectorCounts,
-  );
+  for (const name of Object.keys(selectorCounts))
+    if (!seen.has(name)) problems.push("Remove stale selector budget for " + name);
   for (const unused of allowed) problems.push("Remove obsolete exception: " + unused);
   if (problems.length) {
     console.error(problems.join("\n"));
     process.exitCode = 1;
-  } else console.log("Console styles use Moon tokens.");
+  } else console.log("Console styles and route changes agree with the merge base.");
 }

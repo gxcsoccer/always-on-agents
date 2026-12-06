@@ -1,3 +1,4 @@
+import { Chat, type Message } from "../Chat";
 import { useState } from "react";
 import {
   Button,
@@ -7,14 +8,18 @@ import {
   RecordRow,
   AccountabilityLine,
   StatusWord,
+  FormPage,
+  ConversationPage,
+  PanelValue,
+  Surface,
 } from "../ui";
 
 // Example values belong to the component gallery and never enter a workspace response.
-export function PageTemplates() {
+function ListExample() {
   const [selected, select] = useState<"scan" | "release" | null>(null);
   const scan = selected === "scan";
   return (
-    <div style={{ display: "flex", height: "100dvh" }}>
+    <div style={{ display: "flex", height: "100%" }}>
       <ListPage headline="有 1 个定时任务等你确认" summary="这个仓库的读取需要你确认。">
         <ListRow
           title="检查未关闭的 Issue 和 PR"
@@ -53,5 +58,150 @@ export function PageTemplates() {
         </DetailPanel>
       )}
     </div>
+  );
+}
+
+function FormExample() {
+  const [name, setName] = useState("发布巡检");
+  const [draft, edit] = useState(name);
+  return (
+    <FormPage headline="你可以修改这个工作区的名称" summary="保存后可以在这里核对新名称。">
+      <form
+        className="aoa-panel"
+        onSubmit={(e) => {
+          e.preventDefault();
+          setName(draft.trim());
+        }}
+      >
+        <header className="template-object-head">
+          <strong>工作区</strong>
+        </header>
+        <PanelValue label="当前名称" value={name} />
+        <PanelValue
+          label="新名称"
+          value={<input aria-label="新名称" value={draft} onChange={(e) => edit(e.target.value)} />}
+        />
+        <div className="aoa-panel__row">
+          <Button type="submit" disabled={!draft.trim() || name === draft.trim()}>
+            保存名称
+          </Button>
+        </div>
+      </form>
+    </FormPage>
+  );
+}
+function ConversationExample() {
+  const [startedAt] = useState(() => Date.now() - 7000);
+  const run = {
+    scope: "web",
+    turn_id: "example",
+    started_at: startedAt,
+    ended_at: startedAt + 7000,
+    outcome: "delivered",
+    reason_code: "channel_accepted",
+  } as const;
+  const [messages, setMessages] = useState<Message[]>([
+    {
+      id: "example-request",
+      author: "person",
+      text: "下一次巡检几点开始？",
+      at: startedAt,
+      seq: 1,
+      run,
+    },
+    {
+      id: "example-reply",
+      author: "agent",
+      text: "明早八点半开始。",
+      at: startedAt + 7000,
+      seq: 2,
+      run,
+    },
+  ]);
+  const [inspect, open] = useState(false);
+  return (
+    <>
+      <ConversationPage>
+        <Chat
+          name="安溥"
+          avatar=""
+          messages={messages}
+          active
+          pending={[]}
+          works={[]}
+          openWork={() => {}}
+          openRun={() => open(true)}
+          send={async (text, id) => {
+            setMessages((history) => [
+              ...history,
+              { id, author: "person", text, at: Date.now(), seq: history.length + 1 },
+            ]);
+          }}
+        />
+      </ConversationPage>
+      {inspect && (
+        <DetailPanel
+          headline="回复已送达"
+          summary="网页会话收到这条回复。"
+          onClose={() => open(false)}
+        >
+          <RecordRow time="7 秒">发送回复</RecordRow>
+        </DetailPanel>
+      )}
+    </>
+  );
+}
+export function PageTemplates() {
+  const params = new URLSearchParams(location.search);
+  const sample = params.get("templates") || "list";
+  const dark = params.get("theme") === "dark";
+  const url = (page: string, night: boolean) =>
+    "?" + new URLSearchParams({ templates: page, theme: night ? "dark" : "light" });
+  return (
+    <Surface theme={dark ? "dark" : "light"}>
+      <div
+        style={{
+          height: "100dvh",
+          display: "flex",
+          flexDirection: "column",
+          background: "var(--aoa-panel)",
+          color: "var(--aoa-ink)",
+        }}
+      >
+        <nav aria-label="模板预览" className="template-detail-bar">
+          <div>
+            {[
+              ["list", "列表与详情"],
+              ["form", "设置"],
+              ["conversation", "对话"],
+            ].map(([id, label]) => (
+              <a
+                key={id}
+                className="aoa-link"
+                href={url(id, dark)}
+                aria-current={sample === id ? "page" : undefined}
+                style={{ marginInlineEnd: "var(--aoa-space-3)" }}
+              >
+                {label}
+              </a>
+            ))}
+          </div>
+          <a className="aoa-link" href={url(sample, !dark)}>
+            {dark ? "浅色" : "深色"}
+          </a>
+        </nav>
+        <div style={{ display: "flex", minHeight: 0, flex: 1 }}>
+          {sample === "form" ? (
+            <FormExample />
+          ) : sample === "conversation" ? (
+            <ConversationExample />
+          ) : (
+            <div style={{ width: "100%" }}>
+              <ListExample />
+            </div>
+          )}
+        </div>
+      </div>
+    </Surface>
   );
 }

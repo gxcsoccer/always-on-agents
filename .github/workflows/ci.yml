@@ -14,6 +14,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         id: node
@@ -22,6 +24,8 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm check:styles
+        env:
+          AOA_STYLE_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
       - run: pnpm typecheck
       - run: pnpm console:build
       # brand/spec/moon.css and design/nsh-theme.json are generated from design/tokens.json

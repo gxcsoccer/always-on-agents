@@ -8,7 +8,7 @@ import "./templates.css";
 
 type PageProps = {
   children: ReactNode;
-  headline?: ReactNode;
+  headline: ReactNode;
   summary?: ReactNode;
   actions?: ReactNode;
   tabs?: ReactNode;
@@ -38,9 +38,7 @@ export function ListPage(props: PageProps) {
   );
 }
 
-export function FormPage({ standalone, ...props }: PageProps & { standalone?: boolean }) {
-  // Login and invitations already provide their own single-task landmark.
-  if (standalone) return <div data-template="form">{props.children}</div>;
+export function FormPage(props: PageProps) {
   return (
     <section className="aoa template-page" data-template="form">
       <PageContent {...props} />
@@ -57,7 +55,7 @@ export function ConversationPage({ children, hidden }: { children: ReactNode; hi
 }
 
 type DetailProps = PageProps & {
-  onClose?: () => void;
+  onClose: () => void;
   footer?: ReactNode;
   accountability?: ReactNode;
 };
@@ -71,7 +69,6 @@ function subscribeDock(change: () => void) {
   return () => media.removeEventListener("change", change);
 }
 const neverDock = () => false;
-const noopSubscription = () => () => {};
 const isDocked = () => dockMedia().matches;
 export function DetailPanel({
   headline,
@@ -84,31 +81,27 @@ export function DetailPanel({
 }: DetailProps) {
   const id = useId();
   const [opener] = useState(() =>
-    onClose && document.activeElement instanceof HTMLElement ? document.activeElement : null,
+    typeof document !== "undefined" && document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : null,
   );
-  const docked = useSyncExternalStore(
-    onClose ? subscribeDock : noopSubscription,
-    onClose ? isDocked : neverDock,
-    neverDock,
-  );
+  const docked = useSyncExternalStore(subscribeDock, isDocked, neverDock);
   const closeButton = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     if (docked) closeButton.current?.focus({ preventScroll: true });
   }, [docked]);
   const close = () => {
-    onClose?.();
+    onClose();
     opener?.focus();
   };
   const content = (
     <>
-      {onClose && (
-        <div className="template-detail-bar">
-          <span>详情</span>
-          <button type="button" ref={closeButton} onClick={close} aria-label="关闭详情">
-            <WorkbenchIcon name="close" />
-          </button>
-        </div>
-      )}
+      <div className="template-detail-bar">
+        <span>详情</span>
+        <button type="button" ref={closeButton} onClick={close} aria-label="关闭详情">
+          <WorkbenchIcon name="close" />
+        </button>
+      </div>
       <div className="template-detail-body">
         {headline && (
           <header className="template-head">
@@ -123,13 +116,6 @@ export function DetailPanel({
       {footer && <footer className="template-detail-footer">{footer}</footer>}
     </>
   );
-  // A routed workbench already owns its toolbar and scrollable process/trace panes.
-  if (!onClose)
-    return (
-      <section className="template-detail-route" data-template="detail">
-        {headline || footer || accountability ? content : children}
-      </section>
-    );
   if (docked)
     return (
       <aside
