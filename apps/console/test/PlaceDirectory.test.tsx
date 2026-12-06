@@ -1,9 +1,11 @@
+import { ApiError } from "../src/api";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { directoryFixtures } from "../../../test/fixtures/channel-directory";
 import type { PlacesPage } from "../../../src/channel-directory-types";
 import {
+  directoryRetryAt,
   DirectoryNotice,
   DirectoryScope,
   PlaceView,
@@ -102,6 +104,47 @@ it("discards a late page from the previous viewer", async () => {
   await act(async () => finish(ok(directoryFixtures.severalGroups.places)));
   expect(host.textContent).toContain("我的网页会话");
   expect(host.textContent).not.toContain("产品讨论");
+});
+it("limits the directory wait and ignores invalid Retry-After values", () => {
+  const now = Date.UTC(2026, 11, 6);
+  for (const [header, seconds] of [[null, 10], ["3.5", 10], ["forever", 10], ["9999", 60],
+    [new Date(now + 7000).toUTCString(), 7]] as const) {
+    expect(directoryRetryAt(new ApiError(429, "later", undefined, header), now)).toBe(now + seconds * 1000);
+  }
+});
+it("starts a new wait on a second 429 and clears the notice on viewer switch", async () => {
+  const limited = (seconds: number) => new Response("{}", { status: 429, headers: { "Retry-After": String(seconds) } });
+  http.mockResolvedValueOnce(limited(1)).mockResolvedValueOnce(limited(4));
+  await act(async () => root.render(<Directory viewer="one" />));
+  await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+  await act(async () => host.querySelector("button")!.click());
+  expect(host.querySelector("button")!.textContent).toBe("4 秒后重试");
+  await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+  expect(host.querySelector("button")!.textContent).toBe("1 秒后重试");
+  expect(host.querySelector("button")!.disabled).toBe(true);
+  expect(host.querySelector('[role="alert"]')!.textContent).not.toContain("秒");
+  http.mockResolvedValueOnce(ok({ items: [] }));
+  await act(async () => root.render(<Directory viewer="two" />));
+  expect(host.textContent).not.toContain("重试");
+});
+it("counts down the server delay and shows retry progress until the refetch finishes", async () => {
+  http.mockResolvedValueOnce(new Response("{}", { status: 429, headers: { "Retry-After": "3" } }));
+  await act(async () => root.render(<Directory viewer="member" />));
+  const button = host.querySelector("button")!;
+  expect(button.textContent).toBe("3 秒后重试");
+  await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+  expect(button.textContent).toBe("2 秒后重试");
+  expect(button.disabled).toBe(true);
+  await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+  expect(button.disabled).toBe(false);
+  let finish!: (response: Response) => void;
+  http.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+  await act(async () => button.click());
+  expect(button.textContent).toBe("正在重试…");
+  expect(button.disabled).toBe(true);
+  await act(async () => finish(ok(directoryFixtures.severalGroups.places)));
+  expect(host.textContent).toContain("客户支持");
+  expect(http).toHaveBeenCalledTimes(2);
 });
 it("requests bindings only for the visible handle and leaves group history read-only", async () => {
   const sample = directoryFixtures.severalGroups;

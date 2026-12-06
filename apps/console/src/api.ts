@@ -3,6 +3,7 @@ export class ApiError extends Error {
     readonly status: number,
     message: string,
     readonly retryAt?: number,
+    readonly retryAfterHeader?: string | null,
   ) {
     super(message);
   }
@@ -34,6 +35,7 @@ export async function apiResponse<T>(
       (typeof body.error === "string" ? body.error : body.error?.message) ||
         "暂时无法访问工作台，请重试。",
       Number.isSafeInteger(body.retry_at) ? body.retry_at : undefined,
+      response.headers.get("Retry-After"),
     );
   return { data: body, headers: response.headers };
 }

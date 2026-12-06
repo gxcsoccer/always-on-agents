@@ -18,6 +18,18 @@ export function placePath(base: string, cursor?: string, place?: string) {
   return base + "?" + query;
 }
 
+export function directoryRetryAt(error: ApiError, now: number): number {
+  const raw = error.retryAfterHeader?.trim() ?? "";
+  let delay = 10_000;
+  if (error.retryAt !== undefined) delay = error.retryAt - now;
+  else if (/^\d+$/.test(raw)) delay = Number(raw) * 1000;
+  else if (raw) {
+    const date = new Date(raw);
+    if (Number.isFinite(date.getTime()) && date.toUTCString() === raw) delay = date.getTime() - now;
+  }
+  return now + Math.min(60_000, Math.max(0, delay));
+}
+
 // Only the last page returned for this viewer is displayed. A later, partial or failed
 // proof must not leave previously visible groups and their names in the sidebar.
 export function useDirectoryPage<T>(
@@ -31,9 +43,13 @@ export function useDirectoryPage<T>(
     data?: T;
     status?: number;
     retryAt?: number;
+    retrying?: boolean;
   }>();
   const [revision, setRevision] = useState(0);
-  const retry = useCallback(() => setRevision((v) => v + 1), []);
+  const retry = useCallback(() => {
+    setState((previous) => previous?.key === key ? { ...previous, retrying: true } : previous);
+    setRevision((v) => v + 1);
+  }, [key]);
   useEffect(() => {
     if (!path || !viewer) {
       setState(undefined);
@@ -61,7 +77,7 @@ export function useDirectoryPage<T>(
       } catch (error) {
         if (controller.signal.aborted) return;
         const status = error instanceof ApiError ? error.status : 503;
-        retryAfter = status === 429 ? Date.now() + 10_000 : 0;
+        retryAfter = error instanceof ApiError && status === 429 ? directoryRetryAt(error, Date.now()) : 0;
         setState({ key, status, retryAt: retryAfter || undefined });
         if (status === 401) expired();
       } finally {
@@ -87,16 +103,24 @@ export function useDirectoryPage<T>(
 }
 export type DirectoryRead = ReturnType<typeof useDirectoryPage<PlacesPage>>;
 
-function Retry({ retryAt, retry }: { retryAt?: number; retry: () => void }) {
+function Retry({ read }: { read: Pick<DirectoryRead, "retryAt" | "retry" | "retrying"> }) {
+  const { retryAt, retrying, retry } = read;
   const [now, tick] = useState(Date.now);
   useEffect(() => {
     if (!retryAt) return;
-    const timer = setTimeout(() => tick(Date.now()), Math.max(0, retryAt - Date.now()) + 1);
+    let timer: ReturnType<typeof setTimeout>;
+    function update() {
+      const time = Date.now();
+      tick(time);
+      if (time < retryAt!) timer = setTimeout(update, Math.min(1000, retryAt! - time));
+    }
+    update();
     return () => clearTimeout(timer);
   }, [retryAt]);
+  const remaining = Math.max(0, Math.ceil(((retryAt ?? 0) - now) / 1000));
   return (
-    <button type="button" onClick={retry} disabled={!!retryAt && now < retryAt}>
-      重试
+    <button type="button" onClick={retry} disabled={retrying || remaining > 0}>
+      {retrying ? "正在重试…" : remaining ? remaining + " 秒后重试" : "重试"}
     </button>
   );
 }
@@ -108,7 +132,7 @@ export function DirectoryScope({ read }: { read: DirectoryRead }) {
       {page?.notices?.includes("large_groups_omitted") && <p>部分大群暂不在这里显示</p>}
       {page?.incomplete && (
         <p>
-          部分会话暂时无法确认。 <Retry retry={read.retry} />
+          部分会话暂时无法确认。 <Retry read={read} />
         </p>
       )}
     </div>
@@ -130,9 +154,7 @@ export function DirectoryNotice({
   return (
     <div className="directory-notice">
       {read.status && read.status !== 404 && (
-        <p role="alert">
-          暂时无法读取会话。 <Retry retry={read.retry} retryAt={read.retryAt} />
-        </p>
+        <p><span role="alert">暂时无法读取会话。</span> <Retry read={read} /></p>
       )}
       {cursor && read.status === 404 && <p>此页已不可用。</p>}
       <div>
@@ -194,14 +216,9 @@ export function PlaceView({
             <p className="place-history">这里暂未展示这个会话的历史消息。</p>
             <Panel title="此处的工作流">
               {read.status ? (
-                <p role="alert">
-                  {read.status === 404 ? (
-                    "此页已不可用。"
-                  ) : (
-                    <>
-                      暂时无法读取工作流。 <Retry retry={read.retry} retryAt={read.retryAt} />
-                    </>
-                  )}
+                <p>
+                  <span role="alert">{read.status === 404 ? "此页已不可用。" : "暂时无法读取工作流。"}</span>
+                  {read.status !== 404 && <> <Retry read={read} /></>}
                 </p>
               ) : !data ? (
                 <p role="status">正在读取工作流…</p>
@@ -223,7 +240,7 @@ export function PlaceView({
                   )}
                   {data.incomplete && (
                     <p>
-                      部分工作流暂时无法确认。 <Retry retry={read.retry} />
+                      部分工作流暂时无法确认。 <Retry read={read} />
                     </p>
                   )}
                 </>
