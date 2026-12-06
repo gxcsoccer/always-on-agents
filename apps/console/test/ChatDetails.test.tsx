@@ -1,0 +1,71 @@
+import { act } from "react";
+import { createRoot } from "react-dom/client";
+import { expect, it, vi } from "vitest";
+import { Chat, type Message } from "../src/Chat";
+import type { WorkSummary } from "../src/work";
+
+it("opens the run panel once even when the reply also has a work result, and preserves the legacy work link", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  const run = {
+    scope: "web",
+    turn_id: "turn",
+    started_at: 1,
+    ended_at: 2001,
+    outcome: "delivered",
+    reason_code: "channel_accepted",
+  } as const;
+  const reply: Message = { id: "reply", seq: 1, at: 2001, author: "agent", text: "已发出。", run };
+  const work: WorkSummary = {
+    id: "work",
+    title: "回归摘要",
+    state: "已完成",
+    author: "你",
+    place: "网页",
+    worker: "",
+    updatedAt: 2001,
+    needsMe: false,
+    message: null,
+    askMessage: null,
+    resultMessage: reply.id,
+    replies: [reply.id],
+  };
+  const openRun = vi.fn(),
+    openWork = vi.fn();
+  const render = (message: Message) =>
+    act(async () =>
+      root.render(
+        <Chat
+          active={false}
+          name="工作伙伴"
+          avatar=""
+          messages={[message]}
+          pending={[]}
+          works={[work]}
+          openWork={openWork}
+          openRun={openRun}
+          send={vi.fn()}
+        />,
+      ),
+    );
+  try {
+    await render(reply);
+    const row = host.querySelector("article")!;
+    const actions = Array.from(row.querySelectorAll("button")).filter(
+      (b) => b.getAttribute("aria-label") !== "引用回复",
+    );
+    expect(actions.map((b) => b.textContent)).toEqual(["详情"]);
+    await act(async () => actions[0].click());
+    expect(openRun.mock.calls[0][0]).toEqual(run);
+    expect(openWork).not.toHaveBeenCalled();
+    await render({ ...reply, run: null });
+    await act(async () =>
+      host.querySelector<HTMLButtonElement>('button[aria-label="查看工作结果，回归摘要"]')!.click(),
+    );
+    expect(openWork).toHaveBeenCalledWith("work");
+  } finally {
+    await act(async () => root.unmount());
+    vi.unstubAllGlobals();
+  }
+});

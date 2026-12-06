@@ -1,3 +1,4 @@
+import { Filters } from "./ui";
 import { useEffect, useRef, useState } from "react";
 import { WorkbenchIcon } from "./components/WorkbenchIcon";
 import { Prose } from "./Prose";
@@ -380,27 +381,42 @@ export function WorkPage({
 
 export function WorkList({
   rows,
+  issuesOnly,
+  filter,
   page,
   changePage,
   open,
   chat,
 }: {
   rows: WorkSummary[];
+  issuesOnly: boolean;
+  filter: (issues: boolean) => void;
   chat: () => void;
   page: number;
   changePage: (page: number) => void;
   open: (id: string) => void;
 }) {
-  const pages = Math.ceil(rows.length / WORK_PAGE_SIZE);
+  const issues = rows.filter((work) => ["fail", "unsure"].includes(attentionFor(work) ?? ""));
+  const shown = issuesOnly ? issues : rows;
+  const pages = Math.ceil(shown.length / WORK_PAGE_SIZE);
   const current = Math.min(page, Math.max(0, pages - 1));
   const start = current * WORK_PAGE_SIZE;
   return (
     <section className="aoa work-list" aria-labelledby="workspace-title">
-      <p className="list-scope">
-        与我有关 <span>{rows.length}</span>
-      </p>
+      <div className="work-list-filters">
+        <Filters
+          label="工作筛选"
+          value={issuesOnly ? "issues" : "all"}
+          options={[
+            { value: "all", label: "与我有关" },
+            { value: "issues", label: "需排查" },
+          ]}
+          onChange={(value) => filter(value === "issues")}
+        />
+        <span>当前网页私聊 · {shown.length} 件</span>
+      </div>
       <WorkRows
-        rows={rows.slice(start, start + WORK_PAGE_SIZE).map((w) => ({
+        rows={shown.slice(start, start + WORK_PAGE_SIZE).map((w) => ({
           id: w.id,
           title: w.title,
           note: [w.worker, w.author].filter(Boolean).join(" · "),
@@ -415,9 +431,19 @@ export function WorkList({
         onOpen={(row) => open(row.id)}
         empty={
           <EmptyState
-            title="还没有工作"
-            reason="在对话里，把第一件事交给它。"
-            action={<Button onClick={chat}>去对话</Button>}
+            title={issuesOnly ? "当前没有需排查的工作" : "还没有工作"}
+            reason={
+              issuesOnly
+                ? "这里显示失败、失去联系或等待启动回执的工作。"
+                : "在对话里，把第一件事交给它。"
+            }
+            action={
+              issuesOnly ? (
+                <Button onClick={() => filter(false)}>查看全部工作</Button>
+              ) : (
+                <Button onClick={chat}>去对话</Button>
+              )
+            }
           />
         }
       />

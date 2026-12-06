@@ -1,4 +1,4 @@
-import { webRooms } from "../workspace";
+import { workspaceRooms } from "../workspace";
 import { MoonGallery } from "./MoonGallery";
 import { useState } from "react";
 import { createRoot } from "react-dom/client";
@@ -49,7 +49,18 @@ function ShellExample() {
       <aside className="aoa" id="preview-sidebar" data-compact={compact} aria-label="示例导航">
         <WorkspaceSidebar
           viewer={demoViewer}
-          rooms={webRooms(agent)}
+          rooms={workspaceRooms(agent, [], (id) => "/a/" + agent?.id + "?place=" + id)}
+          works={[]}
+          openDirectory={() => navigate("/a/" + agent?.id)}
+          directory={{ retry: () => {} }}
+          expand={() => collapse(false)}
+          toggle={
+            <SidebarToggle
+              controls="preview-sidebar"
+              expanded={!compact}
+              onToggle={() => collapse((value) => !value)}
+            />
+          }
           path={path}
           agent={agent}
           area={area}
@@ -59,17 +70,7 @@ function ShellExample() {
         />
       </aside>
       <div>
-        <WorkspaceToolbar
-          title={title}
-          context={agent?.name}
-          navigation={
-            <SidebarToggle
-              controls="preview-sidebar"
-              expanded={!compact}
-              onToggle={() => collapse((value) => !value)}
-            />
-          }
-        />
+        <WorkspaceToolbar title={title} context={agent?.name} navigation={null} />
       </div>
     </div>
   );

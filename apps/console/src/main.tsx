@@ -1,3 +1,11 @@
+import type { PlacesPage } from "../../../src/channel-directory-types";
+import {
+  PlaceView,
+  DirectoryNotice,
+  useDirectoryPage,
+  placeKinds,
+  placePath,
+} from "./PlaceDirectory";
 import { ChatIdentityPanel } from "./ChatIdentityPanel";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
@@ -21,7 +29,7 @@ import { GitHubSettings, MyAuthorizations } from "./ChannelAccess";
 import { Workflows } from "./Workflows";
 import { workflowPageTitle } from "./workflow-display";
 import { Members } from "./Members";
-import { canManageAgent, roleName, webRooms, type Agent, type Viewer } from "./workspace";
+import { canManageAgent, roleName, workspaceRooms, type Agent, type Viewer } from "./workspace";
 import { Login } from "./Login";
 import { api, ApiError } from "./api";
 
@@ -32,7 +40,7 @@ import { SidebarToggle } from "./components/SidebarToggle";
 import { IconButton } from "./components/IconButton";
 import { WorkList } from "./WorkPage";
 import { WorkView, useWorkFeed } from "./WorkFeed";
-import { attentionFor, type WorkSummary } from "./work";
+import { type WorkSummary } from "./work";
 
 interface Page {
   messages: Message[];
@@ -289,6 +297,7 @@ function Conversation({
             openMerged={openRun}
             close={closeRun}
             works={linkedWorks}
+            openWork={openWork}
             openTechnical={openTechnical}
             openRepository={(repository) => openRepository(target, repository)}
             onRead={updateRun}
@@ -390,6 +399,26 @@ function App() {
   );
   const workflowsPage = route?.[2]?.startsWith("/workflows") ?? false;
   const worksPage = route?.[2]?.startsWith("/works") ?? false;
+  const base = agent ? "/a/" + agent.id : "";
+  const directoryRoute = !!agent && !route?.[2] && (params.has("places") || params.has("place"));
+  const directoryCursor = directoryRoute ? params.get("directoryPage") || undefined : undefined;
+  const directory = useDirectoryPage<PlacesPage>(
+    viewer?.email,
+    agent && !inSettings
+      ? "agents/" +
+          agent.id +
+          "/places" +
+          (directoryCursor ? "?" + new URLSearchParams({ cursor: directoryCursor }) : "")
+      : null,
+    refreshIdentity,
+  );
+  const places = directory.data?.items ?? [];
+  const place = directoryRoute ? places.find((p) => p.id === params.get("place")) : undefined;
+  const roomPath = (id: string) => placePath(base, directoryCursor, id);
+  const rooms = workspaceRooms(agent, places, roomPath);
+  const openDirectory = (cursor?: string) => navigate(placePath(base, cursor));
+  const privateChat = !!agent && !inSettings && !worksPage && !workflowsPage && !directoryRoute;
+  const issuesOnly = params.get("status") === "issues";
   const workId = route?.[3];
   const feed = useWorkFeed<{ works: WorkSummary[] }>(
     agent
@@ -401,11 +430,13 @@ function App() {
     refreshIdentity,
   );
   const works = feed.data?.works ?? [];
-  const waitingCount = works.filter((work) => attentionFor(work) === "wait").length;
+  const waitingCount = works.filter((work) => work.needsMe).length;
   const openWork = (id: string) => navigate("/a/" + agent!.id + "/works/" + encodeURIComponent(id));
   const allWorks = () => navigate("/a/" + agent!.id + "/works");
   const setListPage = (page: number) =>
-    navigate("/a/" + agent!.id + "/works" + (page ? "?page=" + page : ""));
+    navigate(
+      base + "/works" + (issuesOnly ? "?status=issues&page=" + page : page ? "?page=" + page : ""),
+    );
   const canManage = canManageAgent(agent);
   useEffect(() => {
     if (viewer && !invite && path === "/" && viewer.agents.length) {
@@ -491,27 +522,36 @@ function App() {
         : worksPage
           ? "works"
           : "chat";
-  const side = (compact: boolean) => (
+  const side = (compact: boolean, mobile = false) => (
     <WorkspaceSidebar
       viewer={viewer}
       agent={agent}
       compact={compact}
       area={area}
       membersPage={membersPage}
-      path={path.replace(/\/$/, "")}
-      rooms={webRooms(agent)}
+      key={viewer.email + "/" + base}
+      path={place ? roomPath(place.id) : directoryRoute ? address : path.replace(/\/$/, "")}
+      rooms={rooms}
+      works={works}
+      directory={directory}
+      directoryCursor={directoryCursor}
+      openDirectory={openDirectory}
+      toggle={
+        !mobile && (
+          <SidebarToggle
+            controls="workspace-sidebar"
+            expanded={!collapsed}
+            onToggle={() => collapse((v) => !v)}
+          />
+        )
+      }
+      expand={() => collapse(false)}
       waitingCount={waitingCount}
       navigate={navigate}
     />
   );
   const navigation = (
     <>
-      <SidebarToggle
-        className="desktop-toggle"
-        controls="workspace-sidebar"
-        expanded={!collapsed}
-        onToggle={() => collapse((value) => !value)}
-      />
       <Dialog.Trigger asChild>
         <IconButton className="sidebar-toggle mobile-toggle" label="打开导航">
           <WorkbenchIcon name="sidebar" />
@@ -519,27 +559,29 @@ function App() {
       </Dialog.Trigger>
     </>
   );
-  const pageTitle = workflowsPage
-    ? workflowPageTitle
-    : area === "chat"
-      ? "对话"
-      : area === "works"
-        ? "全部工作"
-        : area === "settings"
-          ? githubSettings
-            ? "设置 · 渠道 · GitHub"
-            : authorizations
-              ? "设置 · 我的授权"
-              : accountSettings
-                ? "设置 · 账号"
-                : settingsHome
-                  ? "设置"
-                  : canManage
-                    ? "成员"
-                    : "成员管理"
-          : path.startsWith("/a/")
-            ? "无法打开此 agent"
-            : "我的 agent";
+  const pageTitle = directoryRoute
+    ? (place?.name ?? (params.has("place") ? "会话" : "会话目录"))
+    : workflowsPage
+      ? workflowPageTitle
+      : area === "chat"
+        ? agent!.name
+        : area === "works"
+          ? "全部工作"
+          : area === "settings"
+            ? githubSettings
+              ? "设置 · 渠道 · GitHub"
+              : authorizations
+                ? "设置 · 我的授权"
+                : accountSettings
+                  ? "设置 · 账号"
+                  : settingsHome
+                    ? "设置"
+                    : canManage
+                      ? "成员"
+                      : "成员管理"
+            : path.startsWith("/a/")
+              ? "无法打开此 agent"
+              : "我的 agent";
   return (
     <Dialog.Root open={drawer} onOpenChange={openDrawer}>
       <div className={"shell" + (collapsed ? " collapsed" : "")}>
@@ -560,21 +602,15 @@ function App() {
               <Dialog.Close className="drawer-close" aria-label="关闭导航">
                 <WorkbenchIcon name="close" />
               </Dialog.Close>
-              {side(false)}
+              {side(false, true)}
             </Dialog.Content>
           </Dialog.Portal>
           {!(agent && workId) && (
             <WorkspaceToolbar
               navigation={navigation}
               title={pageTitle}
-              context={agent?.name}
-              action={
-                area === "chat" &&
-                !workflowsPage && (
-                  <button className="chat-all" onClick={allWorks}>
-                    全部工作{feed.data && " " + works.length}
-                  </button>
-                )
+              context={
+                privateChat ? "网页私聊" : place ? placeKinds[place.channel] + " · 只读" : undefined
               }
             />
           )}
@@ -583,7 +619,39 @@ function App() {
               {error}
             </p>
           )}
-          {agent && workflowsPage ? (
+          {agent && directoryRoute ? (
+            params.has("place") ? (
+              <PlaceView
+                key={viewer.email + "/" + agent.id + "/" + params.get("place")}
+                viewer={viewer.email}
+                agent={agent.id}
+                place={place}
+                expired={refreshIdentity}
+                unavailable={() => openDirectory()}
+                loading={!directory.data && !directory.status}
+              />
+            ) : (
+              <section className="aoa place-page">
+                <Panel title="会话">
+                  {rooms.map((room) => (
+                    <PanelRow
+                      key={room.path}
+                      title={room.name}
+                      description={room.channelName}
+                      action={<Button onClick={() => navigate(room.path)}>打开</Button>}
+                    />
+                  ))}
+                  {!directory.data && !directory.status && <p role="status">正在读取会话…</p>}
+                </Panel>
+                <DirectoryNotice
+                  read={directory}
+                  cursor={directoryCursor}
+                  first={() => openDirectory()}
+                  next={openDirectory}
+                />
+              </section>
+            )
+          ) : agent && workflowsPage ? (
             <Workflows
               key={viewer.email + "/" + agent.id}
               agent={agent.id}
@@ -726,6 +794,10 @@ function App() {
                   <WorkList
                     chat={() => navigate("/a/" + agent.id)}
                     rows={works}
+                    issuesOnly={issuesOnly}
+                    filter={(issues) =>
+                      navigate(base + "/works" + (issues ? "?status=issues" : ""))
+                    }
                     page={listPage}
                     changePage={setListPage}
                     open={openWork}
@@ -750,11 +822,11 @@ function App() {
             </section>
           )}
           {agent && (
-            <div className="conversation-pane" hidden={inSettings || worksPage || workflowsPage}>
+            <div className="conversation-pane" hidden={!privateChat}>
               <Conversation
                 key={viewer.email + "/" + agent.id}
                 agent={agent}
-                active={!inSettings && !worksPage && !workflowsPage}
+                active={privateChat}
                 target={
                   params.get("turn") && params.get("scope")
                     ? { turn_id: params.get("turn")!, scope: params.get("scope")! }
