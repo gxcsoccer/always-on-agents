@@ -173,7 +173,8 @@ export async function consoleTimer(
   const member = (requireMembership = action) => directory
     ? true
     : timerAudience(env, viewer, scope, origin, authority, named, requireMembership, !detail);
-  if (detail) {
+  // Repository probes use the viewer’s credentials, even for a list summary.
+  if (detail || summary?.repositories.length) {
     const access = await member();
     if (access === "unknown") return "unavailable" as const;
     if (!access) return;
@@ -446,7 +447,8 @@ export async function resumeTimer(
     if (prior !== undefined) return prior === request ? "resumed" : "conflict";
     if (view.detail.etag !== input.version) return "changed";
     const proposed = view.proposals.get(input.itemRef);
-    if (!proposed || !confirmConsoleItem(s, input.id, proposed)) return "forbidden";
+    const offered = view.detail.read.repositories.some(row => row.resume?.itemRef === input.itemRef);
+    if (!offered || !proposed || !confirmConsoleItem(s, input.id, proposed)) return "forbidden";
     s.setMeta(receipt, request);
     s.audit("(console)", "timer.read.resumed", {
       timer: input.id,

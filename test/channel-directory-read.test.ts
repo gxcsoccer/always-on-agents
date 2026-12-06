@@ -1,5 +1,5 @@
 import { consoleTimer } from "../src/brain/console-timer";
-import {delivered, noticeIdem, pendings, CONFIRM_FOR_MS} from "../src/brain/reminder-confirm";
+import {confirmConsoleItem, delivered, noticeIdem, pendings, CONFIRM_FOR_MS} from "../src/brain/reminder-confirm";
 import { env, exports } from "cloudflare:workers";
 import { createExecutionContext, runInDurableObject, waitOnExecutionContext } from "cloudflare:test";
 import worker from "../src/index";
@@ -2266,6 +2266,22 @@ it("shows only this timer's recent recorded firings, once per native turn, withi
   });
 });
 
+it("preserves the granted basis when a different read needs confirmation in its original place", async () => {
+  const chat = "oc_fixture_basis", id = "fixture-basis", repo = "fixture/report";
+  const target = JSON.stringify({ connector: "feishu", address: { app_id: app, chat_id: chat } });
+  const item = { repo, repo_id: 79, setter: member.subject, place: target, actions: ["read"] as ["read"] };
+  const saved = { ...item, basis: { kind: "personal", account: 1234, generation: 1, mark: "fixture" } };
+  const delegation = { connector: "feishu", origin: { app_id: app, tenant_key: org }, person: member.subject,
+    place: target, repos: [repo], grants: [saved], made_from: [], created_at: 10 };
+  await runInDurableObject(env.BRAIN.getByName(group(chat)), (_i, state) => {
+    const store = new BrainStore(state);
+    store.sql.exec("INSERT INTO timers(id,due_at,every_s,note,status,created_at,session_key,delegation) VALUES(?,100,60,'fixture','active',10,'chat',?)",
+      id, JSON.stringify(delegation));
+    expect(confirmConsoleItem(store, id, { ...item, basis: { kind: "anonymous" } })).toBe(false);
+    expect(JSON.parse(store.rows<{delegation:string}>("SELECT delegation FROM timers WHERE id=?", id)[0].delegation).grants).toEqual([saved]);
+  });
+});
+
 it("lists existing timers, verifies the original place, and resumes just the setter's chosen repository", async () => {
   const chat="oc_fixture_timer_read", owner=group(chat), brain=env.BRAIN.getByName(owner);
   const id="tmr_fixture_read", target=JSON.stringify({connector:"feishu",address:{app_id:app,chat_id:chat}});
@@ -2288,10 +2304,13 @@ it("lists existing timers, verifies the original place, and resumes just the set
   const chatFetch=globalThis.fetch;
   vi.stubGlobal("fetch",async (input:RequestInfo|URL, init?:RequestInit)=>{
     const u=new URL(input instanceof Request ? input.url : input.toString());
-    if (u.host==="api.github.com") return u.pathname==="/repos/"+repo ? Response.json({id:repoId,full_name:repo,private:false,visibility:"public"}) : new Response("",{status:404});
+    if (u.host==="api.github.com") { calls.push("github"); return u.pathname==="/repos/"+repo ? Response.json({id:repoId,full_name:repo,private:false,visibility:"public"}) : new Response("",{status:404}); }
     return chatFetch(input,init);
   });
   const listing=await (await get("workflows?kind=timer")).json<any>();
+  const membership = calls.findIndex(path => path.endsWith("/members"));
+  expect(membership).toBeGreaterThanOrEqual(0);
+  expect(calls.indexOf("github")).toBeGreaterThan(membership);
   const listed=listing.items.find((r:any)=>r.id===id);
   expect(listed).toMatchObject({kind:"timer",name:"共同看到的任务",isSetter:true,read:{totalCount:1,pausedCount:1,incomplete:true}});
   const path="workflows/"+listed.detailRef;
@@ -2357,9 +2376,11 @@ it("lists existing timers, verifies the original place, and resumes just the set
   expect(await linkedWithNotice()).toMatchObject({next:"request_prompt"});
   await runInDurableObject(brain,(_i,state)=>state.storage.sql.exec("DELETE FROM meta WHERE key=?",noticeIdem(notice)).toArray());
   uncertain=true;
+  calls.length = 0;
   const partial=await get("workflows?kind=timer");
   expect(partial.status).toBe(200);
   expect(await partial.json()).toMatchObject({items:[],incomplete:true});
+  expect(calls).not.toContain("github");
   expect((await get(path)).status).toBe(503);
   uncertain=false;
   repoId=80;
