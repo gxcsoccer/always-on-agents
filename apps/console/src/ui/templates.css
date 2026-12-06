@@ -130,12 +130,27 @@
   padding: var(--aoa-space-1) 0;
 }
 .template-row-main {
+  grid-template-columns: minmax(0, 1fr);
   min-width: 0;
   display: grid;
 }
 .template-row-title {
   font: var(--aoa-type-row-title);
   overflow-wrap: anywhere;
+}
+.template-list-row [data-with-suffix] {
+  display: flex;
+  align-items: baseline;
+  gap: var(--aoa-space-2);
+}
+.template-list-row [data-with-suffix] > * {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.template-list-row [data-with-suffix] > small {
+  flex: none;
+  max-width: 50%;
 }
 .template-row-status {
   font: var(--aoa-type-body-strong);

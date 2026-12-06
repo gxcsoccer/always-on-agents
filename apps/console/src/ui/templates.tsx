@@ -244,6 +244,7 @@ export function DetailPanel({
 
 type RowProps = {
   title: ReactNode;
+  titleSuffix?: string;
   note?: ReactNode;
   status?: ReactNode;
   attention?: Attention;
@@ -253,6 +254,7 @@ type RowProps = {
 type OpenRow = { href?: string; onOpen?: () => void; description?: string };
 export function ListRow({
   title,
+  titleSuffix,
   note,
   status,
   attention,
@@ -265,7 +267,9 @@ export function ListRow({
   const content = (
     <>
       <span className="template-row-main">
-        <span className="template-row-title">{title}</span>
+        <span className="template-row-title" data-with-suffix={titleSuffix ? true : undefined}>
+          {titleSuffix ? <><span>{title}</span><small>{titleSuffix}</small></> : title}
+        </span>
         {note && <small>{note}</small>}
       </span>
       <span className="template-row-status">

@@ -255,7 +255,11 @@ it.each(["turn=r1&scope=web", "turn=r1&scope=release", "turn=event1&scope=web", 
 it("opens a verified event run and follows its server-projected merged run", async () => {
   const path = origin + "/" + eventWorkflow.id + "?kind=event";
   await walk(path + "&turn=event1&scope=release", async ({ host, navigation, requests }) => {
-    expect(host.querySelector("[data-template=detail]")?.textContent).toContain(eventWorkflow.name);
+    const panel = host.querySelector("[data-template=detail]");
+    expect(panel?.textContent).toContain(eventWorkflow.name);
+    const split = host.querySelector(".run-layout[data-open]");
+    expect(split?.querySelector(":scope > .workspace > .workspace-toolbar")).toBeTruthy();
+    expect(panel?.parentElement).toBe(split);
     const next = [...host.querySelectorAll("button")].find(button => button.textContent === "查看合并后的处理");
     expect(next).toBeTruthy();
     await act(async () => next!.click());

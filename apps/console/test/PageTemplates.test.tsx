@@ -173,7 +173,7 @@ it("renders mixed timer and event records with scoped links and the viewer's act
     expect(rows[2].querySelector(".template-row-status .sr-only")?.textContent).toBe("运行中");
     expect(rows[3].querySelector(".template-time")?.textContent).toBe("已停止");
     expect(rows[2].querySelector(".template-row-main small")?.textContent).toBe("事件与定时触发 · 群 发布协作");
-    expect(rows.map(row => row.querySelector(".workflow-setter")?.textContent)).toEqual([undefined, "小林设定", undefined, undefined]);
+    expect(rows.map(row => row.querySelector(".template-row-title small")?.textContent)).toEqual([undefined, "小林设定", undefined, undefined]);
     expect(rows[0].pathname).toBe("/a/sample/workflows/detail-mine");
     expect([...host.querySelectorAll('[role="tab"]')].map(el => el.textContent)).toEqual(["全部4", "定时4", "事件触发1"]);
     await render("kind=event&cursor=next");

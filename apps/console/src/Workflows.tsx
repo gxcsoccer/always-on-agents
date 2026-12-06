@@ -46,7 +46,7 @@ export function Workflows(props: Props) {
   const close = () => navigate(base + (query.size ? "?" + query : ""));
   const row = () => document.querySelector<HTMLElement>('main .workflow-index .template-list-row[aria-current="true"]');
   if (id && feed.data && feed.data.kind !== "timer" && !feed.error)
-    return <>{toolbar}<WorkflowView key={id} {...props} id={id} detail={feed.data} refresh={feed.refresh} invalidate={feed.invalidate} /></>;
+    return <WorkflowView key={id} {...props} id={id} detail={feed.data} refresh={feed.refresh} invalidate={feed.invalidate} />;
   return (
     <div className="run-layout" data-open={!!id || undefined}>
       <div className="workspace" style={{ flex: 1 }}>{toolbar}<WorkflowIndex {...props} /></div>
@@ -64,6 +64,7 @@ export function Workflows(props: Props) {
   );
 }
 function WorkflowView({ agent, id, params, navigate, onExpired, works, detail, refresh, invalidate }: Props & { id: string; detail: WorkflowDetailResponse; refresh: () => void; invalidate: () => void }) {
+  const navigation = useContext(WorkspaceNavigation);
   const path = "agents/" + agent + "/workflows/" + id,
     base = "/a/" + agent + "/workflows";
   const item = !("view" in detail) ? detail : undefined;
@@ -179,110 +180,110 @@ function WorkflowView({ agent, id, params, navigate, onExpired, works, detail, r
     </div>
   );
   const linked = new Set(turns.filter((t) => sameRun(t.run, run)).map((t) => t.workId));
+  const panel = run && item && (
+    <RunDetails
+      key={JSON.stringify(run)}
+      agent={agent}
+      target={run}
+      returnTarget={() => triggerRef.current}
+      escapeScope={() => triggerRef.current}
+      works={works.filter((w) => linked.has(w.id))}
+      openMerged={(r) => {
+        rememberMerge(r);
+        openRun(r, true);
+      }}
+      close={() => navigate(base + "/" + id + baseQuery, true)}
+      context={item.name}
+      openRepository={(repository) =>
+        navigate(
+          "/a/" +
+            agent +
+            "/settings/github?" +
+            new URLSearchParams({
+              repository,
+              workflow: id,
+              turn: run.turn_id,
+              scope: run.scope,
+              ...(params.has("cursor") ? { cursor: params.get("cursor")! } : {}),
+            }),
+        )
+      }
+      onRead={ignoreRead}
+      onExpired={onExpired}
+      now={now}
+    />
+  );
   return (
-    <div className="run-layout" data-open={!!run || undefined}>
-      <ListPage
-        contentClassName="workflow-page"
-        headline={item?.name ?? "私聊里的工作流"}
-        summary={item ? [state(item), why(item)].filter(Boolean).join(" · ") : "状态 · " + state(detail)}
-        actions={stopControl}
-        beforeHead={<Action className="access-back" onClick={() => navigate(base + baseQuery)}>← {workflowPageTitle}</Action>}
-      >
-        {notice && <p role="status">{notice}</p>}
-        {!item ? (
-          <p className="workflow-note">这条工作流设在私聊里，这里只显示状态。</p>
-        ) : (
-          <>
-            {pauseNotice(item) && <small>{pauseNotice(item)}</small>}
-            <section className="workflow-rules">
-              <h2>运行规则</h2>
-              <Facts
-                values={{
-                  触发条件: trigger(item),
-                  所在会话: item.scope.name,
-                  运行身份: identity(item),
-                  创建人: item.createdBy.name,
-                  今日用量: (
-                    <span>
-                      <StatusWord level={usage(item).atLimit ? "unsure" : undefined}>{usage(item).label}</StatusWord>
-                      <small>{usage(item).detail}</small>
-                    </span>
-                  ),
-                  停止时间: item.stoppedAt != null ? dateTime(item.stoppedAt) : null,
-                  停止人: item.stoppedBy?.name,
-                }}
-              />
-              <Disclosure label="运行限制">每轮最多 {count(item.limits.hopLimit)} 步</Disclosure>
-            </section>
-            <Panel title="最近运行">
-              {turns.length ? (
-                turns.map((t, i) => (
-                  <div className="aoa-panel__row" key={i}>
-                    <div className="aoa-panel__main">
-                      <b><StatusWord level={runStatus(t.outcome).level}>{runStatus(t.outcome).label}</StatusWord></b>
-                      <small>
-                        {[
-                          t.at === null ? null : dateTime(t.at),
-                          events[t.trigger] ?? t.trigger,
-                          t.tokens === null ? null : "用量 " + count(t.tokens),
-                        ]
-                          .filter(Boolean)
-                          .join(" · ")}
-                      </small>
-                    </div>
-                    {t.run && (
-                      <Button
-                        onClick={(e) => {
-                          triggerRef.current = e.currentTarget;
-                          openRun(t.run!);
-                        }}
-                      >
-                        详情
-                      </Button>
-                    )}
+    <ListPage
+      workspaceToolbar={<WorkspaceToolbar navigation={navigation} title={workflowPageTitle} locationOnly />}
+      detail={panel}
+      contentClassName="workflow-page"
+      headline={item?.name ?? "私聊里的工作流"}
+      summary={item ? [state(item), why(item)].filter(Boolean).join(" · ") : "状态 · " + state(detail)}
+      actions={stopControl}
+      beforeHead={<Action className="access-back" onClick={() => navigate(base + baseQuery)}>← {workflowPageTitle}</Action>}
+    >
+      {notice && <p role="status">{notice}</p>}
+      {!item ? (
+        <p className="workflow-note">这条工作流设在私聊里，这里只显示状态。</p>
+      ) : (
+        <>
+          {pauseNotice(item) && <small>{pauseNotice(item)}</small>}
+          <section className="workflow-rules">
+            <h2>运行规则</h2>
+            <Facts
+              values={{
+                触发条件: trigger(item),
+                所在会话: item.scope.name,
+                运行身份: identity(item),
+                创建人: item.createdBy.name,
+                今日用量: (
+                  <span>
+                    <StatusWord level={usage(item).atLimit ? "unsure" : undefined}>{usage(item).label}</StatusWord>
+                    <small>{usage(item).detail}</small>
+                  </span>
+                ),
+                停止时间: item.stoppedAt != null ? dateTime(item.stoppedAt) : null,
+                停止人: item.stoppedBy?.name,
+              }}
+            />
+            <Disclosure label="运行限制">每轮最多 {count(item.limits.hopLimit)} 步</Disclosure>
+          </section>
+          <Panel title="最近运行">
+            {turns.length ? (
+              turns.map((t, i) => (
+                <div className="aoa-panel__row" key={i}>
+                  <div className="aoa-panel__main">
+                    <b><StatusWord level={runStatus(t.outcome).level}>{runStatus(t.outcome).label}</StatusWord></b>
+                    <small>
+                      {[
+                        t.at === null ? null : dateTime(t.at),
+                        events[t.trigger] ?? t.trigger,
+                        t.tokens === null ? null : "用量 " + count(t.tokens),
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    </small>
                   </div>
-                ))
-              ) : (
-                <p className="workflow-no-runs">还没有运行记录。</p>
-              )}
-            </Panel>
-          </>
-        )}
-      </ListPage>
-      {run && item && (
-        <RunDetails
-          key={JSON.stringify(run)}
-          agent={agent}
-          target={run}
-          returnTarget={() => triggerRef.current}
-          escapeScope={() => triggerRef.current}
-          works={works.filter((w) => linked.has(w.id))}
-          openMerged={(r) => {
-            rememberMerge(r);
-            openRun(r, true);
-          }}
-          close={() => navigate(base + "/" + id + baseQuery, true)}
-          context={item.name}
-          openRepository={(repository) =>
-            navigate(
-              "/a/" +
-                agent +
-                "/settings/github?" +
-                new URLSearchParams({
-                  repository,
-                  workflow: id,
-                  turn: run.turn_id,
-                  scope: run.scope,
-                  ...(params.has("cursor") ? { cursor: params.get("cursor")! } : {}),
-                }),
-            )
-          }
-          onRead={ignoreRead}
-          onExpired={onExpired}
-          now={now}
-        />
+                  {t.run && (
+                    <Button
+                      onClick={(e) => {
+                        triggerRef.current = e.currentTarget;
+                        openRun(t.run!);
+                      }}
+                    >
+                      详情
+                    </Button>
+                  )}
+                </div>
+              ))
+            ) : (
+              <p className="workflow-no-runs">还没有运行记录。</p>
+            )}
+          </Panel>
+        </>
       )}
-    </div>
+    </ListPage>
   );
 }
 const ignoreRead = () => {};
