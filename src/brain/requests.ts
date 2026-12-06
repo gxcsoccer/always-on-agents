@@ -1236,7 +1236,7 @@ export class Requests implements Wakes {
    * condition, so that what the run goes on to write is tied to it from now on. Nothing of what
    * was read is in the note.
    */
-  noteSource(runId: string, source: Source): void {
+  noteSource(runId: string, source: Source | Guard): void {
     const noted = JSON.parse(this.#s.meta(`sources:${runId}`) ?? "[]") as Source[];
     this.#s.setMeta(`sources:${runId}`, JSON.stringify([...noted, source]));
     this.stampGuards(runId);

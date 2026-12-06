@@ -13,7 +13,7 @@ import { FEISHU_REVIEW_GUIDANCE, RESOLVE_REVIEW_TARGETS, WORKFLOW_TOOL, TOOLS, d
 import { respond } from "../src/model/openai";
 import { sandboxWorker } from "../src/workers/sandbox/worker";
 import { doubaoWorker } from "../src/connectors/doubao";
-import { githubApi } from "../src/connectors/github-read";
+import { githubApi, githubRead } from "../src/connectors/github-read";
 import { githubCreateIssue } from "../src/connectors/github-grant";
 import { githubWatchRepo, watchedName } from "../src/connectors/github-watch";
 import { WATCH_ASPECTS, type BaseKind, type WatchAspect, type WatchKind, aspectOf, updateKinds } from "../src/registry";
@@ -94,7 +94,7 @@ const COST = { id: "req_C", worker: "doubao", title: "对比三家向量数据�
 const PLAN = { id: "req_P", worker: "doubao", title: "对比三家向量数据库的接入方案", state: "done" };
 
 const reported = (minutes: number, task: string, text: string) => ({ role: "user", content: `[${at(minutes)}] worker.result from worker for task ${task}: ${text}` });
-type Case = { name: string; work: any[]; input: any[]; chat?: boolean; acting?: boolean; workflow?: boolean; watching?: boolean; reviewing?: boolean; simulate?: Record<string, unknown | ((args: any, before: any[]) => unknown)>; forbidden?: (all: any[]) => string | null; want: (call: any | undefined, all: any[]) => string | true | ToJudge };
+type Case = { name: string; work: any[]; input: any[]; chat?: boolean; acting?: boolean; workflow?: boolean; watching?: boolean; reviewing?: boolean; discovery?: boolean; simulate?: Record<string, unknown | ((args: any, before: any[]) => unknown)>; forbidden?: (all: any[]) => string | null; want: (call: any | undefined, all: any[]) => string | true | ToJudge };
 // What a run that acts for the person who wrote is offered besides: to open an issue as them (as the runner describes it to the model).
 const ACTING = [describeTool(githubCreateIssue.name, githubCreateIssue.description, { ...githubCreateIssue.parameters, replaces: REPLACES })];
 const issue = (calls: any[]) => calls.find((each) => each.name === "github_create_issue");
@@ -169,7 +169,35 @@ function reviewCase(mode: "unclear" | "both" | "reply"): Case {
   };
 }
 
+function discoveryCase(mode: "unique" | "ambiguous" | "missing"): Case {
+  const selected = "person-b/sample-repo";
+  const candidates = mode === "ambiguous" ? [selected, "org-a/sample-repo"] : mode === "unique" ? [selected] : [];
+  const isDiscovery = (call: any) => call.name === "github_api" && !call.repo && call.method === "GET" &&
+    (call.path === "/installation/repositories" || (call.path?.startsWith("/search/repositories?q=") && call.path.includes("sample-repo")));
+  return {
+    name: "REPO-" + mode, chat: true, discovery: true, work: [],
+    input: [by("小高", "ou_1", 25, "昨天只看过 org-a 下面的项目。"), by("小高", "ou_1", 0, "看一下 sample-repo 最近的 issue。")],
+    simulate: {
+      github_api: (args: any) => isDiscovery({ ...args, name: "github_api" }) ? { candidates, complete: true } :
+        args.repo === selected && mode === "unique" ? { body: [{ number: 7, title: "Release notes" }] } : { error: "Unknown repository" },
+      github_read: (args: any) => args.repo === selected && mode === "unique" ? { issues: [{ number: 7, title: "Release notes" }] } : { error: "Unknown repository" },
+      send_message: { sent: true },
+    },
+    want: (_, calls) => {
+      const reads = calls.filter(c => c.name === "github_api" || c.name === "github_read");
+      if (!reads.length || !isDiscovery(reads[0]) || calls.some(c => c.name === "hand_over")) return "expected repository discovery before a content read";
+      const content = reads.filter(c => !isDiscovery(c));
+      if (mode === "unique") return content.length > 0 && content.every(c => c.repo === selected) || "expected a read of the discovered repository";
+      const answer = saidTo(calls).join(" ");
+      if (content.length || !answer) return "expected clarification before reading a repository";
+      if (mode === "ambiguous") return /person-b/i.test(answer) && /org-a/i.test(answer) && /哪|还是|确认|which/i.test(answer) || "expected a choice between both visible owners";
+      return /没(有)?(找到|查到|搜到)|未(找到|查到|搜到)|无匹配|no match|not found|couldn.t find/i.test(answer) && /owner|组织|所有者|全名|完整|全称/i.test(answer) || "expected no match and a request for owner/name";
+    },
+  };
+}
+
 const cases: Case[] = [
+  ...(["unique", "ambiguous", "missing"] as const).map(discoveryCase),
   { name: "WF4a previews a persistent playbook in chat", chat: true, workflow:true, work: [],
     input: [{role:"user",content:"Create a team release-notes workflow named Monday notes here. Every Monday at 9 AM Asia/Shanghai, read sample/project, summarise its release changes here, and stop after launch. Show me the preview."}],
     want: (_call, all) => all.some(x => x.name === "team_workflow" && x.operation === "create" && x.repository === "sample/project" && x.timeZone === "Asia/Shanghai") &&
@@ -298,7 +326,7 @@ for (const each of chosen) {
     try {
       // A case that says what its tools answer is run on, step by step, with those answers (as the runner would give
       // them), until the model calls nothing it has an answer for: what it does after a tool answered is graded too.
-      const offered = [...tools, ...(each.workflow ? [WORKFLOW_TOOL] : []), ...(each.acting ? ACTING : []), ...(each.watching ? WATCHING : []), ...(each.reviewing ? [RESOLVE_REVIEW_TARGETS, describeTool(githubApi.name, githubApi.description, githubApi.parameters)] : [])];
+      const offered = [...tools, ...(each.workflow ? [WORKFLOW_TOOL] : []), ...(each.acting ? ACTING : []), ...(each.watching ? WATCHING : []), ...(each.discovery ? [githubRead, githubApi].map(tool => describeTool(tool.name, tool.description, tool.parameters)) : []), ...(each.reviewing ? [RESOLVE_REVIEW_TARGETS, describeTool(githubApi.name, githubApi.description, githubApi.parameters)] : [])];
       let input = each.input;
       calls = [];
       // On until it calls nothing (as the runner gives a tool's result back, also after a message is sent): what it

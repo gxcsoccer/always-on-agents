@@ -1,3 +1,4 @@
+import { discoverRepositories, discoveryAsked } from "./github-discovery";
 import { teamWorkflowsEnabled } from "../env";
 import { chatReadEntry, discloseGithubRead, discussionReadEntry, githubDispatch, githubDispatchMode, permitsGithubRead, permitsInstallationRead } from "./github-dispatch";
 import { approvedRoute, type RequestedWrite } from "./github-approved-write";
@@ -803,6 +804,13 @@ async function readResult(context: ToolContext, args: Record<string, unknown>) {
 // direct SDK invocation must already be the narrower repository-scoped read.
 const publicGet = Symbol("public GitHub API GET");
 export function nativeApiRead(context: ToolContext, args: Record<string, unknown>, facade?: typeof publicGet) {
+  const discovery = discoveryAsked(args.repo, args.path);
+  if (discovery && args.body == null && !context.resuming?.githubOperation && String(args.method ?? "GET").toUpperCase() === "GET") {
+    return discoverRepositories(context, discovery).then(result => {
+      context.outcome?.("error" in result ? "error" : "read");
+      return result;
+    });
+  }
   const invalidSlot = facade !== publicGet && (args.body != null || typeof args.repo !== "string" || typeof apiAsked(args.repo, args.path) === "string");
   if (invalidSlot || context.resuming?.githubOperation || String(args.method ?? "GET").toUpperCase() !== "GET")
     throw new Error("expected a repository read");
@@ -822,7 +830,8 @@ export const githubApi: ConnectorTool = {
   name: "github_api",
   outcomes: OUTCOMES,
   description:
-    "Calls GitHub’s REST API for one repo (owner/name). Paths start with /repos/owner/name. GET reads JSON with body null. For writes, body is a JSON-encoded string. " +
+    "For a bare repository name, discover candidates first with GET, repo an empty string, body null and path /search/repositories?q=NAME. Add +is:public for public-only search. GET /installation/repositories lists installed repositories the requester can read. These names are clues only. Ask which owner when readable repositories share the name. If no match, ask for owner/name. An incomplete or rate-limited result cannot establish no match or a unique one. " +
+    "For a known repository, use owner/name and paths starting with /repos/owner/name. GET reads JSON with body null. For writes, body is a JSON-encoded string. " +
     "In the requester’s name, POST /issues {title, body} or /issues/N/comments {body}, add labels with POST /issues/N/labels {labels}, remove one with DELETE /issues/N/labels/NAME, or POST/DELETE /issues/N/assignees {assignees}. " +
     'Propose closing an issue or PR (PATCH /issues/N or /pulls/N {state: "closed"}), merging a PR (PUT /pulls/N/merge with merge_method and optional sha), or a formal review in the requester’s own name (POST /pulls/N/reviews with event APPROVE or REQUEST_CHANGES, optional commit_id and a body required for REQUEST_CHANGES). ' +
     "The system asks for confirmation by card or reply and sends the proposed change only after approval. Signed commits are proposed by the sandbox through createCommitOnBranch on its assigned work branch. " +
