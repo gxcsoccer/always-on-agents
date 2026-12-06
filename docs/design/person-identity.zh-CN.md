@@ -40,6 +40,8 @@
 
 **返回控制台。** 先核对 HTTPS 请求的 origin 与 `PUBLIC_ORIGIN` 一致，再结合所选安装的渠道生成 `<origin>/v1/identity/<channel>/oauth/callback`。兑换时使用同一个地址，完成后只返回同源的固定设置页。`__Host-aoa-session` Cookie 仅发给登录主机，属性为 `Path=/; Secure; HttpOnly; SameSite=Lax`。浏览器顶层 GET 返回该主机时可以携带它；缺少原会话时，即便 state 匹配也要拒绝。工作区管理员在渠道设置页查看并复制要登记的完整地址。当前从浏览器访问已部署控制台的回调路径会得到 Worker 的 JSON 404。仓库中的 `run_worker_first` 只列出控制台页面，尚未列出 `/v1/identity/*`。实现回调时补上该路径，并在启用静态资源的环境验证浏览器导航。
 
+隔离时立即清除本地密文。隔离状态只在成员主动解除或重新关联后清除。共用浏览器里可能仍登录着同事的飞书账号。确认页展示飞书返回的姓名、可用的第二姓名和头像，仍需成员自行核对。关联成功后，飞书账号收到私聊通知，带脱敏网页账号和可直接解除本次关联的命令。关闭页面后，五分钟到期时系统删除待确认凭据，点击取消会立即删除。续期和暂停就绪后才启用试点。
+
 **两份授权独立。** 身份关联与文档读取分别保存凭据、代次和刷新计划，各用自己的回调。解除其中一项时，原子作废对应代次、清除本地凭据、取消待执行的刷新。已发出的刷新请求即使返回也不能恢复它。飞书文档说明用户可撤销对应用的授权；撤销事件标识受影响的用户和令牌类型。公开接口没有说明如何只撤销这一条关联的令牌系列。因此两种本地解除操作都只清除选中的本地授权。在飞书端撤销整个应用的授权则可能同时影响两项。[飞书授权管理](https://github.com/larksuite/cli/blob/main/skills/lark-shared/references/lark-shared-identity-and-permissions.md) · [撤销用户授权事件](https://open.feishu.cn/document/authentication-management/auth-v4/revoked)
 
 **闲置期间也续期。** 为每一代关联持久化刷新时间，每次按返回的 `refresh_token_expires_in` 的一半安排，Registry 闹钟在最早的计划刷新时间唤醒。使用时也检查新鲜度，需要时立即刷新。每代串行刷新，在一次事务内替换一次性令牌并安排下次刷新。文档示例是七天，实际以接口返回值为准。授权明确无效、被撤销、已过期或用户状态无效时立即暂停。临时故障期间停止依赖该关联的访问，在有效期内退避重试，最多三次，仍失败则暂停。如果请求可能已消耗刷新令牌却没有拿到可用响应，要求重新授权。暂停须使代次失效，停止出借读取，暂停依赖的定时器并发出现有通知。设置页显示「重新关联」。[刷新、轮换和错误码](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/authentication-management/access-token/refresh-user-access-token-v3)

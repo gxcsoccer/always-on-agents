@@ -272,7 +272,7 @@ it("lists only configured chat channel kinds for each workspace in the viewer's 
   const session = await request("web/session", undefined, cookie);
   expect(session.status).toBe(200);
   expect((await session.json() as { agents: unknown[] }).agents).toEqual([
-    { id: connected, name: connected, role: "owner", chat_channels: [{ id: "feishu", display_name: "飞书" }] },
+    { id: connected, name: connected, role: "owner", chat_channels: [{ id: "feishu", display_name: "飞书", linking:"code" }] },
     { id: empty, name: empty, role: "owner", chat_channels: [] },
   ]);
   const off = await runInDurableObject(reg(), async (_instance, state) => {

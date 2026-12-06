@@ -1,0 +1,482 @@
+import { afterEach, expect, it, vi } from "vitest";
+import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
+import { handleWeb } from "../src/web/http";
+import { IdentityOAuthState } from "../src/person-links/oauth-state";
+import { oauthCallback } from "../src/person-links/oauth-http";
+import { env, exports } from "cloudflare:workers";
+import type { Env } from "../src/env";
+import { browser, dbRows } from "./person-link-fixture";
+import { member, origin, reg, request } from "./web-session";
+import { receiveFeishu } from "../src/connectors/feishu";
+
+const callback = (path: string, cookie: string): Promise<Response> =>
+  (exports as any).default.fetch(
+    new Request(origin + "/v1/" + path, { headers: { Cookie: cookie }, redirect: "manual" }),
+  );
+afterEach(() => vi.unstubAllGlobals());
+async function flow(tenant: string) {
+  const me = await browser(tenant),
+    app = "cli_" + tenant.replaceAll("-", "_"),
+    org = "test-organization";
+  await reg().setFeishuApp(tenant, {
+    app_id: app,
+    app_secret: "fixture",
+    transport: "long_connection",
+  });
+  await reg().saveFeishuToken(app, "app-fixture", Date.now() + 3600000);
+  let providerOrg = org,
+    exchangeCount = 0,
+    failed = false,
+    avatar = "https://image.feishucdn.com/member";
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    if (url.origin === "https://accounts.feishu.cn" && url.pathname === "/oauth/v3/token") {
+      const payload = JSON.parse(String(init?.body));
+      expect(payload.scope).toBe("offline_access");
+      expect(payload.redirect_uri).toBe(origin + "/v1/identity/feishu/oauth/callback");
+      expect(payload.code_verifier).toBeTruthy();
+      exchangeCount++;
+      if (failed) return Response.json({ code: 1 }, { status: 400 });
+      return Response.json({
+        code: 0,
+        access_token: "access-fixture",
+        refresh_token: "refresh-fixture",
+        expires_in: 7200,
+        refresh_token_expires_in: 3600,
+        scope: "offline_access docs:read",
+      });
+    }
+    if (url.pathname === "/open-apis/authen/v1/user_info")
+      return Response.json({
+        code: 0,
+        data: {
+          open_id: "ou_test",
+          tenant_key: providerOrg,
+          name: "Member @ Home",
+          en_name: "Member Two",
+          avatar_url: avatar,
+        },
+      });
+    if (url.pathname === "/open-apis/contact/v3/users/ou_test")
+      return Response.json({
+        code: 0,
+        data: {
+          user: {
+            open_id: "ou_test",
+            tenant_key: org,
+            name: "Member",
+            status: { is_activated: true },
+          },
+        },
+      });
+    throw Error("unexpected provider route");
+  });
+  const base = "web/agents/" + tenant + "/identity/oauth/feishu";
+  const start = (cookie = me.cookie) => request(base + "/start", {}, cookie);
+  const verify = async (key: string) =>
+    receiveFeishu(env as unknown as Env, (await reg().feishuApp(app))!, {
+      header: { app_id: app, tenant_key: key, event_type: "fixture.ignored" },
+    });
+  const url = async (cookie = me.cookie) => {
+    const res = await start(cookie);
+    expect(res.status).toBe(200);
+    const target = new URL(((await res.json()) as { authorize_url: string }).authorize_url);
+    expect(target.searchParams.get("scope")).toBe("offline_access");
+    expect(target.searchParams.get("code_challenge_method")).toBe("S256");
+    return "identity/feishu/oauth/callback?code=fixture&state=" + target.searchParams.get("state");
+  };
+  return {
+    tenant,
+    app,
+    org,
+    me,
+    base,
+    start,
+    verify,
+    url,
+    exchangeCount: () => exchangeCount,
+    avatar: (url: string) => {
+      avatar = url;
+    },
+    fail: () => {
+      failed = true;
+    },
+    mismatch: () => {
+      providerOrg = "foreign";
+    },
+  };
+}
+
+it("links only after the original session confirms, and erases the identity credential on unlink", async () => {
+  const f = await flow("identity-pilot");
+  expect((await f.start()).status).toBe(503);
+  await f.verify(f.org);
+  const config = () => request(f.base + "/config", undefined, f.me.cookie);
+  const details = await (await config()).json();
+  expect(details).toEqual({
+    redirect_uri: origin + "/v1/identity/feishu/oauth/callback",
+    installed: true,
+    delivery: { connected: false, observed_at: null },
+  });
+  await dbRows("UPDATE web_members SET role='member' WHERE sub=? AND tenant=?", f.me.sub, f.tenant);
+  expect((await config()).status).toBe(404);
+  await dbRows("UPDATE web_members SET role='admin' WHERE sub=? AND tenant=?", f.me.sub, f.tenant);
+  expect((await config()).status).toBe(200);
+  const session = (await (await request("web/session", undefined, f.me.cookie)).json()) as {
+    agents: { id: string; chat_channels: unknown[] }[];
+  };
+  expect(session.agents.find((a) => a.id === f.tenant)?.chat_channels).toEqual([
+    { id: "feishu", display_name: "飞书", linking: "oauth" },
+  ]);
+  expect(
+    (await request(f.base.replace("/oauth/feishu", "/oauth") + "/start", {}, f.me.cookie)).status,
+  ).toBe(200);
+  const cb = await f.url(),
+    other = await member(f.me.sub, f.me.email);
+  const refused = await request(cb, undefined, other);
+  expect(refused.status).toBe(403);
+  expect(await refused.text()).toContain("发起关联的浏览器会话");
+  expect(f.exchangeCount()).toBe(0);
+  const redirected = await callback(cb, f.me.cookie);
+  expect(redirected.status).toBe(303);
+  const location = new URL(redirected.headers.get("location")!);
+  expect(location.origin).toBe(origin);
+  expect(location.searchParams.has("code")).toBe(false);
+  const attempt = location.searchParams.get("identity_attempt")!;
+  expect((await callback(cb, f.me.cookie)).status).toBe(410);
+  expect(
+    (await request(f.base + "/confirmation?attempt=" + attempt, undefined, f.me.cookie)).status,
+  ).toBe(200);
+  const page = await (
+    await request(f.base + "/confirmation?attempt=" + attempt, undefined, f.me.cookie)
+  ).json();
+  expect(page).toMatchObject({
+    chat_account: "Member @ Home",
+    chat_second_name: "Member Two",
+    chat_avatar_url: "https://image.feishucdn.com/member",
+  });
+  expect(await reg().lookupViewerLink(f.tenant, f.me.entry)).toBeNull();
+  expect(
+    (
+      await request(f.base + "/confirm", { attempt }, f.me.cookie, {
+        Origin: "https://foreign.test",
+      })
+    ).status,
+  ).toBe(403);
+  await dbRows("UPDATE web_accounts SET email='ab@example.test' WHERE sub=?", f.me.sub);
+  expect((await request(f.base + "/confirm", { attempt }, f.me.cookie)).status).toBe(200);
+  const notices = await dbRows<{ text: string }>(
+    "SELECT text FROM person_link_notices WHERE tenant=? AND target<>?",
+    f.tenant,
+    f.me.entry.subject,
+  );
+  expect(notices.map((n) => n.text)).toContainEqual(expect.stringContaining("a…@example.test"));
+  const link = await reg().lookupViewerLink(f.tenant, f.me.entry);
+  expect(link?.entry.subject).toBe("ou_test");
+  expect((await request(f.base + "/confirm", { attempt }, f.me.cookie)).status).toBe(410);
+  const stored = await dbRows(
+    "SELECT kid,sealed FROM person_oauth_credentials WHERE generation=?",
+    link!.generation,
+  );
+  expect(stored).toHaveLength(1);
+  expect(stored[0].kid).toBe("fixture");
+  expect(JSON.stringify(stored)).not.toContain("refresh-fixture");
+  expect(
+    (
+      await request(
+        "web/agents/" + f.tenant + "/identity/unlink",
+        { generation: link!.generation },
+        f.me.cookie,
+      )
+    ).status,
+  ).toBe(200);
+  expect(
+    await dbRows("SELECT 1 FROM person_oauth_credentials WHERE generation=?", link!.generation),
+  ).toEqual([]);
+});
+
+it("refuses a foreign organization and quarantines conflicting verified events until re-registration", async () => {
+  const f = await flow("identity-other");
+  await f.verify(f.org);
+  f.mismatch();
+  const denied = await request(await f.url(), undefined, f.me.cookie);
+  expect(denied.status).toBe(403);
+  expect(await denied.text()).toContain("无法用于当前工作台");
+  const pending = await f.url();
+  await f.verify("another");
+  expect((await request(pending, undefined, f.me.cookie)).status).toBe(410);
+  expect(f.exchangeCount()).toBe(1);
+  await f.verify(f.org);
+  expect((await f.start()).status).toBe(503);
+  await reg().setFeishuApp(f.tenant, {
+    app_id: f.app,
+    app_secret: "fixture",
+    transport: "long_connection",
+  });
+  expect((await f.start()).status).toBe(503);
+  await f.verify(f.org);
+  expect((await f.start()).status).toBe(200);
+});
+
+it("preserves a conflicting link and upgrades only the same proven pair", async () => {
+  const f = await flow("identity-race");
+  await f.verify(f.org);
+  // Persist the pre-OAuth schema shape of a confirmed code link; only its generation is replaced.
+  await request("web/agents/" + f.tenant + "/identity", undefined, f.me.cookie);
+  const chat = JSON.stringify([f.app, f.org, "ou_test"]);
+  await dbRows(
+    "INSERT INTO person_links(tenant,web,person_key,chat,name,generation,created) VALUES(?,?,?,?,?,400,1)",
+    f.tenant,
+    "another-member",
+    "old-key",
+    chat,
+    "Member",
+  );
+  const conflict = await callback(await f.url(), f.me.cookie);
+  expect(conflict.status).toBe(409);
+  const text = await conflict.text();
+  expect(text).toContain("这个聊天账号暂时无法关联");
+  expect(text).not.toContain("another-member");
+  expect(await dbRows("SELECT generation FROM person_links WHERE web='another-member'")).toEqual([
+    { generation: 400 },
+  ]);
+  await dbRows(
+    "UPDATE person_links SET web=? WHERE tenant=? AND web='another-member'",
+    f.me.entry.subject,
+    f.tenant,
+  );
+  await dbRows(
+    "UPDATE person_links SET chat=? WHERE tenant=? AND web=?",
+    JSON.stringify([f.app, f.org, "ou_else"]),
+    f.tenant,
+    f.me.entry.subject,
+  );
+  expect((await callback(await f.url(), f.me.cookie)).status).toBe(409);
+  await dbRows(
+    "UPDATE person_links SET chat=? WHERE tenant=? AND web=?",
+    chat,
+    f.tenant,
+    f.me.entry.subject,
+  );
+  const accepted = await callback(await f.url(), f.me.cookie);
+  const attempt = new URL(accepted.headers.get("location")!).searchParams.get("identity_attempt");
+  expect((await request(f.base + "/confirm", { attempt }, f.me.cookie)).status).toBe(200);
+  const rows = await dbRows(
+    "SELECT generation,person_key FROM person_links WHERE tenant=? AND web=?",
+    f.tenant,
+    f.me.entry.subject,
+  );
+  expect(rows).toHaveLength(1);
+  expect(rows[0].person_key).toBe("old-key");
+  expect(rows[0].generation).not.toBe(400);
+});
+
+it("forgets unconfirmed credentials on restart, cancel, alarm and late confirmation", async () => {
+  const f = await flow("identity-privacy");
+  await f.verify(f.org);
+  const issued = async () =>
+    new URL((await callback(await f.url(), f.me.cookie)).headers.get("location")!).searchParams.get(
+      "identity_attempt",
+    )!;
+  const sealed = (attempt: string) =>
+    dbRows("SELECT 1 FROM person_oauth_credentials WHERE attempt=?", attempt);
+  const first = await issued(),
+    next = await issued();
+  expect(await sealed(first)).toEqual([]);
+  const other = await member(f.me.sub, f.me.email);
+  for (const [route, body] of [
+    ["confirmation?attempt=" + next, undefined],
+    ["confirm", { attempt: next }],
+  ] as const)
+    expect((await request(f.base + "/" + route, body, other)).status).toBe(410);
+  expect((await request(f.base + "/cancel", { attempt: next }, other)).status).toBe(200);
+  expect(await sealed(next)).toHaveLength(1);
+  for (let i = 0; i < 2; i++)
+    expect(
+      await (await request(f.base + "/cancel", { attempt: next }, f.me.cookie)).json(),
+    ).toEqual({ ok: true, state: "cancelled" });
+  expect(await sealed(next)).toEqual([]);
+  for (const path of ["alarm", "confirm", "claim"]) {
+    const attempt = await issued();
+    await dbRows("UPDATE person_oauth_attempts SET expires=0 WHERE id=?", attempt);
+    if (path === "alarm") await runDurableObjectAlarm(reg());
+    if (path === "confirm")
+      expect((await request(f.base + "/confirm", { attempt }, f.me.cookie)).status).toBe(410);
+    if (path === "claim")
+      expect(
+        (
+          await callback(
+            "identity/feishu/oauth/callback?code=fake&state=" + "a".repeat(43),
+            f.me.cookie,
+          )
+        ).status,
+      ).toBe(410);
+    expect(await sealed(attempt)).toEqual([]);
+  }
+});
+it("confirms a chat identity only once across members and refuses another workspace's attempt", async () => {
+  const f = await flow("identity-ambiguity"),
+    otherTenant = "identity-acceptance",
+    other = await browser(otherTenant);
+  await dbRows(
+    "INSERT INTO web_members(tenant,sub,role) VALUES(?,?,'member')",
+    f.tenant,
+    other.sub,
+  );
+  await f.verify(f.org);
+  const begin = async (cookie: string) =>
+    new URL(
+      (await callback(await f.url(cookie), cookie)).headers.get("location")!,
+    ).searchParams.get("identity_attempt")!;
+  const a = await begin(f.me.cookie),
+    b = await begin(other.cookie);
+  expect(
+    (
+      await request(
+        f.base.replace(f.tenant, otherTenant) + "/confirm",
+        { attempt: b },
+        other.cookie,
+      )
+    ).status,
+  ).toBe(410);
+  expect((await request(f.base + "/confirm", { attempt: a }, other.cookie)).status).toBe(410);
+  expect(
+    (await request(f.base + "/confirmation?attempt=" + a, undefined, other.cookie)).status,
+  ).toBe(410);
+  const results = await Promise.all([
+    request(f.base + "/confirm", { attempt: a }, f.me.cookie),
+    request(f.base + "/confirm", { attempt: b }, other.cookie),
+  ]);
+  expect(results.map((r) => r.status).sort()).toEqual([200, 409]);
+  expect(
+    await dbRows("SELECT 1 FROM person_links WHERE tenant=? AND chat IS NOT NULL", f.tenant),
+  ).toHaveLength(1);
+  await f.verify("foreign");
+  expect(
+    await dbRows(
+      "SELECT status,length(sealed)>0 AS kept FROM person_oauth_credentials WHERE tenant=?",
+      f.tenant,
+    ),
+  ).toEqual([{ status: "quarantined", kept: 0 }]);
+  expect(await reg().lookupViewerLink(f.tenant, f.me.entry)).toBeNull();
+  await dbRows("UPDATE person_oauth_credentials SET expires=0 WHERE tenant=?", f.tenant);
+  await runDurableObjectAlarm(reg());
+  expect(
+    await dbRows(
+      "SELECT length(sealed) AS kept FROM person_oauth_credentials WHERE tenant=?",
+      f.tenant,
+    ),
+  ).toEqual([{ kept: 0 }]);
+});
+it("stops an expired exchange, a removed member, and a failed provider exchange", async () => {
+  const f = await flow("identity-permission");
+  await f.verify(f.org);
+  const cb = await f.url();
+  await dbRows("UPDATE person_oauth_attempts SET expires=0 WHERE tenant=?", f.tenant);
+  expect((await callback(cb, f.me.cookie)).status).toBe(410);
+  expect(f.exchangeCount()).toBe(0);
+  const attempt = new URL(
+    (await callback(await f.url(), f.me.cookie)).headers.get("location")!,
+  ).searchParams.get("identity_attempt");
+  f.fail();
+  expect((await callback(await f.url(), f.me.cookie)).status).toBe(502);
+  const active = await f.url();
+  await dbRows("DELETE FROM web_members WHERE tenant=? AND sub=?", f.tenant, f.me.sub);
+  expect((await callback(active, f.me.cookie)).status).toBe(403);
+  expect((await request(f.base + "/confirm", { attempt }, f.me.cookie)).status).toBe(404);
+});
+it("returns the same neutral callback response with the pilot off", async () => {
+  const disabled = { ...env, PERSON_IDENTITY_LINKING: "" } as unknown as Env;
+  for (const cookie of ["", "fixture"]) {
+    const r = await oauthCallback(
+      new Request(origin + "/v1/identity/feishu/oauth/callback", { headers: { cookie } }),
+      disabled,
+    );
+    expect(r.status).toBe(404);
+    expect(await r.json()).toEqual({ error: "not_found" });
+  }
+  const f = await flow("identity-disabled");
+  for (const [route, body] of [
+    ["start", {}],
+    ["confirm", { attempt: "test" }],
+    ["cancel", { attempt: "test" }],
+    ["confirmation?attempt=test", undefined],
+    ["config", undefined],
+  ] as const)
+    expect((await request(f.base + "/" + route, body, f.me.cookie)).status).toBe(404);
+});
+
+it("bounds repeated starts and callbacks before the provider is contacted", async () => {
+  const f = await flow("identity-spill");
+  await f.verify(f.org);
+  let start: Response | undefined, claim: Response | undefined;
+  for (let i = 0; i < 21; i++) {
+    start = await f.start();
+    claim = await callback(
+      "identity/feishu/oauth/callback?code=fixture&state=" + "a".repeat(43),
+      f.me.cookie,
+    );
+  }
+  expect(start?.status).toBe(429);
+  expect(claim?.status).toBe(429);
+  expect(f.exchangeCount()).toBe(0);
+});
+
+it("applies the same expiry and quarantine to link resolution and account status", async () => {
+  const f = await flow("identity-revoked");
+  await f.verify(f.org);
+  f.avatar("https://image.feishucdn.com.example.test/a");
+  const cb = await f.url();
+  const alarm = () => runInDurableObject(reg(), (_, state) => state.storage.getAlarm());
+  const [a] = await dbRows<{ expires: number }>(
+    "SELECT expires FROM person_oauth_attempts WHERE tenant=?",
+    f.tenant,
+  );
+  const scheduled = await alarm();
+  expect(scheduled).not.toBeNull();
+  expect(scheduled!).toBeLessThanOrEqual(a.expires);
+  const state = new URL(origin + "/v1/" + cb).searchParams.get("state")!;
+  const disabled = await runInDurableObject(reg(), (_, ctx) =>
+    new IdentityOAuthState(ctx.storage, { PERSON_IDENTITY_LINKING: "other" }).claim(
+      state,
+      "invalid",
+    ),
+  );
+  expect(disabled).toEqual({ ok: false, reason: "disabled" });
+  const attempt = new URL(
+    (await callback(cb, f.me.cookie)).headers.get("location")!,
+  ).searchParams.get("identity_attempt");
+  const preview = await request(
+    f.base + "/confirmation?attempt=" + attempt,
+    undefined,
+    f.me.cookie,
+  );
+  expect(await preview.json()).toMatchObject({ chat_avatar_url: null });
+  await request(f.base + "/confirm", { attempt }, f.me.cookie);
+  const path = "web/agents/" + f.tenant + "/identity",
+    status = async () =>
+      (await (await request(path, undefined, f.me.cookie)).json<any>()).link.state;
+  await dbRows("UPDATE person_oauth_credentials SET due=0 WHERE tenant=?", f.tenant);
+  expect(await reg().lookupViewerLink(f.tenant, f.me.entry)).not.toBeNull();
+  expect(await status()).toBe("linked");
+  await dbRows("UPDATE person_oauth_credentials SET expires=0 WHERE tenant=?", f.tenant);
+  expect(await reg().lookupViewerLink(f.tenant, f.me.entry)).toBeNull();
+  expect(await status()).toBe("suspended");
+  await dbRows(
+    "UPDATE person_oauth_credentials SET expires=? WHERE tenant=?",
+    Date.now() + 60000,
+    f.tenant,
+  );
+  await runInDurableObject(reg(), (_, ctx) => ctx.storage.setAlarm(Date.now() + 600_000));
+  await f.verify("different");
+  expect((await alarm())!).toBeLessThanOrEqual(Date.now());
+  expect(await status()).toBe("suspended");
+  expect(await reg().lookupViewerLink(f.tenant, f.me.entry)).toBeNull();
+  const off = { ...env, CONNECTORS_OFF: "feishu" } as unknown as Env;
+  const denied = await handleWeb(
+    new Request(origin + "/v1/" + f.base + "/config", { headers: { Cookie: f.me.cookie } }),
+    off,
+    ["agents", f.tenant, "identity", "oauth", "feishu", "config"],
+  );
+  expect(denied.status).toBe(404);
+});

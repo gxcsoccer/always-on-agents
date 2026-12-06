@@ -17,8 +17,18 @@ type Attempt = {
 };
 type Claim =
   | { ok: true; attempt: Attempt & { verifier: string } }
-  | { ok: false; reason: "expired" | "session" };
+  | { ok: false; reason: "expired" | "session" | "disabled" };
 const expired = { ok: false, reason: "expired" } as const;
+
+/** Also used by the Registry alarm when the pilot has since been disabled. */
+export function expireOAuthAttempts(sql: SqlStorage, now: number): number | null {
+  if (!sql.exec("SELECT 1 FROM sqlite_master WHERE name='person_oauth_attempts'").toArray().length)
+    return null;
+  sql.exec("DELETE FROM person_oauth_attempts WHERE expires<=?", now);
+  return sql
+    .exec<{ at: number | null }>("SELECT MIN(expires) AS at FROM person_oauth_attempts")
+    .one().at;
+}
 
 /** Registry-only. Session is a verified cookie digest and installation is chosen server-side. */
 export class IdentityOAuthState {
@@ -81,14 +91,16 @@ export class IdentityOAuthState {
           .toArray().length
       )
         return expired;
+      const now = Date.now();
+      expireOAuthAttempts(sql, now);
       const a = sql
         .exec<Attempt>(
           "SELECT id,tenant,web,session,app,org,verifier,expires FROM person_oauth_attempts WHERE state_hash=?",
           hash,
         )
         .toArray()[0];
-      const now = Date.now();
-      if (!a?.verifier || a.expires <= now || !linkingEnabled(this.env, a.tenant)) return expired;
+      if (a && !linkingEnabled(this.env, a.tenant)) return { ok: false, reason: "disabled" };
+      if (!a?.verifier || a.expires <= now) return expired;
       if (a.session !== session || this.member(a.tenant, session, a.app, now) !== a.web)
         return { ok: false, reason: "session" };
       // Keep the attempt id until confirmation. Removing the verifier makes the provider exchange one-shot.

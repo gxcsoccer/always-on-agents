@@ -233,6 +233,8 @@ export async function handleFeishuWebhook(request: Request, env: Env, appId: str
  * should be answered with.
  */
 export async function receiveFeishu(env: Env, app: FeishuApp, body: any, defer?: (work: Promise<unknown>) => void): Promise<unknown> {
+  if (linkingEnabled(env, app.tenant) && body.header?.app_id === app.app_id && typeof body.header.tenant_key === "string" && body.header.tenant_key !== app.identity_org && app.identity_org !== "")
+    await registry(env).noteIdentityOrganization(app.tenant,app.app_id,body.header.tenant_key);
   if (linkingEnabled(env, app.tenant) && await receiveIdentityCommand(env, app, body, flat)) return { handled: true };
   // A button pressed on one of the agent's cards. Feishu shows what we return as a toast.
   if (body.header?.event_type === "card.action.trigger") {
@@ -363,7 +365,9 @@ export async function receiveFeishu(env: Env, app: FeishuApp, body: any, defer?:
       try { words = JSON.parse(msg.content).text; } catch {}
       if (typeof words === "string" && (msg.mentions ?? []).every((m: any) => m.id?.open_id === app.bot_open_id)) {
         const result = await brain.githubChatInput({event:msg.message_id, person,org,app:app.app_id,session,chat:msg.chat_id,
-          parent:msg.parent_id ? "feishu:message:" + msg.parent_id : undefined,words,at:Number(msg.create_time),
+          parent:msg.parent_id ? "feishu:message:" + msg.parent_id : undefined,
+          words: kind === "chat" && msg.mentions?.length ? named(words, msg.mentions, [app.bot_open_id]) : words,
+          at:Number(msg.create_time),
           digest:await contentDigest(app,"text",msg.content,msg.mentions),ordinary:msg.parent_id ? undefined : normalize(app,body)?.event});
         if (result !== "unrelated") return {accepted:true, decision:result};
       }

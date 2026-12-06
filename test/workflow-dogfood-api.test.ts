@@ -2061,7 +2061,7 @@ it("GET /v1/web/agents/{agent}/identity reports unavailable, none, pending, then
     await dm("确认");
     expect((await webRequest(base() + "/confirm", { attempt: code.attempt }, web.cookie)).status).toBe(200);
     expect(await status(tenant, web.cookie)).toEqual({
-      linking: "available", link: { state: "linked", display_name: "Test colleague" }, linked_entry_kinds: ["feishu"],
+      linking: "available", link: { state: "linked", display_name: "Test colleague", linked_at:expect.any(Number) }, linked_entry_kinds: ["feishu"],
     });
   } finally {
     vi.unstubAllGlobals();

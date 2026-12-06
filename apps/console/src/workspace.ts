@@ -1,4 +1,5 @@
 import { createContext } from "react";
+import { canManageRole } from "../../../src/web/member-types";
 import type { Place } from "../../../src/channel-directory-types";
 import type { MemberRole } from "../../../src/web/member-types";
 export type Agent = {
@@ -24,7 +25,7 @@ export const roleName: Record<MemberRole, string> = {
   admin: "管理员",
   member: "一般成员",
 };
-export const canManageAgent = (agent?: Agent) => agent?.role === "admin" || agent?.role === "owner";
+export const canManageAgent = (agent?: Agent) => canManageRole(agent?.role);
 
 export interface WorkspaceRoom {
   channel: string;

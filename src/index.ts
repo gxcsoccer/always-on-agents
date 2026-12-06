@@ -1,3 +1,4 @@
+import { oauthCallback } from "./person-links/oauth-http";
 import { workspacePageAgent, matchConsoleRoute } from "./web/console-routes";
 /**
  * The Worker entry: a stateless ingress. It authenticates, works out which tenant and scope a
@@ -32,6 +33,7 @@ export default {
     const path = url.pathname.split("/").filter(Boolean);
     try {
       if (url.pathname === "/healthz") return json({ ok: true });
+      if (url.pathname === "/v1/identity/feishu/oauth/callback") return await oauthCallback(request,env);
       const knownPage = matchConsoleRoute(url.pathname);
       const missingPage = !knownPage && workspacePageAgent(url.pathname) && acceptsHtml(request);
       if (env.ASSETS && (request.method === "GET" || request.method === "HEAD") && (knownPage || missingPage)) {
