@@ -23,7 +23,7 @@ type Props = {
   name: string;
   agent: string;
   onExpired: () => void;
-  navigate: (path: string) => void;
+  navigate: (path: string, replace?: boolean) => void;
 };
 const root = (agent: string) => "agents/" + encodeURIComponent(agent);
 const grants = (agent: string) => root(agent) + "/connectors/github/authorizations";
@@ -403,7 +403,7 @@ export function GitHubSettings({
             const next = new URLSearchParams(params);
             if (tab === "members") next.set("tab", tab);
             else next.delete("tab");
-            navigate("/a/" + agent + "/settings/github" + (next.size ? "?" + next : ""));
+            navigate("/a/" + agent + "/settings/github" + (next.size ? "?" + next : ""), true);
           }}
           items={[
             { value: "ready", label: "能用什么", content: ready },

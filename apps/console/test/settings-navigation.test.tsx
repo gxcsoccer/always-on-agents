@@ -10,6 +10,13 @@ describe("回到工作", () => {
     const next = settingsOrigin(settings, settings + "/github?tab=members", "viewer", first);
     expect(returnToWork(structuredClone(next), "viewer", "acme")).toBe(origin);
   });
+  it.each([
+    "/a/acme/works/fca7f579-f439-454d-bf70-9e6b300e1840?view=bench",
+    "/a/acme?place=feishu-review&directoryPage=2",
+    "/a/acme?turn=42&scope=web",
+  ])("restores a detail, directory or conversation address %s", (address) => {
+    expect(returnToWork(settingsOrigin(address, settings, "viewer", null), "viewer", "acme")).toBe(address);
+  });
   it("uses the current workspace on direct entry or an unrelated history entry", () => {
     for (const address of ["//external.invalid", "/a/other", "/a/acme/settings", "/a/acme/unknown"]) {
       expect(returnToWork({ viewer: "viewer", address }, "viewer", "acme")).toBe(root);
