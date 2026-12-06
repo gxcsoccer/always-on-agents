@@ -729,7 +729,10 @@ export class Requests implements Wakes {
    * on that subject has its own condition asked again.
    */
   async conditionReported(connector: string, subject: string, event: string): Promise<{ ok: true }> {
-    for (const waiting of this.#s.rows<Continuation>("SELECT * FROM continuations WHERE status = 'waiting' AND connector = ? AND subject = ?", connector, subject)) this.hint(waiting, `reported:${event}`);
+    const waiting = this.#s.rows<Continuation>("SELECT * FROM continuations WHERE status = 'waiting' AND connector = ? AND subject = ?", connector, subject);
+    // A connector can notify several conversations. A scope with no matching wait owes no work.
+    if (!waiting.length) return { ok: true };
+    for (const request of waiting) this.hint(request, `reported:${event}`);
     await this.#b.wakeBy(Date.now() + 50);
     return { ok: true };
   }
