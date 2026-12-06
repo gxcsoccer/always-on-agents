@@ -244,6 +244,8 @@ it("keeps the group filter across list pages and renders receiptless work as a p
           {
             id: "job",
             title: "发布测试",
+            requesterName: "林青",
+            reason: null,
             updatedAt: 100000,
             source: "feishu_group",
             status: "waiting",
