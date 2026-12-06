@@ -79,12 +79,15 @@ async function visibleWorkflow({key,member,group}:Awaited<ReturnType<typeof auth
 async function listWorkflows(read: (path: string) => Promise<Response>) {
   return (await workflowListing(read)).items;
 }
-async function workflowListing(read: (path: string) => Promise<Response>) {
+async function workflowListing(read: (path: string) => Promise<Response>, kind: "workflow" | "all" = "workflow") {
   const items: WorkflowItem[] = [];
   let incomplete: true | undefined;
   let cursor: string | undefined;
   do {
-    const response = await read("workflows?kind=workflow" + (cursor ? "&cursor="+encodeURIComponent(cursor) : ""));
+    const query = new URLSearchParams();
+    if (kind === "workflow") query.set("kind", kind);
+    if (cursor) query.set("cursor", cursor);
+    const response = await read(query.size ? "workflows?" + query : "workflows");
     expect(response.status).toBe(200);
     const page = await response.json<{ items: WorkflowFeedItem[]; nextCursor?: string; incomplete?:true }>();
     incomplete ||= page.incomplete;
@@ -1220,7 +1223,7 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
     const rows = await timers();
     expect(rows).toHaveLength(1);
     const [timer] = rows;
-    expect(timer).toMatchObject({ kind: "timer", isSetter: true, read: { state: "normal", totalCount: 1 } });
+    expect(timer).toMatchObject({ kind: "timer", isSetter: false, read: { state: "normal", totalCount: 1 } });
     const path = "workflows/" + timer.detailRef;
     const detail = async () => {
       const response = await browser(path);
@@ -1253,7 +1256,7 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
   }
 
   it.runIf(env.RUN_OUTCOMES === "record")(
-    "2.5 shows a legacy paused read to its linked setter and reads the repository at the next firing after confirmation",
+    "2.5 shows the legacy pause to a linked viewer and reads at the next firing after the original setter confirms",
     async () => {
       const s = await timerScenario(PUBLIC);
       vi.useFakeTimers({ toFake: ["Date"] });
@@ -1281,12 +1284,26 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
             repo: PUBLIC,
             reason: "legacy_basis_missing",
             notice: "none",
-            can: { resume: true },
-            resume: { basis: "public", repoId: world.repos.get(PUBLIC)!.id },
+            can: { resume: false },
+            resumeVia: "original_entry",
+            resume: null,
           },
         ],
       });
-      const resume = d.read.repositories[0].resume!;
+      const original = (path: string, init?: RequestInit) =>
+        agentRequest(s.f.key, s.f.member, path, "member", init);
+      const nativeResponse = await original(s.path);
+      expect(nativeResponse.status).toBe(200);
+      const native = await nativeResponse.json<TimerDetail>();
+      expect(native).toMatchObject({
+        isSetter: true,
+        read: { repositories: [{
+          repo: PUBLIC,
+          can: { resume: true },
+          resume: { basis: "public", repoId: world.repos.get(PUBLIC)!.id },
+        }] },
+      });
+      const resume = native.read.repositories[0].resume!;
       const { browser: peer } = await signedInBrowser();
       await connectSetter(s.f.other, peer);
       const peerResponse = await peer(s.path);
@@ -1306,12 +1323,23 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
           )
         ).status,
       ).toBe(403);
-      const result = await s.browser(
+      const linkedResult = await s.browser(
         resumePath,
         "POST",
-        { "If-Match": '"' + d.etag + '"', "Idempotency-Key": "trial-resume" },
+        { "If-Match": '"' + d.etag + '"', "Idempotency-Key": "linked-setter-resume" },
         {},
       );
+      expect(linkedResult.status).toBe(403);
+      expect((await s.detail()).read.state).toBe("all_paused");
+      const result = await original(resumePath, {
+        method: "POST",
+        headers: {
+          "If-Match": nativeResponse.headers.get("ETag")!,
+          "Idempotency-Key": "trial-resume",
+          "Content-Type": "application/json",
+        },
+        body: "{}",
+      });
       expect(result.status).toBe(200);
       expect(await result.json()).toEqual({ state: "resumed" });
       expect((await s.detail()).read).toMatchObject({
@@ -1327,9 +1355,11 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
     "2.6 revokes the linked setter's own grant, counts each pause notice, and checks the next workflow and timer after reconnect",
     async () => {
       const s = await timerScenario(PRIVATE);
-      const { member, row, group } = s.f;
+      const { member, other, row, group, key } = s.f;
+      world.repos.get(PRIVATE)!.members.push(other.account);
+      await grantFromChat(other);
       const workflowChat = await activate(s.f, PRIVATE);
-      const flow = (await listWorkflows((path) => s.browser(path))).find(
+      const flow = (await workflowListing(s.browser, "all")).items.find(
         (item) => item.name === name && item.scope?.id === group,
       )!;
       expect(flow.status).toBe("active");
@@ -1357,7 +1387,17 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
       await rest(workflowChat.stub);
       await rest(s.chat.stub);
       expect(await workflow()).toMatchObject({ status: "paused", pauseReason: { code: "grant_revoked" } });
-      expect((await s.detail()).read).toMatchObject({ state: "all_paused", notice: "delivered" });
+      const revokedView = await s.detail();
+      expect(revokedView).toMatchObject({
+        status: "paused",
+        read: { incomplete: true, totalCount: 0, repositories: [] },
+      });
+      const observer = await agentRequest(key, other, s.path);
+      expect(observer.status).toBe(200);
+      expect(await observer.json()).toMatchObject({
+        status: "paused",
+        read: { state: "all_paused", notice: "delivered", repositories: [{ repo: PRIVATE, reason: "authorization_lapsed" }] },
+      });
       const notices = world.sent.slice(count);
       expect(notices.filter((m) => m.to === group).map((m) => m.content.text)).toEqual([
         expect.stringContaining("授权已撤销"),
