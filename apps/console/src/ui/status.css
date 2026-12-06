@@ -1,0 +1,35 @@
+.status-word {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--aoa-space-2);
+  color: var(--aoa-ink);
+}
+.status-mark {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  flex: none;
+  box-sizing: border-box;
+  border-radius: var(--aoa-radius-pill);
+}
+.status-mark[data-attention="wait"] {
+  background: var(--aoa-accent);
+}
+.status-mark[data-attention="unsure"] {
+  border: 1.5px solid var(--aoa-warn);
+}
+.status-mark[data-attention="fail"] {
+  background: var(--aoa-diff-del);
+}
+.status-word[data-reply][data-attention="wait"],
+.aoa .aoa-badge--needs {
+  color: var(--aoa-accent);
+}
+.status-word[data-reply][data-attention="fail"] {
+  color: var(--aoa-diff-del);
+}
+@media (forced-colors: active) {
+  .status-mark {
+    border: 1px solid CanvasText;
+  }
+}

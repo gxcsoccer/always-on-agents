@@ -62,6 +62,17 @@ export function Chat({
   const viewport = useRef<HTMLDivElement>(null);
   const transcript = useRef<HTMLDivElement>(null);
   const hasMessages = messages.length + pending.length > 0;
+  // Keep the inspection entry on the reply. An unanswered turn still needs an entry of its own.
+  const runKey = (run: RunTarget) => JSON.stringify([run.scope, run.turn_id]);
+  const runAnchors = new Map<string, Message>();
+  for (const message of messages) {
+    if (!message.run) continue;
+    const key = runKey(message.run);
+    if (!runAnchors.has(key) || message.author === "agent") runAnchors.set(key, message);
+  }
+  function ownsStatus(message: Message) {
+    return !!message.run && runAnchors.get(runKey(message.run)) === message;
+  }
   const pinned = useRef(true);
   const lastTop = useRef(0);
   const anchor = useRef<{ height: number; top: number } | null>(null);
@@ -148,12 +159,18 @@ export function Chat({
                   time={clock.format(m.at)}
                   quote={m.quote ?? undefined}
                   quoteMarkdown={m.quote_author === "agent"}
-                  selected={sameRun(m.run, target)}
-                  onOpenDetails={m.run && openRun ? (source) => openRun(m.run!, source) : undefined}
+                  selected={ownsStatus(m) && sameRun(m.run, target)}
+                  onOpenDetails={
+                    ownsStatus(m) && m.run && openRun
+                      ? (source) => openRun(m.run!, source)
+                      : undefined
+                  }
                   status={
-                    m.run && openRun
+                    ownsStatus(m) && m.run && openRun
                       ? {
-                          ...runStatus(m.run.outcome),
+                          ...(m.author === "person" && m.run.outcome === "delivered"
+                            ? { label: "已提交" }
+                            : runStatus(m.run.outcome)),
                           duration: elapsed(m.run, now ?? Date.now()),
                           onDetails: (source) => openRun(m.run!, source),
                           detailLabel: "查看这次处理的详情",
@@ -202,11 +219,13 @@ export function Chat({
                 name="你"
                 selected={sameRun(input.run, target)}
                 status={
-                  openRun
+                  !runAnchors.has(runKey(input.run)) && openRun
                     ? {
                         ...("outcome" in input.run
                           ? {
-                              ...runStatus(input.run.outcome),
+                              ...(input.run.outcome === "delivered"
+                                ? { label: "已提交" }
+                                : runStatus(input.run.outcome)),
                               duration: elapsed(input.run, now ?? Date.now()),
                             }
                           : { label: "已提交" }),

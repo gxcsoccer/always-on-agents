@@ -62,9 +62,6 @@ svg[data-icon] {
   gap: 4px;
   white-space: nowrap;
 }
-.work-state[data-level="wait"] { color: var(--aoa-accent); }
-.work-state[data-level="unsure"] { color: var(--aoa-warn); }
-.work-state[data-level="fail"] { color: var(--aoa-diff-del); }
 .work-state[data-variant="badge"] { flex: none; font: var(--aoa-type-caption); }
 
 .trace-view {
@@ -181,12 +178,6 @@ svg[data-icon] {
   min-width: 3px;
   background: var(--aoa-secondary);
   border-radius: var(--aoa-radius-tag);
-}
-.trace-entry[data-state="error"] .trace-track i {
-  background: var(--aoa-diff-del);
-}
-.trace-entry[data-state="error"] .trace-state {
-  color: var(--aoa-diff-del);
 }
 .trace-entry dl {
   margin: 0;

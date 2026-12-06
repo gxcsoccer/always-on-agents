@@ -23,6 +23,15 @@ function inspect(report, file, context, property, value, line) {
   // Ignore URLs, quoted content and variable identifiers when looking for color literals.
   const visible = value.replace(/url\([^)]*\)|"[^"]*"|'[^']*'/gi, "");
   const names = visible.toLowerCase().match(/[a-z_-][a-z0-9_-]*/g) ?? [];
+  const statusPaint = names.some((name) =>
+    /^--aoa-(?:accent(?:-dot|-soft)?|dot|warn(?:-soft)?|diff-del(?:-bg)?)$/.test(name),
+  );
+  // Code-diff deletion samples and focus outlines have independent semantics in D49.
+  const diff =
+    context.split(",").every((selector) => /\.diff-del\b/.test(selector)) &&
+    !names.some((name) => /^--aoa-(?:accent|dot|warn)/.test(name));
+  if (statusPaint && relative(root, file) !== "ui/status.css" && !diff)
+    report(relative(root, file) + " | " + context + " | use the shared status component", line);
   const unknown = names.some((name) => name.startsWith("--aoa-") && !tokens.has(name));
   const literal = colorFunctions.test(visible) || names.some((name) => namedColors.has(name));
   const scaled = /^(?:font|font-size|font-weight|border(?:-[\w-]+)?-radius|z-index)$/.test(
@@ -98,42 +107,146 @@ function inspectScript(report, file, source) {
   visit(tree);
 }
 
-export function checkSource(file, source, report) {
-  if (file.endsWith(".css")) {
-    postcss
-      .parse(source, { from: file })
-      .walkDecls((d) =>
-        inspect(
-          report,
-          file,
-          d.parent.selector ?? d.parent.params ?? ":root",
-          d.prop,
-          d.value,
-          d.source.start.line,
-        ),
-      );
-  } else inspectScript(report, file, source);
+// Comma-separated selectors count separately, including inside media/container rules.
+export function selectorCount(sheet) {
+  let count = 0;
+  sheet.walkRules((rule) => {
+    if (rule.parent?.type === "atrule" && rule.parent.name.endsWith("keyframes")) return;
+    count += rule.selectors.length;
+  });
+  return count;
 }
 
-function walk(folder, report) {
+const templates = new Set(["ListPage", "FormPage", "DetailPanel", "ConversationPage"]);
+function checkRoutes(tree, report) {
+  const app = tree.statements.find(
+    (node) => ts.isFunctionDeclaration(node) && node.name?.text === "App",
+  );
+  if (!app?.body) return report("main.tsx | missing App route root", 1);
+  const issue = (node) =>
+    report(
+      "main.tsx | route must start with a shared page template",
+      tree.getLineAndCharacterOfPosition(node.getStart(tree)).line + 1,
+    );
+  function branches(node, accept) {
+    if (ts.isParenthesizedExpression(node)) return branches(node.expression, accept);
+    if (ts.isConditionalExpression(node)) {
+      branches(node.whenTrue, accept);
+      branches(node.whenFalse, accept);
+    } else if (
+      ts.isBinaryExpression(node) &&
+      node.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken
+    ) {
+      branches(node.right, accept);
+    } else if (node.kind !== ts.SyntaxKind.NullKeyword && node.kind !== ts.SyntaxKind.FalseKeyword)
+      accept(node);
+  }
+  const tag = (node) => (node.openingElement ?? node).tagName?.getText(tree);
+  const attr = (node, name) =>
+    (node.openingElement ?? node).attributes?.properties.find((p) => p.name?.text === name)
+      ?.initializer?.text;
+  function route(node) {
+    if (!templates.has(tag(node))) issue(node);
+  }
+  function shell(node) {
+    if (tag(node) === "main" && attr(node, "className") === "workspace") {
+      for (const child of node.children) {
+        if (ts.isJsxText(child) && !child.text.trim()) continue;
+        const expr = ts.isJsxExpression(child) ? child.expression : child;
+        if (expr)
+          branches(expr, (leaf) => {
+            if (["Dialog.Portal", "WorkspaceToolbar"].includes(tag(leaf))) return;
+            if (tag(leaf) === "p" && attr(leaf, "role") === "alert") return;
+            route(leaf);
+          });
+      }
+      return true;
+    }
+    return ts.forEachChild(node, shell);
+  }
+  function visit(node) {
+    if (ts.isFunctionLike(node)) return;
+    if (ts.isReturnStatement(node) && node.expression)
+      branches(node.expression, (leaf) => {
+        if (tag(leaf) === "Dialog.Root" && shell(leaf)) return;
+        route(leaf);
+      });
+    else ts.forEachChild(node, visit);
+  }
+  visit(app.body);
+}
+
+export function checkSource(file, source, report, budgets = {}) {
+  if (file.endsWith(".css")) {
+    const sheet = postcss.parse(source, { from: file });
+    const name = relative(root, file);
+    if (Object.hasOwn(budgets, name)) {
+      const count = selectorCount(sheet);
+      if (count !== budgets[name])
+        report(
+          name +
+            " | " +
+            count +
+            " selectors, recorded " +
+            budgets[name] +
+            (count < budgets[name] ? " (lower the recorded count)" : " (selector count increased)"),
+          1,
+        );
+    }
+    sheet.walkDecls((d) =>
+      inspect(
+        report,
+        file,
+        d.parent.selector ?? d.parent.params ?? ":root",
+        d.prop,
+        d.value,
+        d.source.start.line,
+      ),
+    );
+  } else {
+    inspectScript(report, file, source);
+    if (relative(root, file) === "main.tsx")
+      checkRoutes(
+        ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX),
+        report,
+      );
+  }
+}
+
+function walk(folder, report, budgets) {
   for (const entry of readdirSync(folder, { withFileTypes: true })) {
     const file = join(folder, entry.name);
     if (entry.isDirectory()) {
-      walk(file, report);
+      walk(file, report, budgets);
       continue;
     }
     if (!/\.(css|[jt]sx?)$/.test(entry.name)) continue;
-    checkSource(file, readFileSync(file, "utf8"), (entry, line) => report(file, entry, line));
+    checkSource(
+      file,
+      readFileSync(file, "utf8"),
+      (entry, line) => report(file, entry, line),
+      budgets,
+    );
   }
 }
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const allowed = new Set(
-    JSON.parse(readFileSync(new URL("console-style-exceptions.json", import.meta.url), "utf8")),
+  const { exceptions, selectorCounts } = JSON.parse(
+    readFileSync(new URL("console-style-exceptions.json", import.meta.url), "utf8"),
   );
+  const allowed = new Set(exceptions);
   const problems = [];
-  walk(root, (file, entry, line) => {
-    if (!allowed.delete(entry)) problems.push(file + ":" + line + " " + entry);
-  });
+  for (const path of ["style.css", "components/components.css"]) {
+    if (!Number.isInteger(selectorCounts?.[path]) || selectorCounts[path] < 0) {
+      problems.push("Missing selector budget for " + path);
+    }
+  }
+  walk(
+    root,
+    (file, entry, line) => {
+      if (!allowed.delete(entry)) problems.push(file + ":" + line + " " + entry);
+    },
+    selectorCounts,
+  );
   for (const unused of allowed) problems.push("Remove obsolete exception: " + unused);
   if (problems.length) {
     console.error(problems.join("\n"));
