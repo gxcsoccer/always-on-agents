@@ -1,5 +1,6 @@
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { githubDispatchModes } from "../src/connectors/github-dispatch-modes";
 import type { Env } from "../src/env";
 import type { ChatMessage } from "../src/web/history";
 import type { RunPanel } from "../src/run-panel";
@@ -47,16 +48,34 @@ it.runIf(env.RUN_OUTCOMES === "record")("1.2 resolves a bare name in the group a
   const accepted = await request(root + "/messages", {id:crypto.randomUUID(),text:question},cookie);
   expect(accepted.status).toBe(202);
   const receipt = await accepted.json<{run:{turn_id:string;scope:string}}>();
-  // An unlinked web viewer has no native Feishu requester to use for discovery.
+  const enabled=githubDispatchModes((env as unknown as Env).CONNECTOR_DECLARATIONS).webPublicRead;
+  const before=modelCalls.length;
+  reads.length=0;
   const clarification = "请补充仓库的所有者和名称。";
-  model.replies([discover()], ...done(clarification));
+  if (enabled) model.replies([discover()], [call("github_api",{method:"GET",repo:PUBLIC,path:"/repos/"+PUBLIC+"/issues",body:null})], ...done(answer));
+  else model.replies([discover()], ...done(clarification));
   await rest((env as unknown as Env).BRAIN.getByName(TENANT + ":user:" + viewer.person));
   const history = await request(root + "/messages", undefined, cookie);
   expect(history.status).toBe(200);
   const reply = (await history.json<{messages:ChatMessage[]}>()).messages.find(row => row.author === "agent");
-  expect(reply).toMatchObject({text:clarification,run:{...receipt.run,started_at:expect.any(Number),ended_at:expect.any(Number)}});
+  const calls=modelCalls.slice(before);
+  if (enabled) {
+    expect(reads).toEqual(["/search/repositories","/repos/"+PUBLIC+"/issues"]);
+    expect(calls.flatMap(log=>toolOutputs(log))).toContainEqual(expect.objectContaining({candidates:[world.repos.get(PUBLIC)!.full_name]}));
+    expect(JSON.stringify(calls.flatMap(log=>toolOutputs(log)))).toContain("修正文档示例");
+    expect(calls[0].tools.filter((tool:any)=>tool.name.startsWith("github_")).map((tool:any)=>tool.name).sort()).toEqual(["github_api","github_read"]);
+  } else {
+    expect(reads).toEqual([]);
+    expect(calls.flatMap(log => toolOutputs(log))).toContainEqual(expect.objectContaining({error: 'there is no tool "github_api" in this run'}));
+  }
+  expect(reply).toMatchObject({text:enabled ? answer : clarification,run:{...receipt.run,started_at:expect.any(Number),ended_at:expect.any(Number)}});
   const ref = reply!.run!;
   const panel = await request(root + "/runs/" + ref.turn_id + "?" + new URLSearchParams({scope:ref.scope}), undefined, cookie);
   expect(panel.status).toBe(200);
-  expect(await panel.json<RunPanel>()).toMatchObject({turn_id:ref.turn_id,outcome:ref.outcome});
+  const detail=await panel.json<RunPanel>();
+  expect(detail).toMatchObject({turn_id:ref.turn_id,outcome:ref.outcome});
+  if (enabled) expect(detail.steps.filter(step=>step.stage==="executor")).toEqual([
+    expect.objectContaining({title:"look up public repositories",state:"done",duration_ms:expect.any(Number)}),
+    expect.objectContaining({title:"read public repository",state:"done",duration_ms:expect.any(Number)}),
+  ]);
 }, 15_000);

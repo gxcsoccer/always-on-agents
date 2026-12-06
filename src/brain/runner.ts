@@ -1,3 +1,6 @@
+import { isWebReadTool, webReadTools } from "../connectors/github-web-read";
+import { webPublicReadsEnabled, webReadTurn } from "./web-read-basis";
+import { webSessionKey } from "../web/history";
 import { githubChangeProbe, prepareGithubTriggers, skipGithubProbe, triggerMode } from "../connectors/github-trigger-dispatch";
 import { driveBrainRun, danglingCalls } from "./run-loop";
 import { compareTrigger, probeTurn, turnBudget } from "../connector-triggers";
@@ -717,9 +720,14 @@ export class Runner {
           continue;
         }
         // Decided at the moment of use, a repeat after an interruption included.
-        const output = this.mayUse(runId, call.name) ? await executeTool(this.#b.tools.for(run), call) : JSON.stringify({ error: READ_OUTSIDE });
+        const allowed = this.mayUse(runId, call.name);
+        const output = allowed ? await executeTool(this.#b.tools.for(run), call) : JSON.stringify({ error: READ_OUTSIDE });
         const outside = this.#b.outside.delete(call.call_id);
         if (!this.#stillActive(runId)) return;
+        // A call denied by the runner supplies no outside data. Preserve the delivered web reply.
+        if (allowed && call.name !== "send_message" && !isWebReadTool(call.name) && webReadTurn(this.#b.env, this.#s, runId)) {
+          this.#s.sql.exec("INSERT INTO web_repository_turns(run,other_tool) VALUES(?,1) ON CONFLICT(run) DO UPDATE SET other_tool=1", runId);
+        }
         this.append(run.session_id, runId, { type: "function_call_output", call_id: call.call_id, output }, outside);
       }
       return "next";
@@ -1966,7 +1974,14 @@ export class Runner {
     const workflow = (this.#b.env.TEAM_WORKFLOWS === "shadow" || this.#b.env.TEAM_WORKFLOWS === "dispatch") &&
       acting?.connector === "feishu" && !acting.delegated && this.#b.requests.basis(runId).length === 1 && this.soleAsker(runId) === acting.person
       ? [WORKFLOW_TOOL] : [];
-    const own = [...TOOLS, ...workflow, ...review, ...(readsHistory(this.#s.scope(), this.#sessionKeyOf(runId)) ? [READ_HISTORY] : []), ...side, ...scoping, ...watching, ...handing];
+    const web = webReadTurn(this.#b.env, this.#s, runId) ? this.#b.toolsOn("github").flatMap(tool => {
+      if (!isWebReadTool(tool.name)) return [];
+      const parameters = tool.name === "github_api"
+        ? { ...tool.parameters, method: { type: "string", enum: ["GET"] } }
+        : tool.parameters;
+      return [describeTool(tool.name, webReadTools[tool.name], parameters)];
+    }) : [];
+    const own = [...TOOLS, ...web, ...workflow, ...review, ...(readsHistory(this.#s.scope(), this.#sessionKeyOf(runId)) ? [READ_HISTORY] : []), ...side, ...scoping, ...watching, ...handing];
     // (What a hand-over may name as to follow it: what the run may do in the person's name itself.)
     const all = acting ? [...own, ...toolsIn(acting, this.#b.toolsOn).filter((each) => each.hands_to === undefined).map((each) => describeTool(each.name, each.description, { ...each.parameters, replaces: REPLACES }))] : own;
     // The run a task's result starts acts for nobody. Where the person's request said, when it
@@ -1989,6 +2004,9 @@ export class Runner {
     if (ci) return name === "send_message" || (ci === "repair" && name === "hand_over");
     if (discussionOf(this.#s, runId)) return name === "send_message" || (name === "github_read" && this.#b.toolsOn("github").some(tool => tool.name === name));
     const carried = this.#b.requests.continuationOf(runId);
+    if (name.startsWith("github_") && this.#sessionKeyOf(runId) === webSessionKey && webPublicReadsEnabled(this.#b.env)) {
+      return !carried && isWebReadTool(name) && webReadTurn(this.#b.env, this.#s, runId) && this.#b.toolsOn("github").some(tool => tool.name === name);
+    }
     // The one call made for it (checked again, by its id, where it is carried out) and its answer.
     const closed = this.#s.rows<{ closed: string | null }>("SELECT closed FROM runs WHERE id = ?", runId)[0]?.closed;
     if (closed === "settled") return false;

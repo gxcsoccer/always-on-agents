@@ -1,4 +1,5 @@
 type Modes = {
+  webPublicRead?: true;
   read: "off" | "github-read" | "github-read-shadow";
   write: "off" | "github-write" | "github-write-shadow";
   triggers: "off" | "github-triggers" | "github-triggers-shadow";
@@ -29,6 +30,8 @@ export function githubDispatchModes(value?: unknown): Modes {
     } else if (mode === "github-triggers" || mode === "github-triggers-shadow") {
       if (modes.triggers !== "off") return invalid("duplicate_triggers");
       modes.triggers = mode;
+    } else if (mode === "github-web-public-read" && !modes.webPublicRead) {
+      modes.webPublicRead = true;
     } else return invalid("unknown_entry");
   }
   return modes;

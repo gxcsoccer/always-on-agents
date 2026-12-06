@@ -19,7 +19,11 @@ export interface ChatMessage {
 const visible = `SELECT 'p:' || source_id AS id, 'person' AS author, text, received_at AS at,
     json_extract(data, '$.quote_preview') AS quote, 'web:message:' || source_id AS subject
   FROM inbox WHERE source = 'web' AND kind = 'message' AND session_key = ?1
-  UNION ALL SELECT 'a:' || id, 'agent', text, sent_at, NULL, json_extract(receipt, '$.subject') FROM outbox
+  UNION ALL SELECT 'a:' || id, 'agent', coalesce(nullif(text,''),(
+    SELECT a.text FROM said a JOIN web_repository_turns w ON w.run=a.run_id
+    WHERE a.outbox_id=outbox.id AND a.target=outbox.target AND w.public_read=1 AND w.other_tool=0
+      AND a.reads='[]' AND outbox.guard IS NULL AND outbox.continuation IS NULL
+  ),text), sent_at, NULL, json_extract(receipt, '$.subject') FROM outbox
   WHERE json_extract(target,'$.connector') = 'web' AND json_extract(target,'$.address.session') = ?1 AND status = 'sent'`;
 
 // Install only on Brains used for web chat. The cursor advances when a message becomes visible,
@@ -27,6 +31,11 @@ const visible = `SELECT 'p:' || source_id AS id, 'person' AS author, text, recei
 const ready = new WeakSet<BrainStore>();
 export function ensureWebTimeline(store: BrainStore) {
   if (ready.has(store)) return;
+  // The web connector delivers by pull. Only an already delivered answer whose tools were public reads
+  // can reuse the copy in said after the generic outbox has scrubbed its working text.
+  store.sql.exec(`CREATE TABLE IF NOT EXISTS web_repository_turns (
+    run TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE, public_read INTEGER NOT NULL DEFAULT 0,
+    other_tool INTEGER NOT NULL DEFAULT 0)`);
   if (
     !store.rows("SELECT 1 FROM sqlite_master WHERE type='table' AND name='web_timeline'").length
   ) {
@@ -55,7 +64,8 @@ export function ensureWebTimeline(store: BrainStore) {
     "CREATE TABLE IF NOT EXISTS web_work_notes (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, text TEXT NOT NULL, at INTEGER NOT NULL)",
   );
   store.sql
-    .exec(`CREATE TABLE IF NOT EXISTS web_spans (id TEXT PRIMARY KEY, ref TEXT NOT NULL, traceId TEXT NOT NULL, name TEXT NOT NULL, start INTEGER NOT NULL, duration INTEGER NOT NULL,state TEXT NOT NULL);
+    .exec(`CREATE TABLE IF NOT EXISTS web_member_messages (event INTEGER PRIMARY KEY REFERENCES inbox(id) ON DELETE CASCADE);
+    CREATE TABLE IF NOT EXISTS web_spans (id TEXT PRIMARY KEY, ref TEXT NOT NULL, traceId TEXT NOT NULL, name TEXT NOT NULL, start INTEGER NOT NULL, duration INTEGER NOT NULL,state TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS web_card_receipts (outbox_id INTEGER PRIMARY KEY, at INTEGER NOT NULL);
     CREATE TRIGGER IF NOT EXISTS web_card_closed AFTER UPDATE OF closed ON outbox WHEN OLD.closed IS NULL AND NEW.closed IS NOT NULL AND json_extract(NEW.target,'$.connector')='web' BEGIN
       INSERT OR IGNORE INTO web_card_receipts VALUES (NEW.id,CAST(unixepoch('subsec') * 1000 AS INTEGER));

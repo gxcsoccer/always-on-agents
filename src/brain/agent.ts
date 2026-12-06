@@ -702,6 +702,10 @@ export class BrainAgent extends DurableObject<Env> {
   }
 
   async ingest(event: InboundEvent): Promise<{ accepted: true; duplicate: boolean }> {
+    return this.#ingest(event,false);
+  }
+
+  async #ingest(event: InboundEvent, webMemberMessage: boolean): Promise<{ accepted: true; duplicate: boolean }> {
     if (!event.source || !event.source_id || !event.kind || !event.session_key) throw new Error("event is missing a required field");
     // Larger than the longest comment any connector passes on, so a reply is stored whole: what it
     // says about an open question is read from the stored text, and a cut-off refusal would be lost.
@@ -760,10 +764,11 @@ export class BrainAgent extends DurableObject<Env> {
     if (typeof subject === "string") this.#revisions.revise(subject, Number(event.data?.revision ?? 0), false, String(event.data?.holder ?? ""));
     if (event.kind === "message" && typeof event.data?.question === "string" && this.#store.stops.fenced("outbox", event.data.question))
       return { accepted:true, duplicate:false };
-    const inserted = this.#directory ? this.#store.transaction(()=>{
+    const inserted = this.#directory || webMemberMessage ? this.#store.transaction(()=>{
       if (!this.#store.insertEvent(event)) return false;
       const row = this.#store.rows<InboxRow>("SELECT id,kind,source,session_key,principal,data,reply_to,received_at FROM inbox WHERE source=? AND source_id=?",event.source,event.source_id)[0];
-      this.#directory!.observe(row);
+      this.#directory?.observe(row);
+      if (webMemberMessage) this.#store.sql.exec("INSERT INTO web_member_messages(event) VALUES(?)",row.id);
       return true;
     }) : this.#store.insertEvent(event);
     // The fixed words about listening, from a member here: taken at once and without the model, and
@@ -2008,12 +2013,12 @@ export class BrainAgent extends DurableObject<Env> {
     if (previous) return receipt(previous);
     const quote = replyTo && webQuote(this.#store, replyTo);
     if (replyTo && !quote) return "missing";
-    await workSpan("brain.web.receive",{"aoa.message.id":id},()=>this.ingest({
+    await workSpan("brain.web.receive",{"aoa.message.id":id},()=>this.#ingest({
       source: "web", source_id: id, kind: "message", session_key: webSessionKey,
       principal: { kind: "human", id: this.#store.scope().id, explicit: true }, text,
       data: { direct: true, ...(quote ? { web_reply: replyTo, replies_to: quote.subject, replied_directly: true, quote_preview: quote.text.slice(0, 500) } : {}) },
       reply_to: { connector: "web", address: { session: webSessionKey } },
-    }),span=>recordWorkSpan(this.#store,id,span));
+    },true),span=>recordWorkSpan(this.#store,id,span));
     // Ingest may await connector lookups before inserting. Compare the winning payload on a concurrent retry.
     return receipt(stored());
   }

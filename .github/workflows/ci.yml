@@ -90,6 +90,7 @@ jobs:
         #   stage 3b/LIVE                 github-read,github-write,github-triggers
         #   stage 4, #407 round 0         team-workflows-live (LIVE + shadow)
         #   #407 round 1                  run-outcomes-shadow (LIVE + shadow + record)
+        #   #407 round 1 + #410 step 1    web-public-repository-reads (LIVE + shadow + record + web reads)
         #   (workflows shadow alone)      team-workflows
         #   stage 5 (dispatch)            team-workflows-dispatch
         #   stage 6 (dispatch + record)   run-outcomes
@@ -112,6 +113,10 @@ jobs:
             workflows: dispatch
           - job: run-outcomes-shadow
             declarations: github-read,github-write,github-triggers
+            workflows: shadow
+            outcomes: record
+          - job: web-public-repository-reads
+            declarations: github-read,github-write,github-triggers,github-web-public-read
             workflows: shadow
             outcomes: record
           - job: run-outcomes

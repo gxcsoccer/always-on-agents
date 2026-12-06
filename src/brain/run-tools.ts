@@ -1,3 +1,7 @@
+import { permitsGithubRead } from "../connectors/github-dispatch";
+import { isWebReadTool, readPublicGithub } from "../connectors/github-web-read";
+import { webPublicReadsEnabled, webReadTurn } from "./web-read-basis";
+import { webSessionKey } from "../web/history";
 import type { WorkflowWords } from "./workflow-chat-view";
 import { declaredSchedule, githubChangeProbe, prepareGithubTriggers, triggerMode, type GithubTriggers } from "../connectors/github-trigger-dispatch";
 import { checkLowApproval } from "./github-low-approvals";
@@ -994,6 +998,32 @@ export class RunTools {
 
     const host: ToolHost = {
       connectorTool: async (callId, name, args) => {
+        if (name.startsWith("github_") && session.session_key === webSessionKey && webPublicReadsEnabled(this.#b.env)) {
+          const stands = () => webReadTurn(this.#b.env, this.#s, run.id) && !this.#b.requests.continuationOf(run.id);
+          const refused = { error: "Only a signed-in member's direct web question can use the anonymous public read tools." };
+          if (!isWebReadTool(name) || !this.#b.toolsOn("github").some(tool => tool.name === name) || !stands()) return refused;
+          this.#b.outside.add(callId);
+          const scope = this.#s.scope();
+          const entry = {
+            tenant: scope.tenant, event: callId, trace: run.id, person: null,
+            entry: { issuer: "web", realm: scope.tenant, subject: scope.id },
+            place: JSON.stringify([scopeName(scope), session.session_key]),
+          };
+          const turns = this.#s.turns, turn = turns?.from("run", run.id);
+          const key = "web-public-read:" + callId;
+          const operation = name === "github_api" && !args.repo ? "look up public repositories" : "read public repository";
+          if (turn) turns?.start(turn, key, "executor", operation, Date.now());
+          const read = await readPublicGithub(name, args,
+            (repo, id) => pinBasis(this.#s, "run:" + run.id, repo, id) === "ok",
+            async resource => await permitsGithubRead(this.#b.env, name, entry, resource, { kind: "anonymous" }) && stands(),
+          );
+          const current = stands();
+          if (turn) turns?.end(turn, key, Date.now(), !current || read.outcome === "unavailable");
+          if (!current) return refused;
+          this.#s.sql.exec("INSERT INTO web_repository_turns(run,public_read) VALUES(?,1) ON CONFLICT(run) DO UPDATE SET public_read=1", run.id);
+          this.#s.audit(scope.id, "tool.ended", {tool: name, call: callId, outcome: read.outcome});
+          return read.result;
+        }
         const discussion = discussionOf(this.#s, run.id);
         if (discussion && name === "github_read") {
           this.#b.outside.add(callId);
