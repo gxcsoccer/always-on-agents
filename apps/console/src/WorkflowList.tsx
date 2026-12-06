@@ -116,8 +116,11 @@ export function WorkflowIndex({ agent, id, params, navigate, onExpired }: {
   const channel = useContext(WorkspaceChannels).find(item => item.id === "feishu")?.display_name;
   const more = Boolean(cursor || data?.nextCursor);
   const unavailable = error && !rows.length;
-  const empty = data && !error && !rows.length && !more && !data.incomplete;
-  const heading = rows.length ? listHeading(rows) : undefined;
+  const complete = data && !error && !loadingMore && !more && !data.incomplete && !data.requestLimitReached;
+  const empty = complete && !rows.length;
+  const heading = complete && rows.length ? listHeading(rows) : undefined;
+  const visibleRows = rows.filter(row => matches(row, kind));
+  const partialHeadline = data && (rows.length || !loadingMore) ? `已显示 ${visibleRows.length} 个工作流` : "工作流";
   const partial = !loadingMore && (error || data?.incomplete || data?.requestLimitReached);
   function path(filter: Kind, page: string | null, ref?: string) {
     const search = new URLSearchParams();
@@ -128,7 +131,7 @@ export function WorkflowIndex({ agent, id, params, navigate, onExpired }: {
   const hint = "在对话里说明要定时做什么，或者什么事发生时做什么。";
   return (
     <ListPage aria-labelledby="workspace-title" headline={heading?.headline ?? (unavailable ? "暂时无法查看工作流"
-      : loadingMore ? "工作流" : empty ? "还没有工作流" : data?.incomplete ? "部分工作流暂时无法确认" : data ? "本页没有工作流" : "工作流")}
+      : empty ? "还没有工作流" : partialHeadline)}
       summary={heading?.summary ?? (empty ? hint : undefined)} contentClassName={id ? "workflow-index work-list-rows work-list-rows-open" : "workflow-index work-list-rows"}>
       {unavailable ? <p role="alert">暂时无法查看工作流。 <Button onClick={refresh}>再查一次</Button></p>
         : !data ? <footer className="workflow-index-footer"><span role="status">正在读取工作流…</span></footer>
@@ -139,7 +142,7 @@ export function WorkflowIndex({ agent, id, params, navigate, onExpired }: {
               ...filter, count: rows.filter(row => matches(row, filter.value)).length,
             }))} />
             {filters.map(filter => <Tabs.Content key={filter.value} value={filter.value}>
-              {filter.value === kind && rows.filter(row => matches(row, kind)).sort((a, b) => priority(a) - priority(b)).map(row => {
+              {filter.value === kind && visibleRows.sort((a, b) => priority(a) - priority(b)).map(row => {
                 const view = rowView(row, channel);
                 const ref = workflowDetailRef(row);
                 const href = path(kind, cursor, ref);
@@ -153,7 +156,7 @@ export function WorkflowIndex({ agent, id, params, navigate, onExpired }: {
                   description={setter ? row.name + " · " + setter : view.facts} status={status}
                   attention={view.status.attention} time={time} selected={id === ref} href={href} onOpen={() => navigate(href)} />;
               })}
-              {filter.value === kind && !loadingMore && !rows.some(row => matches(row, kind)) && <p>本页没有此类工作流。</p>}
+              {filter.value === kind && !loadingMore && !visibleRows.length && <p>本页没有此类工作流。</p>}
             </Tabs.Content>)}
           </Tabs.Root>}
           <footer className="workflow-index-footer">

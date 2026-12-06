@@ -98,8 +98,8 @@ it.each([200, 503, 403])("renders the first visible rows while the continuation 
       navigate={vi.fn()} onExpired={vi.fn()} />));
     expect(host.querySelector("a")?.textContent).toContain(timer.name);
     expect(host.querySelector('[role="status"]')?.textContent).toContain("正在读取后续");
-    expect(host.querySelector("h1")?.textContent).toBe("工作流均已停止");
-    expect(host.textContent).toContain("1 个已停止。");
+    expect(host.querySelector("h1")?.textContent).toBe("已显示 1 个工作流");
+    expect(host.querySelector(".template-head p")).toBeNull();
     expect(host.textContent).not.toContain("类型筛选与计数仅含本页");
     expect(host.textContent).not.toContain("下一页");
     await act(async () => finish(Response.json(status === 200 ? {
@@ -108,13 +108,36 @@ it.each([200, 503, 403])("renders the first visible rows while the continuation 
     if (status === 200) {
       expect(host.querySelectorAll("a")).toHaveLength(2);
       expect(host.textContent).toContain("下一页");
-      expect(host.textContent).toContain("2 个已停止。");
+      expect(host.querySelector("h1")?.textContent).toBe("已显示 2 个工作流");
+      expect(host.querySelector(".template-head p")).toBeNull();
       expect(host.textContent).not.toContain("类型筛选与计数仅含本页");
     } else {
       expect(host.querySelector('[role="alert"]')).not.toBeNull();
-      if (status === 503) expect(host.textContent).toContain("类型筛选与计数仅含本页");
+      if (status === 503) {
+        expect(host.querySelector("h1")?.textContent).toBe("已显示 1 个工作流");
+        expect(host.querySelector(".template-head p")).toBeNull();
+        expect(host.textContent).toContain("类型筛选与计数仅含本页");
+      }
       expect(host.querySelectorAll("a")).toHaveLength(status === 403 ? 0 : 1);
     }
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
+
+it.each([
+  { incomplete: true, cursor: "", title: "已显示 1 个工作流" },
+  { incomplete: false, cursor: "last", title: "已显示 1 个工作流" },
+  { incomplete: false, cursor: "", title: "工作流均已停止" },
+])("limits status conclusions to a complete first page ($incomplete, $cursor)", async ({ incomplete, cursor, title }) => {
+  servePages([{ items: [{ ...timer, status: "stopped" }], ...(incomplete && { incomplete: true }) }]);
+  const host = document.createElement("div"), root = createRoot(host);
+  try {
+    await act(async () => root.render(<WorkflowIndex agent="acme" params={new URLSearchParams(cursor ? { cursor } : {})}
+      navigate={vi.fn()} onExpired={vi.fn()} />));
+    expect(host.querySelector("h1")?.textContent).toBe(title);
+    const summary = host.querySelector(".template-head p")?.textContent;
+    expect(summary).toBe(incomplete || cursor ? undefined : "1 个已停止。");
   } finally {
     await act(async () => root.unmount());
   }
