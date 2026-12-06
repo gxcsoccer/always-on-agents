@@ -1,4 +1,4 @@
-import type { DirectoryPilot } from "./channel-directory-config";
+import { directoryLimits, type DirectoryPilot } from "./channel-directory-config";
 import type { MembershipBudget } from "./connectors/feishu-api";
 
 /** All workers and tabs share the tenant registry. Reservation and timestamp insertion are synchronous. */
@@ -20,7 +20,7 @@ export class DirectoryQuota {
         now - 60_000,
       )
       .one();
-    if (row.minute >= 6 || row.burst >= 4) return false;
+    if (row.minute >= directoryLimits.startsPerSeatMinute || row.burst >= directoryLimits.startsPerSeatSecond) return false;
     this.sql.exec("INSERT INTO directory_quota VALUES(?,?,'start',?)", tenant, seat, now);
     return true;
   }
@@ -44,8 +44,8 @@ export class DirectoryQuota {
         now - 60_000,
       )
       .one();
-    if (row.total >= (caps.callsPerMinute ?? 100) || row.mine >= 48) return "deny";
-    if (row.burst >= (caps.callsPerSecond ?? 5)) return Math.max(1, row.first! + 1000 - now);
+    if (row.total >= (caps.callsPerMinute ?? directoryLimits.callsPerTenantMinute) || row.mine >= directoryLimits.callsPerSeatMinute) return "deny";
+    if (row.burst >= (caps.callsPerSecond ?? directoryLimits.callsPerTenantSecond)) return Math.max(1, row.first! + 1000 - now);
     this.sql.exec("INSERT INTO directory_quota VALUES(?,?,'call',?)", tenant, seat, now);
     return 0;
   }
