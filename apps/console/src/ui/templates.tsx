@@ -57,6 +57,7 @@ export function ConversationPage({ children, hidden }: { children: ReactNode; hi
 
 type DetailProps = PageProps & {
   onClose: () => void;
+  context?: ReactNode;
   footer?: ReactNode;
   accountability?: ReactNode;
 };
@@ -78,6 +79,7 @@ export function DetailPanel({
   children,
   footer,
   accountability,
+  context,
   onClose,
 }: DetailProps) {
   const id = useId();
@@ -113,7 +115,7 @@ export function DetailPanel({
   const content = (
     <>
       <div className="template-detail-bar">
-        <span id={id + "-label"}>详情</span>
+        <span id={id + "-label"}>详情{context && <small className="detail-context">{context}</small>}</span>
         <IconButton onClick={close} label="关闭详情">
           <WorkbenchIcon name="close" />
         </IconButton>

@@ -1,5 +1,5 @@
-import { Action } from "./ui/controls";
-import { Fragment, useLayoutEffect, useRef, useState } from "react";
+import { Action, TextLink } from "./ui/controls";
+import { Fragment, useId, useLayoutEffect, useRef, useState } from "react";
 import {
   type AcceptedInput,
   elapsed,
@@ -40,6 +40,7 @@ export function Chat({
   older,
   works,
   openWork,
+  selectedWork,
   target,
   openRun,
   now,
@@ -55,6 +56,7 @@ export function Chat({
   older?: { loading: boolean; load: (beforePrepend: () => void) => void };
   works: WorkSummary[];
   openWork: (id: string) => void;
+  selectedWork?: string;
   send: (text: string, id: string, replyTo?: string) => Promise<void>;
 }) {
   const [quote, setQuote] = useState<Message>();
@@ -73,6 +75,27 @@ export function Chat({
   }
   function ownsStatus(message: Message) {
     return !!message.run && runAnchors.get(runKey(message.run)) === message;
+  }
+  const inputId = useId();
+  const workByMessage = new Map<string, string | null>();
+  for (const work of works) {
+    for (const id of [work.message, work.askMessage, work.resultMessage, ...work.replies]) {
+      if (id) workByMessage.set(id, workByMessage.has(id) && workByMessage.get(id) !== work.id ? null : work.id);
+    }
+  }
+  const rounds: {key:string; date:string; rows:Message[]; selected:boolean}[] = [];
+  for (const m of messages) {
+    const work = workByMessage.get(m.id);
+    const key = m.run ? runKey(m.run) : work ? "work/" + work : "message/" + m.id;
+    const date = new Date(m.at).toDateString();
+    const last = rounds.at(-1);
+    const selected = sameRun(m.run, target) || (!!selectedWork && work === selectedWork);
+    if (last && last.key === key && last.date === date) {
+      last.rows.push(m);
+      last.selected ||= selected;
+    } else {
+      rounds.push({ key, date, rows:[m], selected });
+    }
   }
   const pinned = useRef(true);
   const lastTop = useRef(0);
@@ -111,6 +134,10 @@ export function Chat({
   }, [active, hasMessages]);
   return (
     <section className="aoa chat">
+      <TextLink className="composer-skip" href={"#" + inputId} onClick={event => {
+        event.preventDefault();
+        document.getElementById(inputId)?.focus();
+      }}>跳到输入框</TextLink>
       <div
         ref={viewport}
         className="chat-scroll"
@@ -144,23 +171,20 @@ export function Chat({
                 anchor.current = { height: el.scrollHeight, top: el.scrollTop };
               }
             })}>加载更早的消息</Action>}
-            {messages.map((m, index) => (
-              <Fragment key={m.id}>
-                {(index === 0 ||
-                  new Date(messages[index - 1].at).toDateString() !==
-                    new Date(m.at).toDateString()) && (
-                  <time className="chat-day" dateTime={new Date(m.at).toISOString()}>
-                    {dayOf(m.at)}
-                  </time>
+            {rounds.map((round, index) => (
+              <Fragment key={round.rows[0].id}>
+                {round.date !== rounds[index - 1]?.date && (
+                  <time className="chat-day" dateTime={new Date(round.rows[0].at).toISOString()}>{dayOf(round.rows[0].at)}</time>
                 )}
-                <ChatMessage
+                <div className="chat-round" data-selected={round.selected || undefined}>
+                  {round.rows.map(m => (
+                <ChatMessage key={m.id}
                   speaker={m.author === "person" ? "mine" : "agent"}
                   name={m.author === "person" ? "你" : name}
                   avatar={avatar}
                   time={clock.format(m.at)}
                   quote={m.quote ?? undefined}
                   quoteMarkdown={m.quote_author === "agent"}
-                  selected={ownsStatus(m) && sameRun(m.run, target)}
                   onOpenDetails={
                     ownsStatus(m) && m.run && openRun
                       ? (source) => openRun(m.run!, source)
@@ -211,6 +235,8 @@ export function Chat({
                     <p className="preserve">{m.text}</p>
                   )}
                 </ChatMessage>
+                  ))}
+                </div>
               </Fragment>
             ))}
             {pending.map((input) => (
@@ -242,7 +268,7 @@ export function Chat({
           </div>
         )}
       </div>
-      <Composer
+      <Composer inputId={inputId}
         name={name}
         initial={initial}
         quote={quote?.text}

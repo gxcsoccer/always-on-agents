@@ -329,7 +329,7 @@ function WorkflowView({ agent, id, params, navigate, onExpired, works }: Props &
           works={works.filter((w) => linked.has(w.id))}
           openMerged={(r) => openRun(r, true)}
           close={() => navigate(base + "/" + id + baseQuery, true)}
-          openTechnical={(work) => navigate("/a/" + agent + "/works/" + work + "?view=trace")}
+          context={item.name}
           openRepository={(repository) =>
             navigate(
               "/a/" +

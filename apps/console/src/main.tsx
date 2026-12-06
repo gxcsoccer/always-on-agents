@@ -21,7 +21,7 @@ import "./style.css";
 import "./components/components.css";
 import { Button, PageHeader, Panel, PanelRow } from "./ui";
 import { Chat, type Message } from "./Chat";
-import { RunDetails } from "./RunDetails";
+import { RunDetails, WorkReceipt } from "./RunDetails";
 import {
   awaitingHistory,
   type AcceptedInput,
@@ -62,13 +62,15 @@ function Conversation({
   target,
   openRun,
   closeRun,
-  openTechnical,
+  workReceipt,
+  openReceipt,
   openRepository,
 }: {
   target?: RunTarget;
   openRun: (run: RunTarget) => void;
   closeRun: () => void;
-  openTechnical: (id: string) => void;
+  workReceipt?: string;
+  openReceipt: (id: string) => void;
   openRepository: (run: RunTarget, repository: string) => void;
   agent: Agent;
   active: boolean;
@@ -93,7 +95,7 @@ function Conversation({
     const id = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(id);
   }, [active, !!target, hasOpenRun]);
-  const panelOpen = active && !!target;
+  const panelOpen = active && !!(target || workReceipt);
   useEffect(() => {
     if (!panelOpen && active && returnTo.current) {
       const button = returnTo.current.isConnected
@@ -255,7 +257,8 @@ function Conversation({
             }}
             active={active}
             works={works}
-            openWork={openWork}
+            openWork={openReceipt}
+            selectedWork={workReceipt}
             name={agent.name}
             avatar={avatar}
             pending={pending}
@@ -288,6 +291,7 @@ function Conversation({
             正在读取对话…
           </p>
         )}
+        {active && !target && workReceipt && <WorkReceipt key={workReceipt} agent={agent.id} id={workReceipt} close={closeRun} openWork={openWork} onExpired={onExpired} />}
         {active && target && (
           <RunDetails
             key={JSON.stringify([target.scope, target.turn_id])}
@@ -297,7 +301,10 @@ function Conversation({
             close={closeRun}
             works={linkedWorks}
             openWork={openWork}
-            openTechnical={openTechnical}
+            context={(() => {
+              const message = messages.filter(m => m.author === "agent" && sameRun(m.run, target)).at(-1);
+              return message ? agent.name + "的回复 · " + new Date(message.at).toLocaleTimeString("zh-CN", {hour:"2-digit",minute:"2-digit",hour12:false}) : undefined;
+            })()}
             openRepository={(repository) => openRepository(target, repository)}
             onRead={updateRun}
             now={now}
@@ -857,9 +864,8 @@ export function App() {
                     ? history.back()
                     : navigate("/a/" + agent.id, true)
                 }
-                openTechnical={(id) =>
-                  navigate("/a/" + agent.id + "/works/" + encodeURIComponent(id) + "?view=trace")
-                }
+                workReceipt={params.get("receipt") ?? undefined}
+                openReceipt={(id) => navigate("/a/" + agent.id + "?" + new URLSearchParams({receipt:id}), false, {fromConversation:true})}
                 onExpired={refreshIdentity}
                 works={works}
                 openWork={openWork}
