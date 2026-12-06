@@ -447,12 +447,12 @@ async function stopActorName(env: Env, s: BrainStore, id: string, attribution: V
   return name;
 }
 
-type TimerStop = "missing" | "forbidden" | "unavailable" | "changed" |
+type TimerStop = "missing" | "forbidden" | "unavailable" | "changed" | "conflict" |
   { status: "stopped"; receipt: ReturnType<typeof cancelTimerReceipt> };
 
 export async function stopConsoleTimer(
   env: Env, s: BrainStore, outbox: Pick<Outbox, "notify" | "notice">,
-  viewer: ConnectorViewer, id: string, etag: string, retry = true,
+  viewer: ConnectorViewer, id: string, etag: string, key: string, retry = true,
 ): Promise<TimerStop> {
   if (!timerStopEnabled(env, s.scope().tenant) || viewer.entry?.issuer !== "web" || viewer.tenant !== s.scope().tenant) return "missing";
   const view = await consoleTimer(env, s, viewer, id, true);
@@ -463,6 +463,7 @@ export async function stopConsoleTimer(
   const attribution = stopAs === "admin" ? adminAttribution(viewer, viewer.entry) : actingFor(viewer, viewer.linked!.entry);
   const origin = timerRoom(s, id);
   if (!origin || view.origin !== originKey(origin)) return "missing";
+  const receiptKey = "console_timer_stop:" + await digest([s.scopeName(), viewer.entry, viewer.linked?.generation ?? null, key]);
   const name = view.detail.can.stop ? await stopActorName(env, s, id, attribution) : null;
   const access = await timerAudience(env, viewer, s.scope(), origin, await workflowViewer(env, viewer),
     undefined, stopAs === "setter");
@@ -474,28 +475,34 @@ export async function stopConsoleTimer(
   const outcome = s.transaction(() => {
     const snapshot = timerSnapshot(s, id);
     if (!snapshot || JSON.stringify(snapshot) !== view.snapshot) return "raced" as const;
-    if (!view.detail.can.stop) return { status: "stopped" as const, receipt: { ok: true as const, cancelled: false } };
+    const previous = s.meta(receiptKey);
+    if (previous) {
+      const prior = JSON.parse(previous) as {id: string; etag: string; created: number; receipt: ReturnType<typeof cancelTimerReceipt>};
+      if (prior.id !== id || prior.etag !== etag || prior.created !== snapshot.row.created_at) return "conflict" as const;
+      return {status: "stopped" as const, receipt: prior.receipt};
+    }
+    if (!view.detail.can.stop) return "forbidden" as const;
     if (view.detail.etag !== etag) return "changed" as const;
     const receipt = cancelTimerReceipt(s, id);
-    if (receipt.cancelled) {
-      let actorLabel = name ?? (stopAs === "admin" ? "管理员" : "设置者");
-      if (snapshot.target) {
-        const session = snapshot.row.session_id ?? crypto.randomUUID();
-        if (!snapshot.row.session_id) s.sql.exec(
-          "INSERT INTO sessions(id,session_key,target,created_at,updated_at) VALUES(?,?,?,?,?)",
-          session, snapshot.row.session_key, snapshot.target, Date.now(), Date.now(),
-        );
-        actorLabel = name ?? outbox.notice(stopAs === "admin" ? "timerAdminLabel" : "timerSetterLabel", session);
-        const text = outbox.notice("timerStoppedByWeb", session).replace("{actor}", () => actorLabel);
-        outbox.notify("console-timer-stop:" + id + ":" + snapshot.row.created_at, session, null,
-          text, undefined, { target: snapshot.target });
-      }
-      s.audit("(console)", "timer.stopped", { timer: id, via: "web", role: stopAs, actorLabel, ...attribution });
+    if (!receipt.cancelled) return "forbidden" as const;
+    let actorLabel = name ?? (stopAs === "admin" ? "管理员" : "设置者");
+    if (snapshot.target) {
+      const session = snapshot.row.session_id ?? crypto.randomUUID();
+      if (!snapshot.row.session_id) s.sql.exec(
+        "INSERT INTO sessions(id,session_key,target,created_at,updated_at) VALUES(?,?,?,?,?)",
+        session, snapshot.row.session_key, snapshot.target, Date.now(), Date.now(),
+      );
+      actorLabel = name ?? outbox.notice(stopAs === "admin" ? "timerAdminLabel" : "timerSetterLabel", session);
+      const text = outbox.notice("timerStoppedByWeb", session).replace("{actor}", () => actorLabel);
+      outbox.notify("console-timer-stop:" + id + ":" + snapshot.row.created_at, session, null,
+        text, undefined, { target: snapshot.target });
     }
+    s.audit("(console)", "timer.stopped", { timer: id, via: "web", role: stopAs, actorLabel, ...attribution });
+    s.setMeta(receiptKey, JSON.stringify({ id, etag, created: snapshot.row.created_at, receipt }));
     return { status: "stopped" as const, receipt };
   });
   if (outcome !== "raced") return outcome;
-  return retry ? stopConsoleTimer(env, s, outbox, viewer, id, etag, false) : "changed";
+  return retry ? stopConsoleTimer(env, s, outbox, viewer, id, etag, key, false) : "changed";
 }
 
 export type TimerResumeInput = { id: string; itemRef: string; version: string; key: string };

@@ -8,6 +8,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { privateSessionKey } from "../src/events";
 import { PersonLinks } from "../src/person-links/store";
 import { BrainStore } from "../src/brain/store";
+import { Registry } from "../src/registry";
 import { projectBindings } from "../src/brain/directory-bindings";
 import { ChannelDirectoryIndex, entryKey, originKey, type DirectoryOrigin } from "../src/channel-directory-index";
 import { DirectoryQuota, PageCallBudget } from "../src/channel-directory-budget";
@@ -2266,12 +2267,12 @@ it("shows only this timer's recent recorded firings, once per native turn, withi
   });
 });
 
-it.each(["setter", "peer", "admin", "suspended", "removed", "not enrolled"] as const)(
+it.each(["setter", "peer", "admin", "suspended", "removed", "not enrolled", "finished", "web membership ends", "linked identity ends", "admin role ends"] as const)(
   "stops a visible timer through the web session under current %s standing", async role => {
     const disabled = role === "not enrolled";
     const agent = disabled ? "timer-stop-off" : tenant;
     const application = disabled ? "cli_stop_off" : app;
-    const admin = role === "admin" || disabled;
+    const admin = role === "admin" || role === "admin role ends" || disabled;
     if (disabled) {
       await reg.createTenant(agent, "Unenrolled");
       await reg.setFeishuApp(agent, { app_id: application, app_secret: "fixture", transport: "long_connection" });
@@ -2294,6 +2295,7 @@ it.each(["setter", "peer", "admin", "suspended", "removed", "not enrolled"] as c
         s.sql.exec("INSERT INTO timers(id,due_at,every_s,note,status,created_at,session_key,delegation) VALUES(?,9999999999999,3600,'提醒','active',1,'chat',?)",timer,JSON.stringify(d));
         s.sql.exec("INSERT INTO timer_where(timer_id,target) VALUES(?,?)",timer,target);
       }
+      if (role === "finished") s.sql.exec("UPDATE timers SET status='done',every_s=NULL WHERE id=?", id);
     });
     await reg.indexConsoleTimers(scope,[id],true);
     const [row] = await reg.consoleTimerCandidates(agent,"");
@@ -2303,20 +2305,51 @@ it.each(["setter", "peer", "admin", "suspended", "removed", "not enrolled"] as c
     const first = await detail();
     expect(first.status).toBe(200);
     const current = await first.json<{etag:string;can:{stop:boolean}}>();
-    expect(current.can.stop).toBe(!disabled && role !== "peer");
-    const stop = (etag:string,ref=row.ref,csrf=true) => exports.default.fetch(new Request(url+"/timers/"+ref+"/stop",{
-      method:"POST",headers:{...cookie,Origin:"https://agent.test","Content-Type":"application/json",...(csrf && {"X-AOA-Web":"1"})},
-      body:JSON.stringify({etag}),
+    expect(current.can.stop).toBe(!disabled && role !== "peer" && role !== "finished");
+    const stop = (etag:string,ref=row.ref,csrf=true,key="web-stop") => exports.default.fetch(new Request(url+"/timers/"+ref+"/stop",{
+      method:"POST",headers:{...cookie,Origin:"https://agent.test","Content-Type":"application/json","If-Match":'"'+etag+'"',...(key && {"Idempotency-Key":key}),...(csrf && {"X-AOA-Web":"1"})},
+      body:"{}",
     }));
     if (disabled) {
       const response = await stop(current.etag);
       const unknown = await stop(current.etag, "0".repeat(64));
       expect([response.status, unknown.status]).toEqual([404, 404]);
       expect(await response.json()).toEqual(await unknown.json());
-      expect(await brain.consoleStopTimer({ tenant: agent, entry: { ...web, realm: agent }, role: "agentAdmin" }, id, current.etag)).toBe("missing");
+      expect(await brain.consoleStopTimer({ tenant: agent, entry: { ...web, realm: agent }, role: "agentAdmin" }, id, current.etag, "off")).toBe("missing");
       return;
     }
     expect((await stop(current.etag,row.ref,false)).status).toBe(403);
+    if (role === "finished") {
+      expect((await stop(current.etag)).status).toBe(403);
+      await runInDurableObject(brain, (_i, state) => {
+        expect(state.storage.sql.exec("SELECT status FROM timers WHERE id=?", id).one().status).toBe("done");
+      });
+      return;
+    }
+    if (role === "web membership ends" || role === "linked identity ends" || role === "admin role ends") {
+      // The opening detail and route authentication succeed. The last Registry read observes the new standing.
+      const webMember = vi.spyOn(Registry.prototype, "hasWebMember");
+      const links = vi.spyOn(Registry.prototype, "viewerLinkResult");
+      const admins = vi.spyOn(Registry.prototype, "isConnectorAdmin");
+      webMember.mockImplementationOnce(async () => {
+        if (role === "linked identity ends") links.mockResolvedValue({ link: null });
+        if (role === "admin role ends") admins.mockResolvedValue(false);
+        return role !== "web membership ends";
+      });
+      try {
+        expect((await stop(current.etag)).status).toBe(role === "admin role ends" ? 403 : 404);
+        expect(webMember).toHaveBeenCalled();
+        await runInDurableObject(brain, (_i, state) => {
+          expect(state.storage.sql.exec("SELECT status FROM timers WHERE id=?", id).one().status).toBe("active");
+          expect(state.storage.sql.exec("SELECT id FROM outbox WHERE idem LIKE 'console-timer-stop:%'").toArray()).toEqual([]);
+        });
+      } finally {
+        webMember.mockRestore();
+        links.mockRestore();
+        admins.mockRestore();
+      }
+      return;
+    }
     if (role === "suspended") provider(()=>members(1),[],undefined,()=>yes({
       user:{open_id:member.subject, tenant_key:org, name:"测试成员", status:{is_activated:false,is_resigned:true}},
     }));
@@ -2333,16 +2366,19 @@ it.each(["setter", "peer", "admin", "suspended", "removed", "not enrolled"] as c
     expect(hidden.status).toBe(404);
     expect(unknown.status).toBe(404);
     expect(await hidden.json()).toEqual(await unknown.json());
-    expect((await stop("0".repeat(64))).status).toBe(409);
+    expect((await stop(current.etag, row.ref, true, "")).status).toBe(428);
+    expect((await stop("0".repeat(64))).status).toBe(412);
     const control = await runInDurableObject(brain, (_i,state) => {
       const store = new BrainStore(state);
-      return [cancelTimer(store,"chat-control"),cancelTimer(store,"chat-control")];
+      return cancelTimer(store, "chat-control");
     });
-    for (const cancelled of control) {
+    for (let attempt = 0; attempt < 2; attempt++) {
       const response = await stop(current.etag);
       expect(response.status).toBe(200);
-      expect(await response.json()).toEqual({status:"stopped",receipt:{ok:true,cancelled}});
+      expect(await response.json()).toEqual({status:"stopped",receipt:{ok:true,cancelled:control}});
     }
+    expect((await stop("0".repeat(64))).status).toBe(409);
+    expect((await stop(current.etag, row.ref, true, "fresh-key")).status).toBe(403);
     expect(await (await detail()).json()).toMatchObject({status:"stopped",can:{stop:false}});
     await runInDurableObject(brain, (_i,state)=>{
       const s = new BrainStore(state);

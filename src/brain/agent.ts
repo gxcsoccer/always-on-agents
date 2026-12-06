@@ -1138,8 +1138,8 @@ export class BrainAgent extends DurableObject<Env> {
     if (result === "queued") await this.#wakeBy(Date.now());
     return result;
   }
-  async consoleStopTimer(viewer: ConnectorViewer, id: string, etag: string) {
-    const result = await stopConsoleTimer(this.env, this.#store, this.#outbox, viewer, id, etag);
+  async consoleStopTimer(viewer: ConnectorViewer, id: string, etag: string, key: string) {
+    const result = await stopConsoleTimer(this.env, this.#store, this.#outbox, viewer, id, etag, key);
     if (typeof result === "object" && result.receipt.cancelled) await this.#wakeBy(Date.now());
     return result;
   }
