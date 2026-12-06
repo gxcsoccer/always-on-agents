@@ -28,6 +28,12 @@
     "ui/moon-ui.css | .aoa .aoa-btn--danger | color: var(--aoa-diff-del) | reserved paint"
   ],
   "sharedControls": {
+    "ui/templates.css": [
+      {
+        "component": "ListRow",
+        "gallery": "controls"
+      }
+    ],
     "ui/moon-ui.css": [
       {
         "component": "Input",
@@ -72,10 +78,10 @@
     "components/components.css": 109,
     "preview/gallery.css": 20,
     "preview/preview.css": 15,
-    "style.css": 489,
+    "style.css": 488,
     "ui/moon-ui.css": 256,
     "ui/status.css": 11,
-    "ui/templates.css": 48
+    "ui/templates.css": 51
   },
   "routeChrome": {
     "Dialog.Portal": "Hosts the mobile navigation drawer outside the route content.",

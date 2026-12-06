@@ -573,6 +573,26 @@ describe("durable text input before the Feishu acknowledgement", () => {
 });
 
 describe("the shared durable operation owner", () => {
+  it.each([
+    [true, "暂时连不上 GitHub，没法确认你的回复。我会在期限内再试。"],
+    [false, "上一个操作还在等确认，我会在期限内再试。"],
+  ] as const)("queues the correct wait notice for the original chat when the operation is visible: %s", async (visible, text) => {
+    const request = await fixture();
+    const place = vi.spyOn(places, "operationPlaceStands").mockResolvedValue(visible);
+    try {
+      await runInDurableObject(env.BRAIN.getByName(request.origin.brain), async (brain, state) => {
+        const db = new BrainStore(state);
+        db.sql.exec("INSERT INTO github_operation_origins(id,proposal,expires) VALUES (?,?,?)",
+          request.id, JSON.stringify(request), Date.now() + DAY);
+        await brain.githubOperationQuestionWaiting(request);
+        expect(db.rows("SELECT target,text FROM outbox WHERE idem=?", request.id + ":question-wait"))
+          .toEqual([{ target: JSON.stringify(request.origin.target), text }]);
+      });
+    } finally {
+      place.mockRestore();
+    }
+  });
+
   it.each(["posted", "refused", "lost and recovered", "lost and absent", "edited question", "later veto", "temporary edit history", "missing token", "basis unavailable", "incomplete list"] as const)("settles a chat-first approval when the GitHub question is %s", async mode => {
     const r = { ...(await fixture()), repo: "acme/chat-first-" + mode.replaceAll(" ", "-"), installation: "12" };
     const body = operationQuestion(r, "github");

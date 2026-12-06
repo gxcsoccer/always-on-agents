@@ -1,6 +1,7 @@
 import { placeOf } from "./reminders";
 import type { Outbox } from "./outbox";
 import {
+  adminAttribution,
   liveViewerAdmin,
   linkIsCurrent,
   workflowViewer,
@@ -12,9 +13,10 @@ import { chatIs, standsInChat } from "../connectors/feishu-docs";
 import { grantName, repositoryOf } from "../connectors/github-grant";
 import { readingIdentity, reminderGrant } from "../connectors/github-read";
 import type { ReminderGrant } from "../connectors/types";
-import type { Env } from "../env";
+import { timerStopEnabled, type Env } from "../env";
 import { sameEntry } from "../run-panel";
-import { ownedBy } from "../person-identity";
+import { actingFor, ownedBy, type ViewerAttribution } from "../person-identity";
+import { liveChatName } from "../person-links/directory";
 import type { TimerDetail, TimerNotice, TimerReadReason, TimerRepository } from "../workflow-types";
 import { directoryPilot } from "../channel-directory-config";
 import { registry } from "../registry";
@@ -30,6 +32,8 @@ import {
   queueNotice,
   pauseNotice,
   sameItem,
+  cancelTimerReceipt,
+  stillOwed,
   timerDelegationSummary,
 } from "./reminder-confirm";
 import type { BrainStore } from "./store";
@@ -407,15 +411,99 @@ export async function consoleTimer(
     repositories,
     attention,
   ]);
-  const exposed: TimerDetail = { ...item, recentRuns: runs.filter(row => row !== null), etag, read: { ...read, repositories } };
+  const web = detail && timerStopEnabled(env, scope.tenant) && viewer.entry.issuer === "web" && viewer.entry.realm === scope.tenant;
+  let stopAs: "admin" | "setter" | null = null;
+  if (web && setterInPlace && viewer.linked && sameEntry(viewer.linked.entry, setter) && await linkIsCurrent(env, viewer))
+    stopAs = "setter";
+  else if (web && viewer.role === "agentAdmin" && await liveViewerAdmin(env, viewer))
+    stopAs = "admin";
+  const stoppable = row.status === "active" || row.status === "paused" ||
+    (row.status === "done" && stillOwed(s, id));
+  const exposed: TimerDetail = {
+    ...item, can: { stop: !!stopAs && stoppable }, recentRuns: runs.filter(row => row !== null),
+    etag, read: { ...read, repositories },
+  };
   return {
     item,
     detail: exposed,
+    stopAs,
     owner,
     snapshot: JSON.stringify(snap),
     origin: originKey(origin),
     proposals,
   };
+}
+
+/** Only a chat identity attributed to this actor and already visible at the notice destination can be named there. */
+async function stopActorName(env: Env, s: BrainStore, id: string, attribution: ViewerAttribution) {
+  const represented = attribution.on_behalf_of ?? attribution.actor;
+  const origin = timerRoom(s, id);
+  if (represented.issuer !== "feishu" || !origin) return null;
+  if (origin.channel === "feishu_group" ? represented.realm !== origin.realm : !sameEntry(represented, origin.entry)) return null;
+  const [app, org] = JSON.parse(represented.realm) as [string, string];
+  if ((await registry(env).feishuApp(app))?.tenant !== s.scope().tenant) return null;
+  const name = await liveChatName(env, { app, org, subject: represented.subject }).catch(() => null);
+  if (!name || /[\p{Cc}\p{Cf}]/u.test(name) || /(?:ou_|on_|oc_|cli_)[a-z0-9_-]+/i.test(name)) return null;
+  if (origin.channel === "feishu_group" && await standsInChat(env, app, s.scope().id, represented.subject, org) !== "yes") return null;
+  return name;
+}
+
+type TimerStop = "missing" | "forbidden" | "unavailable" | "changed" | "conflict" |
+  { status: "stopped"; receipt: ReturnType<typeof cancelTimerReceipt> };
+
+export async function stopConsoleTimer(
+  env: Env, s: BrainStore, outbox: Pick<Outbox, "notify" | "notice">,
+  viewer: ConnectorViewer, id: string, etag: string, key: string, retry = true,
+): Promise<TimerStop> {
+  if (!timerStopEnabled(env, s.scope().tenant) || viewer.entry?.issuer !== "web" || viewer.tenant !== s.scope().tenant) return "missing";
+  const view = await consoleTimer(env, s, viewer, id, true);
+  if (view === "unavailable") return view;
+  if (!view) return "missing";
+  const { stopAs } = view;
+  if (!stopAs) return "forbidden";
+  const attribution = stopAs === "admin" ? adminAttribution(viewer, viewer.entry) : actingFor(viewer, viewer.linked!.entry);
+  const origin = timerRoom(s, id);
+  if (!origin || view.origin !== originKey(origin)) return "missing";
+  const receiptKey = "console_timer_stop:" + await digest([s.scopeName(), viewer.entry, viewer.linked?.generation ?? null, key]);
+  const name = view.detail.can.stop ? await stopActorName(env, s, id, attribution) : null;
+  const access = await timerAudience(env, viewer, s.scope(), origin, await workflowViewer(env, viewer),
+    undefined, stopAs === "setter");
+  if (access === "unknown") return "unavailable";
+  if (!access) return "missing";
+  if (!(await registry(env).hasWebMember(viewer.tenant, viewer.entry.subject))) return "missing";
+  if (viewer.linked && !(await linkIsCurrent(env, viewer))) return "missing";
+  if (stopAs === "admin" && !(await liveViewerAdmin(env, viewer))) return "forbidden";
+  const outcome = s.transaction(() => {
+    const snapshot = timerSnapshot(s, id);
+    if (!snapshot || JSON.stringify(snapshot) !== view.snapshot) return "raced" as const;
+    const previous = s.meta(receiptKey);
+    if (previous) {
+      const prior = JSON.parse(previous) as {id: string; etag: string; created: number; receipt: ReturnType<typeof cancelTimerReceipt>};
+      if (prior.id !== id || prior.etag !== etag || prior.created !== snapshot.row.created_at) return "conflict" as const;
+      return {status: "stopped" as const, receipt: prior.receipt};
+    }
+    if (!view.detail.can.stop) return "forbidden" as const;
+    if (view.detail.etag !== etag) return "changed" as const;
+    const receipt = cancelTimerReceipt(s, id);
+    if (!receipt.cancelled) return "forbidden" as const;
+    let actorLabel = name ?? (stopAs === "admin" ? "管理员" : "设置者");
+    if (snapshot.target) {
+      const session = snapshot.row.session_id ?? crypto.randomUUID();
+      if (!snapshot.row.session_id) s.sql.exec(
+        "INSERT INTO sessions(id,session_key,target,created_at,updated_at) VALUES(?,?,?,?,?)",
+        session, snapshot.row.session_key, snapshot.target, Date.now(), Date.now(),
+      );
+      actorLabel = name ?? outbox.notice(stopAs === "admin" ? "timerAdminLabel" : "timerSetterLabel", session);
+      const text = outbox.notice("timerStoppedByWeb", session).replace("{actor}", () => actorLabel);
+      outbox.notify("console-timer-stop:" + id + ":" + snapshot.row.created_at, session, null,
+        text, undefined, { target: snapshot.target });
+    }
+    s.audit("(console)", "timer.stopped", { timer: id, via: "web", role: stopAs, actorLabel, ...attribution });
+    s.setMeta(receiptKey, JSON.stringify({ id, etag, created: snapshot.row.created_at, receipt }));
+    return { status: "stopped" as const, receipt };
+  });
+  if (outcome !== "raced") return outcome;
+  return retry ? stopConsoleTimer(env, s, outbox, viewer, id, etag, key, false) : "changed";
 }
 
 export type TimerResumeInput = { id: string; itemRef: string; version: string; key: string };

@@ -1,3 +1,6 @@
+import { IdentityRenewal } from "../src/person-links/oauth-refresh";
+import { PersonLinks } from "../src/person-links/store";
+import { Registry } from "../src/registry";
 import { afterEach, expect, it, vi } from "vitest";
 import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { handleWeb } from "../src/web/http";
@@ -14,7 +17,7 @@ const callback = (path: string, cookie: string): Promise<Response> =>
     new Request(origin + "/v1/" + path, { headers: { Cookie: cookie }, redirect: "manual" }),
   );
 afterEach(() => vi.unstubAllGlobals());
-async function flow(tenant: string) {
+async function flow(tenant: string, initialLifetime = 3600) {
   const me = await browser(tenant),
     app = "cli_" + tenant.replaceAll("-", "_"),
     org = "test-organization";
@@ -24,15 +27,40 @@ async function flow(tenant: string) {
     transport: "long_connection",
   });
   await reg().saveFeishuToken(app, "app-fixture", Date.now() + 3600000);
+  const provider = { requests: 0, refreshes: 0, attempts: 0, unavailable: false, uncertain: false, refusal: false, consumed: false, incomplete: "",
+    infoFailure: false, malformed: false, serverError: false, envelopeError: false, wrongSubject: false, lifetime: 840 };
   let providerOrg = org,
     exchangeCount = 0,
     failed = false,
     avatar = "https://image.feishucdn.com/member";
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    provider.requests++;
     const url = new URL(input instanceof Request ? input.url : String(input));
     if (url.origin === "https://accounts.feishu.cn" && url.pathname === "/oauth/v3/token") {
       const payload = JSON.parse(String(init?.body));
       expect(payload.scope).toBe("offline_access");
+      if (payload.grant_type === "refresh_token") {
+        provider.attempts++;
+        if (provider.unavailable) return Response.json({ code: 99991400 }, { status: 429 });
+        if (provider.consumed) return Response.json({code:20073},{status:400});
+        if (provider.refusal) return Response.json({ code: 20064 }, {status: 400});
+        if (provider.envelopeError) return Response.json({code:20073});
+        if (provider.serverError) return Response.json({ code: 20064 }, {status: 503});
+        if (provider.malformed) return new Response("{", {status: 200});
+        if (provider.uncertain) throw Error("unavailable after send");
+        provider.refreshes++;
+        expect(payload.refresh_token).toBe(
+          provider.refreshes === 1 ? "refresh-fixture" : "rotation-" + (provider.refreshes - 1),
+        );
+        return Response.json({
+          code: 0,
+          access_token: "renewed",
+          refresh_token: "rotation-" + provider.refreshes,
+          expires_in: 120,
+          refresh_token_expires_in: provider.incomplete==="expiry" ? undefined : provider.lifetime,
+          scope: provider.incomplete==="scope" ? undefined : "offline_access",
+        });
+      }
       expect(payload.redirect_uri).toBe(origin + "/v1/identity/feishu/oauth/callback");
       expect(payload.code_verifier).toBeTruthy();
       exchangeCount++;
@@ -42,21 +70,25 @@ async function flow(tenant: string) {
         access_token: "access-fixture",
         refresh_token: "refresh-fixture",
         expires_in: 7200,
-        refresh_token_expires_in: 3600,
+        refresh_token_expires_in: initialLifetime,
         scope: "offline_access docs:read",
       });
     }
-    if (url.pathname === "/open-apis/authen/v1/user_info")
+    if (url.pathname === "/open-apis/authen/v1/user_info") {
+      if (provider.infoFailure) return new Response(null, {status: 503});
       return Response.json({
         code: 0,
         data: {
-          open_id: "ou_test",
+          open_id: provider.wrongSubject ? "ou_other" : "ou_test",
           tenant_key: providerOrg,
           name: "Member @ Home",
           en_name: "Member Two",
           avatar_url: avatar,
         },
       });
+    }
+    if (provider.unavailable && url.pathname.startsWith("/open-apis/contact/"))
+      return new Response(null, { status: 503 });
     if (url.pathname === "/open-apis/contact/v3/users/ou_test")
       return Response.json({
         code: 0,
@@ -94,6 +126,7 @@ async function flow(tenant: string) {
     start,
     verify,
     url,
+    provider,
     exchangeCount: () => exchangeCount,
     avatar: (url: string) => {
       avatar = url;
@@ -221,6 +254,9 @@ it("refuses a foreign organization and quarantines conflicting verified events u
 it("preserves a conflicting link and upgrades only the same proven pair", async () => {
   const f = await flow("identity-race");
   await f.verify(f.org);
+  // A current member holds this chat identity. Historical nonmembers are cleaned separately.
+  await dbRows("INSERT INTO web_accounts(sub,person,email) VALUES ('conflicting-sub','another-member','member@example.test')");
+  await dbRows("INSERT INTO web_members(tenant,sub,role) VALUES (?,'conflicting-sub','member')",f.tenant);
   // Persist the pre-OAuth schema shape of a confirmed code link; only its generation is replaced.
   await request("web/agents/" + f.tenant + "/identity", undefined, f.me.cookie);
   const chat = JSON.stringify([f.app, f.org, "ou_test"]);
@@ -269,6 +305,174 @@ it("preserves a conflicting link and upgrades only the same proven pair", async 
   expect(rows).toHaveLength(1);
   expect(rows[0].person_key).toBe("old-key");
   expect(rows[0].generation).not.toBe(400);
+});
+
+async function active(tenant: string, initialLifetime?:number) {
+  const f = await flow(tenant, initialLifetime);
+  await f.verify(f.org);
+  const response = await callback(await f.url(), f.me.cookie);
+  const attempt = new URL(response.headers.get("location")!).searchParams.get("identity_attempt");
+  expect((await request(f.base + "/confirm", { attempt }, f.me.cookie)).status).toBe(200);
+  return f;
+}
+it("rotates once across concurrent reads, renews idle links at half-life, and recovers from a transport outage before definitive refusal", async () => {
+  const f = await active("identity-refusal");
+  const due = () => dbRows("UPDATE person_oauth_credentials SET due=0 WHERE tenant=?", f.tenant);
+  const read = () => reg().lookupViewerLink(f.tenant, f.me.entry);
+  const inspect = async () =>
+    (
+      await dbRows<{ due: number; expires: number; issued: number; status: string }>(
+        "SELECT due,expires,issued,status FROM person_oauth_credentials WHERE tenant=?",
+        f.tenant,
+      )
+    )[0];
+  let r = await inspect();
+  expect(r.due - r.issued).toBe(1800000);
+  await due();
+  expect((await Promise.all([read(), read()])).every((x) => x !== null)).toBe(true);
+  expect(f.provider.refreshes).toBe(1);
+  r = await inspect();
+  expect(r.due - r.issued).toBe(420000);
+  await due();
+  await runInDurableObject(reg(), (registry) => registry.alarm());
+  expect(f.provider.refreshes).toBe(2);
+  f.provider.uncertain = true;
+  await due();
+  expect(await read()).toBeNull();
+  expect(await read()).toBeNull();
+  expect(f.provider.attempts).toBe(3);
+  expect((await inspect()).status).toBe("retry");
+  expect(await (await request("web/agents/" + f.tenant + "/identity",undefined,f.me.cookie)).json()).toMatchObject({link:{state:"temporarily_unconfirmed"},linked_entry_kinds:[]});
+  f.provider.uncertain = false;
+  await due();
+  expect(await read()).not.toBeNull();
+  f.provider.refusal = true;
+  await due();
+  expect(await read()).toBeNull();
+  expect(await inspect()).toBeUndefined();
+  const status = await request("web/agents/" + f.tenant + "/identity", undefined, f.me.cookie);
+  expect(await status.json()).toMatchObject({
+    link: { state: "suspended", reason: "reconnect_required" },
+    linked_entry_kinds: [],
+  });
+});
+it("withholds linked reads during three quick retries, then recovers on the hourly probe before expiry", async () => {
+  const f = await active("identity-limits",7*86400);
+  f.provider.unavailable = true;
+  for (let n = 0; n < 4; n++) {
+    await dbRows("UPDATE person_oauth_credentials SET due=0 WHERE tenant=?", f.tenant);
+    expect(await reg().lookupViewerLink(f.tenant, f.me.entry)).toBeNull();
+    if (n < 3) {
+      expect(
+        await dbRows("SELECT status,tries FROM person_oauth_credentials WHERE tenant=?", f.tenant),
+      ).toEqual([{ status: "retry", tries: n + 1 }]);
+      expect(await reg().lookupViewerLink(f.tenant, f.me.entry)).toBeNull();
+    }
+  }
+  expect(f.provider.attempts).toBe(4);
+  const [backoff]=await dbRows<{due:number;expires:number;tries:number}>("SELECT due,expires,tries FROM person_oauth_credentials WHERE tenant=?",f.tenant);
+  expect(backoff.tries).toBe(3);
+  expect(backoff.due-Date.now()).toBeGreaterThan(3_590_000);
+  expect(backoff.due).toBeLessThan(backoff.expires);
+  expect(await reg().lookupViewerLink(f.tenant, f.me.entry)).toBeNull();
+  f.provider.unavailable=false;
+  await dbRows("UPDATE person_oauth_credentials SET due=0 WHERE tenant=?", f.tenant);
+  expect(await reg().lookupViewerLink(f.tenant, f.me.entry)).not.toBeNull();
+  await dbRows("UPDATE person_oauth_credentials SET expires=0 WHERE tenant=?", f.tenant);
+  expect(await reg().lookupViewerLink(f.tenant, f.me.entry)).toBeNull();
+  expect(f.provider.attempts).toBe(5);
+  expect(await dbRows("SELECT 1 FROM person_oauth_credentials WHERE tenant=?", f.tenant)).toEqual([]);
+});
+
+it("caps both long renewal intervals at a day and retains the rotated token when user info is down",async()=>{
+  const f=await active("identity-long",7*86400);
+  const proof=async()=> (await dbRows<{interval:number;sealed:string;generation:number;status:string}>(
+    "SELECT due-issued AS interval,sealed,generation,status FROM person_oauth_credentials WHERE tenant=?",f.tenant))[0];
+  const first=await proof();
+  expect(first.interval).toBe(86400000);
+  const due=()=>dbRows("UPDATE person_oauth_credentials SET due=0 WHERE tenant=?", f.tenant);
+  const read=()=>reg().lookupViewerLink(f.tenant,f.me.entry);
+  f.provider.lifetime=7*86400;
+  f.provider.infoFailure=true;
+  await due();
+  expect(await read()).toBeNull();
+  expect(await proof()).toMatchObject({status:"retry",generation:first.generation});
+  expect((await proof()).sealed).not.toBe(first.sealed);
+  expect(await read()).toBeNull();
+  f.provider.infoFailure=false;
+  await due();
+  expect(await read()).not.toBeNull();
+  expect(f.provider.refreshes).toBe(2);
+  expect(await proof()).toMatchObject({interval:86400000,status:"active",generation:first.generation});
+});
+
+it.each(["malformed","serverError","envelopeError"] as const)("withholds access and recovers after a %s token response",async failure=>{
+  const f=await active("identity-"+failure.toLowerCase());
+  const due=()=>dbRows("UPDATE person_oauth_credentials SET due=0 WHERE tenant=?",f.tenant);
+  f.provider[failure]=true;
+  await due();
+  expect(await reg().lookupViewerLink(f.tenant,f.me.entry)).toBeNull();
+  f.provider[failure]=false;
+  await due();
+  expect(await reg().lookupViewerLink(f.tenant,f.me.entry)).not.toBeNull();
+});
+
+it.each(["subject","org","missing proof"] as const)("rejects the same OAuth generation from both entries after %s changes",async mode=>{
+  const f=await active("identity-"+mode.replace(" ","-"));
+  if(mode==="missing proof") await dbRows("DELETE FROM person_oauth_credentials WHERE tenant=?",f.tenant);
+  else if(mode==="subject") f.provider.wrongSubject=true;
+  else f.mismatch();
+  await dbRows("UPDATE person_oauth_credentials SET due=0 WHERE tenant=?",f.tenant);
+  expect(await reg().lookupViewerLink(f.tenant,f.me.entry)).toBeNull();
+  expect(await reg().lookupViewerLink(f.tenant,{issuer:"feishu",realm:JSON.stringify([f.app,f.org]),subject:"ou_test"})).toBeNull();
+  expect(await dbRows("SELECT action FROM person_link_audit WHERE tenant=? AND action='suspended'",f.tenant)).toEqual([{action:"suspended"}]);
+});
+
+it.each(["absent","malformed","wrong material","retired"] as const)("handles %s encryption keys without detaching unrelated links",async mode=>{
+  const f=await active("identity-keys-"+mode.replace(" ","-"));
+  const [initial]=await dbRows<{sealed:string;generation:number}>("SELECT sealed,generation FROM person_oauth_credentials WHERE tenant=?",f.tenant);
+  const material=btoa("x".repeat(32));
+  const keys=mode==="absent" ? undefined : mode==="malformed" ? "{" : mode==="retired" ?
+    JSON.stringify({active:"new",keys:{new:material}}) : JSON.stringify({active:"fixture",keys:{fixture:material}});
+  await dbRows("UPDATE person_oauth_credentials SET due=0 WHERE tenant=?",f.tenant);
+  await runInDurableObject(reg(),async(_,ctx)=>{
+    const changed=new Registry(ctx,{...env,PERSON_LINK_TOKEN_KEYS:keys} as unknown as Env);
+    expect(await changed.lookupViewerLink(f.tenant,f.me.entry)).toBeNull();
+    const status=await changed.status();
+    expect(status.identity_token_keys).toBe(mode==="retired" || mode==="wrong material" ? "needs_recheck":"unavailable");
+  });
+  const remaining=await dbRows("SELECT sealed,generation,status,tries FROM person_oauth_credentials WHERE tenant=?",f.tenant);
+  expect(remaining).toEqual([{...initial,status:"key_unavailable",tries:0}]);
+  await dbRows("UPDATE person_oauth_credentials SET due=0 WHERE tenant=?",f.tenant);
+  expect(await reg().lookupViewerLink(f.tenant,f.me.entry)).not.toBeNull();
+});
+
+it.each(["scope","expiry"])("preserves a replacement token when its %s metadata is missing",async field=>{
+  const f=await active("identity-partial-"+field);
+  const due=()=>dbRows("UPDATE person_oauth_credentials SET due=0 WHERE tenant=?",f.tenant);
+  const read=()=>reg().lookupViewerLink(f.tenant,f.me.entry);
+  f.provider.incomplete=field;
+  await due();
+  expect(await read()).toBeNull();
+  f.provider.incomplete="";
+  await due();
+  expect(await read()).not.toBeNull(); // The provider accepts only the previously returned replacement.
+});
+
+it("requires reconnect when the replay of an uncertain refresh returns HTTP 400 code 20073",async()=>{
+  const f=await active("identity-consumed");
+  const due=()=>dbRows("UPDATE person_oauth_credentials SET due=0 WHERE tenant=?",f.tenant);
+  const status=async()=>(await request("web/agents/"+f.tenant+"/identity",undefined,f.me.cookie)).json();
+  f.provider.uncertain=true;
+  await due();
+  expect(await reg().lookupViewerLink(f.tenant,f.me.entry)).toBeNull();
+  expect(await status()).toMatchObject({link:{state:"temporarily_unconfirmed"}});
+  f.provider.uncertain=false;
+  f.provider.consumed=true;
+  await due();
+  expect(await reg().lookupViewerLink(f.tenant,f.me.entry)).toBeNull();
+  expect(f.provider.attempts).toBe(2);
+  expect(await status()).toMatchObject({link:{state:"suspended",reason:"reconnect_required"},linked_entry_kinds:[]});
 });
 
 it("forgets unconfirmed credentials on restart, cancel, alarm and late confirmation", async () => {
@@ -357,7 +561,7 @@ it("confirms a chat identity only once across members and refuses another worksp
       "SELECT status,length(sealed)>0 AS kept FROM person_oauth_credentials WHERE tenant=?",
       f.tenant,
     ),
-  ).toEqual([{ status: "quarantined", kept: 0 }]);
+  ).toEqual([]);
   expect(await reg().lookupViewerLink(f.tenant, f.me.entry)).toBeNull();
   await dbRows("UPDATE person_oauth_credentials SET expires=0 WHERE tenant=?", f.tenant);
   await runDurableObjectAlarm(reg());
@@ -366,7 +570,7 @@ it("confirms a chat identity only once across members and refuses another worksp
       "SELECT length(sealed) AS kept FROM person_oauth_credentials WHERE tenant=?",
       f.tenant,
     ),
-  ).toEqual([{ kept: 0 }]);
+  ).toEqual([]);
 });
 it("stops an expired exchange, a removed member, and a failed provider exchange", async () => {
   const f = await flow("identity-permission");
@@ -422,8 +626,59 @@ it("bounds repeated starts and callbacks before the provider is contacted", asyn
   expect(f.exchangeCount()).toBe(0);
 });
 
+it("honors only current provider withdrawals and emits one private suspension notice", async () => {
+  const f = await active("identity-revoked");
+  const app = (await reg().feishuApp(f.app))!;
+  const sent = (at: number, types: string) =>
+    receiveFeishu(env as unknown as Env, app, {
+      header: {
+        app_id: f.app,
+        tenant_key: f.org,
+        event_type: "auth.user_access_token.revoked_v4",
+        create_time: String(at),
+      },
+      event: { open_id: "ou_test", revoke_token_type: types },
+    });
+  const [proof] = await dbRows<{ authorized: number }>(
+    "SELECT authorized FROM person_oauth_credentials WHERE tenant=?",
+    f.tenant,
+  );
+  await sent(proof.authorized - 1, "refresh_token");
+  expect(await reg().lookupViewerLink(f.tenant, f.me.entry)).not.toBeNull();
+  await sent(Date.now(), "user_access_token");
+  expect(await reg().lookupViewerLink(f.tenant, f.me.entry)).not.toBeNull();
+  expect(f.provider.refreshes).toBe(1);
+  const now = Date.now();
+  await sent(now, "refresh_token");
+  await sent(now, "refresh_token");
+  expect(await reg().lookupViewerLink(f.tenant, f.me.entry)).toBeNull();
+  const events = await dbRows(
+    "SELECT action FROM person_link_audit WHERE tenant=? AND action='suspended'",
+    f.tenant,
+  );
+  expect(events).toHaveLength(1);
+  const notices = await dbRows(
+    "SELECT target FROM person_link_notices WHERE tenant=? AND text LIKE '%身份关联已暂停%'",
+    f.tenant,
+  );
+  expect(notices).toEqual([{ target: f.me.entry.subject }]);
+});
+it("backs off before recovering a lost in-flight refresh", async () => {
+  const f = await active("identity-normal-text");
+  await dbRows(
+    "UPDATE person_oauth_credentials SET status='refreshing',due=0 WHERE tenant=?",
+    f.tenant,
+  );
+  await runDurableObjectAlarm(reg());
+  expect(await reg().lookupViewerLink(f.tenant, f.me.entry)).toBeNull();
+  expect(f.provider.refreshes).toBe(0);
+  expect(await dbRows("SELECT status,tries FROM person_oauth_credentials WHERE tenant=?",f.tenant)).toEqual([{status:"retry",tries:1}]);
+  await dbRows("UPDATE person_oauth_credentials SET due=0 WHERE tenant=?",f.tenant);
+  expect(await reg().lookupViewerLink(f.tenant,f.me.entry)).not.toBeNull();
+});
+
 it("applies the same expiry and quarantine to link resolution and account status", async () => {
-  const f = await flow("identity-revoked");
+  const f = await flow("identity-later-message");
   await f.verify(f.org);
   f.avatar("https://image.feishucdn.com.example.test/a");
   const cb = await f.url();
@@ -479,4 +734,117 @@ it("applies the same expiry and quarantine to link resolution and account status
     ["agents", f.tenant, "identity", "oauth", "feishu", "config"],
   );
   expect(denied.status).toBe(404);
+});
+
+it("can service the alarm after upgrading an existing pilot with the switch now off",async()=>{
+  const f=await active("identity-upgrade");
+  await runInDurableObject(reg(),async(_,ctx)=>{
+    ctx.storage.sql.exec("DROP TABLE person_oauth_withdrawals");
+    const upgraded=new Registry(ctx,{...env,PERSON_IDENTITY_LINKING:""} as unknown as Env);
+    await upgraded.alarm();
+    expect(ctx.storage.sql.exec("SELECT 1 FROM sqlite_master WHERE name='person_oauth_withdrawals'").toArray()).toHaveLength(1);
+  });
+  expect(f.provider.refreshes).toBe(0);
+});
+
+
+it.each(["stale","code"])("finishes one renewal pass for a %s stored generation",async kind=>{
+  const f=await active("identity-alarm-"+kind);
+  const draft=await callback(await f.url(),f.me.cookie);
+  expect(draft.status).toBe(303);
+  const next=await runInDurableObject(reg(),async(_,ctx)=>{
+    const sql=ctx.storage.sql;
+    sql.exec("UPDATE person_oauth_credentials SET due=1 WHERE tenant=? AND status='active'",f.tenant);
+    if(kind==="stale") sql.exec("UPDATE person_oauth_credentials SET generation=generation+100000000 WHERE tenant=? AND status='active'",f.tenant);
+    else sql.exec("UPDATE person_links SET oauth=0 WHERE tenant=?",f.tenant);
+    return new IdentityRenewal(ctx.storage,{...env,PERSON_IDENTITY_LINKING:f.tenant} as unknown as Env,
+      new PersonLinks(ctx.storage),async()=>{}).due();
+  });
+  expect(await dbRows("SELECT status FROM person_oauth_credentials WHERE tenant=?",f.tenant)).toEqual([{status:"pending"}]);
+  expect(next===null || next>Date.now()).toBe(true);
+  expect(f.provider.attempts).toBe(0);
+});
+
+it("releases a quarantined pairing and permits fresh consent to the newly verified organization",async()=>{
+  const f=await active("identity-quarantine-relink");
+  const before=await reg().lookupViewerLink(f.tenant,f.me.entry);
+  await f.verify("foreign");
+  await reg().setFeishuApp(f.tenant,{app_id:f.app,app_secret:"fixture",transport:"long_connection"});
+  await f.verify("foreign");
+  f.mismatch();
+  const response=await callback(await f.url(),f.me.cookie);
+  expect(response.status).toBe(303);
+  const attempt=new URL(response.headers.get("location")!).searchParams.get("identity_attempt");
+  expect((await request(f.base+"/confirm",{attempt},f.me.cookie)).status).toBe(200);
+  const after=await reg().lookupViewerLink(f.tenant,f.me.entry);
+  expect(after?.entry.realm).toBe(JSON.stringify([f.app,"foreign"]));
+  expect(after!.generation).toBeGreaterThan(before!.generation);
+});
+
+it("releases quarantined credentials only for the installation reporting the conflict", async () => {
+  const f = await active("identity-conflict-scope");
+  const unaffected = [
+    { tenant: f.tenant, app: "cli_previous_install" },
+    { tenant: "identity-other-tenant", app: f.app },
+  ];
+  for (const { tenant, app } of unaffected) {
+    // Older installations can still have quarantined rows after their link is gone.
+    await dbRows(
+      `INSERT INTO person_oauth_credentials
+         (person_key,tenant,web,session,app,org,chat,name,attempt,kid,sealed,authorized,issued,expires,due,status)
+       SELECT person_key,?,web,session,?,org,chat,name,?,'','',authorized,issued,expires,due,'quarantined'
+       FROM person_oauth_credentials WHERE tenant=? AND app=? AND status='active'`,
+      tenant, app, tenant + "/" + app, f.tenant, f.app,
+    );
+  }
+
+  await f.verify("different-organization");
+
+  expect(await dbRows("SELECT status FROM person_oauth_credentials WHERE tenant=? AND app=?", f.tenant, f.app)).toEqual([]);
+  for (const { tenant, app } of unaffected) {
+    expect(await dbRows("SELECT status FROM person_oauth_credentials WHERE tenant=? AND app=?", tenant, app))
+      .toEqual([{ status: "quarantined" }]);
+  }
+});
+
+it("shows saved temporary metadata only to its signed-in member without contacting the provider",async()=>{
+  const f=await active("identity-private-status"), path="web/agents/"+f.tenant+"/identity";
+  const other=await browser("identity-status-other");
+  await dbRows("INSERT INTO web_members(tenant,sub,role) VALUES (?,?,'member')",f.tenant,other.sub);
+  await reg().setConnectorAdmins(f.tenant,[{...other.entry,realm:f.tenant}]);
+  const [saved]=await dbRows<{name:string;created:number}>("SELECT name,created FROM person_links WHERE tenant=?",f.tenant);
+  await dbRows("UPDATE person_oauth_credentials SET status='retry',due=? WHERE tenant=?",Date.now()+60_000,f.tenant);
+  const before=f.provider.requests;
+  const mine=await (await request(path,undefined,f.me.cookie)).json();
+  expect(mine).toMatchObject({link:{state:"temporarily_unconfirmed",display_name:saved.name,linked_at:saved.created},linked_entry_kinds:[]});
+  expect(await (await request(path,undefined,other.cookie)).json()).toEqual({linking:"available",link:{state:"none"},linked_entry_kinds:[]});
+  const page=await request(path+"/admin",undefined,other.cookie);
+  expect(page.status).toBe(200);
+  const raw=await page.text();
+  expect(raw).not.toContain("temporarily_unconfirmed");
+  expect(raw).not.toContain('"display_name"');
+  // linked_at and chat_label were already part of the authorized admin-list contract.
+  expect(Object.keys(JSON.parse(raw).links[0]).sort()).toEqual(["chat_label","entry_kinds","generation","link","linked_at","web_label"]);
+  await dbRows("UPDATE person_links SET name=NULL,created=0 WHERE tenant=?",f.tenant);
+  expect(await (await request(path,undefined,f.me.cookie)).json()).toMatchObject({link:{display_name:null,linked_at:null}});
+  expect(f.provider.requests).toBe(before);
+});
+
+it("retires a quarantine retained by an older Registry when upgrading a disabled pilot",async()=>{
+  const f=await active("identity-stored-quarantine");
+  await dbRows("UPDATE person_oauth_credentials SET status='quarantined',sealed='',kid='' WHERE tenant=?",f.tenant);
+  await runInDurableObject(reg(),(_,ctx)=>{ new Registry(ctx,{...env,PERSON_IDENTITY_LINKING:""} as unknown as Env); });
+  expect(await dbRows("SELECT 1 FROM person_links WHERE tenant=? AND chat IS NOT NULL",f.tenant)).toEqual([]);
+  expect(await dbRows("SELECT 1 FROM person_oauth_credentials WHERE tenant=?",f.tenant)).toEqual([]);
+  expect(await dbRows("SELECT 1 FROM person_oauth_relink WHERE tenant=? AND web=?",f.tenant,f.me.entry.subject)).toHaveLength(1);
+});
+
+it("marks existing OAuth generations during Registry startup before any identity read",async()=>{
+  const f=await active("identity-eager-upgrade");
+  await runInDurableObject(reg(),(_,ctx)=>{
+    const sql=ctx.storage.sql;
+    sql.exec("ALTER TABLE person_links DROP COLUMN oauth");
+    new Registry(ctx,env as unknown as Env);
+    expect(sql.exec("SELECT oauth FROM person_links WHERE tenant=?",f.tenant).toArray()).toEqual([{oauth:1}]);
+  });
 });

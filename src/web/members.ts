@@ -1,3 +1,4 @@
+import { PersonLinks } from "../person-links/store";
 import { canManageRole } from "./member-types";
 import { gmail } from "./member-types";
 import { SESSION_SECONDS, webViewer } from "./accounts";
@@ -36,9 +37,11 @@ function audit(
 }
 
 /** Called only with a verified Google identity (or its still-valid browser session), inside the Registry transaction. */
-export function applyInvitations(sql: SqlStorage, sub: string, verifiedEmail: string, now: number) {
+export function applyInvitations(storage: DurableObjectStorage, sub: string, verifiedEmail: string, now: number) {
+  const sql=storage.sql;
+  let notify=false;
   const email = gmail(verifiedEmail);
-  if (!email) return;
+  if (!email) return false;
   const rows = sql
     .exec<{ id: string; tenant: string; role: string }>(
       `SELECT id,tenant,role FROM web_member_invites i WHERE email=? AND expires>?
@@ -52,6 +55,8 @@ export function applyInvitations(sql: SqlStorage, sub: string, verifiedEmail: st
       .exec("SELECT 1 FROM web_members WHERE tenant=? AND sub=?", invite.tenant, sub)
       .toArray().length;
     if (!existing) {
+      // An invitation can revive membership removed by an older deployment, when identity was not yet detached.
+      if (PersonLinks.forgetMembership(storage,invite.tenant,sub,{kind:"system",id:"membership"})) notify=true;
       sql.exec(
         "INSERT INTO web_members (tenant,sub,role,grant_id) VALUES (?,?,?,?)",
         invite.tenant,
@@ -63,6 +68,7 @@ export function applyInvitations(sql: SqlStorage, sub: string, verifiedEmail: st
     }
     sql.exec("DELETE FROM web_member_invites WHERE id=?", invite.id);
   }
+  return notify;
 }
 
 export function manageMembers(
@@ -140,6 +146,7 @@ export function manageMembers(
       if (target.role === "owner" || (target.role === "admin" && role !== "owner"))
         return { status: 403, error: "当前账号不能更改这位成员。" };
       if (change.action === "remove") {
+        PersonLinks.forgetMembership(storage,tenant,target.sub,viewer ? {kind:"web",id:viewer.person} : {kind:"system",id:"platform"});
         sql.exec("DELETE FROM web_members WHERE tenant=? AND sub=?", tenant, target.sub);
         audit(sql, tenant, by, target.email, "removed", target.role);
       } else if (change.action === "role" && target.role !== change.role) {

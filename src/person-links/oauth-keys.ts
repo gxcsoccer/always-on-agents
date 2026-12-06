@@ -46,6 +46,10 @@ export class IdentityTokenKeys {
     }
   }
 
+  has(kid: string) {
+    return this.keys.has(kid);
+  }
+
   private context(kid: string, binding: TokenBinding) {
     return JSON.stringify([
       "person-link",

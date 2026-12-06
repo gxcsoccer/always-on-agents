@@ -71,6 +71,7 @@ export class DirectoryReads {
   constructor(
     private env: Env,
     private index: ChannelDirectoryIndex,
+    private refresh?: (tenant:string,generation:number)=>Promise<boolean>,
   ) {
     this.pages = new DirectoryPages(index.sql);
     this.quota = new DirectoryQuota(index.sql);
@@ -101,7 +102,7 @@ export class DirectoryReads {
       person = entryKey(primary.entry);
     // A stored counterpart can nominate a pilot seat. It acquires no read privileges until the provider confirms it.
     const stored = () =>
-      web && linkingEnabled(this.env, tenant) ? lookupRecord(this.index.sql, tenant, primary.entry!) : null;
+      web && linkingEnabled(this.env, tenant) ? lookupRecord(this.index.storage, tenant, primary.entry!) : null;
     const before = stored(),
       tentative = { entry: primary.entry, linked: before?.counterpart };
     const seat = pilot.viewers.find((v) => ownedBy(tentative, v));
@@ -119,7 +120,7 @@ export class DirectoryReads {
     // Routing two enrolled entry forms to one rate bucket grants no counterpart access to Bearer.
     const recorded =
       before ??
-      (linkingEnabled(this.env, tenant) ? lookupRecord(this.index.sql, tenant, primary.entry) : null);
+      (linkingEnabled(this.env, tenant) ? lookupRecord(this.index.storage, tenant, primary.entry) : null);
     const sharedSeat =
       pilot.viewers.find((v) => ownedBy({ entry: primary.entry, linked: recorded?.counterpart }, v)) ?? seat;
     const seatId = entryKey(sharedSeat);
@@ -129,7 +130,7 @@ export class DirectoryReads {
       try {
         const viewer = web
           ? await webEntryViewer(registry(this.env), tenant, primary.entry!, async () => {
-              if (!before) return null;
+              if (!before || (this.refresh && !await this.refresh(tenant,before.counterpart.generation))) return null;
               const proof=credentialCurrent(this.index.sql,tenant,before.counterpart.generation);
               if(!proof || (proof==="code" && !(await liveChatName(this.env,before.chat,budget.group())))) return null;
               const current = stored();

@@ -1,5 +1,5 @@
 import { zhText } from "./zh-text";
-import { Fragment, useContext, useLayoutEffect, useRef, type ReactNode } from "react";
+import { Fragment, useContext, useEffect, useLayoutEffect, useRef, type ReactNode } from "react";
 import type { BindingsPage, Place, Page } from "../../../src/channel-directory-types";
 import type { WorkflowItem } from "../../../src/workflow-types";
 import avatar from "../../../brand/avatars-blob/png/manbo.png";
@@ -56,7 +56,7 @@ type Props = {
   viewer: string;
   params: URLSearchParams;
   navigation: ReactNode;
-  navigate: (url: string) => void;
+  navigate: (url: string, replace?: boolean) => void;
   expired: () => void;
 };
 
@@ -240,12 +240,21 @@ export function GroupRoom(props: Props) {
     opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     navigate(path("messages", run, cursor));
   };
+  // An expired or unknown page cursor answers 404 like a lost group; once the latest page proves
+  // the group is still readable, drop the cursor in place instead of stranding the reader.
+  const stale = Boolean(cursor && history.status === 404 && Array.isArray(latest.data?.items));
+  useEffect(() => {
+    if (stale) navigate(path("messages"), true);
+  }, [stale]);
   if (history.status === 404) {
-    if (cursor && !latest.status && !latest.data) return <PlaceLoading />;
-    if (cursor && Array.isArray(latest.data?.items))
-      return <Action onClick={() => navigate(path("messages"))}>回到最新消息</Action>;
+    if (stale || (cursor && !latest.status && !latest.data)) return <PlaceLoading />;
     if (cursor && latest.status && latest.status !== 404 && latest.status !== 403)
-      return <DirectoryRetry read={latest} />;
+      return (
+        <div className="place-page">
+          <p role="alert">暂时无法读取群内记录。</p>
+          <DirectoryRetry read={latest} />
+        </div>
+      );
     if ((!cursor || latest.status === 404) && props.fallback) return <>{props.fallback}</>;
   }
   if (lost || unsupported) return <MissingPage workspace={agent} navigation={navigation} />;

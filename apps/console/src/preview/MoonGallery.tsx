@@ -570,7 +570,7 @@ function ControlsSample() {
       <Button disabled>确认</Button>
       <TextLink data-control-case="controls" standalone href="#controls">查看输入与操作</TextLink>
       <SidebarRow data-control-case="controls" current label="当前会话" onClick={() => setScope("mine")} />
-      <ListRow data-control-case="controls" title="查看任务" onOpen={() => setScope("all")} />
+      <ListRow data-control-case="controls" title="汇总今天的发布结果" titleSuffix="小林设定" onOpen={() => setScope("all")} />
       <WorkRows data-control-case="controls" rows={work.slice(0, 1)} empty={null} onOpen={() => setScope("all")} />
     </div>
   );

@@ -29,6 +29,8 @@ export interface Env {
   /** Per-agent console directory pilot configuration. Absence leaves native paths alone. */
   CONSOLE_CHANNEL_DIRECTORY?: string;
   CONSOLE_CROSS_PLACE_WORKS?: string;
+  /** Explicit tenant allowlist for stopping timers from the console. */
+  CONSOLE_TIMER_STOP?: string;
   /** Comma-separated tenant IDs enabled for self-service web/Feishu identity linking. */
   PERSON_IDENTITY_LINKING?: string;
   /** Versioned AES keys for the identity module, supplied as a Worker secret. */
@@ -88,3 +90,7 @@ export interface Env {
 }
 
 export const teamWorkflowsEnabled = (env: Pick<Env,"TEAM_WORKFLOWS">) => env.TEAM_WORKFLOWS === "shadow" || env.TEAM_WORKFLOWS === "dispatch";
+
+export function timerStopEnabled(env: Pick<Env, "CONSOLE_TIMER_STOP">, tenant: string) {
+  return !!tenant && (env.CONSOLE_TIMER_STOP ?? "").split(/[\s,]+/).includes(tenant);
+}

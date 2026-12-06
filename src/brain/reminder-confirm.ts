@@ -383,6 +383,11 @@ export function cancelTimer(store: BrainStore, id: string): boolean {
   });
 }
 
+/** Both chat and the console return the native cancellation receipt. */
+export function cancelTimerReceipt(store: BrainStore, id: string) {
+  return { ok: true as const, cancelled: cancelTimer(store, id) };
+}
+
 /** A reminder called off: what it waited to be confirmed, or to be made up for, is over with it. */
 export function calledOff(store: BrainStore, timer: string): void {
   for (const each of pendings(store)) if (each.timer === timer && (each.state === "asked" || each.state === "redacted")) put(store, { ...each, state: "void" });

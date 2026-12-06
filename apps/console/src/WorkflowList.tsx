@@ -144,10 +144,11 @@ export function WorkflowIndex({ agent, id, params, navigate, onExpired }: {
                 const stopped = row.status === "stopped";
                 const time = stopped ? (view.stoppedAt == null ? "已停止" : calendarDay(view.stoppedAt) + "停止")
                   : view.at == null ? "尚无运行" : calendarDay(view.at) + " " + timeOf(view.at);
-                const setter = view.setter ? <span className="workflow-setter">{view.setter}设定</span> : null;
+                const setter = view.setter ? view.setter + "设定" : undefined;
                 // The time column carries a stop. Routine rows only need attention text for screen readers.
                 const status = stopped ? undefined : <span className={view.status.attention ? undefined : "sr-only"}>{view.status.text}</span>;
-                return <ListRow key={ref} title={<>{row.name}{setter}</>} note={view.note} description={view.facts} status={status}
+                return <ListRow key={ref} title={row.name} titleSuffix={setter} note={view.note}
+                  description={setter ? row.name + " · " + setter : view.facts} status={status}
                   attention={view.status.attention} time={time} selected={id === ref} href={href} onOpen={() => navigate(href)} />;
               })}
               {filter.value === kind && !rows.some(row => matches(row, kind)) && <p>本页没有此类工作流。</p>}

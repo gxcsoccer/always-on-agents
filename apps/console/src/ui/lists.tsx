@@ -176,13 +176,13 @@ export function Tabs({
   );
 }
 
-export function Panel({ title, children }: { title: string; children: ReactNode }) {
+export function Panel({ title, children, inset = false }: { title: string; children: ReactNode; inset?: boolean }) {
   return (
     <section aria-label={title}>
       <div className="aoa-section">
         <h2>{title}</h2>
       </div>
-      <div className="aoa-panel">{children}</div>
+      <div className="aoa-panel" style={inset ? { borderRadius: "var(--aoa-radius-control)" } : undefined}>{children}</div>
     </section>
   );
 }

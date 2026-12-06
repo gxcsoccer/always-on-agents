@@ -51,7 +51,7 @@ export class ChannelDirectoryIndex {
     if (this.historyAudience || this.sql.exec("SELECT 1 FROM sqlite_master WHERE name='directory_history_members'").toArray().length)
       this.groupHistory().boundary(place, person, at);
   }
-  constructor(private storage: DurableObjectStorage) {
+  constructor(readonly storage: DurableObjectStorage) {
     this.sql = storage.sql;
     this.sql.exec(`
       CREATE TABLE IF NOT EXISTS directory_places(

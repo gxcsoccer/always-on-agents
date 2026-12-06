@@ -1,6 +1,6 @@
 import { pause } from "../src/brain/reminder-confirm";
 import { LinkLookupUnavailable } from "../src/person-links/lookup";
-import { browser, identityPath, setup as setupLink } from "./person-link-fixture";
+import { browser, identityPath, oauthFixture, setup as setupLink } from "./person-link-fixture";
 import { request as webRequest } from "./web-session";
 import type { OperationRequest } from "../src/connectors/github-operation";
 import type { OperationalWorkflowDetail, TimerDetail, WorkflowDetail, WorkflowFeedItem } from "../src/workflow-types";
@@ -1204,7 +1204,7 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
           body: body && JSON.stringify(body),
         }),
       );
-    return { web, browser };
+    return { web, browser, cookie: "__Host-aoa-session=" + session.token };
   }
 
   async function connectSetter(
@@ -1584,6 +1584,38 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
     expect((await remove()).status).toBe(404);
     expect((await stop()).status).toBe(404);
   }, 15_000);
+
+  it("suspends all borrowed reads and stop/revoke controls while leaving the native workflow running", async()=>{
+    const fixture=await authorizeMember();
+    const chat=await activate(fixture,PRIVATE), {member,group,row}=fixture;
+    const {browser,cookie,web}=await signedInBrowser();
+    const withdraw=await oauthFixture(TENANT,cookie,{app:member.who.chat_app_id,org:member.who.tenant_key,subject:member.openId});
+    const db=registry(env as unknown as Env);
+    await db.setConnectorAdmins(TENANT,[entry(member)]);
+    const grant="connectors/github/authorizations/"+row.id;
+    const workflow=(await listWorkflows(browser)).find(x=>x.scope.id===group && x.name===name)!;
+    const flow="workflows/"+workflow.id, scope=TENANT+":chat:"+group;
+    const turn=await runInDurableObject(env.BRAIN.getByName(scope),(_,state)=>
+      new TurnRuns(state.storage.sql).admit("fixture",crypto.randomUUID(),{kind:"chat",entry:entry(member)},Date.now(),"deciding"));
+    const run="runs/"+turn, query="?"+new URLSearchParams({scope});
+    const auth=await browser(grant), detail=await browser(flow), timeline=await browser(run+query);
+    expect([auth.status,detail.status,(await browser("identity/admin")).status]).toEqual([200,200,200]);
+    const recording = env.RUN_OUTCOMES === "record";
+    expect(timeline.status).toBe(recording ? 200 : 404);
+    const version=(await auth.json<any>()).authorization.version;
+    const revision=recording ? (await timeline.json<RunPanel>()).revision : undefined;
+    expect(await db.lookupViewerLink(TENANT,web)).not.toBeNull();
+    await withdraw();
+    expect(await db.lookupViewerLink(TENANT,web)).toBeNull();
+    for(const path of [grant,flow,run+query,"identity/admin"]) expect((await browser(path)).status).toBe(404);
+    expect((await listWorkflows(browser)).map(x=>x.id)).not.toContain(workflow.id);
+    expect((await browser(grant,"DELETE",{"If-Match":'"'+version+'"',"Idempotency-Key":"suspended-grant"})).status).toBe(404);
+    expect((await browser(flow+"/stop","POST",{"If-Match":detail.headers.get("etag")!,"Idempotency-Key":"suspended-workflow"})).status).toBe(404);
+    if (recording) expect((await browser(run+"/stop"+query,"POST",{},{expected_revision:revision})).status).toBe(404);
+    const native=await visibleWorkflow(fixture);
+    expect(native).toMatchObject({id:workflow.id,status:"active"});
+    expect(await rowsOf(chat.stub,"SELECT value FROM team_workflows WHERE kind='console-stop'")).toEqual([]);
+  },15_000);
 
   it("reads and revokes only the linked member's authorization and refuses the click after unlink", async () => {
     const { member, other, row, key } = await authorizeMember();
