@@ -1,6 +1,11 @@
 import type { Place } from "../../../src/channel-directory-types";
 import type { MemberRole } from "../../../src/web/member-types";
-export type Agent = { id: string; name: string; role: MemberRole };
+export type Agent = {
+  id: string;
+  name: string;
+  role: MemberRole;
+  chat_channels: { id: string; display_name: string }[];
+};
 export interface Viewer {
   email: string;
   agents: Agent[];

@@ -873,7 +873,16 @@ export class Registry extends DurableObject<Env> {
       const now = Date.now();
       applyInvitations(sql, viewer.sub, viewer.email, now);
       const updated = webViewer(sql, hash)!;
-      if (updated.agents.length || pendingOwner(sql, viewer.email, now)) return updated;
+      if (updated.agents.length || pendingOwner(sql, viewer.email, now)) {
+        // Only the channel kind leaves the registry, once per workspace even with several installations.
+        const feishu = new Set(isOn(this.env, "feishu") ? sql.exec<{ tenant: string }>(
+          "SELECT DISTINCT f.tenant FROM feishu_apps f JOIN web_members m ON m.tenant = f.tenant WHERE m.sub = ?",
+          updated.sub,
+        ).toArray().map(row => row.tenant) : []);
+        return { ...updated, agents: updated.agents.map(agent => ({
+          ...agent, chat_channels: feishu.has(agent.id) ? [{ id: "feishu", display_name: "飞书" }] : [],
+        })) };
+      }
       sql.exec("DELETE FROM web_sessions WHERE hash=?", hash);
       return null;
     });

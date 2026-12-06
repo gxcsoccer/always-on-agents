@@ -26,8 +26,8 @@ const longWorkTitle = "检查公开仓库最新提交对命令行参数解析和
 const demoViewer: Viewer = {
   email: "preview@example.invalid",
   agents: [
-    { id: "acme", name: "Acme", role: "owner" },
-    { id: "studio", name: "Studio", role: "member" },
+    { id: "acme", name: "Acme", role: "owner", chat_channels: [{ id: "feishu", display_name: "飞书" }] },
+    { id: "studio", name: "Studio", role: "member", chat_channels: [] },
   ],
 };
 
