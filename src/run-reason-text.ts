@@ -1,4 +1,4 @@
-import type { ReasonCode } from "./run-panel";
+import { outcomeReasons, type ReasonCode, type RunOutcome } from "./run-panel";
 
 export const runReasonText: Record<ReasonCode, string> = {
   input_queued: "已收到请求，正在排队。",
@@ -34,3 +34,8 @@ export const runReasonText: Record<ReasonCode, string> = {
   authorized_stop: "这次处理已被停止。",
   coalesced: "这项请求已并入另一轮处理。",
 };
+
+export function recordedReasonText(outcome: RunOutcome, reason: string) {
+  const codes: readonly string[] = Object.hasOwn(outcomeReasons, outcome) ? outcomeReasons[outcome] : [];
+  return codes.includes(reason) ? runReasonText[reason as ReasonCode] : null;
+}

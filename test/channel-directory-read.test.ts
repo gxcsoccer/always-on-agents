@@ -1,3 +1,6 @@
+import { groupRequesterSubject } from "../src/channel-directory-read";
+import { recordedReasonText } from "../src/run-reason-text";
+import { projectWorks } from "../src/brain/directory-works";
 import { consoleTimer } from "../src/brain/console-timer";
 import {delivered, noticeIdem, pendings, CONFIRM_FOR_MS} from "../src/brain/reminder-confirm";
 import { env, exports } from "cloudflare:workers";
@@ -684,6 +687,31 @@ it.runIf(env.RUN_OUTCOMES === "record")(
   },
 );
 
+it("keeps the requester in the group organisation and maps only known reasons", () => {
+  const audience = {channel: "feishu_group" as const, realm: member.realm};
+  expect(groupRequesterSubject(audience, member)).toBe(member.subject);
+  expect(groupRequesterSubject(audience, { ...member, realm: JSON.stringify([app, "another-org"]) })).toBeNull();
+  expect(recordedReasonText("paused", "unmapped fixture")).toBeNull();
+  expect(recordedReasonText("paused", "channel_accepted")).toBeNull();
+});
+
+it("withholds the reason with the run link on a group timer whose input has no person", async () => {
+  const chat = "timer-without-attribution";
+  const brain = env.BRAIN.getByName(group(chat));
+  await runInDurableObject(brain, (_i, state) => {
+    const store = new BrainStore(state, "record");
+    const target = JSON.stringify({ connector: "feishu", address: {app_id: app, chat_id: chat} });
+    store.sql.exec("INSERT OR IGNORE INTO directory_destinations VALUES(?,?,?)", app, chat, realm);
+    store.sql.exec("INSERT INTO timers(id,session_key,note,due_at,status,created_at) VALUES('clock','chat','tick',1,'done',1)");
+    store.sql.exec("INSERT INTO timer_where VALUES('clock',?,0)", target);
+    const input = store.rows<{id: number}>("INSERT INTO inbox(source,source_id,kind,session_key,principal,status,received_at) VALUES('timer','tick','timer','chat',?,'done',1) RETURNING id", JSON.stringify({kind: "timer", id: "clock"}))[0].id;
+    const turn = store.turns!.admit("inbound", String(input), {kind: "timer", entry: null}, 1);
+    store.sql.exec("UPDATE turn_runs SET input_ref=? WHERE id=?", input, turn);
+    const rows = projectWorks(store, {tenant, role: "member", entry: member}, originKey({channel: "feishu_group", realm}), [{kind: "turn", id: turn}], 0);
+    expect(rows.map(row => row.work)).toMatchObject([{source: "timer", run: null, reason: null}]);
+  });
+});
+
 it("reads two authorized places, pages by logical work and counts only decisions still addressed to me", async () => {
   const request = await pilotRequest(),
     room = "work-room",
@@ -821,6 +849,10 @@ it("reads two authorized places, pages by logical work and counts only decisions
     s.storage.sql.exec("UPDATE outbox SET closed='{}' WHERE idem='ask:work-1:1'").toArray(),
   );
   await publish(groupScope);
+  // Optional labels use spare calls only. Give this fixture a fresh quota window.
+  await runInDurableObject(reg, (_i, state) => {
+    state.storage.sql.exec("DELETE FROM directory_quota WHERE tenant=? AND kind='call'", pilotTenant);
+  });
   const later = await request("works?view=all&cursor=" + list.nextCursor);
   expect(later.status, await later.clone().text()).toBe(200);
   expect(await later.json()).toMatchObject({ items: [{ id: "work-2", needsMe: false, requesterName: "林青" }] });
@@ -828,6 +860,22 @@ it("reads two authorized places, pages by logical work and counts only decisions
   const groupPath = "works?view=all&place=" + groupPlace.id;
   const foreign = await request(groupPath, other);
   expect(foreign.status).toBe(404);
+  const lookup = GroupSenderNames.prototype.forPage;
+  const audiences = vi.spyOn(ChannelDirectoryIndex.prototype, "audiences");
+  const changed = vi.spyOn(GroupSenderNames.prototype, "forPage").mockImplementationOnce(async function (...args) {
+    const names = await lookup.apply(this, args);
+    audiences.mockReturnValue([]);
+    return names;
+  });
+  try {
+    const stale = await request("works?view=all&cursor=" + list.nextCursor);
+    expect(changed).toHaveBeenCalledOnce();
+    expect(stale.status).toBe(404);
+    expect(await stale.json()).toEqual(await foreign.clone().json());
+  } finally {
+    changed.mockRestore();
+    audiences.mockRestore();
+  }
   const before = contacts.length;
   provider(() => members(0), [], undefined, (url) => {
     contacts.push(url.pathname);

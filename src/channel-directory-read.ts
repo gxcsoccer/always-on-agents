@@ -1,3 +1,4 @@
+import type { Entry } from "./connectors/declarations";
 import { liveViewerAdmin, viewerChatEntry, webEntryViewer, workflowViewer, type ConnectorViewer } from "./connector-viewer";
 import { githubEntry, type PlaceVisibility } from "./connectors/github-viewer";
 import { chatFactsFor } from "./connectors/feishu-api";
@@ -29,6 +30,11 @@ import { worksMode } from "./channel-directory-config";
 import type { Badge, WorkSummary } from "./channel-directory-types";
 import type { SortKey } from "./channel-directory-works";
 import type { WorkflowItem } from "./workflow-types";
+
+export function groupRequesterSubject(audience: Pick<Audience, "channel" | "realm">, requester: Entry | null) {
+  return audience.channel === "feishu_group" && requester?.issuer === "feishu" && requester.realm === audience.realm
+    ? requester.subject : null;
+}
 
 type PageReply =
   | { status: 200; body: Page<Place | BindingSummary> | PlacesPage | BindingsPage | RecentPlaces | PlaceSearch | MessagesPage | Page<WorkflowItem> | Page<WorkSummary> | Badge }
@@ -341,8 +347,7 @@ export class DirectoryReads {
         )
           continue;
         const order = batch.find((k) => k.kind === key.kind && k.id === key.id)!;
-        const subject = !work.requesterName && a.channel === "feishu_group" &&
-          requester?.issuer === "feishu" && requester.realm === a.realm ? requester.subject : null;
+        const subject = work.requesterName ? null : groupRequesterSubject(a, requester);
         visible.push({ a, name, key: order, work, requester: subject });
       }
     }
