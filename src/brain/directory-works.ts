@@ -3,7 +3,8 @@ import { issueRunOutcomes, type WorkSummary } from "../channel-directory-types";
 import type { ConnectorViewer } from "../connector-viewer";
 import type { Entry } from "../connectors/declarations";
 import { ownedBy } from "../person-identity";
-import { openOutcome } from "../run-panel";
+import { recordedReasonText } from "../run-reason-text";
+import { openOutcome, sameEntry } from "../run-panel";
 import { webSessionKey } from "../web/history";
 import { room, timerRoom, workflowRoom } from "./channel-directory";
 import { placeOf } from "./reminders";
@@ -19,6 +20,8 @@ export type WorkIndexFields = Pick<WorkSummary, "source" | "status" | "updatedAt
 };
 type Native = WorkIndexFields &
   Pick<WorkSummary, "outcome" | "title" | "endedAt" | "run"> & {
+    requester: Entry | null;
+    reason: string | null;
     origin: DirectoryOrigin;
     validUntil?: number;
   };
@@ -109,6 +112,8 @@ function taskWork(s: BrainStore, id: string): Native | null {
   return {
     origin,
     source: origin.channel,
+    requester: entry,
+    reason: safe && turn ? recordedReasonText(turn.outcome, turn.reason) : null,
     title: origin.channel === "web" ? t.request?.slice(0, 100) || "网页交办的工作" : "交办的工作",
     startedAt: t.created_at,
     updatedAt: t.updated_at,
@@ -141,6 +146,7 @@ function turnWork(s: BrainStore, id: string): Native | null {
   let origin: DirectoryOrigin | null = null,
     source: WorkSummary["source"] | undefined,
     repository: string | undefined;
+  let requester: Entry | null | undefined;
   for (const m of members) {
     const authority = s.turns!.authority(m, s.scope());
     const input =
@@ -208,6 +214,9 @@ function turnWork(s: BrainStore, id: string): Native | null {
         } else channel = row.channels === "schedule" ? "timer" : candidate?.channel;
       }
     }
+    const author = input && authority.kind === "chat" ? authority.entry : null;
+    if (requester === undefined) requester = author;
+    else if (!sameEntry(requester, author)) requester = null;
     if (!candidate || !channel || (origin && originKey(origin) !== originKey(candidate)))
       return null;
     origin = candidate;
@@ -227,10 +236,13 @@ function turnWork(s: BrainStore, id: string): Native | null {
       Date.now(),
       person.subject,
     )[0];
+  const canOpen = s.stops.inputs(id).every(p => p.entry !== null);
   return {
     origin,
     source,
     repository,
+    requester: requester ?? null,
+    reason: canOpen ? recordedReasonText(turn.outcome, turn.reason) : null,
     title: source === "timer" ? "定时运行" : "运行记录",
     outcome: turn.outcome,
     status: waiting ? "waiting" : openOutcome(turn.outcome) ? "open" : "finished",
@@ -240,7 +252,7 @@ function turnWork(s: BrainStore, id: string): Native | null {
     issue: issueRunOutcomes.has(turn.outcome),
     recipient: decision ? person : null,
     validUntil: decision?.until,
-    run: s.stops.inputs(id).every((p) => p.entry !== null)
+    run: canOpen
       ? { turn_id: id, scope: s.scopeName() }
       : null,
   };
@@ -273,11 +285,12 @@ export function projectWorks(
       (row.origin.channel !== "feishu_group" && !ownedBy({ entry: viewer.entry }, row.origin.entry))
     )
       return [];
-    const { origin, recipient, issue, repository, validUntil, ...work } = row;
+    const { origin, requester, recipient, issue, repository, validUntil, ...work } = row;
     return [
       {
         key,
-        work: { ...work, id: key.id, needsMe: ownedBy(viewer, recipient) },
+        requester,
+        work: { ...work, requesterName: ownedBy(viewer, requester) ? "你" : null, id: key.id, needsMe: ownedBy(viewer, recipient) },
         issue,
         repository,
         validUntil,
