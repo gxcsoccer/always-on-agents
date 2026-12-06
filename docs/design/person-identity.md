@@ -43,6 +43,8 @@ Keep the authenticated entry separate from the entries it may represent. With an
 
 `GET /v1/web/agents/{agent}/identity` is private to the signed-in member for this agent. `linking` reports deployment availability (`available` or `unavailable`), and `link.state` is `none`, `pending` or `linked`. A pending challenge includes `expires_at` in Unix milliseconds. Only a linked response includes the chat identity's recognizable name in `link.display_name`, visible only to that person. `linked_entry_kinds` lists active chat issuers from the registry's closed `ChatIssuer` set and is empty without a link. The console distinguishes linking unavailable, not linked, linking in progress and linked. A linked person can still have zero grants. Omit provider IDs, person keys, emails and credentials. Use a private, no-store response and the existing invisible response for inaccessible agents. With A off the personal status can report unavailability while the viewer continues using its original entry.
 
+The signed-in session (`GET /v1/web/session`) includes `agents[].chat_channels`, a list of `{ id, display_name }` for the enabled chat channels configured in each workspace. For example, two Feishu installations produce one entry, `{ "id": "feishu", "display_name": "飞书" }`. An empty list means no configured chat channel is available. Channel configuration is independent of personal link state.
+
 ## B. Read the two conversations in time order
 
 Merged web history requires an active session within the existing seven-day lifetime from sign-in. Enabling B or reading a page never extends it. Enforce server-side expiry even when the browser still has a cookie. [Session lifetime](../../src/web/accounts.ts)

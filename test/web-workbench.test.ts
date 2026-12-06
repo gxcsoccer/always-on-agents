@@ -254,6 +254,26 @@ it("reconnects and pages backwards across messages sharing the same timestamp wi
   ).toEqual(["p:" + late]);
 });
 
+it("lists only configured chat channel kinds for each workspace in the viewer's session", async () => {
+  const email = "channel-directory@gmail.com";
+  const connected = "session-chat", empty = "session-empty", other = "session-hidden";
+  const first = await invite(connected, email);
+  const second = await invite(empty, email);
+  await reg().createTenant(other, other);
+  const cookie = await member("channel-directory", email);
+  for (const code of [first, second])
+    expect((await request("web/invitations/accept", { invite: code }, cookie)).status).toBe(200);
+  for (const [tenant, appId] of [[connected, "cli_one"], [connected, "cli_two"], [other, "cli_hidden"]])
+    await reg().setFeishuApp(tenant, { app_id: appId, app_secret: "private-secret", transport: "long_connection" });
+  const session = await request("web/session", undefined, cookie);
+  expect(session.status).toBe(200);
+  expect((await session.json() as { agents: unknown[] }).agents).toEqual([
+    { id: connected, name: connected, role: "owner", chat_channels: [{ id: "feishu", display_name: "飞书" }] },
+    { id: empty, name: empty, role: "owner", chat_channels: [] },
+  ]);
+  expect((await request("web/session")).status).toBe(401);
+});
+
 it("serves the current shell on a bookmarked route even when the browser validates an earlier build", async () => {
   const assets = {
     fetch: async (request: Request) => {

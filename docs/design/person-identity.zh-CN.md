@@ -43,6 +43,8 @@
 
 `GET /v1/web/agents/{agent}/identity` 只向已登录且属于此 agent 的本人返回私有状态。`linking` 表示本部署是否开放关联（`available` 或 `unavailable`），`link.state` 为 `none`、`pending` 或 `linked`。进行中返回以 Unix 毫秒表示的 `expires_at`。只有已关联时才向本人返回可辨认的聊天显示名 `link.display_name`。`linked_entry_kinds` 仅列出注册表封闭集合 `ChatIssuer` 中已关联的聊天入口类型，没有关联时为空。控制台可区分「关联不可用」「未关联」「关联进行中」「已关联」四种情况。已关联的人也可能没有任何授权。响应不含提供方 ID、内部个人键、邮箱或凭据，采用 private、no-store 缓存策略。无权访问的 agent 沿用不可见响应。关闭 A 时，个人状态可以报告关联不可用，查看者仍按原入口访问。
 
+登录后，`GET /v1/web/session` 在每个工作区的 `agents[].chat_channels` 返回已配置并启用的聊天渠道，每项为 `{ id, display_name }`。例如，两个飞书应用只返回一项 `{ "id": "feishu", "display_name": "飞书" }`。空列表表示没有可用的聊天渠道。这个字段与个人账号的关联状态相互独立。
+
 ## B. 按时间合读两个私聊
 
 网页端查看合并历史需要有效会话，自登录起仍沿用现有的七天有效期。开启 B 或翻页均不续期。浏览器即使还带着 Cookie，服务端也须拒绝过期会话。[网页会话期限](../../src/web/accounts.ts)
