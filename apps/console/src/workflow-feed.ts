@@ -92,3 +92,22 @@ export async function readWorkflowPage(
     cursor = page.nextCursor;
   }
 }
+
+/** Timer candidates arrive two at a time. Fill a list page without exhausting a large directory on every refresh. */
+export async function readWorkflowListPage(agent: string, cursor: string | null, signal: AbortSignal): Promise<WorkflowPage> {
+  const items: WorkflowRow[] = [];
+  const seen = new Set<string>();
+  let incomplete = false;
+  for (;;) {
+    if (cursor) seen.add(cursor);
+    const page = await readWorkflowPage(agent, cursor, signal);
+    items.push(...page.items);
+    incomplete ||= !!page.incomplete;
+    const next = page.nextCursor;
+    if (!next?.startsWith("timer.") || items.length > 18) {
+      return { items, ...(next && { nextCursor: next }), ...(incomplete && { incomplete: true }) };
+    }
+    if (seen.has(next)) throw new Error("工作流分页未能继续。");
+    cursor = next;
+  }
+}

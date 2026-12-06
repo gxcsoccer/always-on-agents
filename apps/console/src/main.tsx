@@ -606,7 +606,7 @@ export function App() {
       </Dialog.Trigger>
     </>
   );
-  const pageHasHeading = Boolean(route?.id && (worksPage || workflowsPage || authorizations));
+  const pageHasHeading = Boolean(workflowsPage || (route?.id && (worksPage || authorizations)));
   const pageTitle = directoryRoute
     ? "会话目录"
     : workflowsPage

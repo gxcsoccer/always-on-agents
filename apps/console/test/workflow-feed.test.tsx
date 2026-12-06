@@ -2,6 +2,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import type { TimerDetail, TimerRepository, WorkflowItem } from "../../../src/workflow-types";
 import {
   readWorkflowDetail,
+  readWorkflowListPage,
   readWorkflowPage,
   submitTimerRepositoryAction,
   timerRepositoryAction,
@@ -69,6 +70,29 @@ it("continues through empty pages, retaining uncertainty and the next unconsumed
     "/v1/web/agents/acme/workflows?cursor=next%2B1",
     "/v1/web/agents/acme/workflows?cursor=next%2F2",
   ]);
+});
+it("fills the visible list across two-candidate timer pages and keeps incomplete access visible", async () => {
+  const next = "timer." + "b".repeat(64);
+  const http = servePages([
+    { items: [timer], nextCursor: next }, { items: [{ ...timer, id: "second" }], incomplete: true },
+  ]);
+  const page = await readWorkflowListPage("acme", null, freshSignal());
+  expect(page.items.map(item => item.id)).toEqual(["daily", "second"]);
+  expect(page.incomplete).toBe(true);
+  expect(http).toHaveBeenCalledTimes(2);
+});
+
+it("leaves the next timer page unopened after the list fills", async () => {
+  const next = "timer." + "d".repeat(64);
+  const http = servePages([{ items: Array.from({ length: 20 }, (_, i) => ({ ...timer, id: String(i) })), nextCursor: next }]);
+  expect((await readWorkflowListPage("acme", null, freshSignal())).nextCursor).toBe(next);
+  expect(http).toHaveBeenCalledTimes(1);
+});
+
+it("rejects a non-advancing cursor even on nonempty timer pages", async () => {
+  const next = "timer." + "d".repeat(64);
+  servePages([{ items: [timer], nextCursor: next }]);
+  await expect(readWorkflowListPage("acme", next, freshSignal())).rejects.toThrow("分页");
 });
 it.each([{}, { incomplete: true as const }])(
   "preserves the terminal empty result %o",

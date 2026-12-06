@@ -66,10 +66,18 @@ async function walk(origin, captures, baseline) {
       assert(headings.bar.includes(name) && headings.names.length === 1 &&
         headings.names[0] === headings.bar, "The toolbar owns the page title: " + name);
     };
-    for (const [path,name] of [["works","全部工作"],["workflows","工作流"],["settings","设置"]]) {
+    for (const [path,name] of [["works","全部工作"],["settings","设置"]]) {
       await page.goto(root+"/"+path);
       await title(name);
     }
+    await page.goto(root+"/workflows");
+    await page.waitForSelector('main .workflow-index h1:text-is("1 个定时在等你确认")');
+    const workflowHeading = await page.evaluate(() => ({
+      location: document.querySelector("main #workspace-title")?.textContent,
+      headings: [...document.querySelectorAll("main h1")].map(el => el.textContent),
+    }));
+    assert(workflowHeading.location === "工作流" && workflowHeading.headings.length === 1 &&
+      workflowHeading.headings[0] === "1 个定时在等你确认", "Workspace location and workflow decision have distinct roles");
     await page.goto(root+"?place=removed");
     await page.waitForSelector('main h1:text-is("找不到这个页面")');
     const missing = await page.evaluate(() => {

@@ -130,11 +130,50 @@ it.each([
         />,
       ),
     );
-    const row = host.querySelector(".workflow-row")!;
-    expect(row.textContent).toContain("发送失败");
-    expect(row.textContent).toContain("今天已用 " + (Number(tokens) * 10) + "%");
+    const row = host.querySelector(".template-list-row")!;
+    const status = row.querySelector(".template-row-status")!;
+    expect(status.textContent).toContain(marked);
+    const facts = status.querySelector("[title]")?.getAttribute("title");
+    expect(facts).toContain("发送失败");
+    expect(facts).toContain("今天已用 " + (Number(tokens) * 10) + "%");
     expect(row.querySelectorAll(".status-mark")).toHaveLength(1);
-    expect(row.querySelector("b .status-mark")?.parentElement?.textContent).toContain(marked);
+  } finally {
+    await act(async () => root.unmount());
+    vi.unstubAllGlobals();
+  }
+});
+
+it("renders mixed timer and event records with scoped links and the viewer's actual attention", async () => {
+  const makeTimer = (id: string, state: string, attention: string | null, status = "active") => ({
+    kind: "timer", id, detailRef: "detail-" + id, name: id, status, attention, setter: null, isSetter: false,
+    schedule: { nextDueAt: null, repeatEverySeconds: 86400 }, lastRun: null,
+    read: { state, pausedCount: Number(state !== "normal"), totalCount: 2, firstPausedAt: null, notice: "none" },
+  });
+  const mixed = {
+    id: "mixed-workflow", name: "事件与定时", status: "active", trigger: { kind: "mixed", events: [] },
+    scope: { name: "群" }, limits: { dailyTokens: 0 }, usageToday: { tokens: 0, turns: 0 },
+  };
+  vi.stubGlobal("fetch", vi.fn(async () => Response.json({ items: [
+    mixed, makeTimer("other", "partly_paused", "other"), makeTimer("mine", "all_paused", "viewer"),
+    makeTimer("stopped", "all_paused", "viewer", "stopped"),
+  ] })));
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  const navigate = vi.fn();
+  const expired = () => {};
+  const render = async (params: string) => act(async () => root.render(<Workflows
+    agent="sample" params={new URLSearchParams(params)} navigate={navigate} onExpired={expired} works={[]} />));
+  try {
+    await render("");
+    expect(host.querySelector("h1")?.textContent).toBe("1 个定时在等你确认");
+    const rows = [...host.querySelectorAll<HTMLAnchorElement>(".template-list-row")];
+    expect(rows.map(row => row.querySelector(".template-row-status")?.textContent)).toEqual(["待确认，未检查", "部分仓库暂停检查", "运行中", "已停止"]);
+    expect(rows.map(row => row.querySelector(".status-mark")?.getAttribute("data-attention"))).toEqual(["wait", "unsure", undefined, undefined]);
+    expect(rows[0].pathname).toBe("/a/sample/workflows/detail-mine");
+    expect([...host.querySelectorAll('[role="tab"]')].map(el => el.textContent)).toEqual(["全部4", "定时4", "事件触发1"]);
+    await render("kind=event&cursor=next");
+    expect(host.querySelectorAll(".template-list-row")).toHaveLength(1);
+    expect(host.querySelector<HTMLAnchorElement>(".template-list-row")?.search).toBe("?cursor=next&kind=event");
   } finally {
     await act(async () => root.unmount());
     vi.unstubAllGlobals();

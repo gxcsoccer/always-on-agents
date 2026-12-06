@@ -21,7 +21,15 @@ export function fidelitySample(url) {
     return { items: places, nextCursor: "sample-page-2", notices: ["large_groups_omitted"] };
   }
   if (path === "works/badge") return { count: 3 };
-  if (path === "workflows") return { items: [] };
+  if (path === "workflows") {
+    if (url.searchParams.has("place")) return { items: [] };
+    return { items: [{
+      kind: "timer", id: "sample", detailRef: "a".repeat(64), name: "每日检查", status: "active",
+      isSetter: true, setter: { name: "我" }, place: group, attention: "viewer", lastRun: null,
+      schedule: { nextDueAt: started, repeatEverySeconds: 86400 },
+      read: { state: "all_paused", firstPausedAt: started, totalCount: 1, pausedCount: 1, notice: "delivered" },
+    }] };
+  }
   if (path === "bindings") {
     const place = places.find(p => p.id === url.searchParams.get("place"));
     return place ? { place, items: [] } : undefined;

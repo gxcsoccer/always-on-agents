@@ -1,8 +1,9 @@
-import { Action, TextLink } from "./ui/controls";
+import { Action } from "./ui/controls";
 import { useEffect, useRef, useState } from "react";
-import type { WorkflowDetailResponse, WorkflowItem } from "../../../src/workflow-types";
+import type { WorkflowDetailResponse } from "../../../src/workflow-types";
 import { api, ApiError } from "./api";
 import { useWorkFeed } from "./WorkFeed";
+import { WorkflowIndex } from "./WorkflowList";
 import { RunDetails } from "./RunDetails";
 import { dateTime, runStatus, sameRun, type RunTarget } from "./run-status";
 import { Button, Dialog, Disclosure, Facts, ListPage, Panel, StatusWord } from "./ui";
@@ -34,96 +35,6 @@ export function Workflows(props: Props) {
     <WorkflowIndex {...props} />
   );
 }
-function WorkflowIndex({ agent, params, navigate, onExpired }: Props) {
-  const cursor = params.get("cursor"),
-    base = "/a/" + agent + "/workflows";
-  const path =
-    "agents/" + agent + "/workflows" + (cursor ? "?" + new URLSearchParams({ cursor }) : "");
-  const feed = useWorkFeed<{ items: WorkflowItem[]; nextCursor?: string; incomplete?: true }>(path, onExpired);
-  return (
-    <ListPage aria-labelledby="workspace-title" contentClassName="workflow-page">
-      {feed.error ? (
-        <p role="alert">
-          暂时无法查看工作流。 <Button onClick={feed.refresh}>再查一次</Button>
-        </p>
-      ) : !feed.data ? (
-        <p role="status">正在读取工作流…</p>
-      ) : (
-        <>
-          {!feed.data.items.length ? (
-            !feed.data.incomplete && <p>这里还没有你可以查看的工作流。</p>
-          ) : (
-            <div className="workflow-table">
-              <div className="workflow-cols" aria-hidden="true">
-                <span>名称</span>
-                <span>状态</span>
-                <span>今日用量</span>
-                <span>最近运行</span>
-              </div>
-              {feed.data.items.map((item) => {
-                const today = usage(item);
-                const last = item.lastTurn && runStatus(item.lastTurn.outcome);
-                // Mark the one field that best explains why this row needs attention.
-                const paused = item.status === "paused";
-                const limited = today.atLimit && !paused;
-                return (
-                  <TextLink
-                    className="workflow-row"
-                    key={item.id}
-                    href={
-                      base + "/" + item.id + (cursor ? "?" + new URLSearchParams({ cursor }) : "")
-                    }
-                    onClick={(e) => {
-                      if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
-                        e.preventDefault();
-                        navigate(e.currentTarget.pathname + e.currentTarget.search);
-                      }
-                    }}
-                  >
-                    <span>
-                      <b>{item.name}</b>
-                      <small title={trigger(item, true)}>{trigger(item, true)}</small>
-                      {pauseNotice(item) && <small title={pauseNotice(item)}>{pauseNotice(item)}</small>}
-                    </span>
-                    <span>
-                      <b><StatusWord level={paused ? "unsure" : undefined}>{state(item)}</StatusWord></b>
-                      {why(item) && <small title={why(item)}>{why(item)}</small>}
-                    </span>
-                    <span>
-                      <b><StatusWord level={limited ? "unsure" : undefined}>{today.label}</StatusWord></b>
-                      <small title={today.detail}>{today.detail}</small>
-                    </span>
-                    <span>
-                      <span className="workflow-mobile-label">最近运行</span>
-                      <b><StatusWord level={paused || limited ? undefined : last?.level}>{last?.label ?? "还没有运行"}</StatusWord></b>
-                      {item.lastTurn?.at != null && <small title={dateTime(item.lastTurn.at)}>{dateTime(item.lastTurn.at)}</small>}
-                    </span>
-                  </TextLink>
-                );
-              })}
-            </div>
-          )}
-          {feed.data.incomplete && (
-            <p className="workflow-note">部分会话暂时无法确认，未在此列出。</p>
-          )}
-          <div className="access-pager">
-            {cursor && <Button onClick={() => navigate(base)}>回到首页</Button>}
-            {feed.data.nextCursor && (
-              <Button
-                onClick={() =>
-                  navigate(base + "?" + new URLSearchParams({ cursor: feed.data!.nextCursor! }))
-                }
-              >
-                下一页
-              </Button>
-            )}
-          </div>
-        </>
-      )}
-    </ListPage>
-  );
-}
-
 function WorkflowView({ agent, id, params, navigate, onExpired, works }: Props & { id: string }) {
   const path = "agents/" + agent + "/workflows/" + id,
     base = "/a/" + agent + "/workflows";
@@ -141,6 +52,8 @@ function WorkflowView({ agent, id, params, navigate, onExpired, works }: Props &
   const baseline = params.get("cursor")
     ? new URLSearchParams({ cursor: params.get("cursor")! })
     : new URLSearchParams();
+  const kind = params.get("kind");
+  if (kind === "timer" || kind === "event") baseline.set("kind", kind);
   if (params.has("place")) {
     for (const field of ["place", "groupPage", "directoryPage"]) {
       const value = params.get(field);
