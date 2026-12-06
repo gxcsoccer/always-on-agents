@@ -1507,8 +1507,10 @@ blockquote {
 .aoa-nav[data-muted] .aoa-nav__label { color: var(--aoa-secondary); font: var(--aoa-type-caption); }
 .place-page { align-self: stretch; width: 100%; min-width: 0; overflow: auto; padding: var(--aoa-space-6); }
 .place-page .place-history { color: var(--aoa-secondary); margin-bottom: var(--aoa-space-6); }
-.work-list-filters { display: flex; align-items: center; flex-wrap: wrap; gap: var(--aoa-space-3); margin-bottom: var(--aoa-space-4); }
-.work-list-filters > span { font: var(--aoa-type-caption); color: var(--aoa-secondary); }
+@media (pointer: coarse) {
+  .aoa .aoa-tabs button { min-height: 44px; min-width: 44px; }
+}
+.works-results { --compact-list-columns: minmax(0, 1fr) auto auto; --compact-list-time: block; }
 .directory-group .directory-notice {
   display: grid;
   align-items: center;

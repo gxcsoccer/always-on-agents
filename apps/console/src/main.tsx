@@ -48,7 +48,7 @@ import { useSidebarMenuFocus } from "./components/useSidebarMenuFocus";
 import { WorkspaceToolbar } from "./components/WorkspaceToolbar";
 import { SidebarToggle } from "./components/SidebarToggle";
 import { IconButton } from "./components/IconButton";
-import { WorkList } from "./WorkPage";
+import { useWorkList } from "./WorksList";
 import { WorkView, useWorkFeed } from "./WorkFeed";
 import { type WorkSummary } from "./work";
 
@@ -461,7 +461,6 @@ export function App() {
     navigate(placePath(base, cursor, undefined, selectedChannel));
   const workBadge = useWorkBadge(!inSettings ? agent?.id : undefined, viewer?.email, refreshIdentity);
   const privateChat = !!agent && !missingAgent && !inSettings && !worksPage && !workflowsPage && !directoryRoute;
-  const issuesOnly = params.get("status") === "issues";
   const workId = worksPage ? route.id : undefined;
   const feed = useWorkFeed<{ works: WorkSummary[] }>(
     agent
@@ -472,16 +471,14 @@ export function App() {
       : null,
     refreshIdentity,
   );
+  const workList = useWorkList({ agent: worksPage && !scopedList && !workId ? agent?.id : undefined,
+    viewer: viewer?.email, params, page: listPage, legacy: feed, navigate, expired: refreshIdentity });
   const works = feed.data?.works ?? [];
   const badge = workBadge?.data;
   const waitingCount = badge && "count" in badge ? badge.count : badge && "atLeast" in badge ? "100+"
     : workBadge?.unavailable && !listPage && !feed.error ? works.filter(work => work.needsMe).length : 0;
   const openWork = (id: string) => navigate("/a/" + agent!.id + "/works/" + encodeURIComponent(id));
   const allWorks = () => navigate("/a/" + agent!.id + "/works");
-  const setListPage = (page: number) =>
-    navigate(
-      base + "/works" + (issuesOnly ? "?status=issues&page=" + page : page ? "?page=" + page : ""),
-    );
   const canManage = canManageAgent(agent);
   useEffect(() => {
     if (viewer && !invite && path === "/" && viewer.agents.length) {
@@ -606,7 +603,7 @@ export function App() {
       </Dialog.Trigger>
     </>
   );
-  const pageHasHeading = Boolean(workflowsPage || (route?.id && (worksPage || authorizations)));
+  const pageHasHeading = Boolean(workflowsPage || (worksPage && (workId || workList.headline)) || (route?.id && authorizations));
   const pageTitle = directoryRoute
     ? "会话目录"
     : workflowsPage
@@ -866,30 +863,10 @@ export function App() {
                   chat={() => navigate("/a/" + agent.id)}
                   onExpired={refreshIdentity}
                 />
-              ) : feed.data ? (
-                <>
-                  {feed.error && (
-                    <p className="notice" role="alert">
-                      {feed.error} <Action onClick={feed.refresh}>重试</Action>
-                    </p>
-                  )}
-                  <WorkList
-                    chat={() => navigate("/a/" + agent.id)}
-                    rows={works}
-                    issuesOnly={issuesOnly}
-                    filter={(issues) =>
-                      navigate(base + "/works" + (issues ? "?status=issues" : ""))
-                    }
-                    page={listPage}
-                    changePage={setListPage}
-                    open={openWork}
-                  />
-                </>
               ) : (
-                <div className="loading" role="status">
-                  {feed.error || "正在读取工作…"}{" "}
-                  {feed.error && <Action onClick={feed.refresh}>重试</Action>}
-                </div>
+                <ListPage aria-labelledby="workspace-title" headline={workList.headline} summary={workList.summary} detail={workList.detail}>
+                  {workList.content}
+                </ListPage>
               )
             ) : null
           ) : (

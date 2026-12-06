@@ -1,3 +1,5 @@
+import type { Attention } from "./ui/controls";
+
 /** A work page is built from evidence the viewer is allowed to see. Optional evidence stays absent. */
 export interface WorkSummary {
   id: string;
@@ -77,7 +79,7 @@ export function updatedLabel(at: number) {
 }
 
 // Legacy work summaries supply display text. Turn outcomes have their own enum.
-export function attentionFor(work: Pick<WorkSummary, "state" | "needsMe">) {
+export function attentionFor(work: Pick<WorkSummary, "state" | "needsMe">): Attention | undefined {
   if (work.state === "失败") return "fail";
   if (work.state === "失去联系" || work.state === "等待启动回执") return "unsure";
   if (work.needsMe || work.state === "待确认") return "wait";
