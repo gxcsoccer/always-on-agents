@@ -1,8 +1,10 @@
+import { zhText } from "./zh-text";
 import { Action } from "./ui/controls";
 import { navigationScope, returnToWork, settingsOrigin } from "./settings-navigation";
-import { MissingPage } from "./MissingPage";
+import { MissingPage, MissingReturn, missingTitle, missingSummary } from "./MissingPage";
 import { workspacePageAgent, matchConsoleRoute } from "../../../src/web/console-routes";
-import type { PlacesPage } from "../../../src/channel-directory-types";
+import { useWorkBadge } from "./use-work-badge";
+import type { PlaceSearch, PlacesPage, RecentPlaces } from "../../../src/channel-directory-types";
 import {
   PlaceView,
   PlaceLoading,
@@ -314,7 +316,7 @@ function Conversation({
             askedHere={messages.some(message => message.author === "person" && sameRun(message.run, target))}
             context={(() => {
               const message = messages.filter(m => m.author === "agent" && sameRun(m.run, target)).at(-1);
-              return message ? agent.name + "的回复 · " + new Date(message.at).toLocaleTimeString("zh-CN", {hour:"2-digit",minute:"2-digit",hour12:false}) : undefined;
+              return message ? zhText(agent.name, "的回复 · ") + new Date(message.at).toLocaleTimeString("zh-CN", {hour:"2-digit",minute:"2-digit",hour12:false}) : undefined;
             })()}
             openRepository={(repository) => openRepository(target, repository)}
             onRead={updateRun}
@@ -426,24 +428,41 @@ export function App() {
   const group = useGroupList({agent:agent?.id ?? "", viewer:viewer?.email ?? "", params, expired:refreshIdentity},
     scopedList && agent ? params.get("place") : null, worksPage ? "works" : "workflows");
   const directoryCursor = directoryRoute || scopedList ? params.get("directoryPage") || undefined : undefined;
-  const directory = useDirectoryPage<PlacesPage>(
-    viewer?.email,
-    agent && !inSettings
-      ? "agents/" +
-          agent.id +
-          "/places" +
-          (directoryCursor ? "?" + new URLSearchParams({ cursor: directoryCursor }) : "")
-      : null,
-    refreshIdentity,
-  );
-  const places = directory.data?.items ?? [];
   const placeId = directoryRoute || scopedList ? params.get("place") : null;
   const groupRun = worksPage && group.ready ? group.works.data?.items.find(item =>
     sameRun(item.run, {scope:params.get("scope") ?? "", turn_id:params.get("turn") ?? ""})) : undefined;
   const directoryIndex = directoryRoute && placeId === null;
-  const roomPath = (id: string) => placePath(base, directoryCursor, id);
-  const rooms = workspaceRooms(agent, places, roomPath);
-  const openDirectory = (cursor?: string) => navigate(placePath(base, cursor));
+  const channel = params.get("channel");
+  const directoryChannel = ["feishu_group", "github", "webhook", "web"].includes(channel ?? "") ? channel : null;
+  const indexQuery = new URLSearchParams();
+  if (directoryChannel) {
+    indexQuery.set("view", "search");
+    indexQuery.set("channel", directoryChannel);
+    if (!directoryCursor && params.has("continue")) indexQuery.set("continue", "1");
+  }
+  if (directoryCursor) indexQuery.set("cursor", directoryCursor);
+  const directory = useDirectoryPage<PlacesPage & Partial<Pick<PlaceSearch, "canContinue">>>(
+    viewer?.email,
+    agent && directoryIndex ? "agents/" + agent.id + "/places?" + indexQuery : null,
+    refreshIdentity,
+  );
+  const recent = useDirectoryPage<RecentPlaces>(
+    viewer?.email,
+    agent && !inSettings ? "agents/" + agent.id + "/places?view=recent&limit=2" : null,
+    refreshIdentity,
+  );
+  const recentChannels = recent.data?.channels ?? [];
+  const recentRooms = workspaceRooms(agent, recentChannels.flatMap(ch => ch.items), id => placePath(base, undefined, id));
+  const roomPath = (id: string) => placePath(base, directoryCursor, id, directoryChannel);
+  // Feishu has one verified private conversation alongside the paged group results.
+  const privateRooms = directoryChannel === "feishu_group" && !directoryCursor && !params.has("continue")
+    ? recentChannels.find(ch => ch.channel === "feishu_dm")?.items ?? [] : [];
+  const places = directory.data ? [...privateRooms, ...directory.data.items] : [];
+  const rooms = workspaceRooms(agent, places, roomPath).filter(room => !directoryChannel ||
+    room.channel === (directoryChannel === "feishu_group" ? "feishu" : directoryChannel));
+  const openDirectory = (cursor?: string, selectedChannel = directoryChannel) =>
+    navigate(placePath(base, cursor, undefined, selectedChannel));
+  const workBadge = useWorkBadge(!inSettings ? agent?.id : undefined, viewer?.email, refreshIdentity);
   const privateChat = !!agent && !missingAgent && !inSettings && !worksPage && !workflowsPage && !directoryRoute;
   const issuesOnly = params.get("status") === "issues";
   const workId = worksPage ? route.id : undefined;
@@ -457,7 +476,9 @@ export function App() {
     refreshIdentity,
   );
   const works = feed.data?.works ?? [];
-  const waitingCount = works.filter((work) => work.needsMe).length;
+  const badge = workBadge?.data;
+  const waitingCount = badge && "count" in badge ? badge.count : badge && "atLeast" in badge ? "100+"
+    : workBadge?.unavailable && !listPage && !feed.error ? works.filter(work => work.needsMe).length : 0;
   const openWork = (id: string) => navigate("/a/" + agent!.id + "/works/" + encodeURIComponent(id));
   const allWorks = () => navigate("/a/" + agent!.id + "/works");
   const setListPage = (page: number) =>
@@ -562,13 +583,16 @@ export function App() {
       managedChannel={managedChannel}
       membersPage={membersPage}
       key={viewer.email + "/" + base}
-      path={placeId ? roomPath(placeId) : directoryRoute ? address : path.replace(/\/$/, "")}
-      rooms={rooms}
+      path={placeId ? placePath(base, undefined, placeId) : directoryRoute ? address : path.replace(/\/$/, "")}
+      rooms={recentRooms}
       works={works}
-      directory={directory}
-      directoryCursor={directoryCursor}
+      recentChannels={recentChannels}
+      directory={{ ...recent, data: recent.data && {
+        items: [], incomplete: recent.data.incomplete, notices: recent.data.notices,
+      } }}
+      localBadge={workBadge?.unavailable}
       showDirectoryNotices={!directoryIndex}
-      openDirectory={openDirectory}
+      openDirectory={id => openDirectory(undefined, id === "feishu" ? "feishu_group" : id)}
       toggle={
         !mobile && (
           <SidebarToggle
@@ -595,7 +619,7 @@ export function App() {
   const validChannel = !!(canManage && oauthChannel && oauthChannel.id === route?.id);
   const channelMissing = channelSettings && (!validChannel || configuration.status === 403 || configuration.status === 404 ||
     (!configuration.error && !!configuration.data && !managedChannel));
-  const pageHasHeading = Boolean(channelMissing || worksPage || (inSettings && !channelSettings && !(accountSettings && oauthChannel)) || workflowsPage);
+  const pageHasHeading = Boolean(channelMissing || (route?.id && (worksPage || workflowsPage || authorizations)));
   const pageTitle = directoryRoute
     ? "会话目录"
     : workflowsPage
@@ -656,8 +680,10 @@ export function App() {
               {error}
             </p>
           )}
-          {missingAgent && agent ? (
-            <section className="page"><MissingPage workspace={agent.id} /></section>
+          {agent && (missingAgent || (scopedList && group.lost)) ? (
+            <ListPage headline={missingTitle} summary={missingSummary} toolbar={scopedList ? { navigation } : undefined}>
+              <MissingReturn workspace={agent.id} />
+            </ListPage>
           ) : agent && scopedList ? (
             <ListPage headline={group.ready ? (worksPage ? "工作" : "工作流") : null}
               toolbar={{
@@ -668,7 +694,7 @@ export function App() {
               detail={groupRun?.run && <RunDetails agent={agent.id} target={groupRun.run} works={[]} context={groupRun.title}
                   close={() => navigate(group.path("works", undefined, group.cursor))}
                   onExpired={refreshIdentity} now={Date.now()} />}>
-              {group.lost ? <MissingPage workspace={agent.id} /> : group.failure ? (
+              {group.failure ? (
                 <p role="alert">暂时无法读取群内记录。 <DirectoryRetry read={group.failure} /></p>
               ) : !group.ready ? <PlaceLoading /> : <>
                 <GroupListRows list={group} section={worksPage ? "works" : "workflows"} navigate={navigate} />
@@ -694,7 +720,7 @@ export function App() {
                 />
               </ConversationPage>
             ) : (
-              <section className="aoa place-page">
+              <ListPage aria-labelledby="workspace-title">
                 <Panel title="会话">
                   {rooms.map((room) => (
                     <PanelRow
@@ -706,6 +732,10 @@ export function App() {
                   ))}
                   {!directory.data && !directory.status && <p role="status">正在读取会话…</p>}
                 </Panel>
+                {directory.data?.canContinue && !directory.data.nextCursor && (
+                  <Action onClick={() => params.has("continue") && !directoryCursor ? directory.retry()
+                    : navigate(placePath(base, undefined, undefined, directoryChannel) + "&continue=1")}>继续查找</Action>
+                )}
                 <DirectoryScope read={directory} />
                 <DirectoryNotice
                   read={directory}
@@ -713,7 +743,7 @@ export function App() {
                   first={() => openDirectory()}
                   next={openDirectory}
                 />
-              </section>
+              </ListPage>
             )
           ) : agent && workflowsPage ? (
             <Workflows
@@ -726,7 +756,7 @@ export function App() {
               works={works}
             />
           ) : agent && channelSettings ? (
-            <FormPage headlineInToolbar headline={pageTitle} contentClassName="workspace-settings-page">
+            <FormPage aria-labelledby="workspace-title" contentClassName="workspace-settings-page">
               {managedChannel && managedChannel.id === route.id && configuration.data ? <OAuthChannelSettings channel={managedChannel} config={configuration.data} /> :
                 channelMissing ? <MissingPage workspace={agent.id} /> :
                 configuration.error ? <PanelRow title="现在查不了，请稍后再试。" action={<Button onClick={configuration.refresh}>再查一次</Button>} /> :
@@ -752,7 +782,7 @@ export function App() {
               id={route.id}
             />
           ) : settingsHome || accountSettings ? (
-            <FormPage headlineInToolbar={!!(accountSettings && oauthChannel)} headline={accountSettings || !agent ? "账号" : "设置"} contentClassName="workspace-settings-page">
+            <FormPage aria-labelledby="workspace-title" contentClassName="workspace-settings-page">
               {agent && !accountSettings && (
                 <Panel title="渠道与授权">
                   {managedChannel && <PanelRow title={managedChannel.display_name}
@@ -832,7 +862,7 @@ export function App() {
                   onExpired={refreshIdentity}
                 />
               ) : (
-                <FormPage headline="成员">
+                <FormPage aria-labelledby="workspace-title">
                   <p>只有所有者和管理员可以打开成员管理页。</p>
                   <Button onClick={() => navigate("/a/" + agent.id)}>
                     返回对话

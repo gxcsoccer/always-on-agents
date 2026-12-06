@@ -1,3 +1,4 @@
+import { zhText } from "./zh-text";
 import { Fragment, useContext, useLayoutEffect, useRef, type ReactNode } from "react";
 import type { BindingsPage, Place, Page } from "../../../src/channel-directory-types";
 import type { WorkflowItem } from "../../../src/workflow-types";
@@ -236,7 +237,7 @@ export function GroupRoom(props: Props) {
     opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     navigate(path("messages", run, cursor));
   };
-  if (lost || unsupported) return <MissingPage workspace={agent} />;
+  if (lost || unsupported) return <MissingPage workspace={agent} navigation={navigation} />;
   if (history.status)
     return (
       <div className="place-page">
@@ -350,7 +351,7 @@ export function GroupRoom(props: Props) {
           </div>
           <footer className="group-readonly">
             这里只读。要交办事情，请到
-            {channel ? channel + "的这个群" : "这个群"}里 @{name}。
+            {channel ? zhText(channel, "的这个群") : "这个群"}里 @{name}。
           </footer>
         </section>
         {target && (
@@ -365,7 +366,7 @@ export function GroupRoom(props: Props) {
             }
             escapeScope={selectedRound}
             works={[]}
-            context={source ? name + "的回复 · " + dateTime(source.at) : undefined}
+            context={source ? zhText(name, "的回复 · ") + dateTime(source.at) : undefined}
             close={() => navigate(path("messages", undefined, cursor))}
             onExpired={expired}
             now={Date.now()}
@@ -428,7 +429,7 @@ export function GroupListRows({
           );
         })}
       {Array.isArray(read.data.items) && !read.data.items.length && !read.data.incomplete && (
-        <p>这里还没有可查看的{section === "works" ? "工作" : "工作流"}。</p>
+        <p className="detail-note">这里还没有可查看的{section === "works" ? "工作" : "工作流"}。</p>
       )}
       {read.data.incomplete && (
         <p>

@@ -10,7 +10,8 @@ import "./templates.css";
 
 type PageProps = {
   children: ReactNode;
-  headline: ReactNode;
+  headline?: ReactNode;
+  "aria-labelledby"?: string;
   summary?: ReactNode;
   actions?: ReactNode;
   tabs?: ReactNode;
@@ -22,9 +23,9 @@ function PageContent({ children, headline, summary, actions, tabs, beforeHead, c
   return (
     <div className={["template-content", contentClassName].filter(Boolean).join(" ")}>
       {beforeHead}
-      {headline && (
+      {(headline || summary || actions) && (
         <header className="template-head">
-          <h1>{headline}</h1>
+          {headline && <h1>{headline}</h1>}
           {summary && <p>{summary}</p>}
           {actions}
         </header>
@@ -38,17 +39,17 @@ function PageContent({ children, headline, summary, actions, tabs, beforeHead, c
 export function ListPage({ detail, toolbar, ...props }: PageProps & { detail?: ReactNode; toolbar?: Omit<ComponentProps<typeof WorkspaceToolbar>, "title" | "list"> }) {
   const shellHeader = toolbar && typeof props.headline === "string" ? <WorkspaceToolbar {...toolbar} list title={props.headline} /> : null;
   const page = (
-    <section className="aoa template-page" data-template="list">
+    <section className="aoa template-page" data-template="list" aria-labelledby={shellHeader ? "workspace-title" : props["aria-labelledby"]}>
       <PageContent {...props} headline={shellHeader ? null : props.headline} />
     </section>
   );
   return <>{shellHeader}{detail ? <div className="run-layout" data-open>{page}{detail}</div> : page}</>;
 }
 
-export function FormPage({ headlineInToolbar, ...props }: PageProps & { headlineInToolbar?: boolean }) {
+export function FormPage(props: PageProps) {
   return (
-    <section className="aoa template-page" data-template="form">
-      <PageContent {...props} headline={headlineInToolbar ? null : props.headline} />
+    <section className="aoa template-page" data-template="form" aria-labelledby={props["aria-labelledby"]}>
+      <PageContent {...props} />
     </section>
   );
 }

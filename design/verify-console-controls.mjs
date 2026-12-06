@@ -1,5 +1,6 @@
 // Build with pnpm console:build, then run node design/verify-console-controls.mjs.
 // Optional arguments: a console dist directory, screenshot directory and "baseline".
+import { fidelitySample } from "./console-fidelity-sample.mjs";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { mkdir, readFile } from "node:fs/promises";
@@ -19,7 +20,7 @@ const works = [work, ...["待确认", "失败", "失去联系"].map((state, i) =
 }))];
 const sample = {
   ...Object.fromEntries(works.map(item => [item.id, item])),
-  session: { email: "review@example.invalid", agents: [{ id: "acme", name: "Acme", role: "member", chat_channels: [] }] },
+  session: { email: "review@example.invalid", agents: [{ id: "acme", name: "Acme", role: "owner", chat_channels: [{id:"feishu",display_name:"飞书"}] }] },
   messages: { more: false, messages: [
     { id: "p:1", seq: 1, at: start, author: "person", text: "请把回归报告发给我。" },
     { id: "a:2", seq: 2, at: start + 1000, author: "agent", text: "报告见 [" + url + "](" + url + ")。" },
@@ -28,13 +29,14 @@ const sample = {
 };
 const mime = { ".js": "text/javascript", ".css": "text/css", ".woff2": "font/woff2", ".html": "text/html", ".png": "image/png", ".svg": "image/svg+xml" };
 const server = createServer(async (req, res) => {
-  const path = new URL(req.url, "http://localhost").pathname;
+  const request = new URL(req.url, "http://localhost");
+  const path = request.pathname;
   if (path.startsWith("/v1/web/")) {
     if (path.endsWith("/invitations/accept")) {
       await new Promise(resolve => setTimeout(resolve, 2200));
       res.writeHead(409, { "Content-Type": "application/json" }).end('{"error":"sample"}');
     } else {
-      const data = sample[path.split("/").at(-1)];
+      const data = fidelitySample(request) ?? sample[path.split("/").at(-1)];
       res.writeHead(data ? 200 : 404, { "Content-Type": "application/json" }).end(JSON.stringify(data ?? {error:"unavailable"}));
     }
     return;
@@ -47,12 +49,77 @@ const server = createServer(async (req, res) => {
 await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
 
 async function walk(origin, captures, baseline) {
-  const task = await taskSpace(baseline ? "旧版控件对照" : "工作台控件验收"), page = task.page("p1");
+  const task = await taskSpace((baseline ? "旧版控件对照 " : "工作台控件验收 ") + origin.split(":").at(-1)), page = task.page("p1");
   const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
   const assert = (ok, label) => { if (!baseline && !ok) throw Error(label); };
   const snapshot = async (name, w, theme) => {
     if (captures) await page.screenshot({path:captures + "/" + name + "-" + w + "-" + theme + ".png"});
   };
+  async function checkFidelity(phone) {
+    const root = origin + "/a/acme";
+    const title = async (name) => {
+      await page.waitForSelector("main #workspace-title");
+      const headings = await page.evaluate(() => ({
+        bar: document.querySelector("main #workspace-title").textContent,
+        names: [...document.querySelectorAll("main h1")].map(el=>el.textContent),
+      }));
+      assert(headings.bar.includes(name) && headings.names.length === 1 &&
+        headings.names[0] === headings.bar, "The toolbar owns the page title: " + name);
+    };
+    for (const [path,name] of [["works","全部工作"],["workflows","工作流"],["settings","设置"]]) {
+      await page.goto(root+"/"+path);
+      await title(name);
+    }
+    await page.goto(root+"?place=removed");
+    await page.waitForSelector('main h1:text-is("找不到这个页面")');
+    const missing = await page.evaluate(() => {
+      const link = document.querySelector("main .missing-return"), page = link.closest(".template-page");
+      return !!document.querySelector("main .workspace-toolbar") && parseFloat(getComputedStyle(page).paddingLeft) >= 16 &&
+        getComputedStyle(link).textDecorationLine === "none" && link.pathname === "/a/acme";
+    });
+    assert(missing, "A stale conversation link keeps workspace navigation and padded recovery content");
+    await page.goto(root+"/settings/github?tab=members");
+    await page.waitForSelector('main p:text-is("查看 Acme 在仓库里可以做哪些事。")');
+    await page.waitForSelector('text=release-reviewer');
+    const grants = await page.evaluate(() => document.querySelector("main").innerText);
+    assert(grants.includes("群成员") && !grants.includes("ou_fixture"), "Member subjects must not appear in authorization rows");
+    await page.click('[role="tab"]:has-text("能用什么")');
+    const frame = await page.evaluate(() => !!document.querySelector("input[aria-label=仓库]")?.closest(".aoa-panel"));
+    assert(!!frame, "Readiness query belongs in the shared settings frame");
+    await page.goto(root+"?place=my-feishu");
+    await page.waitForSelector("text=这里还没有可见的工作流。");
+    const empty = await page.evaluate(() => {
+      const el=[...document.querySelectorAll("main p")].find(p=>p.textContent==="这里还没有可见的工作流。");
+      return { framed:!!el.closest(".aoa-panel"), inset:el.getBoundingClientRect().left-document.querySelector("main").getBoundingClientRect().left };
+    });
+    assert(!empty.framed && empty.inset>=12 && empty.inset<=40,"Empty binding list should be a quiet line at the content edge");
+    await page.goto(root+"/workflows?place=release");
+    await page.waitForSelector('main p.detail-note:has-text("这里还没有可查看的工作流。")');
+    await page.goto(root+"?scope=web&turn="+"b".repeat(32));
+    await page.waitForSelector(".detail-records");
+    assert(!(await page.evaluate(()=>document.querySelector(".detail-records").innerText)).includes("sandbox.start"),"Processing records have readable step names");
+    await page.click('button:text-is("技术细节")');
+    const tech=await page.evaluate(()=>{
+      const el=document.querySelector(".detail-technical");
+      const codes=[...el.querySelectorAll("code")].map(c=>c.textContent);
+      const copy=el.cloneNode(true); copy.querySelectorAll("code").forEach(c=>c.remove());
+      return {codes,copy:copy.textContent};
+    });
+    assert(tech.codes.includes("receive") && tech.codes.includes("send") && tech.copy.includes("接收请求") &&
+      tech.copy.includes("发送回复") && !/receive|sandbox\.start/.test(tech.copy), "Use Chinese step labels and separate technical keys");
+    await page.goto(root+"/works");
+    if(phone) await page.click('main button[aria-label="打开导航"]');
+    const side=phone?'[role="dialog"]':"aside.sidebar";
+    await page.waitForSelector(side+' button:has-text("全部会话")');
+    const scope=await page.evaluate(sel=>{
+      const el=document.querySelector(sel);
+      return {next:el.innerText.includes("下一页会话"),rows:[...el.querySelectorAll(".directory-group .aoa-nav")].map(b=>b.textContent)};
+    }, side);
+    assert(!scope.next && scope.rows.some(row=>row.includes("发布协作")), "Keep recent rooms and browse inside the channel");
+    await page.click(side+' button:has-text("全部会话")');
+    await page.waitForSelector('main .aoa-panel__row:has-text("发布协作")');
+    assert((await page.url()).includes("channel=feishu_group"), "The browse action should filter the directory to this channel");
+  }
   async function pointer(selector, type = "mouseMoved") {
     const pt = await page.evaluate(s => {
       const el = document.querySelector(s);
@@ -200,9 +267,12 @@ async function walk(origin, captures, baseline) {
         await page.waitForSelector('.aoa-seg [role="radio"]');
         await checkWorkRows(4);
         if (!phone) {
-          await page.waitForSelector('.aoa-sidebar .aoa-badge--needs');
-          const caption = await page.evaluate(() => document.querySelector(".aoa-sidebar .aoa-badge--needs").textContent);
-          assert(caption === "1 待确认", "Work badge must identify pending confirmations");
+          await page.waitForSelector('.aoa-sidebar .nav-count');
+          const badge = await page.evaluate(() => {
+            const el = document.querySelector(".aoa-sidebar .nav-count");
+            return { text: el.textContent, neutral: getComputedStyle(el).backgroundColor === "rgba(0, 0, 0, 0)" };
+          });
+          assert(badge.text === "3" && badge.neutral, "Use the viewer's verified neutral decision count");
           const row = "main a.aoa-row:first-of-type";
           const rest = await style(row);
           await pointer(row);
@@ -232,6 +302,7 @@ async function walk(origin, captures, baseline) {
         await page.waitForSelector('main h1:has-text("找不到这件工作")');
         await checkMainColors();
         assert(await page.evaluate(() => ![...document.querySelectorAll("main button")].some(b => b.textContent === "重试")), "Missing work must not offer retry");
+        await checkFidelity(phone);
       }
       console.log(width,theme,{contrast,linkWraps:wraps,icon:enabled.icon,hit:enabled.hit});
     }

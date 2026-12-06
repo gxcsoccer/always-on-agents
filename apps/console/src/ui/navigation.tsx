@@ -11,6 +11,7 @@ export function SidebarRow({
   icon,
   compact,
   sub,
+  muted,
   current,
   expanded,
   end,
@@ -22,6 +23,7 @@ export function SidebarRow({
   icon?: TablerIcon;
   compact?: boolean;
   sub?: boolean;
+  muted?: boolean;
   current?: boolean;
   expanded?: boolean;
   end?: ReactNode;
@@ -32,6 +34,7 @@ export function SidebarRow({
     <Action
       type="button"
       className={"aoa-nav" + (sub ? " aoa-nav--sub" : "")}
+      data-muted={muted || undefined}
       aria-current={current ? "page" : undefined}
       aria-expanded={expanded}
       aria-label={description ?? label}

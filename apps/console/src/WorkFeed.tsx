@@ -119,7 +119,7 @@ export function WorkView({
         }
       />
       {status === 404 ? (
-        <section className="page"><MissingPage workspace={agent} work /></section>
+        <MissingPage workspace={agent} work />
       ) : !data ? (
         <div className="loading" role="status">
           {error || "正在读取工作…"} {error && <Action onClick={refresh}>重试</Action>}

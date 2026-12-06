@@ -41,7 +41,7 @@ function WorkflowIndex({ agent, params, navigate, onExpired }: Props) {
     "agents/" + agent + "/workflows" + (cursor ? "?" + new URLSearchParams({ cursor }) : "");
   const feed = useWorkFeed<{ items: WorkflowItem[]; nextCursor?: string; incomplete?: true }>(path, onExpired);
   return (
-    <ListPage headline={workflowPageTitle} contentClassName="workflow-page">
+    <ListPage aria-labelledby="workspace-title" contentClassName="workflow-page">
       {feed.error ? (
         <p role="alert">
           暂时无法查看工作流。 <Button onClick={feed.refresh}>再查一次</Button>

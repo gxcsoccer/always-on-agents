@@ -1,14 +1,33 @@
-import { TextLink } from "./ui/controls";
-import avatar from "../../../brand/avatars-blob/png/manbo.png";
+import type { ReactNode } from "react";
+import { WorkspaceToolbar } from "./components/WorkspaceToolbar";
+import { ListPage, TextLink } from "./ui";
 
-export function MissingPage({ workspace, work = false }: { workspace?: string; work?: boolean }) {
+export const missingTitle = "找不到这个页面";
+export const missingSummary = "请检查链接，或回到工作台继续。";
+
+export function MissingReturn({ workspace, work }: { workspace?: string; work?: boolean }) {
   const base = workspace ? "/a/" + encodeURIComponent(workspace) : "/";
   return (
-    <section className="single">
-      <img src={avatar} alt="" />
-      <h1>{work ? "找不到这件工作" : "找不到这个页面"}</h1>
-      <p>{work ? "你可以回到列表查看当前可见的工作。" : "请检查链接，或回到工作台继续。"}</p>
-      <TextLink standalone href={work ? base + "/works" : base}>{work ? "返回全部工作" : "回到工作台"}</TextLink>
-    </section>
+    <TextLink className="missing-return" href={work ? base + "/works" : base}>
+      {work ? "返回全部工作" : "回到工作台"} <span aria-hidden="true">→</span>
+    </TextLink>
+  );
+}
+
+export function MissingPage({ workspace, work = false, navigation }: {
+  workspace?: string;
+  work?: boolean;
+  navigation?: ReactNode;
+}) {
+  return (
+    <>
+      {navigation !== undefined && <WorkspaceToolbar navigation={navigation} title="工作台" locationOnly />}
+      <ListPage
+        headline={work ? "找不到这件工作" : missingTitle}
+        summary={work ? "你可以回到列表查看当前可见的工作。" : missingSummary}
+      >
+        <MissingReturn workspace={workspace} work={work} />
+      </ListPage>
+    </>
   );
 }
