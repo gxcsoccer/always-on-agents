@@ -95,12 +95,12 @@ function rowView(row: WorkflowRow, channel?: string) {
     const source = place && [prefix, place.name].filter(Boolean).join(" ");
     return { status, at: row.lastRun?.at, stoppedAt: null,
       note: ["定时", timerSchedule(row.schedule), source].filter(Boolean).join(" · "),
-      setter: row.isSetter ? undefined : row.setter?.name, facts: undefined };
+      setter: row.isSetter === false ? row.setter?.name : undefined, facts: undefined };
   }
   const last = row.lastTurn && runStatus(row.lastTurn.outcome);
   const today = usage(row);
   return { status, at: row.lastTurn?.at, stoppedAt: row.stoppedAt,
-    note: trigger(row, true), setter: row.createdBy?.name,
+    note: trigger(row, true), setter: undefined,
     facts: [why(row), pauseNotice(row), today.label, today.detail, last?.label].filter(Boolean).join(" · ") };
 }
 
@@ -145,10 +145,10 @@ export function WorkflowIndex({ agent, id, params, navigate, onExpired }: {
                 const stopped = row.status === "stopped";
                 const time = stopped ? (view.stoppedAt == null ? "已停止" : calendarDay(view.stoppedAt) + "停止")
                   : view.at == null ? "尚无运行" : calendarDay(view.at) + " " + timeOf(view.at);
-                const setter = view.setter && !["我", "你"].includes(view.setter) ? <span className="workflow-setter">{view.setter}设定</span> : null;
+                const setter = view.setter ? <span className="workflow-setter">{view.setter}设定</span> : null;
                 // The time column carries a stop. Routine rows only need attention text for screen readers.
-                const status = stopped ? undefined : <span className={view.status.attention ? undefined : "sr-only"} title={view.facts}>{view.status.text}</span>;
-                return <ListRow key={ref} title={<>{row.name}{setter}</>} note={view.note} status={status}
+                const status = stopped ? undefined : <span className={view.status.attention ? undefined : "sr-only"}>{view.status.text}</span>;
+                return <ListRow key={ref} title={<>{row.name}{setter}</>} note={view.note} description={view.facts} status={status}
                   attention={view.status.attention} time={time} selected={id === ref} href={href} onOpen={() => navigate(href)} />;
               })}
               {filter.value === kind && !rows.some(row => matches(row, kind)) && <p>本页没有此类工作流。</p>}

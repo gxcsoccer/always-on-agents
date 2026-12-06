@@ -1,4 +1,4 @@
-import { Action, TextLink, IconButton } from "./controls";
+import { Action, TextLink, IconButton, Tooltip } from "./controls";
 import { useEffect, useLayoutEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode, type ComponentProps } from "react";
 import { WorkspaceToolbar } from "../components/WorkspaceToolbar";
 import { WorkbenchIcon } from "../components/WorkbenchIcon";
@@ -234,7 +234,7 @@ type RowProps = {
   time?: ReactNode;
   selected?: boolean;
 };
-type OpenRow = { href?: string; onOpen?: () => void };
+type OpenRow = { href?: string; onOpen?: () => void; description?: string };
 export function ListRow({
   title,
   note,
@@ -244,6 +244,7 @@ export function ListRow({
   selected,
   href,
   onOpen,
+  description,
 }: RowProps & OpenRow) {
   const content = (
     <>
@@ -257,11 +258,12 @@ export function ListRow({
       <span className="template-time">{time}</span>
     </>
   );
-  if (href)
-    return (
+  if (href) {
+    const link = (
       <TextLink
         href={href}
         aria-current={selected ? "true" : undefined}
+        aria-description={description}
         className="template-list-row"
         onClick={(e) => {
           if (onOpen && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey) {
@@ -273,6 +275,8 @@ export function ListRow({
         {content}
       </TextLink>
     );
+    return description ? <Tooltip label={description}>{link}</Tooltip> : link;
+  }
   if (!onOpen) return <div className="template-list-row">{content}</div>;
   return (
     <Action

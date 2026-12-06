@@ -133,7 +133,7 @@ it.each([
     const row = host.querySelector(".template-list-row")!;
     const status = row.querySelector(".template-row-status")!;
     expect(status.textContent).toContain(marked);
-    const facts = status.querySelector("[title]")?.getAttribute("title");
+    const facts = row.getAttribute("aria-description");
     expect(facts).toContain("发送失败");
     expect(facts).toContain("今天已用 " + (Number(tokens) * 10) + "%");
     expect(row.querySelectorAll(".status-mark")).toHaveLength(1);
@@ -151,10 +151,11 @@ it("renders mixed timer and event records with scoped links and the viewer's act
   });
   const mixed = {
     id: "mixed-workflow", name: "事件与定时", status: "active", trigger: { kind: "mixed", events: [] },
-    scope: { name: "群" }, limits: { dailyTokens: 0 }, usageToday: { tokens: 0, turns: 0 },
+    createdBy: { memberId: "named", name: "小林" }, scope: { name: "群" }, limits: { dailyTokens: 0 }, usageToday: { tokens: 0, turns: 0 },
   };
   vi.stubGlobal("fetch", vi.fn(async () => Response.json({ items: [
-    mixed, makeTimer("other", "partly_paused", "other"), makeTimer("mine", "all_paused", "viewer"),
+    mixed, { ...makeTimer("other", "partly_paused", "other"), setter: { name: "小林" } },
+    { ...makeTimer("mine", "all_paused", "viewer"), setter: { name: "小林" }, isSetter: true },
     makeTimer("stopped", "all_paused", "viewer", "stopped"),
   ] })));
   const host = document.createElement("div");
@@ -171,6 +172,7 @@ it("renders mixed timer and event records with scoped links and the viewer's act
     expect(rows.map(row => row.querySelector(".status-mark")?.getAttribute("data-attention"))).toEqual(["wait", "unsure", undefined, undefined]);
     expect(rows[2].querySelector(".template-row-status .sr-only")?.textContent).toBe("运行中");
     expect(rows[3].querySelector(".template-time")?.textContent).toBe("已停止");
+    expect(rows.map(row => row.querySelector(".workflow-setter")?.textContent)).toEqual([undefined, "小林设定", undefined, undefined]);
     expect(rows[0].pathname).toBe("/a/sample/workflows/detail-mine");
     expect([...host.querySelectorAll('[role="tab"]')].map(el => el.textContent)).toEqual(["全部4", "定时4", "事件触发1"]);
     await render("kind=event&cursor=next");

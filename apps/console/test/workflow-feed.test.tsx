@@ -89,6 +89,27 @@ it("leaves the next timer page unopened after the list fills", async () => {
   expect(http).toHaveBeenCalledTimes(1);
 });
 
+it.each([readWorkflowPage, readWorkflowListPage])("bounds consecutive invisible pages and resumes at the unconsumed cursor", async (read) => {
+  const pages = Array.from({ length: 10 }, (_, i) => ({ items: [], nextCursor: "timer." + (i + 1) }));
+  const http = servePages([...pages, { items: [timer] }]);
+  const page = await read("acme", null, freshSignal());
+  expect(http).toHaveBeenCalledTimes(10);
+  expect(page).toEqual({ items: [], nextCursor: "timer.10", incomplete: true });
+  expect(await read("acme", page.nextCursor!, freshSignal())).toEqual({ items: [timer] });
+  expect(http.mock.calls.at(-1)?.[0]).toBe("/v1/web/agents/acme/workflows?cursor=timer.10");
+});
+
+it("shares one request budget across visible and invisible timer candidate pages", async () => {
+  const pages = Array.from({ length: 10 }, (_, i) => ({
+    items: i === 0 || i === 9 ? [{ ...timer, id: String(i) }] : [], nextCursor: "timer." + (i + 1),
+  }));
+  const http = servePages(pages);
+  const page = await readWorkflowListPage("acme", null, freshSignal());
+  expect(http).toHaveBeenCalledTimes(10);
+  expect(page.items.map(row => row.id)).toEqual(["0", "9"]);
+  expect(page).toMatchObject({ nextCursor: "timer.10", incomplete: true });
+});
+
 it("rejects a non-advancing cursor even on nonempty timer pages", async () => {
   const next = "timer." + "d".repeat(64);
   servePages([{ items: [timer], nextCursor: next }]);

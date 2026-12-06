@@ -70,44 +70,38 @@ export function readWorkflowDetail(agent: string, ref: string, signal: AbortSign
   );
 }
 
-export async function readWorkflowPage(
-  agent: string,
-  cursor: string | null,
-  signal: AbortSignal,
+// The server may return only two candidates, or none visible to the viewer, per request.
+const maxPageRequests = 10;
+
+async function readWorkflowPages(
+  agent: string, cursor: string | null, signal: AbortSignal, fillTimerList: boolean,
 ): Promise<WorkflowPage> {
   const path = "agents/" + encodeURIComponent(agent) + "/workflows";
+  const items: WorkflowRow[] = [];
   const seen = new Set<string>();
   let incomplete = false;
-  for (;;) {
+  for (let request = 1; ; request++) {
     signal.throwIfAborted();
     const query = cursor ? "?" + new URLSearchParams({ cursor }) : "";
     if (cursor) seen.add(cursor);
     const page = await api<WorkflowPage>(path + query, undefined, signal);
-    if (page.incomplete) incomplete = true;
-    if (page.items.length || !page.nextCursor) {
-      return incomplete ? { ...page, incomplete: true } : page;
-    }
-    // A page may consist entirely of candidates outside the viewer's scope.
-    if (seen.has(page.nextCursor)) throw new Error("工作流分页未能继续。");
-    cursor = page.nextCursor;
-  }
-}
-
-/** Timer candidates arrive two at a time. Fill a list page without exhausting a large directory on every refresh. */
-export async function readWorkflowListPage(agent: string, cursor: string | null, signal: AbortSignal): Promise<WorkflowPage> {
-  const items: WorkflowRow[] = [];
-  const seen = new Set<string>();
-  let incomplete = false;
-  for (;;) {
-    if (cursor) seen.add(cursor);
-    const page = await readWorkflowPage(agent, cursor, signal);
     items.push(...page.items);
     incomplete ||= !!page.incomplete;
     const next = page.nextCursor;
-    if (!next?.startsWith("timer.") || items.length > 18) {
-      return { items, ...(next && { nextCursor: next }), ...(incomplete && { incomplete: true }) };
-    }
+    if (!next) return { items, ...(incomplete && { incomplete: true }) };
     if (seen.has(next)) throw new Error("工作流分页未能继续。");
+    const filled = items.length > 0 && (!fillTimerList || !next.startsWith("timer.") || items.length >= 19);
+    if (filled || request === maxPageRequests) {
+      return { items, nextCursor: next, ...((incomplete || request === maxPageRequests) && { incomplete: true }) };
+    }
     cursor = next;
   }
+}
+
+export function readWorkflowPage(agent: string, cursor: string | null, signal: AbortSignal) {
+  return readWorkflowPages(agent, cursor, signal, false);
+}
+
+export function readWorkflowListPage(agent: string, cursor: string | null, signal: AbortSignal) {
+  return readWorkflowPages(agent, cursor, signal, true);
 }
