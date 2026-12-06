@@ -5,6 +5,7 @@ import { expect, it, vi } from "vitest";
 import type { Env } from "../src/env";
 import { webSessionKey, type ChatMessage } from "../src/web/history";
 import worker from "../src/index";
+import { Registry } from "../src/registry";
 import { origin, reg, request, member, invite } from "./web-session";
 import { TurnRuns } from "../src/brain/turn-runs";
 import { call, installFakeModel, model, modelCalls, say, wake } from "./helpers";
@@ -274,6 +275,11 @@ it("lists only configured chat channel kinds for each workspace in the viewer's 
     { id: connected, name: connected, role: "owner", chat_channels: [{ id: "feishu", display_name: "飞书" }] },
     { id: empty, name: empty, role: "owner", chat_channels: [] },
   ]);
+  const off = await runInDurableObject(reg(), async (_instance, state) => {
+    const disabled = new Registry(state, { ...env as unknown as Env, CONNECTORS_OFF: "feishu" });
+    return (await disabled.refreshWebSession(cookie.slice("__Host-aoa-session=".length)))?.agents;
+  });
+  expect(off?.map(agent => [agent.id, agent.chat_channels])).toEqual([[connected, []], [empty, []]]);
   expect((await request("web/session")).status).toBe(401);
 });
 

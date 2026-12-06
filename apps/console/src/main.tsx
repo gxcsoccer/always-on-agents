@@ -31,7 +31,7 @@ import { GitHubSettings, MyAuthorizations } from "./ChannelAccess";
 import { Workflows } from "./Workflows";
 import { workflowPageTitle } from "./workflow-display";
 import { Members } from "./Members";
-import { canManageAgent, roleName, workspaceRooms, type Agent, type Viewer } from "./workspace";
+import { canManageAgent, roleName, sessionViewer, workspaceRooms, type SessionResponse, type Agent, type Viewer } from "./workspace";
 import { Login } from "./Login";
 import { api, ApiError } from "./api";
 
@@ -361,7 +361,7 @@ export function App() {
   const load = useCallback(async () => {
     setError("");
     try {
-      const current = await api<Viewer>("session");
+      const current = sessionViewer(await api<SessionResponse>("session"));
       setViewer({ ...current, navigationScope: await navigationScope(current.email).catch(() => "") });
       setError("");
     } catch (e) {
@@ -514,6 +514,7 @@ export function App() {
         </section>
       </main>
     );
+  const channelNames = agent?.chat_channels.map((channel) => channel.display_name) ?? [];
   const area = inSettings
     ? "settings"
     : !agent
@@ -676,6 +677,7 @@ export function App() {
             />
           ) : agent && authorizations ? (
             <MyAuthorizations
+              configuredChannels={channelNames}
               name={agent.name}
               key={viewer.email + "/" + agent.id}
               agent={agent.id}
@@ -725,6 +727,7 @@ export function App() {
               )}
               {accountSettings && agent && (
                 <ChatIdentityPanel
+                  configuredChannels={channelNames}
                   key={agent.id}
                   agent={agent.id}
                   name={agent.name}
