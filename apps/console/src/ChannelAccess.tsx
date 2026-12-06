@@ -144,10 +144,13 @@ export function MyAuthorizations({
               }
             />
           ) : identity.data?.linking === "unavailable" ? (
-            <PanelRow title="暂无个人授权" description="当前工作台尚未开放聊天身份关联。" />
+            <PanelRow
+              title="暂时无法查看你的 GitHub 授权"
+              description="此工作台尚未开放聊天身份关联，无法核对哪些授权属于你。"
+            />
           ) : (
             <PanelRow
-              title="尚未查到你的授权"
+              title="暂时无法核对你的授权"
               description="当前无法核对网页账号对应的聊天身份。"
               action={<Button onClick={identity.refresh}>再查一次</Button>}
             />
