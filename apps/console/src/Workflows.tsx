@@ -30,6 +30,7 @@ type Props = {
   navigate: (path: string, replace?: boolean) => void;
   onExpired: () => void;
   works: WorkSummary[];
+  onLinkedWorksChange?: (active: boolean) => void;
 };
 export function Workflows(props: Props) {
   const { agent, id, params, navigate, onExpired } = props;
@@ -61,7 +62,7 @@ export function Workflows(props: Props) {
     </div>
   );
 }
-function WorkflowView({ agent, id, params, navigate, onExpired, works, detail, refresh, invalidate }: Props & { id: string; detail: WorkflowDetailResponse; refresh: () => void; invalidate: () => void }) {
+function WorkflowView({ agent, id, params, navigate, onExpired, works, onLinkedWorksChange, detail, refresh, invalidate }: Props & { id: string; detail: WorkflowDetailResponse; refresh: () => void; invalidate: () => void }) {
   const navigation = useContext(WorkspaceNavigation);
   const path = "agents/" + agent + "/workflows/" + id,
     base = "/a/" + agent + "/workflows";
@@ -73,6 +74,12 @@ function WorkflowView({ agent, id, params, navigate, onExpired, works, detail, r
   useEffect(() => () => controller.current?.abort(), []);
   const turns = item?.recentTurns ?? [];
   const { target: run, verifying, via, onRead } = useWorkflowRun(params, turns);
+  const showingLinkedWorks = Boolean(run && item);
+  useEffect(() => {
+    if (!showingLinkedWorks) return;
+    onLinkedWorksChange?.(true);
+    return () => onLinkedWorksChange?.(false);
+  }, [showingLinkedWorks, onLinkedWorksChange]);
   const baseline = params.get("cursor")
     ? new URLSearchParams({ cursor: params.get("cursor")! })
     : new URLSearchParams();
