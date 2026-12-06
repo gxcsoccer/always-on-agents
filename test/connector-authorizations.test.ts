@@ -203,6 +203,28 @@ describe("workbench personal authorizations", () => {
     expect((await revoke(backend(entry(first)), row.id, row.authorization.version!)).status).toBe(200);
   });
 
+  it("lets the owner bind a different GitHub account after revoking a grant that needs reauthorization", async () => {
+    await setupGithubWorld();
+    tenant = TENANT;
+    bearer = (await db().createTenant(tenant, "Fixture tenant")).api_key;
+    const first = someone(), replacement = someone().account;
+    await authorised(first);
+    const grant = await first.grant();
+    await runInDurableObject(grant, async (_instance, state) => {
+      const held = (await state.storage.get<any>("grant"))!;
+      delete held.grant;
+      await state.storage.put("grant", held);
+    });
+    const owner = backend(entry(first));
+    const [old] = (await list(owner)).authorizations;
+    expect(old.authorization.state).toBe("reauthorization_required");
+    expect((await revoke(owner, old.id, old.authorization.version!)).status).toBe(200);
+    await authorised({ ...first, account: replacement });
+    expect((await first.stored()).bound).toBe(replacement);
+    expect((await revoke(owner, old.id, old.authorization.version!)).status).toBe(200);
+    expect(await db().githubGrantsOf(String(replacement))).toContain(await grantName(first.who));
+  });
+
   it("records successful credential handoff, while reading the projection and checking standing preserve the timestamp", async () => {
     await setupGithubWorld();
     tenant = TENANT;
