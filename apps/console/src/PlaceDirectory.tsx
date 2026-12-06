@@ -30,21 +30,55 @@ export function directoryRetryAt(error: ApiError, now: number): number {
   return now + Math.min(60_000, Math.max(0, delay));
 }
 
-// Only the last page returned for this viewer is displayed. A later, partial or failed
-// proof must not leave previously visible groups and their names in the sidebar.
+const quotaDisplayMs = 5 * 60_000;
+type DirectoryState<T> = {
+  key: string;
+  data?: T;
+  verifiedAt?: number;
+  status?: number;
+  viewerQuota?: boolean;
+  retryAt?: number;
+  retrying?: boolean;
+};
+
+// The component may briefly keep this page after a refusal at admission. The deadline
+// belongs to the successful read, including when a retry returns another quota refusal.
+export function directoryQuotaSnapshot<T>(
+  previous: DirectoryState<T> | undefined,
+  key: string,
+  path: string,
+  now: number,
+): Pick<DirectoryState<T>, "data" | "verifiedAt"> {
+  if (previous?.key !== key || previous.verifiedAt === undefined ||
+      now >= previous.verifiedAt + quotaDisplayMs || !path.split("?")[0].endsWith("/places")) return {};
+  return { data: previous.data, verifiedAt: previous.verifiedAt };
+}
 export function useDirectoryPage<T>(
   viewer: string | undefined,
   path: string | null,
   expired: () => void,
 ) {
   const key = JSON.stringify([viewer, path]);
-  const [state, setState] = useState<{
-    key: string;
-    data?: T;
-    status?: number;
-    retryAt?: number;
-    retrying?: boolean;
-  }>();
+  const [state, setState] = useState<DirectoryState<T>>();
+  const retainedUntil = state?.key === key && state.viewerQuota && state.verifiedAt !== undefined
+    ? state.verifiedAt + quotaDisplayMs : undefined;
+  useEffect(() => {
+    if (retainedUntil === undefined) return;
+    const deadline = retainedUntil;
+    function expire() {
+      if (Date.now() < deadline) return;
+      setState((previous) => previous?.key === key && previous.viewerQuota &&
+        previous.verifiedAt !== undefined && previous.verifiedAt + quotaDisplayMs === retainedUntil
+        ? { ...previous, data: undefined, verifiedAt: undefined }
+        : previous);
+    }
+    const timer = setTimeout(expire, Math.max(0, retainedUntil - Date.now()));
+    document.addEventListener("visibilitychange", expire);
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", expire);
+    };
+  }, [key, retainedUntil]);
   const [revision, setRevision] = useState(0);
   const retry = useCallback(() => {
     setState((previous) => previous?.key === key ? { ...previous, retrying: true } : previous);
@@ -55,6 +89,7 @@ export function useDirectoryPage<T>(
       setState(undefined);
       return;
     }
+    setState((previous) => previous?.key === key ? previous : undefined);
     const controller = new AbortController();
     let reading = false;
     let retryAfter = 0;
@@ -71,14 +106,20 @@ export function useDirectoryPage<T>(
         return;
       reading = true;
       hasRead = true;
+      const verifiedAt = Date.now();
       try {
         const data = await api<T>(path, undefined, controller.signal);
-        if (!controller.signal.aborted) setState({ key, data });
+        if (!controller.signal.aborted) setState({ key, data, verifiedAt });
       } catch (error) {
         if (controller.signal.aborted) return;
         const status = error instanceof ApiError ? error.status : 503;
         retryAfter = error instanceof ApiError && status === 429 ? directoryRetryAt(error, Date.now()) : 0;
-        setState({ key, status, retryAt: retryAfter || undefined });
+        const viewerQuota = status === 429 && error instanceof ApiError && error.code === "directory_viewer_quota";
+        const requestedPath = path;
+        setState((previous) => ({
+          key, status, viewerQuota, retryAt: retryAfter || undefined,
+          ...(viewerQuota && directoryQuotaSnapshot(previous, key, requestedPath, Date.now())),
+        }));
         if (status === 401) expired();
       } finally {
         reading = false;
@@ -154,7 +195,7 @@ export function DirectoryNotice({
   return (
     <div className="directory-notice">
       {read.status && read.status !== 404 && (
-        <p><span role="alert">暂时无法读取会话。</span> <Retry read={read} /></p>
+        <p><span role="alert">{read.viewerQuota ? "会话目录读取次数已达上限，请稍后重试。" : "暂时无法读取会话。"}</span> <Retry read={read} /></p>
       )}
       {cursor && read.status === 404 && <p>此页已不可用。</p>}
       <div>

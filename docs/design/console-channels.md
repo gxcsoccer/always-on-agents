@@ -42,6 +42,8 @@ Stage 2 adds work keys, owner revisions, place, source, coarse status, update ti
 
 ## Read budgets and paging
 
+Both directory limits return HTTP 429 and `Retry-After: 10`. A refusal at admission returns `{"error":"directory_viewer_quota"}`. The console may continue displaying the same viewer’s last successful places page for the same workspace and query for up to five minutes, measured conservatively from the start of that successful read. The deadline clears the retained names automatically, including when no further request is made. A quota response never extends it. This is a display deadline. The pilot checks membership live on every admitted read and gives a previous proof no validity for a new read. A provider throttle or exhausted proof budget returns `{"error":"directory_proof_limited"}` and clears the list. A change of viewer, sign-in session or page, or any other error, including HTTP 401, 403 or 404, also clears it. Binding titles and rows clear on any error. A partial success replaces the list with the newly verified rows.
+
 These are proposed dogfood ceilings per HTTP request, including its internal retries. The list default is eight rows. Concurrency is four at most and a work page includes at most four rows per place. Each route batches owner reads. No request walks all Brains.
 
 | Route | Returned rows | Visible candidate keys | Distinct live group checks | Physical Feishu calls | Brain batch calls |
