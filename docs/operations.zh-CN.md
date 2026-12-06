@@ -105,6 +105,8 @@ curl --fail-with-body -X POST "$PUBLIC_ORIGIN/v1/admin/tenants/$TENANT_ID/web-ow
 
 目前网页和飞书是两个独立身份。未关联飞书身份的普通网页成员看到的 GitHub 授权列表为空，访问需要飞书成员资格的资源会收到 404。列入名单的网页管理员可以查看租户授权的持有人和 GitHub 登录名。撤销授权仍要求当前身份是持有人。
 
+GitHub 授权详情的 `recentUses` 含使用时间 `at` 和运行引用 `run: {scope, turn_id}`。个人凭据实际用于业务读取或经批准的写入、且 GitHub 确认请求后，每轮运行记录一次。当前授权最多保留最近 20 轮，最长 30 天。打开详情时逐项核对运行的当前可见范围。过去未记录、已经清除或无权查看的运行不会出现。
+
 POST 和 DELETE 都要发送 `X-AOA-Web: 1` 和 `Content-Type: application/json`，浏览器提供与 `PUBLIC_ORIGIN` 一致的 `Origin`。继续按接口要求发送并发控制头，例如撤销授权和停止工作流所需的 `If-Match` 和 `Idempotency-Key`。会话缺失或过期返回 401，CSRF 校验失败返回 403，无权访问的 agent 或资源返回 404，当前来源未配置网页登录返回 503。可信后端继续在 `/v1/agents/{agent}` 使用 Bearer 和 `X-Aoa-Viewer`。使用网页会话时，服务端忽略客户端声明的访问身份和角色。
 
 ## 管理接口

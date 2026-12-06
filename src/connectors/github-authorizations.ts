@@ -1,6 +1,6 @@
 import { parseScope } from "../events";
 import { authorizationImpact } from "../workflow-api";
-import { apiError, apiJson, invisible, viewerChatEntry, type ConnectorViewer } from "../connector-viewer";
+import { apiError, apiJson, invisible, linkIsCurrent, liveViewerAdmin, viewerChatEntry, type ConnectorViewer } from "../connector-viewer";
 import { teamWorkflowsEnabled, type Env } from "../env";
 import { registry } from "../registry";
 import { actingFor } from "../person-identity";
@@ -9,6 +9,30 @@ import { verifiedGithubEntry, workflowPlaceVisible } from "./github-viewer";
 
 const pageSize = 20;
 const refPattern = /^[0-9a-f]{32}$/;
+
+/** Authorize discovery here and verify the native panel audience at the point of disclosure. */
+async function recentAuthorizationUses(env: Env, viewer: ConnectorViewer, link: {id:string; name:string; account:string; binding:string}, visible: (scope: string) => Promise<boolean | "unknown">) {
+  if (env.RUN_OUTCOMES !== "record" || !viewer.entry) return [];
+  const grant = env.GITHUB_GRANTS.getByName(link.name);
+  const snapshot = await grant.consoleRunUses(viewer.tenant, link.id, link);
+  if (!snapshot?.items.length) return [];
+  const admitted = [];
+  const places = new Map<string, boolean>();
+  for (const use of snapshot.items) {
+    if (parseScope(use.run.scope).tenant !== viewer.tenant) continue;
+    if (!places.has(use.run.scope))
+      places.set(use.run.scope, (await visible(use.run.scope)) === true);
+    if (!places.get(use.run.scope)) continue;
+    const panel = await env.BRAIN.getByName(use.run.scope).readTurnPanel(use.run.turn_id, viewer).catch(() => null);
+    if (panel) admitted.push(use);
+  }
+  if (!admitted.length || (viewer.linked && !await linkIsCurrent(env,viewer)) ||
+      (viewer.role === "agentAdmin" && !await liveViewerAdmin(env,viewer))) return [];
+  const current = await grant.consoleRunUses(viewer.tenant, link.id, link);
+  if (!current || current.version !== snapshot.version) return [];
+  return admitted.filter(use => current.items.some(row => row.at === use.at &&
+    row.run.turn_id === use.run.turn_id && row.run.scope === use.run.scope));
+}
 
 export async function githubAuthorizations(request: Request, url: URL, viewer: ConnectorViewer, env: Env, id?: string) {
   if (id !== undefined && !refPattern.test(id)) return invisible();
@@ -52,7 +76,8 @@ export async function githubAuthorizations(request: Request, url: URL, viewer: C
     if (id === undefined) return {id:link.id,authorization};
     const basis = !teamWorkflowsEnabled(env) ? undefined : await env.GITHUB_GRANTS.getByName(link.name).consoleImpactBasis(viewer.tenant,link);
     const visible = (scope: string) => workflowPlaceVisible(env, parseScope(scope), viewer, who, viewMembers);
-    return {id:link.id,authorization,affects:await authorizationImpact(env,viewer.tenant,basis,visible)};
+    const affects = await authorizationImpact(env,viewer.tenant,basis,visible);
+    return {id:link.id,authorization,affects,recentUses:await recentAuthorizationUses(env,viewer,link,visible)};
   }));
   if (id !== undefined) return projected[0] ? apiJson(projected[0]) : invisible();
   return apiJson({ agent: viewer.tenant, connector: "github", can:{viewMembers}, authorizations: projected.filter(row => row !== null),

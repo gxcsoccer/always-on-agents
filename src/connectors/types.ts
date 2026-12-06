@@ -491,6 +491,8 @@ export interface ToolContext {
   sessionKey?: string;
   /** The run the call is made in: calls of one run were asked for together. */
   run?: string;
+  /** Recorded native turn resolved by the Brain before dispatch. */
+  turnId?: string;
   /**
    * Set when this call carries on a request that waited (see Waiting). The call is good only
    * for the generation the request waited on and only until `notAfter`: if the connector has

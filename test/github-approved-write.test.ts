@@ -183,12 +183,14 @@ describe("only a frozen close or merge can be sent", () => {
           merge_commit_sha: commit,
         });
       });
+      let accepted = false;
       const result = await sendApprovedWrite("repo-installation", r, {
         credential: "installation",
         account: 77,
         started: at,
         until: at + 30000,
-      });
+      }, undefined, undefined, () => { accepted = true; });
+      expect(accepted).toBe(mode === "success");
       expect(writes).toBe(1);
       expect(result.state).toBe(
         mode === "protected"

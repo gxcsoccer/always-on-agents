@@ -6243,9 +6243,13 @@ describe("CI reads through github_read", () => {
     world.repos.get(PRIVATE)!.members = [ann.account];
     await authorised(ann);
     // (A reminder's item, bound to her own authorisation as it was set (RFC #257 §24.5).)
-    const ctx = { ...context(ann), delegated: { names: [PRIVATE], grants: [{ repo: PRIVATE, repo_id: 102, basis: { kind: "personal", account: ann.account, generation: 1, mark: "set" }, setter: ann.openId, place: null, actions: ["read"] }], timer: "tmr_ci", stands: () => true, used: vi.fn() } };
+    const ctx = { ...context(ann), turnId:"fixture-ci-turn", delegated: { names: [PRIVATE], grants: [{ repo: PRIVATE, repo_id: 102, basis: { kind: "personal", account: ann.account, generation: 1, mark: "set" }, setter: ann.openId, place: null, actions: ["read"] }], timer: "tmr_ci", stands: () => true, used: vi.fn() } };
     const { reads } = githubCI({ refusedAt });
     const result = await githubRead.run(ctx, args);
+    if (env.RUN_OUTCOMES === "record") {
+      const history = await runInDurableObject(await ann.grant(), (_i,state) => state.storage.get<any>("console-run-uses"));
+      expect((history?.items ?? []).map((item:any) => item.run.turn_id)).toEqual(refusedAt ? [] : ["fixture-ci-turn"]);
+    }
     if (refusedAt) {
       expect(result).toMatchObject({ lapsed: "authorisation" });
       expect((await (await ann.grant()).standing()).authorised).toBe(false);

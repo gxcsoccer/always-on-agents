@@ -105,6 +105,8 @@ The console uses same-origin requests under `/v1/web/agents/{agent}`. The browse
 
 A web entry and a Feishu entry have separate ownership today. An ordinary unlinked web member sees an empty GitHub authorization list and gets 404 for resources requiring Feishu membership. An allowlisted web admin can inspect tenant grant details, including the holder and provider login. Revocation still requires ownership of that grant.
 
+GitHub authorization detail includes `recentUses: [{at, run: {scope, turn_id}}]`. The first confirmed personal GitHub request in a turn records it once. Coverage includes business reads and confirmed ticketed writes. Up to 20 distinct turns from the current authorization are retained for 30 days. Opening the detail checks each run against its current audience. Unrecorded, purged and inaccessible runs do not appear. There is no historical backfill.
+
 For POST and DELETE, send `X-AOA-Web: 1` and `Content-Type: application/json`. The browser supplies an `Origin` matching `PUBLIC_ORIGIN`. Preserve each endpoint's concurrency headers, such as `If-Match` and `Idempotency-Key` for revocation and workflow stop. A missing or expired session returns 401, failed CSRF checks return 403, and an inaccessible agent or resource returns 404. An unavailable web sign-in configuration returns 503. Trusted backends use the original `/v1/agents/{agent}` routes with Bearer credentials and `X-Aoa-Viewer`. Requests authenticated by a web session ignore caller-supplied viewer and role assertions.
 
 ## The admin API

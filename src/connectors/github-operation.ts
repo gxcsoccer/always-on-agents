@@ -54,6 +54,7 @@ export interface OperationRequest {
   place?: { private: boolean; link?:string; reader?:PersonalRoute };
   origin: {
     run?: string;
+    turnId?: string;
     brain: string;
     session: string;
     person: string;

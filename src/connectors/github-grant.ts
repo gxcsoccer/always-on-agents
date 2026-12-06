@@ -1,3 +1,4 @@
+import type { RunReference } from "../run-panel";
 import { workflowPlaceVisible } from "./github-viewer";
 import { liveLinkGeneration } from "../person-links/lookup";
 import type { ViewerAttribution } from "../person-identity";
@@ -490,6 +491,14 @@ interface Stored {
 
 const CONSOLE_USE_INTERVAL_MS = 5 * 60_000;
 type ConsoleUse = { generation: number; stamp: string | number; at: number };
+type UsedRun = {run: RunReference; at: number};
+type RunUses = {generation: number; stamp: number | string; items: UsedRun[]};
+const runUseKey = "console-run-uses";
+const runUseAge = 30 * 24 * 60 * 60_000;
+const liveUses = (stored: Stored, history: RunUses | undefined, now: number) =>
+  history && stored.grant && history.generation === stored.generation &&
+    history.stamp === (stored.grant.mark ?? stored.grant.since)
+    ? history.items.filter(item => item.at > now - runUseAge).slice(0, 20) : [];
 type ConsoleBinding = { account: string; binding: string };
 type RevokeRequest = { id: string; key: string; version: string; who: Who; link?: ConsoleBinding; attribution: ViewerAttribution; linkGeneration?: number; admin: boolean };
 type FormerGrant = Pick<Stored, "who" | "bound" | "binding" | "generation">;
@@ -703,6 +712,37 @@ export class GithubGrant extends DurableObject<Env> {
       providerLogin: grant?.login ?? null,
       ...(viewer ? { version: await consoleVersion(id, stored) } : {}),
     };
+  }
+
+  async #recordRunUse(run: RunReference | undefined, credential: {generation:number;mark:string;account:number}) {
+    if (!run || this.env.RUN_OUTCOMES !== "record") return;
+    await this.ctx.storage.transaction(async tx => {
+      const [stored, history] = await Promise.all([tx.get<Stored>("grant"), tx.get<RunUses>(runUseKey)]);
+      if (!stored?.grant || !this.#same(stored,credential) || parseScope(run.scope).tenant !== stored.who.tenant) return;
+      const now = Date.now(), items = liveUses(stored, history, now);
+      const duplicate = items.some(item => item.run.scope === run.scope && item.run.turn_id === run.turn_id);
+      if (duplicate && history?.items.length === items.length) return;
+      if (!duplicate) items.unshift({run: {scope:run.scope, turn_id:run.turn_id}, at:now});
+      await tx.put(runUseKey, {generation:stored.generation, stamp:stored.grant.mark ?? stored.grant.since,
+        items:items.slice(0,20)} satisfies RunUses);
+    }).catch(() => {
+      // A failed history write must not cause a completed GitHub operation to be replayed.
+      console.warn("GitHub authorization run history could not be recorded");
+    });
+  }
+
+  /** The caller checks the authorization audience, then admits each native panel separately. */
+  async consoleRunUses(tenant: string, id: string, link: ConsoleBinding) {
+    return this.ctx.storage.transaction(async tx => {
+      const [stored, history] = await Promise.all([tx.get<Stored>("grant"), tx.get<RunUses>(runUseKey)]);
+      if (!matchesBinding(stored, link) || stored.who.tenant !== tenant || !stored.grant) return null;
+      const items = liveUses(stored, history, Date.now());
+      if (history && items.length !== history.items.length) {
+        if (items.length) await tx.put(runUseKey, {...history, items});
+        else await tx.delete(runUseKey);
+      }
+      return {version: await consoleVersion(id,stored), items};
+    });
   }
 
   async consoleImpactBasis(tenant: string, link: ConsoleBinding) {
@@ -2114,7 +2154,7 @@ export class GithubGrant extends DurableObject<Env> {
   }
 
   /** Pull request facts read as this person (see github-read.ts). */
-  async readPullFacts(repo: string, repoId: number, asked: { what: "ci" | "reviewers"; number: number }, expect?: { account: number }, entry?: ReadEntry): Promise<{ facts: Record<string, unknown> | { error: string }; account: number; generation: number; mark: string } | "unauthorised" | "later" | "no_access" | "unreachable" | "other_account"> {
+  async readPullFacts(repo: string, repoId: number, asked: { what: "ci" | "reviewers"; number: number }, expect?: { account: number }, entry?: ReadEntry, run?: RunReference): Promise<{ facts: Record<string, unknown> | { error: string }; account: number; generation: number; mark: string } | "unauthorised" | "later" | "no_access" | "unreachable" | "other_account"> {
     const sees = await this.sees(repo, repoId);
     // (Where it is read for a reminder, by the one account it was set with: another account's is never used for it.)
     if (typeof sees === "object" && expect && sees.account !== expect.account) return "other_account";
@@ -2125,10 +2165,13 @@ export class GithubGrant extends DurableObject<Env> {
     if (expect && held.account !== expect.account) return "other_account";
     if (entry && !await this.#permitsRead(entry, "github_read", repoId, sees)) return "no_access";
     const fetchWithToken = getWith(held.token);
-    let refused = false;
+    let refused = false, succeeded = false, failed = false;
     const get: Get = async (path) => {
       if (refused) return "unreachable";
       const answer = await fetchWithToken(path);
+      if (answer !== "unreachable" && answer.status >= 200 && answer.status < 300) succeeded = true;
+      else if (answer === "unreachable" || answer.status !== 404) failed = true;
+      // An optional CODEOWNERS or check resource can be absent in an otherwise successful read.
       if (answer !== "unreachable" && answer.status === 401) {
         refused = true;
         await this.#refused(held.version);
@@ -2139,6 +2182,7 @@ export class GithubGrant extends DurableObject<Env> {
     const facts = await (asked.what === "ci" ? ciFacts : reviewerFacts)(get, repo, asked.number);
     if (refused) return "unauthorised";
     if (facts === "unreachable") return "unreachable";
+    if (succeeded && !failed && !("error" in facts)) await this.#recordRunUse(run, sees);
     const stored = await this.#load();
     if (!stored?.grant || stored.grant.version !== held.version || stored.grant.account !== sees.account || stored.generation !== sees.generation) return "later";
     return { facts, ...sees };
@@ -2408,7 +2452,13 @@ export class GithubGrant extends DurableObject<Env> {
       await tx.put("operation_sends",{...currentUses,[id]:ticket.until});
       return true;
     });
-    return consumed?sendApprovedWrite(held.token,r,ticket,input,async()=>!!await signedPayload(this.env,r) && this.#same(await this.#load(),credential)):this.readOperationResult(r,ticket);
+    if (!consumed) return this.readOperationResult(r,ticket);
+    let accepted = false;
+    const receipt = await sendApprovedWrite(held.token,r,ticket,input,
+      async()=>!!await signedPayload(this.env,r) && this.#same(await this.#load(),credential),
+      () => { accepted = true; });
+    if (accepted && r.origin.turnId) await this.#recordRunUse({scope:r.origin.brain,turn_id:r.origin.turnId},credential);
+    return receipt;
   }
 
   async postAppReview(binding: ReviewBinding, task: string, findings: Findings) {
@@ -3084,7 +3134,7 @@ export class GithubGrant extends DurableObject<Env> {
    * asked, of that repository alone, after GitHub has said the name is still the repository of that number. Said
    * with it: the giving of the authorisation it was read under, to tie what was read to (see readHolds).
    */
-  async read(repo: string, repoId: number, asked: ReadAsked, expect?: { account: number; giving?: { generation: number; mark: string } }, publicOnly = false, audit?: CallMeta["context"], entry?: ReadEntry): Promise<{ answers: ReadAnswer[]; account: number; generation: number; mark: string } | "unauthorised" | "later" | "no_access" | "unreachable" | "other_account"> {
+  async read(repo: string, repoId: number, asked: ReadAsked, expect?: { account: number; giving?: { generation: number; mark: string } }, publicOnly = false, audit?: CallMeta["context"], entry?: ReadEntry, run?: RunReference): Promise<{ answers: ReadAnswer[]; account: number; generation: number; mark: string } | "unauthorised" | "later" | "no_access" | "unreachable" | "other_account"> {
     const giving = expect?.giving && { account: expect.account, ...expect.giving };
     if (giving && !await this.#standsNow(giving)) return "other_account";
     const sees = await this.sees(repo, repoId, false, publicOnly);
@@ -3113,6 +3163,8 @@ export class GithubGrant extends DurableObject<Env> {
       if (result.limited) break;
     }
     // Read under the giving it was asked under: one taken away or replaced meanwhile, and nothing of it is given back.
+    if (answers.length && answers.every(answer => answer.status >= 200 && answer.status < 300))
+      await this.#recordRunUse(run, sees);
     const stored = await this.#load();
     if (!stored?.grant || stored.grant.version !== held.version || stored.grant.account !== sees.account || stored.generation !== sees.generation) return "later";
     return { answers, ...sees };

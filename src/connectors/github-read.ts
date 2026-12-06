@@ -409,7 +409,7 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
 
   // By what a timer was given to do (RFC #257 §24.5): item by item, each only with the identity it was bound to, and
   // nothing else first (no reading as anyone, or under the chat's link, ahead of it).
-  if (context.delegated) return readForReminder(context, repo, asked, paths, reminderOver);
+  if (context.delegated) return readForReminder(context, repo, asked, paths, reminderOver, undefined, nativeRun(context));
 
   // How it would be read here: as anyone, under this chat's link, or as the person (see readingIdentity).
   const publicContent = asked.what === "api" ? publicContentPath(asked.path) : ["file", "issue", "search"].includes(asked.what);
@@ -574,12 +574,16 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
   return readAsPerson(context, name, repo, repository.id, asked);
 }
 
+function nativeRun(context: ToolContext) {
+  return context.turnId ? {scope:scopeName(context.scope), turn_id:context.turnId} : undefined;
+}
+
 async function readAsPerson(context: ToolContext, name: string, repo: string, repoId: number, asked: ReadAsked, publicOnly = false, audit?: CallMeta["context"]) {
   const grant = context.env.GITHUB_GRANTS.getByName(name);
   const entry = githubDispatchMode(context.env) === "off" ? undefined : chatReadEntry(context);
   const request = asked.what === "reviewers" || asked.what === "ci"
-    ? grant.readPullFacts(repo, repoId, asked, undefined, entry)
-    : grant.read(repo, repoId, asked, undefined, publicOnly, audit, entry);
+    ? grant.readPullFacts(repo, repoId, asked, undefined, entry, nativeRun(context))
+    : grant.read(repo, repoId, asked, undefined, publicOnly, audit, entry, nativeRun(context));
   // The RPC stub loses the shape of the facts and answers returned by the grant.
   const done = (await request.catch(() => "unreachable" as const)) as Awaited<ReturnType<GithubGrant["read" | "readPullFacts"]>>;
   if (done === "later" || done === "unreachable") return later(`grant ${done}`);
@@ -663,7 +667,7 @@ export async function probeRead(context: ProbeContext, repo: string, path: strin
  * whole for each repository, to be confirmed. What cannot be found out just now is skipped this time (never asked to be
  * confirmed again for that); what no longer holds as bound is paused.
  */
-async function readForReminder(context: ProbeContext, repo: string, asked: ReadAsked, paths: string[], reminderOver: () => boolean, project?: (answer: ReadAnswer) => unknown): Promise<unknown> {
+async function readForReminder(context: ProbeContext, repo: string, asked: ReadAsked, paths: string[], reminderOver: () => boolean, project?: (answer: ReadAnswer) => unknown, run?: ReturnType<typeof nativeRun>): Promise<unknown> {
   const result = (answers: ReadAnswer[], by: "anonymous" | "installation" | "person") =>
     project ? project(answers[0]) : bounded(shaped(repo, asked, answers, by));
   const { env, scope, origin } = context;
@@ -747,7 +751,7 @@ async function readForReminder(context: ProbeContext, repo: string, asked: ReadA
   if (!standing || standing.authorised === "later") return later("authorisation");
   // (No authorisation now: skipped, and the lapse said once, as ever. Not paused: nothing to confirm.)
   if (standing.authorised === false) return { error: "the GitHub authorisation of whoever set this reminder has lapsed; nothing was read", lapsed: "authorisation" };
-  const done = (await (asked.what === "reviewers" || asked.what === "ci" ? grant.readPullFacts(repo, item.repo_id, asked, { account: basis.account }) : grant.read(repo, item.repo_id, asked, { account: basis.account })).catch(() => "unreachable" as const)) as Awaited<ReturnType<GithubGrant["read" | "readPullFacts"]>>;
+  const done = (await (asked.what === "reviewers" || asked.what === "ci" ? grant.readPullFacts(repo, item.repo_id, asked, { account: basis.account }, undefined, run) : grant.read(repo, item.repo_id, asked, { account: basis.account }, false, undefined, undefined, run)).catch(() => "unreachable" as const)) as Awaited<ReturnType<GithubGrant["read" | "readPullFacts"]>>;
   if (done === "later" || done === "unreachable") return later(`grant ${done}`);
 
   if (done === "unauthorised" && (await grant.standing().catch(() => undefined))?.authorised === false) return { error: "the GitHub authorisation of whoever set this reminder has lapsed; nothing was read", lapsed: "authorisation" };

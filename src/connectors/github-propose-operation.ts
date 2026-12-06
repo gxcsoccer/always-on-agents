@@ -225,6 +225,7 @@ export async function proposeOperation(
     ...originProof,
     brain,
     run: context.run,
+    ...(context.turnId && { turnId: context.turnId }),
     session: context.sessionKey,
     person,
     app: origin.app_id,
