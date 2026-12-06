@@ -443,7 +443,7 @@ it("filters native workflow rows and cursors to the member's verified place and 
   expect(second.nextCursor).toBeUndefined();
 }, 15000);
 
-it.each(["visibility", "pagination"])("serves delivered bound reports with current source proof: %s", async (scenario) => {
+it.each(["visibility", "pagination", "budget", "report reply", "mention and report reply"])("serves delivered bound reports with current source proof: %s", async (scenario) => {
   const request = await pilotRequest(),
     roomId = "reports-" + scenario,
     scope = pilotTenant + ":chat:" + roomId;
@@ -588,7 +588,31 @@ it.each(["visibility", "pagination"])("serves delivered bound reports with curre
     expect(res.status, await res.clone().text()).toBe(200);
     return (await res.json<MessagesPage>()).items;
   };
-  if (scenario === "pagination") {
+  if (scenario === "report reply" || scenario === "mention and report reply") {
+    // This one report needs more distinct source reads than a whole page permits.
+    const mentioned = scenario === "mention and report reply";
+    await runInDurableObject(brain, (_i, state) => {
+      const sql = state.storage.sql;
+      const { value } = sql.exec<{value: string}>("SELECT value FROM team_workflows WHERE id='flow'").one();
+      const definition = JSON.parse(value);
+      const grant = definition.active.spec.grants[0];
+      definition.active.spec.grants = Array.from({length: 9}, (_, n) => ({ ...grant, resource: String(200 + n) }));
+      sql.exec("UPDATE team_workflows SET value=? WHERE id='flow'", JSON.stringify(definition));
+      const data = { group: true, mentioned_agent: mentioned, written_at: when + 1,
+        chat_id: roomId, origin: { app_id: pilotApp, tenant_key: org },
+        replied_directly: true, replies_to: "feishu:message:flow" };
+      sql.exec("INSERT INTO inbox(source,source_id,kind,session_key,principal,text,data,reply_to,status,received_at) VALUES(?,'followup','message','chat',?,'My question',?,?,'done',?)",
+        pilotPerson.issuer, JSON.stringify({ kind: "human", explicit: true, id: pilotPerson.subject }),
+        JSON.stringify(data), dest, when + 1);
+    });
+    const messages = await read();
+    expect(messages.map(row => row.kind === "message" && row.text)).toEqual(
+      mentioned ? ["timer report", "My question"] : ["timer report"],
+    );
+    if (mentioned) expect(messages[1]).not.toHaveProperty("replyTo");
+    return;
+  }
+  if (scenario === "pagination" || scenario === "budget") {
     await runInDurableObject(brain, (_i, state) => {
       const sql = state.storage.sql;
       for (let n = 0; n < 6; n++) {
@@ -608,6 +632,23 @@ it.each(["visibility", "pagination"])("serves delivered bound reports with curre
       checked.push(id);
       return Response.json({id, private:false});
     });
+    if (scenario === "budget") {
+      const path = "places/" + place.id + "/messages?limit=20";
+      const response = await request(path);
+      expect(response.status).toBe(200);
+      const page = await response.json<MessagesPage>();
+      expect(checked.length).toBeGreaterThan(0);
+      expect(checked.length).toBeLessThan(6);
+      expect(page.items.map(row => row.kind === "message" && row.text))
+        .toEqual([...checked].reverse().map(id => "report-" + (id - 100)));
+      expect(page.nextCursor).toEqual(expect.any(String));
+      const next = await request(path + "&cursor=" + page.nextCursor);
+      expect(next.status).toBe(200);
+      const earlier = await next.json<MessagesPage>();
+      expect(earlier.items.length).toBeGreaterThan(0);
+      expect(earlier.items.every(row => !page.items.some(first => first.id === row.id))).toBe(true);
+      return;
+    }
     let cursor: string | undefined;
     const delivered: string[] = [];
     do {

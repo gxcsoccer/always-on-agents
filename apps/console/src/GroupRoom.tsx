@@ -295,12 +295,12 @@ export function GroupRoom(props: Props) {
                   加载更早的消息
                 </Action>
               )}
-              {cursor && (
+              {cursor && (rounds.length > 0 || !history.data?.nextCursor) && (
                 <Action className="older" onClick={() => navigate(path("messages"))}>
                   回到最新消息
                 </Action>
               )}
-              {!rounds.length && (
+              {!rounds.length && !history.data?.nextCursor && (
                 <div>
                   <strong>这个群里还没有和 {name} 有关的对话</strong>
                   <p className="detail-note">有人在群里 @{name} 之后，对话会出现在这里。</p>

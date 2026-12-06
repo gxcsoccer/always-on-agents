@@ -176,6 +176,19 @@ it("labels group messages with their supplied sender and delivered reports with 
   expect(messages[4].querySelector(".aoa-bubble")?.textContent).toBe("已巡检");
 });
 
+it.each(["", "groupPage=middle"])("offers the earlier page without announcing an empty conversation or fetching ahead: %s", async query => {
+  fetcher.mockImplementation(async url => String(url).includes("/bindings?")
+    ? Response.json({ place, items: [] }) : Response.json({ items: [], nextCursor: "older" }));
+  await show(query);
+  expect(host.textContent).not.toContain("回到最新消息");
+  expect(host.textContent).not.toContain("还没有和");
+  const earlier = [...host.querySelectorAll("button")].find(button => button.textContent === "加载更早的消息");
+  expect(earlier).toBeDefined();
+  expect(fetcher.mock.calls.filter(([url]) => String(url).includes("/messages"))).toHaveLength(1);
+  await act(async () => earlier!.click());
+  expect(navigate).toHaveBeenCalledWith("/a/acme?place=group-a&groupPage=older");
+});
+
 it("uses the configured channel and workspace names only after a proved empty history", async () => {
   fetcher.mockResolvedValue(Response.json({ items: [] }));
   await act(async () =>
