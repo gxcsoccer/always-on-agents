@@ -3,6 +3,7 @@ import { recordedReasonText } from "../src/run-reason-text";
 import { projectWorks } from "../src/brain/directory-works";
 import { consoleTimer } from "../src/brain/console-timer";
 import {confirmConsoleItem, delivered, noticeIdem, pendings, CONFIRM_FOR_MS} from "../src/brain/reminder-confirm";
+import { oauthFixture } from "./person-link-fixture";
 import { env, exports } from "cloudflare:workers";
 import { createExecutionContext, runInDurableObject, waitOnExecutionContext } from "cloudflare:test";
 import worker from "../src/index";
@@ -119,6 +120,9 @@ beforeEach(async () => {
       "chat_repo_links",
       "github_installations",
       "person_links",
+      "person_link_notices",
+      "person_oauth_attempts",
+      "person_oauth_relink",
       "web_members",
     ]) {
       if (db.exec("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", table).toArray().length)
@@ -1356,6 +1360,35 @@ it("uses an opaque server cursor, hides counterpart-private IDs and invalidates 
   expect([old.status, await old.text()]).toEqual([404, '{"error":"unavailable"}']);
 }, 15000);
 
+it("invalidates borrowed directory handles and cursors when the provider suspends the link",async()=>{
+  await dm(web);
+  await dm();
+  await seen("oc_suspended");
+  const cookie=await directoryWebSession(false);
+  provider(()=>members(100));
+  const revoke=await oauthFixture(tenant,cookie.Cookie,{app,org,subject:member.subject});
+  const first=await (await get("places?limit=1",cookie,true)).json<any>();
+  expect(first.items).toHaveLength(1);
+  expect(first.nextCursor).toBeTruthy();
+  // A directory read on an overdue generation must try the provider before serving the borrowed page.
+  const original=globalThis.fetch.bind(globalThis);
+  let exchanges=0;
+  const token=vi.spyOn(globalThis,"fetch").mockImplementation(async(input,init)=>{
+    const url=new URL(input instanceof Request ? input.url : String(input));
+    if(url.host==="accounts.feishu.cn" && url.pathname==="/oauth/v3/token") {
+      exchanges++;
+      return new Response(null,{status:503});
+    }
+    return original(input,init);
+  });
+  await runInDurableObject(reg,(_,ctx)=>void ctx.storage.sql.exec("UPDATE person_oauth_credentials SET due=0 WHERE tenant=?",tenant));
+  expect((await get("bindings?place="+first.items[0].id,cookie,true)).status).toBe(404);
+  expect(exchanges).toBe(1);
+  token.mockRestore();
+  await revoke();
+  for(const path of ["places?limit=1&cursor="+first.nextCursor,"bindings?place="+first.items[0].id])
+    expect((await get(path,cookie,true)).status).toBe(404);
+});
 it("drops the group if its signed leave arrives during the final live check; the next request spends no provider calls", async () => {
   await seen("oc_race");
   const log: string[] = [];

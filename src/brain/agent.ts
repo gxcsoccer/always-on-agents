@@ -647,8 +647,8 @@ export class BrainAgent extends DurableObject<Env> {
     if (this.#store.stops.fenced("run", r.origin.run) || this.#store.stops.fenced("task", r.origin.task)) return;
     const visible = await operationPlaceStands(this.env, r).catch(() => false);
     this.#sayFixed(r.id + ":question-wait", r.origin.target, visible
-      ? "暂时无法核实 GitHub 确认问题。操作仍在等待，确认期限内会重试。"
-      : "先前的操作仍在等待核验，确认期限内会重试。");
+      ? "暂时连不上 GitHub，没法确认你的回复。我会在期限内再试。"
+      : "上一个操作还在等确认，我会在期限内再试。");
     await this.#wakeBy(Date.now());
   }
 
@@ -2108,10 +2108,11 @@ export class BrainAgent extends DurableObject<Env> {
     if (scope.tenant !== tenant || scope.kind !== "user" || scope.id !== who.subject) return true;
     const key = privateSessionKey("feishu", { app_id: who.app, tenant_key: who.org }),
       now = Date.now();
+    const inPrivateChat = `json_extract(target,'$.connector')='feishu' AND json_extract(target,'$.address.app_id')=?
+      AND (json_extract(target,'$.address.chat_id')=? OR json_extract(target,'$.address.open_id')=?)`;
     // A free-form question or any later assistant post can make a bare reply belong to the conversation.
     const newer=this.#store.rows(`SELECT 1 FROM said a JOIN sessions s ON s.id=a.session_id WHERE s.session_key=? AND a.sent_at>=?
-      UNION ALL SELECT 1 FROM outbox WHERE status='sent' AND sent_at>=? AND json_extract(target,'$.connector')='feishu'
-      AND json_extract(target,'$.address.app_id')=? AND (json_extract(target,'$.address.chat_id')=? OR json_extract(target,'$.address.open_id')=?) LIMIT 1`,key,promptAt,promptAt,who.app,room,who.subject);
+      UNION ALL SELECT 1 FROM outbox WHERE status='sent' AND sent_at>=? AND ${inPrivateChat} LIMIT 1`,key,promptAt,promptAt,who.app,room,who.subject);
     if(newer.length) return true;
     const open = this.#store.rows(
       `SELECT 1 FROM tasks WHERE session_key=? AND status='needs_input'
@@ -2132,6 +2133,21 @@ export class BrainAgent extends DurableObject<Env> {
       who.subject,
     );
     if (open.length) return true;
+    // Delivered cards can still await a decision even if the link prompt was sent later.
+    const cards = this.#store.rows<{ idem: string; source: string }>(
+      `SELECT o.idem, q.source FROM (
+         SELECT c.id AS idem, 'operation' AS source FROM github_operation_chats c
+         WHERE c.session=? AND c.app=? AND c.org=? AND c.person=? AND c.expires>?
+           AND NOT EXISTS (SELECT 1 FROM github_operation_chat_closed WHERE request=c.id)
+           AND NOT EXISTS (SELECT 1 FROM outbox WHERE idem=c.id||':result')
+         UNION ALL
+         SELECT json_extract(value,'$.idem'), 'workflow' FROM meta
+         WHERE key GLOB 'workflow-grant-prompt:*' AND json_valid(value) AND json_extract(value,'$.expires')>?
+       ) q JOIN outbox o ON o.idem=q.idem WHERE o.status='sent' AND o.closed IS NULL AND ${inPrivateChat}`,
+      key, who.app, who.org, who.subject, now, now, who.app, room, who.subject,
+    );
+    if (cards.some(({ idem, source }) => !this.#store.stops.fenced("outbox", idem) &&
+      (source === "operation" || this.#workflows.recovery.deliverable(idem)))) return true;
     return (
       this.#store.rows("SELECT 1 FROM sqlite_master WHERE name='workflow_chat_previews'").length > 0 &&
       this.#store.rows(

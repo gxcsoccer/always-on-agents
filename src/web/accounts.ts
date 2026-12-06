@@ -67,6 +67,7 @@ export function claimOwner(
   storage: DurableObjectStorage,
   sessionHash: string,
   invitationHash: string,
+  forgetPrevious: (tenant:string, sub:string) => void,
 ): string | null {
   return storage.transactionSync(() => {
     const sql = storage.sql;
@@ -90,6 +91,7 @@ export function claimOwner(
         .toArray().length
     )
       return null;
+    forgetPrevious(invite.tenant,who.sub);
     sql.exec(
       "INSERT INTO web_members (tenant,sub,role) VALUES (?,?,'owner')",
       invite.tenant,

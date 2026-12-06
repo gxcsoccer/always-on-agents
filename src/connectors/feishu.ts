@@ -235,6 +235,15 @@ export async function handleFeishuWebhook(request: Request, env: Env, appId: str
 export async function receiveFeishu(env: Env, app: FeishuApp, body: any, defer?: (work: Promise<unknown>) => void): Promise<unknown> {
   if (linkingEnabled(env, app.tenant) && body.header?.app_id === app.app_id && typeof body.header.tenant_key === "string" && body.header.tenant_key !== app.identity_org && app.identity_org !== "")
     await registry(env).noteIdentityOrganization(app.tenant,app.app_id,body.header.tenant_key);
+  if (linkingEnabled(env,app.tenant) && body.header?.app_id===app.app_id && body.header.event_type==="auth.user_access_token.revoked_v4") {
+    const subject=body.event?.open_id, org=body.header.tenant_key, types=body.event?.revoke_token_type;
+    if(typeof subject==="string" && /^[A-Za-z0-9_-]{1,128}$/.test(subject) && typeof org==="string" && typeof types==="string") {
+      const affected=types.trim().split(/\s+/);
+      if(affected.includes("refresh_token") || affected.includes("user_access_token"))
+        await registry(env).identityWithdrawal(app.tenant,app.app_id,org,subject,Number(body.header.create_time),affected.includes("refresh_token"));
+    }
+    return {handled:true};
+  }
   if (linkingEnabled(env, app.tenant) && await receiveIdentityCommand(env, app, body, flat)) return { handled: true };
   // A button pressed on one of the agent's cards. Feishu shows what we return as a toast.
   if (body.header?.event_type === "card.action.trigger") {
@@ -1455,7 +1464,8 @@ export function approvalCard(ask: NonNullable<OutboundMessage["ask"]>, to: "chat
       },
       // What the wider approval covers is said before it is given.
       ...(ask.can_approve && ask.standing_offered ? [{ tag: "note", elements: [plain("“这个任务不再问”：这个任务之后再推送这些分支时不再询问，包括可能改写分支历史的推送；删除分支、其他分支和标签仍会询问。")] }] : []),
-      { tag: "note", elements: [plain(`${to === "chat" && ask.kind !== "github" ? "也可以 @我 并" : "也可以"}直接回复这张卡片，${ask.can_approve ? "说同意或拒绝" : "说拒绝"}。`)] },
+      { tag: "note", elements: [plain(to === "chat" && ask.kind === "github" ? "回复时请 @ 我。"
+        : `${to === "chat" ? "也可以 @我 并" : "也可以"}直接回复这张卡片，${ask.can_approve ? "说同意或拒绝" : "说拒绝"}。`)] },
     ],
   };
 }

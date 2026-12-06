@@ -23,6 +23,7 @@ import avatar from "../../../../brand/avatars-blob/png/manbo.png";
 import {
   canManageAgent,
   groupRooms,
+  workspaceChannelName,
   roleName,
   type WorkspaceRoom,
   type Agent,
@@ -39,6 +40,7 @@ export function WorkspaceSidebar({
   compact,
   area,
   returnAddress,
+  managedChannel,
   membersPage,
   rooms,
   path,
@@ -58,6 +60,7 @@ export function WorkspaceSidebar({
   compact: boolean;
   area: "chat" | "works" | "settings" | "account";
   returnAddress: string;
+  managedChannel?: { id:string; display_name:string };
   membersPage?: boolean;
   rooms: WorkspaceRoom[];
   path: string;
@@ -86,7 +89,7 @@ export function WorkspaceSidebar({
   );
   for (const group of recentChannels) {
     const id = group.channel.startsWith("feishu_") ? "feishu" : group.channel;
-    const name = id === "feishu" ? "飞书" : id === "github" ? "GitHub" : id === "webhook" ? "Webhook" : "网页";
+    const name = workspaceChannelName(agent, id);
     if (group.total !== 0 && (!term || matches(name)) && !channels.some(ch => ch.id === id)) {
       channels.push({ id, name, rooms: [] });
     }
@@ -175,6 +178,9 @@ export function WorkspaceSidebar({
                 current={path === base + "/settings/github"}
                 onClick={() => navigate(base + "/settings/github")}
               />
+              {managedChannel && <SidebarRow label={managedChannel.display_name} icon={IconMessages} compact={compact}
+                current={path === base + "/settings/channels/" + managedChannel.id}
+                onClick={() => navigate(base + "/settings/channels/" + managedChannel.id)} />}
             </div>
             {canManageAgent(agent) && (
               <SidebarRow
