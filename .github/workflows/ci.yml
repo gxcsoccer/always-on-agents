@@ -114,6 +114,10 @@ jobs:
             declarations: github-read,github-write,github-triggers
             workflows: shadow
             outcomes: record
+          - job: web-public-repository-reads
+            declarations: github-read,github-write,github-triggers,github-web-public-read
+            workflows: shadow
+            outcomes: record
           - job: run-outcomes
             declarations: github-read,github-write,github-triggers
             workflows: dispatch

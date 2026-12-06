@@ -1,3 +1,6 @@
+import { isWebReadTool, webReadTools } from "../connectors/github-web-read";
+import { webReadTurn } from "./web-read-basis";
+import { webSessionKey } from "../web/history";
 import { githubChangeProbe, prepareGithubTriggers, skipGithubProbe, triggerMode } from "../connectors/github-trigger-dispatch";
 import { driveBrainRun, danglingCalls } from "./run-loop";
 import { compareTrigger, probeTurn, turnBudget } from "../connector-triggers";
@@ -1247,6 +1250,10 @@ export class Runner {
   }
 
   append(sessionId: string, runId: string, item: Item, outside = false): void {
+    if (item.type === "function_call" && item.name !== "send_message" && !isWebReadTool(String(item.name))
+        && webReadTurn(this.#b.env, this.#s, runId)) {
+      this.#s.sql.exec("INSERT INTO web_repository_turns(run,other_tool) VALUES(?,1) ON CONFLICT(run) DO UPDATE SET other_tool=1", runId);
+    }
     this.#s.sql.exec(
       "INSERT INTO items (session_id, seq, run_id, is_user, item, outside) VALUES (?, (SELECT COALESCE(MAX(seq), 0) + 1 FROM items WHERE session_id = ?), ?, ?, ?, ?)",
       sessionId,
@@ -1966,7 +1973,14 @@ export class Runner {
     const workflow = (this.#b.env.TEAM_WORKFLOWS === "shadow" || this.#b.env.TEAM_WORKFLOWS === "dispatch") &&
       acting?.connector === "feishu" && !acting.delegated && this.#b.requests.basis(runId).length === 1 && this.soleAsker(runId) === acting.person
       ? [WORKFLOW_TOOL] : [];
-    const own = [...TOOLS, ...workflow, ...review, ...(readsHistory(this.#s.scope(), this.#sessionKeyOf(runId)) ? [READ_HISTORY] : []), ...side, ...scoping, ...watching, ...handing];
+    const web = webReadTurn(this.#b.env, this.#s, runId) ? this.#b.toolsOn("github").flatMap(tool => {
+      if (!isWebReadTool(tool.name)) return [];
+      const parameters = tool.name === "github_api"
+        ? { ...tool.parameters, method: { type: "string", enum: ["GET"] } }
+        : tool.parameters;
+      return [describeTool(tool.name, webReadTools[tool.name], parameters)];
+    }) : [];
+    const own = [...TOOLS, ...web, ...workflow, ...review, ...(readsHistory(this.#s.scope(), this.#sessionKeyOf(runId)) ? [READ_HISTORY] : []), ...side, ...scoping, ...watching, ...handing];
     // (What a hand-over may name as to follow it: what the run may do in the person's name itself.)
     const all = acting ? [...own, ...toolsIn(acting, this.#b.toolsOn).filter((each) => each.hands_to === undefined).map((each) => describeTool(each.name, each.description, { ...each.parameters, replaces: REPLACES }))] : own;
     // The run a task's result starts acts for nobody. Where the person's request said, when it
@@ -1989,6 +2003,9 @@ export class Runner {
     if (ci) return name === "send_message" || (ci === "repair" && name === "hand_over");
     if (discussionOf(this.#s, runId)) return name === "send_message" || (name === "github_read" && this.#b.toolsOn("github").some(tool => tool.name === name));
     const carried = this.#b.requests.continuationOf(runId);
+    if (name.startsWith("github_") && this.#sessionKeyOf(runId) === webSessionKey) {
+      return !carried && isWebReadTool(name) && webReadTurn(this.#b.env, this.#s, runId) && this.#b.toolsOn("github").some(tool => tool.name === name);
+    }
     // The one call made for it (checked again, by its id, where it is carried out) and its answer.
     const closed = this.#s.rows<{ closed: string | null }>("SELECT closed FROM runs WHERE id = ?", runId)[0]?.closed;
     if (closed === "settled") return false;

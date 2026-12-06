@@ -25,6 +25,8 @@ const stages: Record<Stage, string> = {
 };
 const operations: Record<string, string> = {
   receive: "收到请求",
+  "look up public repositories": "查找公开仓库",
+  "read public repository": "读取公开仓库",
   "process work": "处理交办的工作",
   send: "发出回复",
 };

@@ -88,7 +88,7 @@ function whyRefused(body: unknown): string {
 }
 
 /** What GitHub answered, as given back to the model: the parts that say what is there, and plainly where something of it could not be had. */
-function shaped(repo: string, asked: ReadAsked, answers: ReadAnswer[], by: "anonymous" | "installation" | "person"): Record<string, unknown> {
+export function shaped(repo: string, asked: ReadAsked, answers: ReadAnswer[], by: "anonymous" | "installation" | "person"): Record<string, unknown> {
   const [first, second] = answers;
   const held = asked.what === "search" ? answers.find((each) => each.limited) : first.limited ? first : undefined;
   if (held) return rateLimited(held, `answer ${held.status} ${by} rate limited`);
@@ -173,7 +173,7 @@ function shaped(repo: string, asked: ReadAsked, answers: ReadAnswer[], by: "anon
 }
 
 /** No answer bigger than this goes back whole: comments, then the body, are cut first. */
-function bounded(answer: Record<string, unknown>): Record<string, unknown> {
+export function bounded(answer: Record<string, unknown>): Record<string, unknown> {
   let shown = answer;
   while (JSON.stringify(shown).length > MAX_ANSWER && Array.isArray(shown.comments) && shown.comments.length > 0) {
     shown = { ...shown, comments: (shown.comments as unknown[]).slice(0, -1), note: "not all of its comments are given: the answer would be too long" };
@@ -200,7 +200,7 @@ async function readWith(token: string | undefined, paths: string[], audit?: Pick
   return answers;
 }
 
-function askedOf(args: Record<string, unknown>): ReadAsked | string {
+export function askedOf(args: Record<string, unknown>): ReadAsked | string {
   const what = String(args.what ?? "");
   if (what === "search") {
     const query = String(args.query ?? "").trim();
