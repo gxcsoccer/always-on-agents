@@ -789,15 +789,6 @@ it("returns five recent channel buckets in one read and rechecks only the newest
   await seen("oc_new", member, 200);
   await seen("oc_middle", member, 100);
   await repositories("oc_new", 3);
-  // On upgrade an existing place has a verified presence edge but no new-style activity row yet.
-  await runInDurableObject(reg, (_i, s) =>
-    s.storage.sql
-      .exec(
-        "DELETE FROM directory_activity WHERE place IN (SELECT place FROM directory_places WHERE owner=?)",
-        group("oc_new"),
-      )
-      .toArray(),
-  );
   const calls: string[] = [];
   namedGroups(calls);
   const response = await get("places?view=recent");
@@ -851,6 +842,179 @@ it("returns identical search bytes for a hidden match and an absent one, includi
   expect(await hidden.text()).toBe(empty);
   expect(JSON.parse(empty)).toEqual({ items: [], canContinue: true, notices: ["large_groups_omitted"] });
 });
+
+function mixedGroups(hidden: string, calls: string[] = []) {
+  provider(
+    (url) => (url.pathname.includes(hidden + "/") ? yes({ items: [], has_more: false }) : members(2)),
+    calls,
+    (url) =>
+      url.pathname.endsWith("/is_in_chat")
+        ? yes({ is_in_chat: true })
+        : yes({ external: false, tenant_key: org, name: "群-" + url.pathname.split("/").at(-1) }),
+  );
+}
+
+it.each(["recent", "search"])(
+  "keeps %s bytes identical with a visible neighbor before and after activity in a denied group",
+  async (view) => {
+    await seen("oc_visible", member, 60);
+    const calls: string[] = [];
+    mixedGroups("oc_hidden", calls);
+    const path = "places?view=" + view;
+    const response = await get(path);
+    expect(response.status).toBe(200);
+    const baseline = await response.text();
+    expect(baseline).toContain("群-oc_visible");
+    await seen("oc_hidden", member, 10);
+    const mixed = await get(path);
+    expect(mixed.status).toBe(200);
+    expect(await mixed.text()).toBe(baseline);
+    expect(calls.some((path) => path.includes("oc_hidden"))).toBe(true);
+    calls.length = 0;
+    await seen("oc_hidden", { ...member, subject: "ou_other" }, 90);
+    expect(await (await get(path)).text()).toBe(baseline);
+    expect(calls.some((path) => path.includes("oc_hidden"))).toBe(false);
+  },
+  15000,
+);
+
+it("rechecks a formerly oversized group after its ten-minute exclusion expires", async () => {
+  await seen("oc_large", member, 100);
+  await seen("oc_visible", member, 50);
+  const calls: string[] = [];
+  provider((url) => members(url.pathname.includes("oc_large/") ? 101 : 2), calls);
+  const path = "places?view=recent";
+  const first = await (await get(path)).text();
+  expect(calls.some((path) => path.includes("oc_large"))).toBe(true);
+  calls.length = 0;
+  expect(await (await get(path)).text()).toBe(first);
+  expect(calls.some((path) => path.includes("oc_large"))).toBe(false);
+  await runInDurableObject(reg, (_i, s) => {
+    s.storage.sql.exec(
+      "UPDATE directory_excluded SET expires=? WHERE place IN (SELECT place FROM directory_places WHERE owner=?)",
+      Date.now() - 1,
+      group("oc_large"),
+    );
+  });
+  calls.length = 0;
+  expect(await (await get(path)).text()).toBe(first);
+  expect(calls.some((path) => path.includes("oc_large"))).toBe(true);
+}, 15000);
+
+it("orders recent groups by this viewer's activity even before a denial exists", async () => {
+  await seen("oc_a", member, 100);
+  await seen("oc_b", member, 50);
+  await seen("oc_hidden", member, 10);
+  const calls: string[] = [];
+  mixedGroups("oc_hidden", calls);
+  const first = await (await get("places?view=recent")).text();
+  expect(first).toContain("群-oc_a");
+  expect(first).toContain("群-oc_b");
+  await seen("oc_hidden", { ...member, subject: "ou_other" }, 75);
+  expect(await (await get("places?view=recent")).text()).toBe(first);
+  expect(calls.some((path) => path.includes("oc_hidden"))).toBe(false);
+}, 15000);
+
+it.each([false, true])(
+  "lifts only the affected viewer's denial on a new verified presence (linked=%s)",
+  async (linked) => {
+    await reg.setConnectorAdmins(tenant, []);
+    await seen("oc_rejoined");
+    const headers = linked ? await directoryWebSession(true) : backend();
+    const path = "places?view=recent",
+      calls: string[] = [];
+    mixedGroups("oc_rejoined", calls);
+    const first = await get(path, headers, linked);
+    expect((await first.json<RecentPlaces>()).channels[0].items).toEqual([]);
+    expect(calls.some((path) => path.includes("oc_rejoined"))).toBe(true);
+    await seen("oc_rejoined", { ...member, subject: "ou_unrelated" }, Date.now());
+    calls.length = 0;
+    namedGroups(calls);
+    expect((await (await get(path, headers, linked)).json<RecentPlaces>()).channels[0].items).toEqual([]);
+    expect(calls.some((path) => path.includes("oc_rejoined"))).toBe(false);
+    await seen("oc_rejoined", member, Date.now());
+    const next = await (await get(path, headers, linked)).json<RecentPlaces>();
+    expect(next.channels[0].items.map((row) => row.name)).toEqual(["群-oc_rejoined"]);
+  },
+  15000,
+);
+
+it("keeps admin discovery without viewer participation out of both new views while preserving legacy discovery", async () => {
+  await seen("oc_unrelated", { ...member, subject: "ou_another" });
+  const calls: string[] = [],
+    headers = backend(member, "agentAdmin");
+  namedGroups(calls);
+  await reg.setConnectorAdmins(tenant, [member]);
+  try {
+    const recent = await (await get("places?view=recent", headers)).json<RecentPlaces>();
+    expect(recent.channels[0].items).toEqual([]);
+    const search = await (await get("places?view=search", headers)).json<PlaceSearch>();
+    expect(search.items).toEqual([]);
+    expect(calls).toEqual([]);
+    const old = await (await get("places", headers)).json<Page<Place>>();
+    expect(old.items.map((row) => row.name)).toContain("群-oc_unrelated");
+  } finally {
+    await reg.setConnectorAdmins(tenant, []);
+  }
+});
+
+it("withholds an admin group and its repositories when the internal-chat proof is temporarily unavailable", async () => {
+  await seen("oc_admin_unknown");
+  await repositories("oc_admin_unknown", 1);
+  await reg.setConnectorAdmins(tenant, [member]);
+  try {
+    provider(
+      () => members(2),
+      [],
+      () => new Response(null, { status: 503 }),
+    );
+    const response = await get("places?view=recent", backend(member, "agentAdmin"));
+    expect(response.status).toBe(200);
+    const page = await response.json<RecentPlaces>();
+    expect(
+      page.channels.filter((p) => p.channel === "feishu_group" || p.channel === "github").map((p) => p.items),
+    ).toEqual([[], []]);
+  } finally {
+    await reg.setConnectorAdmins(tenant, []);
+  }
+});
+
+it("retries the same unknown membership on Continue before moving beyond its group", async () => {
+  await seen("oc_retry");
+  const path = "places?view=search&channel=feishu_group";
+  provider(() => new Response(null, { status: 503 }));
+  expect((await (await get(path)).json<PlaceSearch>()).items).toEqual([]);
+  const calls: string[] = [];
+  namedGroups(calls);
+  expect((await (await get(path + "&continue=1")).json<PlaceSearch>()).items.map((p) => p.name)).toEqual([
+    "群-oc_retry",
+  ]);
+  expect(calls.some((path) => path.includes("oc_retry"))).toBe(true);
+});
+
+it("continues beyond a definitive denial even when that viewer's negative is evicted", async () => {
+  for (const name of ["oc_one", "oc_two", "oc_three"]) await seen(name);
+  const [first, hidden, last] = await runInDurableObject(reg, (_i, s) =>
+    s.storage.sql
+      .exec<{ owner: string }>("SELECT owner FROM directory_places WHERE tenant=? ORDER BY place", tenant)
+      .toArray()
+      .map((row) => row.owner.split(":").at(-1)!),
+  );
+  const path = "places?view=search&channel=feishu_group",
+    calls: string[] = [];
+  mixedGroups(hidden, calls);
+  const admitted = await (await get(path)).json<PlaceSearch>();
+  expect(admitted.items.map((row) => row.name)).toEqual(["群-" + first]);
+  expect(calls.some((path) => path.includes(hidden))).toBe(true);
+  await runInDurableObject(reg, (_i, s) => {
+    s.storage.sql.exec("DELETE FROM directory_view_denials WHERE tenant=?", tenant);
+  });
+  calls.length = 0;
+  const next = await (await get(path + "&continue=1")).json<PlaceSearch>();
+  expect(next.items.map((row) => row.name)).toEqual(["群-" + last]);
+  expect(calls).toHaveLength(3);
+  expect(calls.every((path) => path.includes(last))).toBe(true);
+}, 10000);
 
 it("searches past the initial group window on one explicit continuation", async () => {
   for (const name of ["oc_first", "oc_second", "oc_third"]) await seen(name);
@@ -911,10 +1075,12 @@ it("finds a repository beyond one parent's bounded source window and enforces in
   expect((await (await get(path + "&continue=1")).json<PlaceSearch>()).items.map((p) => p.name)).toEqual([
     "org/repo-16",
   ]);
+  expect((await get("places?view=search&channel=web&q=" + "e\u0301".repeat(100))).status).toBe(200);
   for (const query of [
     "view=recent&limit=3",
     "view=search&channel=unknown",
     "view=search&q=" + "a".repeat(101),
+    "view=search&q=" + "İ".repeat(51),
     "view=search&continue=1&cursor=x",
     "q=old",
   ]) {

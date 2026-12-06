@@ -63,6 +63,7 @@ export async function directoryView({
       only,
       snapshot.places,
       view,
+      gen,
     );
   const sources = (
     a: Audience,
@@ -109,8 +110,22 @@ export async function directoryView({
     const visible = live?.revision === a.revision && proof.visibility === true;
     if (live?.revision === a.revision && proof.exclude) index.exclude(a.place, a.revision, proof.exclude);
     if (!visible) {
+      if (
+        live?.revision === a.revision &&
+        a.channel === "feishu_group" &&
+        proof.visibility === false &&
+        live.activity === a.activity &&
+        !proof.exclude
+      )
+        index.denyForViewer(tenant, person, viewer.linked?.entry, gen, a.place);
       if (live?.revision !== a.revision || proof.visibility === false) pages.revoke(tenant, person, a.place);
       if (replay) return miss();
+      if (a.channel === "feishu_group" && proof.visibility === "unknown") {
+        if (recent) continue;
+        // Retry this group on explicit continuation. A temporary failure cannot skip it.
+        if (next.finished) next = p;
+        break;
+      }
       if (a.channel === "feishu_group") next = { parent: a.place, inside: false, key: null };
       continue;
     }

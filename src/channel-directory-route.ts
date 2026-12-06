@@ -39,11 +39,11 @@ export async function directoryRoute(
     return apiJson({ error: "unavailable" }, 404);
   const limit = Number(params.get("limit") ?? (view === "recent" ? 2 : 8));
   const channel = params.get("channel"),
-    rawTerm = params.get("q") ?? "",
+    term = (params.get("q") ?? "").trim().normalize("NFC").toLowerCase(),
     advance = params.get("continue");
   if (
     (channel !== null && !placeChannels.some((value) => channel === value)) ||
-    [...rawTerm].length > 100 ||
+    [...term].length > 100 ||
     (advance !== null && (advance !== "1" || cursor !== null))
   ) {
     return apiError(400, "invalid_filter", "Invalid directory filter.");
@@ -60,7 +60,7 @@ export async function directoryRoute(
   const query: DirectoryQuery = { route, kind, place, cursor, limit };
   if (view === "recent" || view === "search") query.view = view;
   if (view === "search") {
-    query.term = rawTerm.trim().normalize("NFC").toLowerCase();
+    query.term = term;
     if (channel) query.channel = channel as Place["channel"];
     if (advance) query.advance = true;
   }

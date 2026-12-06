@@ -137,7 +137,7 @@ export class DirectoryReads {
               snapshot,
               person,
               gen,
-              prove: (a) => this.proof(a, viewer, admin, budget),
+              prove: (a) => this.proof(a, viewer, admin, budget, true),
               current: async () => !budget.exhausted && (await stillCurrent()),
             })
           : await this.collect(viewer, admin, q, snapshot, handle, budget, stillCurrent, person, gen);
@@ -159,6 +159,7 @@ export class DirectoryReads {
     viewer: ConnectorViewer,
     admin: boolean,
     budget: PageCallBudget,
+    requireInternal = false,
   ): Promise<Proof> {
     if (a.channel !== "feishu_group") {
       const actual = viewer.entry!,
@@ -179,8 +180,9 @@ export class DirectoryReads {
       const state = facts && chatIs(facts, org);
       const absent =
         facts?.member.status === 200 && facts.member.code === 0 && facts.member.is_in_chat === false;
+      const unknown = !state || state === "unknown";
       return {
-        visibility: state !== "external" && !absent,
+        visibility: requireInternal && unknown && !absent ? "unknown" : state !== "external" && !absent,
         ...(absent && { exclude: "absent" as const }),
         name: state === "internal" ? named.name || "飞书群" : "飞书群",
       };

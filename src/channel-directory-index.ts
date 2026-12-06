@@ -50,7 +50,12 @@ export class ChannelDirectoryIndex {
         PRIMARY KEY(owner,kind,id));
       CREATE INDEX IF NOT EXISTS directory_binding_places ON directory_bindings(place,kind,id);
       CREATE INDEX IF NOT EXISTS directory_place_members ON directory_people(place,at);
-      CREATE TABLE IF NOT EXISTS directory_activity(place TEXT PRIMARY KEY,at INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS directory_view_denials(
+        tenant TEXT NOT NULL,person TEXT NOT NULL,generation TEXT NOT NULL,place TEXT NOT NULL,
+        linked TEXT,checked INTEGER NOT NULL,expires INTEGER NOT NULL,
+        PRIMARY KEY(tenant,person,generation,place));
+      CREATE INDEX IF NOT EXISTS directory_view_denial_expiry ON directory_view_denials(expires);
+      CREATE INDEX IF NOT EXISTS directory_view_denial_place ON directory_view_denials(tenant,place);
       CREATE TABLE IF NOT EXISTS directory_witnesses(place TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS directory_link_state(place TEXT PRIMARY KEY,versions TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS directory_scanned(owner TEXT PRIMARY KEY,checked INTEGER NOT NULL);
@@ -138,7 +143,16 @@ export class ChannelDirectoryIndex {
       Number(active),
       at,
     );
-    if (updated.toArray().length && prior?.active !== Number(active))
+    if (!updated.toArray().length) return;
+    if (active) {
+      const identity = entryKey(person);
+      this.sql.exec(
+        `DELETE FROM directory_view_denials WHERE tenant=? AND place=?
+          AND (person=? OR linked=?) AND checked<=?`,
+        tenant, place, identity, identity, at,
+      );
+    }
+    if (prior?.active !== Number(active))
       this.sql.exec(
         "UPDATE directory_places SET revision=revision+1 WHERE place=?",
         place,
@@ -162,11 +176,6 @@ export class ChannelDirectoryIndex {
         if (change.kind === "presence") {
           const place = this.place(owner, change.origin);
           this.edge(tenant, place, change.person, true, change.at);
-          this.sql.exec(
-            "INSERT INTO directory_activity VALUES(?,?) ON CONFLICT(place) DO UPDATE SET at=max(at,excluded.at)",
-            place,
-            change.at,
-          );
           continue;
         }
         const previous = this.sql
@@ -248,6 +257,7 @@ export class ChannelDirectoryIndex {
     only?: string,
     snapshot = Number.MAX_SAFE_INTEGER,
     view?: "private" | "groups" | "recent_groups",
+    generation?: string,
   ) {
     return this.sql
       .exec<{
@@ -263,10 +273,9 @@ export class ChannelDirectoryIndex {
       SELECT place FROM directory_people WHERE tenant=?1 AND person=?2 AND active=1 AND place>?5 AND (?7 IS NULL OR place=?7)
       UNION SELECT e.place FROM directory_people e JOIN directory_places p ON p.place=e.place
         WHERE e.tenant=?1 AND e.person=?3 AND e.active=1 AND p.channel='feishu_group' AND e.place>?5 AND (?7 IS NULL OR e.place=?7)
-      UNION SELECT place FROM directory_places WHERE ?4 AND tenant=?1 AND channel='feishu_group' AND active=1 AND place>?5 AND (?7 IS NULL OR place=?7))
+      UNION SELECT place FROM directory_places WHERE ?4 AND ?10 IS NULL AND tenant=?1 AND channel='feishu_group' AND active=1 AND place>?5 AND (?7 IS NULL OR place=?7))
       SELECT p.place,p.owner,p.origin,p.channel,p.realm,p.revision,
-      ${view === "recent_groups" || view === "private" ? "COALESCE(act.at,(SELECT max(h.at) FROM directory_people h WHERE h.place=p.place AND h.active=1))" : "act.at"} AS activity FROM eligible e JOIN directory_places p ON p.place=e.place
-      LEFT JOIN directory_activity act ON act.place=p.place
+      ${generation !== undefined ? "(SELECT max(h.at) FROM directory_people h WHERE h.tenant=?1 AND h.person IN (?2,?3) AND h.place=p.place AND h.active=1)" : "NULL"} AS activity FROM eligible e JOIN directory_places p ON p.place=e.place
       WHERE p.tenant=?1 AND p.active=1 AND p.rowid<=?8 AND (p.channel<>'feishu_group' OR p.changed>0
       OR EXISTS(SELECT 1 FROM directory_witnesses w WHERE w.place=p.place)
       OR EXISTS(SELECT 1 FROM directory_people e WHERE e.place=p.place)
@@ -275,7 +284,9 @@ export class ChannelDirectoryIndex {
         WHERE l.tenant=p.tenant AND l.chat=substr(p.owner,length(p.tenant)+7) AND l.repo_id_source='verified'
         AND l.repo_id IS NOT NULL AND l.app_id=json_extract(p.realm,'$[0]') AND l.tenant_key=json_extract(p.realm,'$[1]')))
       AND NOT EXISTS(SELECT 1 FROM directory_excluded x WHERE x.place=p.place AND x.revision=p.revision AND x.expires>?9 AND (x.reason='absent' OR NOT ?4))
-      ${view === "private" ? "AND p.channel IN ('web','feishu_dm')" : view ? "AND p.channel='feishu_group'" : ""}
+      AND (?10 IS NULL OR NOT EXISTS(SELECT 1 FROM directory_view_denials d
+        WHERE d.tenant=?1 AND d.person=?2 AND d.generation=?10 AND d.place=p.place AND d.expires>?9))
+      ${view === "private" ? "AND p.channel IN ('web','feishu_dm') AND p.owner=?11 AND p.origin=json_array(p.channel,?2)" : view ? "AND p.channel='feishu_group'" : ""}
       ORDER BY ${view === "recent_groups" ? "activity DESC," : ""} e.place LIMIT ?6`,
         tenant,
         entryKey(primary),
@@ -286,8 +297,30 @@ export class ChannelDirectoryIndex {
         only ?? null,
         snapshot,
         Date.now(),
+        generation ?? null,
+        ...(view === "private" ? [tenant + ":user:" + primary.subject] : []),
       )
       .toArray();
+  }
+
+  denyForViewer(
+    tenant: string,
+    person: string,
+    linked: Entry | undefined,
+    generation: string,
+    place: string,
+  ) {
+    const now = Date.now();
+    this.sql.exec("DELETE FROM directory_view_denials WHERE expires<=?", now);
+    this.sql.exec(
+      "INSERT OR REPLACE INTO directory_view_denials VALUES(?,?,?,?,?,?,?)",
+      tenant, person, generation, place, linked ? entryKey(linked) : null, now, now + 600_000,
+    );
+    this.sql.exec(
+      `DELETE FROM directory_view_denials WHERE rowid IN (
+        SELECT rowid FROM directory_view_denials WHERE tenant=? AND person=? ORDER BY rowid DESC LIMIT -1 OFFSET 128)`,
+      tenant, person,
+    );
   }
 
   exclude(place: string, revision: number, reason: "large" | "absent") {
