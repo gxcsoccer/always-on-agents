@@ -322,6 +322,51 @@ it("spends issued grouped codes in a group, reply or thread, including prose and
   }
 });
 
+it.each(["GitHub operation", "workflow grant"] as const)("counts an open %s question only in the DM that received it", async (source) => {
+  const tenant = "identity-ambiguity";
+  const who = { app: "cli_fixture", org: "fixture-org", subject: "ou_fixture" };
+  const brain = bindings.BRAIN.getByName(tenant + ":user:" + who.subject);
+  const session = privateSessionKey("feishu", { app_id: who.app, tenant_key: who.org });
+  const at = Date.now();
+  const target = JSON.stringify({ connector: "feishu", address: { app_id: who.app, chat_id: "oc_fixture" } });
+  const workflow = source === "workflow grant";
+  const id = workflow ? 'workflow-grant:["wf",1,"confirm","fixture"]' : "operation-fixture";
+  const pending = (room = "oc_fixture") => brain.hasPendingFeishuQuestion(tenant, who, room, at);
+  await runInDurableObject(brain, (_brain, state) => {
+    const sql = state.storage.sql;
+    sql.exec("INSERT INTO outbox(idem,target,text,status,next_at,created_at) VALUES(?,?,'question','pending',?,?)", id, target, at - 1000, at - 1000);
+    if (workflow) {
+      sql.exec("CREATE TABLE IF NOT EXISTS team_workflows(tenant TEXT,kind TEXT,id TEXT,value TEXT NOT NULL,PRIMARY KEY(tenant,kind,id))");
+      sql.exec("INSERT INTO team_workflows VALUES(?,'definition','wf',?)", tenant, JSON.stringify({ active: { state: "paused", generation: 1 } }));
+      sql.exec("INSERT INTO meta(key,value) VALUES('workflow-grant-prompt:wf',?)", JSON.stringify({ id: "wf", idem: id, generation: 1, expires: at + 60_000 }));
+    } else {
+      sql.exec("INSERT INTO github_operation_chats(id,repo_brain,session,person,app,org,expires) VALUES(?,'fixture',?,?,?,?,?)", id, session, who.subject, who.app, who.org, at + 60_000);
+    }
+  });
+  expect(await pending()).toBe(false);
+  await runInDurableObject(brain, (_brain, state) => {
+    state.storage.sql.exec("UPDATE outbox SET status='sent',sent_at=? WHERE idem=?", at - 900, id);
+  });
+  expect(await pending("oc_other")).toBe(false);
+  expect(await pending()).toBe(true);
+  await runInDurableObject(brain, (_brain, state) => {
+    const sql = state.storage.sql;
+    if (workflow) sql.exec("UPDATE meta SET value=json_set(value,'$.expires',?) WHERE key='workflow-grant-prompt:wf'", at - 1);
+    else sql.exec("UPDATE github_operation_chats SET expires=? WHERE id=?", at - 1, id);
+  });
+  expect(await pending()).toBe(false);
+  await runInDurableObject(brain, (_brain, state) => {
+    const sql = state.storage.sql;
+    if (workflow) {
+      sql.exec("UPDATE meta SET value=json_set(value,'$.expires',?,'$.declined',1) WHERE key='workflow-grant-prompt:wf'", at + 60_000);
+    } else {
+      sql.exec("UPDATE github_operation_chats SET expires=? WHERE id=?", at + 60_000, id);
+      sql.exec("INSERT INTO github_operation_chat_closed(request) VALUES(?)", id);
+    }
+  });
+  expect(await pending()).toBe(false);
+});
+
 it("requires an explicit link answer when another private question is open; other conversation continues normally", async () => {
   const { web, dm, who, tenant, issue, base, sends } = await setup("identity-ambiguity");
   const a = await issue(web.cookie);
