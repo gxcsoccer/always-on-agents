@@ -7598,7 +7598,8 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       model.replies([sets()], [say("")]);
       await group.says(`每天检查 ${PRIVATE} 的 issue`);
       const [{id}] = await rowsOf(group.stub,"SELECT id FROM timers");
-      await rowsOf(group.stub,"UPDATE timers SET delegation=json_remove(delegation,'$.grants')");
+      await rowsOf(group.stub, "INSERT INTO meta (key,value) VALUES (?,?)", `reminder_pause:${id}:${PRIVATE}`,
+        JSON.stringify({why:"cannot read it now",source:"repository",at:Date.now()}));
       const ref = await timerDetailRef(TENANT+":chat:"+chat,id);
       const url = "https://agent.test/v1/agents/"+TENANT+"/workflows/"+ref;
       const {api_key} = await registry().createTenant(TENANT,TENANT);

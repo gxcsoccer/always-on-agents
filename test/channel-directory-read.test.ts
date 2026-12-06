@@ -2363,14 +2363,15 @@ it("lists existing timers, verifies the original place, and resumes just the set
   const id="tmr_fixture_read", target=JSON.stringify({connector:"feishu",address:{app_id:app,chat_id:chat}});
   const other={...member,subject:"ou_other"};
   const repo="fixture/public-timer", hidden="fixture/hidden-timer";
+  const confirmed = {repo,repo_id:79,basis:{kind:"anonymous"},setter:member.subject,place:target,actions:["read"]};
   const delegation={connector:"feishu",origin:{app_id:app,tenant_key:org},person:member.subject,place:target,
-    repos:[repo,hidden],made_from:[],created_at:10,tools:["github_api"],actions:["read","say"]};
+    repos:[repo,hidden],grants:[confirmed],legacy:true,made_from:[],created_at:10,tools:["github_api"],actions:["read","say"]};
   await runInDurableObject(brain,(_i,state)=>{
     const s=new BrainStore(state);
     s.sql.exec("INSERT OR IGNORE INTO sessions(id,session_key,target,created_at,updated_at) VALUES(?,'chat',?,1,1)","session-"+id,target);
     s.sql.exec("INSERT INTO timers(id,due_at,every_s,note,status,created_at,session_key,delegation) VALUES(?, ?,3600,'共同看到的任务','active',10,'chat',?)",id,Date.now()+86400000,JSON.stringify(delegation));
     s.sql.exec("INSERT INTO timer_where(timer_id,target) VALUES(?,?)",id,target);
-    s.setMeta("reminder_pause:"+id+":"+repo,JSON.stringify({why:"set before its items were kept",source:"repository",at:100}));
+    s.setMeta("reminder_pause:"+id+":"+repo,JSON.stringify({why:"cannot read it now",source:"repository",at:100}));
   });
   await reg.noteScope(owner);
   await reg.indexConsoleTimers(owner,[id],true);
@@ -2439,7 +2440,7 @@ it("lists existing timers, verifies the original place, and resumes just the set
   expect(Number(perConversation.headers.get("Retry-After"))).toBeLessThanOrEqual(3480);
   const notice=await runInDurableObject(brain,(_i,state)=>{
     const store=new BrainStore(state);
-    expect(JSON.parse(store.rows<{delegation:string}>("SELECT delegation FROM timers WHERE id=?",id)[0].delegation).grants).toBeUndefined();
+    expect(JSON.parse(store.rows<{delegation:string}>("SELECT delegation FROM timers WHERE id=?",id)[0].delegation).grants).toEqual([confirmed]);
     const queued=pendings(store).filter(p=>p.timer===id && p.state==="asked");
     expect(queued).toHaveLength(1);
     delivered(store,noticeIdem(queued[0].id),"feishu:message:fixture",Date.now());
