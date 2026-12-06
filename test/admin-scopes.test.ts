@@ -1,9 +1,11 @@
 /**
  * An operator can ask which scopes there are: each says so of itself when it wakes.
  */
-import { runInDurableObject } from "cloudflare:test";
+import { createExecutionContext, runInDurableObject } from "cloudflare:test";
 import { env, exports } from "cloudflare:workers";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import worker from "../src/index";
+import type { Env } from "../src/env";
 
 import { brain, installFakeModel, message, model, say, wake } from "./helpers";
 
@@ -30,6 +32,29 @@ async function comes(stub: any, text: string) {
   await wake(stub);
   await vi.waitFor(async () => expect(await runInDurableObject(stub, (_i: unknown, state: DurableObjectState) => state.storage.sql.exec("SELECT value FROM meta WHERE key = 'listed_at'").toArray().length)).toBe(1));
 }
+
+it("reports the Registry's running version only to an operator, even when the Worker is newer", async () => {
+  const path = "registry/status";
+  expect((await admin(path, false)).status).toBe(401);
+  const registryEnv = env as unknown as Env;
+  const previous = registryEnv.VERSION;
+  const caller = { ...registryEnv, VERSION: { id: "new-worker" } };
+  const status = () => worker.fetch(new Request("https://agent.test/v1/admin/" + path, {
+    headers: { authorization: "Bearer test-admin" },
+  }), caller, createExecutionContext());
+  try {
+    registryEnv.VERSION = { id: "old-registry", timestamp: "2026-01-01T00:00:00Z" };
+    const response = await status();
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toContain("no-store");
+    expect(await response.json()).toEqual({ version: "old-registry" });
+    delete registryEnv.VERSION;
+    expect(await (await status()).json()).toEqual({ version: null });
+  } finally {
+    if (previous) registryEnv.VERSION = previous;
+    else delete registryEnv.VERSION;
+  }
+});
 
 describe("which scopes there are", () => {
   it("lists a scope once it has woken for something, by its name, and only to an operator", async () => {
