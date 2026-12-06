@@ -17,11 +17,17 @@ interface PaletteProps {
   empty: string;
   noMatch: string;
   readStatus?: string;
+  resultNote?: string;
   onQueryChange?: (query: string) => void;
   footer?: (query: string) => ReactNode;
   open?: boolean;
   onOpenChange?: (value: boolean) => void;
   onSelect: (id: string) => void;
+}
+
+function isImeKey(event: KeyboardEvent) {
+  // Safari can end composition just before the candidate-confirming keydown.
+  return event.isComposing || event.keyCode === 229;
 }
 
 export function CommandPalette({ trigger, open, onOpenChange, ...props }: PaletteProps) {
@@ -43,7 +49,7 @@ export function CommandPalette({ trigger, open, onOpenChange, ...props }: Palett
   );
 }
 
-function PaletteContents({ label, groups, empty, noMatch, readStatus, onQueryChange, footer, onSelect }: Omit<PaletteProps, "trigger" | "open" | "onOpenChange">) {
+function PaletteContents({ label, groups, empty, noMatch, readStatus, resultNote, onQueryChange, footer, onSelect }: Omit<PaletteProps, "trigger" | "open" | "onOpenChange">) {
   const listId = useId();
   const input = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState("");
@@ -62,7 +68,7 @@ function PaletteContents({ label, groups, empty, noMatch, readStatus, onQueryCha
   }, [active, listId]);
   return (
     <Dialog.Content className="aoa-command" aria-describedby={undefined}
-      onEscapeKeyDown={event => { if (event.isComposing) event.preventDefault(); }}
+      onEscapeKeyDown={event => { if (isImeKey(event)) event.preventDefault(); }}
       onOpenAutoFocus={event => { event.preventDefault(); input.current?.focus(); }}>
       <Dialog.Title className="sr-only">{label}</Dialog.Title>
       <div className="aoa-command-field">
@@ -72,7 +78,7 @@ function PaletteContents({ label, groups, empty, noMatch, readStatus, onQueryCha
           aria-activedescendant={active ? optionId(active) : undefined}
           value={query} onChange={event => { setQuery(event.target.value); onQueryChange?.(event.target.value); setActiveId(null); }}
           onKeyDown={event => {
-            if (event.nativeEvent.isComposing || !items.length) return;
+            if (isImeKey(event.nativeEvent) || !items.length) return;
             if (event.key === "ArrowDown" || event.key === "ArrowUp") {
               event.preventDefault();
               const offset = event.key === "ArrowDown" ? 1 : -1;
@@ -97,7 +103,7 @@ function PaletteContents({ label, groups, empty, noMatch, readStatus, onQueryCha
           </div>
         ))}
       </div>
-      {!items.length && <p className="aoa-command-empty" role="status">{readStatus ?? (term ? noMatch : empty)}</p>}
+      {(resultNote || !items.length) && <p className="aoa-command-empty" role="status">{resultNote ?? readStatus ?? (term ? noMatch : empty)}</p>}
       {footer && <footer>{footer(query)}</footer>}
     </Dialog.Content>
   );

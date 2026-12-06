@@ -480,3 +480,16 @@ it.each(["badge", "directory"] as const)("remembers the missing %s endpoint when
   expect(reads[missingEndpoint === "badge" ? "directory" : "badge"]).toBe(2);
   expect(host.textContent).toContain(missingEndpoint === "badge" ? groupWork.title : row.title);
 });
+
+it("keeps the typed case and offers the next page when a filtered page has no match", async () => {
+  fetcher.mockImplementation(async input => Response.json(url(input).searchParams.has("cursor")
+    ? { items: [{ ...groupWork, title: "Check pull request" }] } : { items: [groupWork], nextCursor: "next" }));
+  await show("q=PuLl");
+  expect(host.querySelector("h1")?.textContent).toBe("查找工作 · PuLl");
+  expect(host.textContent).toContain("这一页没有匹配的工作。");
+  await act(() => [...host.querySelectorAll("button")].find(button => button.textContent === "下一页")!.click());
+  const next = new URL(navigate.mock.lastCall![0], "http://fixture.invalid");
+  expect(next.searchParams.get("q")).toBe("PuLl");
+  await show(next.search);
+  expect(host.querySelector(".template-list-row")?.textContent).toContain("Check pull request");
+});

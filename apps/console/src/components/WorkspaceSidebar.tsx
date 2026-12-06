@@ -169,7 +169,7 @@ export function WorkspaceSidebar({
   const header = (
     <>
       {picker}
-      {agent && <WorkspaceSearch workDirectory={workDirectory} agent={agent} viewer={viewer.email} rooms={rooms} works={works} compact={compact}
+      {agent && <WorkspaceSearch key={JSON.stringify([viewer.email, agent.id])} workDirectory={workDirectory} agent={agent} viewer={viewer.email} rooms={rooms} works={works} compact={compact}
         open={searchOpen} change={onSearchOpenChange} readStatus={searchReadStatus} expired={expired} navigate={navigate} />}
       {toggle}
     </>
