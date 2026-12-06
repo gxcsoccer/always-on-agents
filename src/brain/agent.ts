@@ -641,6 +641,17 @@ export class BrainAgent extends DurableObject<Env> {
 
   async githubOperationHeld(id:string,nonce:string): Promise<HeldOperation|null> { return this.#operationRunner.held(id,nonce); }
 
+  async githubOperationQuestionWaiting(r: OperationRequest) {
+    const origin = this.#store.rows<{proposal:string}>("SELECT proposal FROM github_operation_origins WHERE id=?", r.id)[0];
+    if (origin?.proposal !== JSON.stringify(r) || r.origin.brain !== this.#store.scopeName()) return;
+    if (this.#store.stops.fenced("run", r.origin.run) || this.#store.stops.fenced("task", r.origin.task)) return;
+    const visible = await operationPlaceStands(this.env, r).catch(() => false);
+    this.#sayFixed(r.id + ":question-wait", r.origin.target, visible
+      ? "暂时无法核实 GitHub 确认问题。操作仍在等待，确认期限内会重试。"
+      : "先前的操作仍在等待核验，确认期限内会重试。");
+    await this.#wakeBy(Date.now());
+  }
+
   async githubOperationOutcome(r:OperationRequest,result:OperationReceipt,claimed = true) {
     if(r.origin.brain!==this.#store.scopeName())return;
     try {
@@ -650,7 +661,7 @@ export class BrainAgent extends DurableObject<Env> {
     }
     const visible=await operationPlaceStands(this.env,r);
     const detail=result.state==="done"?"操作已完成":result.state==="reached"?"目标状态已达成，归属未确认":result.state==="refused"?"操作未执行":"操作结果未知";
-    const text=visible?[r.repo+(r.number ? " #"+r.number : ""),detail,result.status?"GitHub HTTP "+result.status:"",r.op.kind==="merge" && result.state==="done"?"合并无法撤销。":"",result.oid??"",result.signature ? "GitHub 签名核验："+result.signature : "",result.reviewId?"review #"+result.reviewId:""].filter(Boolean).join(" · "):"GitHub 操作已处理，当前对话无法核对详情。";
+    const text=visible?[r.repo+(r.number ? " #"+r.number : ""),detail,result.needsNewApproval ? "无法核实原 GitHub 确认问题，请重新发起请求并确认。" : "",result.status?"GitHub HTTP "+result.status:"",r.op.kind==="merge" && result.state==="done"?"合并无法撤销。":"",result.oid??"",result.signature ? "GitHub 签名核验："+result.signature : "",result.reviewId?"review #"+result.reviewId:""].filter(Boolean).join(" · "):"GitHub 操作已处理，当前对话无法核对详情。";
     // A stop withdraws unclaimed work. A claimed provider operation can still finish,
     // and its actual receipt belongs at the original destination even after the stop.
     if (!claimed && result.state === "refused" && r.origin.task && this.taskTurnStopped(r.origin.task)) return;

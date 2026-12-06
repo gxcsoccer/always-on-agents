@@ -168,8 +168,13 @@ export async function liveWriter(token: string, repo: string, login: string, acc
 
 /** Re-read both the REST object and its GraphQL edit history using the actual installation token. */
 export async function pristine(token: string, t: Pick<CiTask, "repo" | "number">, c: CiComment) {
+  return (await commentIntegrity(token, t, c)) === true;
+}
+
+export async function commentIntegrity(token: string, t: Pick<CiTask, "repo" | "number">, c: CiComment): Promise<boolean | null> {
   const got = await getWith(token)("/repos/" + t.repo + "/issues/comments/" + c.id);
-  if (got === "unreachable" || got.status !== 200) return false;
+  if (got === "unreachable") return null;
+  if (got.status !== 200) return got.status === 404 || got.status === 410 ? false : null;
   const live = ciComment(got.body);
   if (
     !live ||
@@ -193,14 +198,15 @@ export async function pristine(token: string, t: Pick<CiTask, "repo" | "number">
       signal: AbortSignal.timeout(10_000),
     },
     { entry: "event", credential: "installation" },
-  );
-  if (!response.ok) return false;
-  const data = (await response.json()) as {
+  ).catch(() => null);
+  if (!response?.ok) return null;
+  const data = (await response.json().catch(() => null)) as {
     errors?: unknown;
     data?: { node?: { id: string; lastEditedAt: unknown; includesCreatedEdit: unknown } };
   };
+  if (!data || data.errors || !data.data || data.data.node === undefined) return null;
   return (
-    !data.errors && data.data?.node?.id === c.node && data.data.node.lastEditedAt === null && data.data.node.includesCreatedEdit === false
+    data.data.node?.id === c.node && data.data.node.lastEditedAt === null && data.data.node.includesCreatedEdit === false
   );
 }
 

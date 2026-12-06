@@ -83,6 +83,12 @@ export class OperationRunner {
       }
     }
   }
+  private async explainWait(r: OperationRequest) {
+    const event = "notice:question-wait";
+    if (this.store.rows("SELECT 1 FROM github_operation_inputs WHERE request=? AND event=?", r.id, event).length) return;
+    await this.env.BRAIN.getByName(r.origin.brain).githubOperationQuestionWaiting(r);
+    this.store.sql.exec("INSERT OR IGNORE INTO github_operation_inputs(request,event,state) VALUES(?,?,'notified')", r.id, event);
+  }
   private async finish(r: OperationRequest, result: OperationReceipt, nonce?: string | null) {
     const receipt = { id: r.id, outcome: result.state, encoded: JSON.stringify(result) };
     if (nonce && githubWriteMode(this.env) === "github-write") {
@@ -153,10 +159,20 @@ export class OperationRunner {
     if (j.phase === "pending") {
       if (j.question_started === 2 && !r.personal)
         await this.finish(r, { state: "refused", why: "the GitHub approval question was refused" });
-      else if (!j.github_question && r.installation) await this.approvals.askGithub(r.id);
+      else if (!j.github_question && r.installation && await this.approvals.askGithub(r.id) === "waiting") await this.explainWait(r);
       return;
     }
     if (j.phase !== "approved" || !j.winner) return;
+    if (r.installation && !j.github_question && j.question_started !== 2) {
+      const recovery = await this.approvals.askGithub(r.id);
+      if (recovery === "waiting") await this.explainWait(r);
+      const current = this.approvals.row(r.id);
+      if (recovery === "reask" && current.phase === "approved" && !current.github_question) {
+        this.approvals.lifecycle.journal.withdraw(r.id, true);
+        await this.finish(r, {state: "refused", why: "original GitHub question could not be verified", needsNewApproval: true});
+      }
+      return;
+    }
     const winner = JSON.parse(j.winner) as OperationDecision;
     const person = winner.via === "feishu";
     let token: string | undefined;
@@ -221,6 +237,7 @@ export class OperationRunner {
       }),
     );
     if ("not" in claimed) {
+      if (claimed.not === "GitHub discussion temporarily unavailable") await this.explainWait(r);
       if (
         [
           "requester's conversation or repository access changed",

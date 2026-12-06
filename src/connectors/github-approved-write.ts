@@ -16,6 +16,7 @@ export type OperationReceipt = {
   why: string;
   oid?: string;
   reviewId?: number;
+  needsNewApproval?: true;
   signature?: "verified" | "unverified" | "unknown";
   status?: number;
 };

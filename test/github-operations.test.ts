@@ -5,6 +5,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { readOperation } from "../src/connectors/github-high-dispatch";
 import { OperationRunner } from "../src/brain/github-operation-runner";
 import { operationReadback, type WriteTicket } from "../src/connectors/github-approved-write";
+import * as apps from "../src/connectors/github-app";
+import * as questions from "../src/connectors/github-ci-approval";
 import * as places from "../src/connectors/github-propose-operation";
 import { bindOperationPorts, type OperationProofs } from "../src/brain/durable-operations";
 import type { StoredOperation } from "../src/brain/github-operation-journal";
@@ -248,6 +250,8 @@ describe("GitHub approval evidence against the frozen question", () => {
   it.each([
     "signed",
     "missing creation",
+    "REST unavailable",
+    "edit history unavailable",
     "edited question",
     "edited reply",
     "writer changed their mind",
@@ -314,7 +318,9 @@ describe("GitHub approval evidence against the frozen question", () => {
           ],
         });
       }
+      if (u.pathname.endsWith("/comments/1") && mode === "REST unavailable") return new Response(null,{status:503});
       if (u.pathname === "/graphql") {
+        if (mode === "edit history unavailable") return Response.json({errors:[{message:"temporarily unavailable"}]});
         const id = body.variables.id;
         const edited =
           (mode === "edited question" && id === "node1") ||
@@ -342,7 +348,8 @@ describe("GitHub approval evidence against the frozen question", () => {
       comment(q),
       mode === "missing creation" ? [] : [comment(reply)],
     );
-    if (mode === "edited question") expect(result.state).toBe("invalid");
+    if (mode === "REST unavailable" || mode === "edit history unavailable") expect(result.state).toBe("unknown");
+    else if (mode === "edited question") expect(result.state).toBe("invalid");
     else if (mode === "missed refusal" || mode === "linked member veto")
       expect(result.state).toBe("veto");
     else {
@@ -566,6 +573,47 @@ describe("durable text input before the Feishu acknowledgement", () => {
 });
 
 describe("the shared durable operation owner", () => {
+  it.each(["posted", "refused", "lost and recovered", "lost and absent", "edited question", "later veto", "temporary edit history", "missing token", "basis unavailable", "incomplete list"] as const)("settles a chat-first approval when the GitHub question is %s", async mode => {
+    const r = { ...(await fixture()), repo: "acme/chat-first-" + mode.replaceAll(" ", "-"), installation: "12" };
+    const body = operationQuestion(r, "github");
+    const question = { id: 1, node: "n1", body, account: 77, login: "app[bot]", bot: true, appId: "42", url: "" };
+    const waiting = vi.fn(async () => {});
+    const send = vi.fn(async () => ({state: "done", why: "fixture receipt"}));
+    const e = { ...env, GITHUB_APP_ID: "42",
+      BRAIN: {getByName: () => ({githubBasisStands: async () => mode !== "basis unavailable", githubOperationQuestionWaiting: waiting, githubOperationOutcome: async () => {}})},
+      GITHUB_GRANTS: { getByName: () => ({sees: async () => ({...r.personal, push: true}),
+        operationStands: async () => true, sendClaimedOperation: send}) },
+    } as any;
+    const token = vi.spyOn(apps, "githubTokenFor").mockResolvedValue(mode === "missing token" ? undefined : {token: "fixture", installation: "12", expires_at: Date.now()+60_000});
+    const post = vi.spyOn(questions, "postApprovalQuestion").mockResolvedValue(
+      mode === "posted" || mode === "later veto" ? question : mode === "refused" ? "refused" : "uncertain");
+    const comments = vi.spyOn(questions, "pullComments").mockResolvedValue(mode === "incomplete list" ? undefined : mode === "lost and absent" ? [] : [question]);
+    const pristine = vi.spyOn(questions, "commentIntegrity").mockResolvedValue(mode !== "edited question");
+    if (mode === "temporary edit history") pristine.mockResolvedValueOnce(null);
+    const place = vi.spyOn(places, "operationPlaceStands").mockResolvedValue(true);
+    try {
+      await runInDurableObject(env.BRAIN.getByName("op:repo:" + r.repo), async (_, state) => {
+        const db = new BrainStore(state), ops = new GitHubOperations(db, e), runner = new OperationRunner(db, e, ops);
+        const discussion = vi.spyOn(ops, "discussion").mockResolvedValue(mode === "later veto" ? {state: "veto"} : {state: "clear", approvals: []});
+        expect(await ops.open(r)).toBe(true);
+        runner.track(r);
+        expect(await ops.chat({...actor, id: r.id, event: "card", button: "approve"})).toBe("approved");
+        for (let i = 0; i < 5; i++) await runner.settle(Date.now() + 60_000);
+        if (["missing token","basis unavailable","incomplete list"].includes(mode)) {
+          expect(waiting).toHaveBeenCalledTimes(1);
+          expect(send).not.toHaveBeenCalled();
+          expect(ops.row(r.id).phase).toBe("approved");
+          return;
+        }
+        if (mode === "temporary edit history") expect(waiting).toHaveBeenCalledTimes(1);
+        expect(post).toHaveBeenCalledExactlyOnceWith("fixture", r, body);
+        if (mode === "posted" || mode === "lost and recovered") expect(discussion).toHaveBeenCalledWith(r, question);
+        expect(send).toHaveBeenCalledTimes(["lost and absent", "edited question", "later veto"].includes(mode) ? 0 : 1);
+        const receipt = db.rows<{result:string}>("SELECT result FROM github_operation_jobs WHERE id=?",r.id)[0].result;
+        expect(JSON.parse(receipt).state).toBe(["lost and absent", "edited question", "later veto"].includes(mode) ? "refused" : "done");
+      });
+    } finally { token.mockRestore(); post.mockRestore(); comments.mockRestore(); pristine.mockRestore(); place.mockRestore(); }
+  });
   it.each(["card first", "provider first", "edited before proof returns", "withdraw winning reply"] as const)(
     "serializes both ingress callbacks: %s", async order => {
       const r = { ...(await fixture()), installation: "12" };

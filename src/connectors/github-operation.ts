@@ -6,6 +6,7 @@ import {
   interpretReply,
   liveWriter,
   pristine,
+  commentIntegrity,
   pullComments,
   questionPlace,
   type CiComment,
@@ -199,10 +200,12 @@ export async function verifyOperationDiscussion(
     !question.bot ||
     question.appId !== env.GITHUB_APP_ID ||
     question.body !== operationQuestion(r, "github") ||
-    question.url.toLowerCase() !== questionPlace(r) ||
-    !(await pristine(token, r, question))
+    question.url.toLowerCase() !== questionPlace(r)
   )
     return { state: "invalid" } as const;
+  const integrity = await commentIntegrity(token, r, question);
+  if (integrity === null) return {state: "unknown"} as const;
+  if (!integrity) return {state: "invalid"} as const;
   const comments = await pullComments(token, r);
   const index = comments?.findIndex((c) => c.id === question.id) ?? -1;
   if (!comments || index < 0) return { state: "unknown" } as const;
