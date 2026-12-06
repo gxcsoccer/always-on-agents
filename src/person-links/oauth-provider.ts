@@ -6,6 +6,8 @@ export type RenewableIdentity = {
   openId: string;
   org: string;
   name: string;
+  avatar: string | null;
+  secondName: string | null;
   refresh: string;
   issued: number;
   expires: number;
@@ -81,6 +83,8 @@ export async function identify(
         open_id?: unknown;
         tenant_key?: unknown;
         name?: unknown;
+        avatar_url?: unknown;
+        en_name?: unknown;
         union_id?: unknown;
         user_id?: unknown;
       };
@@ -90,22 +94,36 @@ export async function identify(
     throw new ProviderFailure("uncertain");
   }
   const who = info.data;
-  if (
-    !who ||
-    !safeId(who.open_id) ||
-    !safeId(who.tenant_key) ||
-    typeof who.name !== "string" ||
-    !who.name.trim() ||
-    who.name.trim().length > 120 ||
-    /[\u0000-\u001f\u007f@]/.test(who.name) ||
-    /^(ou_|on_|oc_|cli_)/i.test(who.name.trim()) ||
-    [who.open_id, who.tenant_key, who.union_id, who.user_id, app.app_id].includes(who.name.trim())
-  )
-    throw new ProviderFailure("invalid");
+  if (!who || !safeId(who.open_id) || !safeId(who.tenant_key)) throw new ProviderFailure("invalid");
+  const label = (value: unknown) => {
+    if (typeof value !== "string") return null;
+    const clean = value.trim();
+    if (
+      !clean ||
+      clean.length > 120 ||
+      /[\u0000-\u001f\u007f]/.test(clean) ||
+      /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clean) ||
+      /^(ou_|on_|oc_|cli_)/i.test(clean) ||
+      [who.open_id, who.tenant_key, who.union_id, who.user_id, app.app_id].includes(clean)
+    )
+      return null;
+    return clean;
+  };
+  let avatar: string | null = null;
+  if (typeof who.avatar_url === "string" && who.avatar_url.length <= 2048) {
+    try {
+      const url = new URL(who.avatar_url);
+      if (url.protocol === "https:" && !url.username && !url.password) avatar = url.href;
+    } catch {
+      /* Optional provider image. */
+    }
+  }
   return {
     openId: who.open_id,
     org: who.tenant_key,
-    name: who.name.trim().slice(0, 160),
+    name: label(who.name) ?? "飞书账号",
+    secondName: label(who.en_name),
+    avatar,
     refresh: token.refresh_token,
     issued,
     expires: issued + lifetime * 1000,

@@ -1,4 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
+import { runDurableObjectAlarm } from "cloudflare:test";
+import { oauthCallback } from "../src/person-links/oauth-http";
 import { env, exports } from "cloudflare:workers";
 import type { Env } from "../src/env";
 import { browser, dbRows } from "./person-link-fixture";
@@ -21,7 +23,8 @@ async function flow(tenant: string) {
   });
   await reg().saveFeishuToken(app, "app-fixture", Date.now() + 3600000);
   let providerOrg = org,
-    exchangeCount = 0;
+    exchangeCount = 0,
+    failed = false;
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(input instanceof Request ? input.url : String(input));
     if (url.origin === "https://accounts.feishu.cn" && url.pathname === "/oauth/v3/token") {
@@ -30,6 +33,7 @@ async function flow(tenant: string) {
       expect(payload.redirect_uri).toBe(origin + "/v1/identity/feishu/oauth/callback");
       expect(payload.code_verifier).toBeTruthy();
       exchangeCount++;
+      if (failed) return Response.json({ code: 1 }, { status: 400 });
       return Response.json({
         code: 0,
         access_token: "access-fixture",
@@ -42,7 +46,13 @@ async function flow(tenant: string) {
     if (url.pathname === "/open-apis/authen/v1/user_info")
       return Response.json({
         code: 0,
-        data: { open_id: "ou_test", tenant_key: providerOrg, name: "Member" },
+        data: {
+          open_id: "ou_test",
+          tenant_key: providerOrg,
+          name: "Member @ Home",
+          en_name: "Member Two",
+          avatar_url: "https://image.test/member",
+        },
       });
     if (url.pathname === "/open-apis/contact/v3/users/ou_test")
       return Response.json({
@@ -59,13 +69,13 @@ async function flow(tenant: string) {
     throw Error("unexpected provider route");
   });
   const base = "web/agents/" + tenant + "/identity/oauth/feishu";
-  const start = () => request(base + "/start", {}, me.cookie);
+  const start = (cookie = me.cookie) => request(base + "/start", {}, cookie);
   const verify = async (key: string) =>
     receiveFeishu(env as unknown as Env, (await reg().feishuApp(app))!, {
       header: { app_id: app, tenant_key: key, event_type: "fixture.ignored" },
     });
-  const url = async () => {
-    const res = await start();
+  const url = async (cookie = me.cookie) => {
+    const res = await start(cookie);
     expect(res.status).toBe(200);
     const target = new URL(((await res.json()) as { authorize_url: string }).authorize_url);
     expect(target.searchParams.get("scope")).toBe("offline_access");
@@ -82,6 +92,9 @@ async function flow(tenant: string) {
     verify,
     url,
     exchangeCount: () => exchangeCount,
+    fail: () => {
+      failed = true;
+    },
     mismatch: () => {
       providerOrg = "foreign";
     },
@@ -128,6 +141,14 @@ it("links only after the original session confirms, and erases the identity cred
   expect(
     (await request(f.base + "/confirmation?attempt=" + attempt, undefined, f.me.cookie)).status,
   ).toBe(200);
+  const page = await (
+    await request(f.base + "/confirmation?attempt=" + attempt, undefined, f.me.cookie)
+  ).json();
+  expect(page).toMatchObject({
+    chat_account: "Member @ Home",
+    chat_second_name: "Member Two",
+    chat_avatar_url: "https://image.test/member",
+  });
   expect(await reg().lookupViewerLink(f.tenant, f.me.entry)).toBeNull();
   expect(
     (
@@ -211,6 +232,19 @@ it("preserves a conflicting link and upgrades only the same proven pair", async 
     f.me.entry.subject,
     f.tenant,
   );
+  await dbRows(
+    "UPDATE person_links SET chat=? WHERE tenant=? AND web=?",
+    JSON.stringify([f.app, f.org, "ou_else"]),
+    f.tenant,
+    f.me.entry.subject,
+  );
+  expect((await callback(await f.url(), f.me.cookie)).status).toBe(409);
+  await dbRows(
+    "UPDATE person_links SET chat=? WHERE tenant=? AND web=?",
+    chat,
+    f.tenant,
+    f.me.entry.subject,
+  );
   const accepted = await callback(await f.url(), f.me.cookie);
   const attempt = new URL(accepted.headers.get("location")!).searchParams.get("identity_attempt");
   expect((await request(f.base + "/confirm", { attempt }, f.me.cookie)).status).toBe(200);
@@ -222,4 +256,151 @@ it("preserves a conflicting link and upgrades only the same proven pair", async 
   expect(rows).toHaveLength(1);
   expect(rows[0].person_key).toBe("old-key");
   expect(rows[0].generation).not.toBe(400);
+});
+
+it("forgets unconfirmed credentials on restart, cancel, alarm and late confirmation", async () => {
+  const f = await flow("identity-privacy");
+  await f.verify(f.org);
+  const issued = async () =>
+    new URL((await callback(await f.url(), f.me.cookie)).headers.get("location")!).searchParams.get(
+      "identity_attempt",
+    )!;
+  const sealed = (attempt: string) =>
+    dbRows("SELECT 1 FROM person_oauth_credentials WHERE attempt=?", attempt);
+  const first = await issued(),
+    next = await issued();
+  expect(await sealed(first)).toEqual([]);
+  const other = await member(f.me.sub, f.me.email);
+  for (const [route, body] of [
+    ["confirmation?attempt=" + next, undefined],
+    ["confirm", { attempt: next }],
+  ] as const)
+    expect((await request(f.base + "/" + route, body, other)).status).toBe(410);
+  expect((await request(f.base + "/cancel", { attempt: next }, other)).status).toBe(200);
+  expect(await sealed(next)).toHaveLength(1);
+  for (let i = 0; i < 2; i++)
+    expect(
+      await (await request(f.base + "/cancel", { attempt: next }, f.me.cookie)).json(),
+    ).toEqual({ ok: true, state: "cancelled" });
+  expect(await sealed(next)).toEqual([]);
+  for (const path of ["alarm", "confirm", "claim"]) {
+    const attempt = await issued();
+    await dbRows("UPDATE person_oauth_attempts SET expires=0 WHERE id=?", attempt);
+    if (path === "alarm") await runDurableObjectAlarm(reg());
+    if (path === "confirm")
+      expect((await request(f.base + "/confirm", { attempt }, f.me.cookie)).status).toBe(410);
+    if (path === "claim")
+      expect(
+        (
+          await callback(
+            "identity/feishu/oauth/callback?code=fake&state=" + "a".repeat(43),
+            f.me.cookie,
+          )
+        ).status,
+      ).toBe(410);
+    expect(await sealed(attempt)).toEqual([]);
+  }
+});
+it("confirms a chat identity only once across members and refuses another workspace's attempt", async () => {
+  const f = await flow("identity-ambiguity"),
+    otherTenant = "identity-acceptance",
+    other = await browser(otherTenant);
+  await dbRows(
+    "INSERT INTO web_members(tenant,sub,role) VALUES(?,?,'member')",
+    f.tenant,
+    other.sub,
+  );
+  await f.verify(f.org);
+  const begin = async (cookie: string) =>
+    new URL(
+      (await callback(await f.url(cookie), cookie)).headers.get("location")!,
+    ).searchParams.get("identity_attempt")!;
+  const a = await begin(f.me.cookie),
+    b = await begin(other.cookie);
+  expect(
+    (
+      await request(
+        f.base.replace(f.tenant, otherTenant) + "/confirm",
+        { attempt: b },
+        other.cookie,
+      )
+    ).status,
+  ).toBe(410);
+  const results = await Promise.all([
+    request(f.base + "/confirm", { attempt: a }, f.me.cookie),
+    request(f.base + "/confirm", { attempt: b }, other.cookie),
+  ]);
+  expect(results.map((r) => r.status).sort()).toEqual([200, 409]);
+  expect(
+    await dbRows("SELECT 1 FROM person_links WHERE tenant=? AND chat IS NOT NULL", f.tenant),
+  ).toHaveLength(1);
+  await f.verify("foreign");
+  expect(
+    await dbRows(
+      "SELECT status,length(sealed)>0 AS kept FROM person_oauth_credentials WHERE tenant=?",
+      f.tenant,
+    ),
+  ).toEqual([{ status: "quarantined", kept: 1 }]);
+  expect(await reg().lookupViewerLink(f.tenant, f.me.entry)).toBeNull();
+  await dbRows("UPDATE person_oauth_credentials SET expires=0 WHERE tenant=?", f.tenant);
+  await runDurableObjectAlarm(reg());
+  expect(
+    await dbRows(
+      "SELECT length(sealed) AS kept FROM person_oauth_credentials WHERE tenant=?",
+      f.tenant,
+    ),
+  ).toEqual([{ kept: 0 }]);
+});
+it("stops an expired exchange, a removed member, and a failed provider exchange", async () => {
+  const f = await flow("identity-permission");
+  await f.verify(f.org);
+  const cb = await f.url();
+  await dbRows("UPDATE person_oauth_attempts SET expires=0 WHERE tenant=?", f.tenant);
+  expect((await callback(cb, f.me.cookie)).status).toBe(410);
+  expect(f.exchangeCount()).toBe(0);
+  const attempt = new URL(
+    (await callback(await f.url(), f.me.cookie)).headers.get("location")!,
+  ).searchParams.get("identity_attempt");
+  f.fail();
+  expect((await callback(await f.url(), f.me.cookie)).status).toBe(502);
+  const active = await f.url();
+  await dbRows("DELETE FROM web_members WHERE tenant=? AND sub=?", f.tenant, f.me.sub);
+  expect((await callback(active, f.me.cookie)).status).toBe(403);
+  expect((await request(f.base + "/confirm", { attempt }, f.me.cookie)).status).toBe(404);
+});
+it("returns the same neutral callback response with the pilot off", async () => {
+  const disabled = { ...env, PERSON_IDENTITY_LINKING: "" } as unknown as Env;
+  for (const cookie of ["", "fixture"]) {
+    const r = await oauthCallback(
+      new Request(origin + "/v1/identity/feishu/oauth/callback", { headers: { cookie } }),
+      disabled,
+    );
+    expect(r.status).toBe(404);
+    expect(await r.json()).toEqual({ error: "not_found" });
+  }
+  const f = await flow("identity-disabled");
+  for (const [route, body] of [
+    ["start", {}],
+    ["confirm", { attempt: "test" }],
+    ["cancel", { attempt: "test" }],
+    ["confirmation?attempt=test", undefined],
+    ["config", undefined],
+  ] as const)
+    expect((await request(f.base + "/" + route, body, f.me.cookie)).status).toBe(404);
+});
+
+it("bounds repeated starts and callbacks before the provider is contacted", async () => {
+  const f = await flow("identity-spill");
+  await f.verify(f.org);
+  let start: Response | undefined, claim: Response | undefined;
+  for (let i = 0; i < 21; i++) {
+    start = await f.start();
+    claim = await callback(
+      "identity/feishu/oauth/callback?code=fixture&state=" + "a".repeat(43),
+      f.me.cookie,
+    );
+  }
+  expect(start?.status).toBe(429);
+  expect(claim?.status).toBe(429);
+  expect(f.exchangeCount()).toBe(0);
 });

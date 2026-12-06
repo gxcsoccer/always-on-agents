@@ -46,5 +46,5 @@ export type WebIdentityResponse = { linking: "unavailable" | "available" } & (
   | { link: { state: "none" }; linked_entry_kinds: [] }
   | { link: { state: "suspended"; reason: "reconnect_required" }; linked_entry_kinds: [] }
   | { link: { state: "pending"; expires_at: number }; linked_entry_kinds: [] }
-  | { link: { state: "linked"; display_name: string }; linked_entry_kinds: [ChatIssuer] }
+  | { link: { state: "linked"; display_name: string; linked_at: number }; linked_entry_kinds: [ChatIssuer] }
 );

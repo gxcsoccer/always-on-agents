@@ -69,7 +69,7 @@ it("links through the signed DM before browser confirmation, keeps the workflow 
     generation = Number(s.headers.get("etag")!.replaceAll('"', ""));
   expect(await s.json()).toEqual({
     linking: "available",
-    link: { state: "linked", display_name: directory.name },
+    link: { state: "linked", display_name: directory.name, linked_at:expect.any(Number) },
     linked_entry_kinds: ["feishu"],
   });
   expect(await viewerLinkLookup(bindings)(tenant, web.entry)).toEqual({ entry: chatEntry(who), generation });

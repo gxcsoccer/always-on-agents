@@ -1,6 +1,6 @@
 import type { Env } from "../env";
 import { isOn } from "../connectors/off";
-import { IdentityOAuthState } from "./oauth-state";
+import { expireOAuthAttempts, IdentityOAuthState } from "./oauth-state";
 import { IdentityTokenKeys } from "./oauth-keys";
 import { pinnedOrganization } from "./oauth-installation";
 import { identify, identityAuthorize } from "./oauth-provider";
@@ -9,10 +9,13 @@ import type { PersonLinks } from "./store";
 
 export const callbackPath = "/v1/identity/feishu/oauth/callback";
 export const refusalText = {
+  disabled: "找不到这个页面。",
   expired: "这次关联请求已过期。",
   session: "请在发起关联的浏览器会话中打开账号设置。",
   organization: "这个聊天账号无法用于当前工作台。",
   conflict: "这个聊天账号暂时无法关联。",
+  exchange: "飞书未能完成这次验证，请重新关联。",
+  limited: "关联请求过于频繁，请稍后再试。",
   not_ready: "这个工作台的聊天渠道还没准备好，请稍后再试。",
 } as const;
 type Reason = keyof typeof refusalText;
@@ -28,6 +31,8 @@ type Proof = {
   org: string;
   chat: string;
   name: string;
+  avatar: string | null;
+  second_name: string | null;
   attempt: string;
   status: string;
   expires: number;
@@ -77,11 +82,7 @@ export class IdentityOAuth {
         DELETE FROM person_oauth_attempts WHERE tenant=OLD.tenant AND web=OLD.web; END;
       CREATE TRIGGER IF NOT EXISTS person_oauth_new_link AFTER INSERT ON person_links BEGIN
         DELETE FROM person_oauth_attempts WHERE tenant=NEW.tenant AND web=NEW.web; END;
-      CREATE TRIGGER IF NOT EXISTS person_oauth_org_changed AFTER UPDATE OF identity_org ON feishu_apps
-        WHEN OLD.identity_org IS NOT NULL AND OLD.identity_org IS NOT NEW.identity_org BEGIN
-        DELETE FROM person_oauth_attempts WHERE tenant=NEW.tenant AND app=NEW.app_id;
-        UPDATE person_oauth_credentials SET status='suspended',sealed='',kid='' WHERE tenant=NEW.tenant AND app=NEW.app_id;
-      END;`);
+`);
   }
   private app(tenant: string, id: string) {
     return this.sql
@@ -96,6 +97,7 @@ export class IdentityOAuth {
     const redirect = redirectUri(this.env);
     if (!redirect || !this.live(tenant) || !this.links.webUser(tenant, session))
       return refuse("not_ready");
+    if (!this.links.oauthRate("start", session, tenant)) return refuse("limited");
     const apps = this.sql
       .exec<{ app_id: string }>(
         "SELECT app_id FROM feishu_apps WHERE tenant=? AND (? IS NULL OR app_id=?) LIMIT 2",
@@ -156,6 +158,7 @@ export class IdentityOAuth {
   }
 
   async callback(state: string, code: string, session: string) {
+    if (!this.links.oauthRate("callback", session)) return refuse("limited");
     const claim = await this.attempts.claim(state, session);
     if (!claim.ok) return refuse(claim.reason);
     const a = claim.attempt,
@@ -198,10 +201,29 @@ export class IdentityOAuth {
         token.expires,
         Math.floor((token.issued + token.expires) / 2),
       );
+      this.sql.exec(
+        "UPDATE person_oauth_attempts SET avatar=?,second_name=? WHERE id=?",
+        token.avatar,
+        token.secondName,
+        a.id,
+      );
       return { ok: true as const, tenant: a.tenant, attempt: a.id };
     } catch {
-      return refuse("not_ready");
+      return refuse("exchange");
     }
+  }
+
+  cancel(tenant: string, id: string, session: string) {
+    const user = this.links.webUser(tenant, session);
+    if (!this.live(tenant) || !user) return refuse("session");
+    this.sql.exec(
+      "DELETE FROM person_oauth_attempts WHERE id=? AND tenant=? AND web=? AND session=?",
+      id,
+      tenant,
+      user.person,
+      session,
+    );
+    return { ok: true as const, state: "cancelled" as const };
   }
 
   async confirm(tenant: string, id: string, session: string, commit: boolean) {
@@ -212,11 +234,12 @@ export class IdentityOAuth {
         .toArray().length
     )
       return refuse("expired");
+    expireOAuthAttempts(this.sql, Date.now());
     const read = () =>
       this.sql
         .exec<Proof>(
-          `SELECT generation,person_key,tenant,web,session,app,org,chat,name,attempt,status,expires
-      FROM person_oauth_credentials WHERE tenant=? AND attempt=? AND session=?`,
+          `SELECT c.generation,c.person_key,c.tenant,c.web,c.session,c.app,c.org,c.chat,c.name,c.attempt,c.status,c.expires,a.avatar,a.second_name
+      FROM person_oauth_credentials c JOIN person_oauth_attempts a ON a.id=c.attempt WHERE c.tenant=? AND c.attempt=? AND c.session=?`,
           tenant,
           id,
           session,
@@ -234,6 +257,8 @@ export class IdentityOAuth {
         state: "confirmation" as const,
         web_account: this.links.webUser(tenant, session)!.email,
         chat_account: proof.name,
+        chat_second_name: proof.second_name,
+        chat_avatar_url: proof.avatar,
         channel: "feishu",
         scope: ["authorizations", "workflows"] as const,
         private_history: false as const,

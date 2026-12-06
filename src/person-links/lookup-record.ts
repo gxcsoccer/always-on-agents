@@ -30,8 +30,8 @@ export function lookupRecord(sql: SqlStorage, tenant: string, authenticated: Ent
 /** Shared last check before a caller returns data obtained through the linked entry. */
 export function credentialCurrent(sql:SqlStorage,tenant:string,generation:number) {
     if (!sql.exec("SELECT 1 FROM sqlite_master WHERE type='table' AND name='person_oauth_credentials'").toArray().length) return "code";
-    const row=sql.exec<{status:string;due:number;expires:number;org:string;pin:string|null}>(`SELECT c.status,c.due,c.expires,c.org,f.identity_org AS pin
+    const row=sql.exec<{status:string;expires:number;org:string;pin:string|null}>(`SELECT c.status,c.expires,c.org,f.identity_org AS pin
       FROM person_oauth_credentials c LEFT JOIN feishu_apps f ON f.app_id=c.app AND f.tenant=c.tenant
       WHERE c.tenant=? AND c.generation=?`,tenant,generation).toArray()[0];
-    return !row ? "code" : (row.status==="active" && row.org===row.pin && row.due>Date.now() && row.expires>Date.now());
+    return !row ? "code" : (row.status==="active" && row.org===row.pin && row.expires>Date.now());
   }

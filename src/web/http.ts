@@ -1,3 +1,4 @@
+import { isOn } from "../connectors/off";
 import { oauthResult } from "../person-links/oauth-http";
 import { redirectUri } from "../person-links/oauth";
 import { createRemoteJWKSet, jwtVerify } from "jose";
@@ -128,7 +129,7 @@ export async function handleWeb(request: Request, env: Env, path: string[]): Pro
   if (path[0] !== "agents" || !member.agents.some((a) => a.id === path[1]))
     return error("找不到这个页面。", 404);
   if (path[2] === "identity" && path[3] === "oauth") {
-    if (!linkingEnabled(env,path[1])) return json({error:"linking_unavailable"},404);
+    if (!linkingEnabled(env,path[1]) || !isOn(env,"feishu")) return json({error:"linking_unavailable"},404);
     const implicitStart=post && path.length===5 && path[4]==="start";
     if (!implicitStart && (path.length!==6 || path[4]!=="feishu")) return json({error:"not_found"},404);
     const action=implicitStart ? "start" : path[5];
@@ -139,6 +140,7 @@ export async function handleWeb(request: Request, env: Env, path: string[]): Pro
     if (post && action==="start" && data.channel===undefined && (data.installation===undefined || typeof data.installation==="string"))
       return oauthResult(await reg.identityOAuthStart(path[1],token,data.installation));
     const id=post ? data.attempt : url.searchParams.get("attempt");
+    if (post && action==="cancel" && typeof id==="string" && /^[0-9a-f-]{36}$/.test(id)) return oauthResult(await reg.identityOAuthCancel(path[1],id,token));
     if (typeof id==="string" && /^[0-9a-f-]{36}$/.test(id) && action===(post?"confirm":"confirmation"))
       return oauthResult(await reg.identityOAuthConfirm(path[1],id,token,post));
     return json({error:"invalid_link_request"},400);

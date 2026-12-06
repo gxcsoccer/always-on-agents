@@ -1,5 +1,6 @@
 import { canManageRole } from "./web/member-types";
 import { recordVerifiedOrganization } from "./person-links/oauth-installation";
+import { expireOAuthAttempts } from "./person-links/oauth-state";
 import { IdentityOAuth } from "./person-links/oauth";
 import { DirectoryReads } from "./channel-directory-read";
 import type { DirectoryQuery } from "./channel-directory-pages";
@@ -404,6 +405,13 @@ export class Registry extends DurableObject<Env> {
       session TEXT NOT NULL, app TEXT NOT NULL, org TEXT NOT NULL, verifier TEXT, expires INTEGER NOT NULL,
       UNIQUE(tenant,web));
       CREATE INDEX IF NOT EXISTS person_oauth_attempt_expiry ON person_oauth_attempts(expires)`);
+    if (ctx.storage.sql.exec("SELECT 1 FROM sqlite_master WHERE name='person_oauth_attempts'").toArray().length) {
+      this.#addColumn("person_oauth_attempts", "avatar TEXT");
+      this.#addColumn("person_oauth_attempts", "second_name TEXT");
+      const next=expireOAuthAttempts(ctx.storage.sql,Date.now());
+      if (next!==null) ctx.waitUntil(this.#seeTo(next));
+    }
+    ctx.storage.sql.exec("DROP TRIGGER IF EXISTS person_oauth_org_changed");
     this.#addColumn("feishu_apps", "oauth_v2 INTEGER NOT NULL DEFAULT 0");
     this.#addColumn("feishu_apps", "oauth_offline INTEGER NOT NULL DEFAULT 0");
     this.#addColumn("feishu_apps", "group_documents INTEGER NOT NULL DEFAULT 0");
@@ -709,7 +717,8 @@ export class Registry extends DurableObject<Env> {
   }
 
   async noteIdentityOrganization(tenant:string, app:string, org:string) {
-    if (linkingEnabled(this.env,tenant)) recordVerifiedOrganization(this.ctx.storage.sql,tenant,app,org);
+    if (!linkingEnabled(this.env,tenant)) return;
+    if (recordVerifiedOrganization(this.ctx.storage.sql,tenant,app,org)) await this.#seeTo(Date.now());
   }
   get #oauth() { return new IdentityOAuth(this.ctx.storage,this.env,this.#links); }
   async identityOAuthConfig(tenant:string,session:string) {
@@ -731,12 +740,17 @@ export class Registry extends DurableObject<Env> {
     return {installed:true as const,delivery:{connected,observed_at}};
   }
   async identityOAuthStart(tenant:string, session:string, installation?:string) {
-    return this.#oauth.start(tenant,await digest(session),installation);
+    const result=await this.#oauth.start(tenant,await digest(session),installation);
+    if (result.ok) await this.#seeTo(result.expires_at);
+    return result;
   }
   async identityOAuthCallback(state:string, code:string, session:string) {
     if (!this.env.PERSON_IDENTITY_LINKING?.trim() || !this.ctx.storage.sql.exec("SELECT 1 FROM sqlite_master WHERE type='table' AND name='person_oauth_attempts'").toArray().length)
       return {ok:false as const,error:"expired" as const};
     return this.#oauth.callback(state,code,await digest(session));
+  }
+  async identityOAuthCancel(tenant:string, attempt:string, session:string) {
+    return this.#oauth.cancel(tenant,attempt,await digest(session));
   }
   async identityOAuthConfirm(tenant:string, attempt:string, session:string, commit:boolean) {
     const hash=await digest(session);
@@ -1760,6 +1774,13 @@ export class Registry extends DurableObject<Env> {
     return settled;
   }
 
+  #quarantinedCredentials(now: number) {
+    const sql=this.ctx.storage.sql;
+    if (!sql.exec("SELECT 1 FROM sqlite_master WHERE name='person_oauth_credentials'").toArray().length) return null;
+    sql.exec("UPDATE person_oauth_credentials SET sealed='',kid='' WHERE status='quarantined' AND expires<=? AND sealed<>''",now);
+    return sql.exec<{at:number|null}>("SELECT MIN(expires) AS at FROM person_oauth_credentials WHERE status='quarantined' AND sealed<>''").one().at;
+  }
+
   /** The alarm is set for no later than this. */
   async #seeTo(at: number): Promise<void> {
     const set = await this.ctx.storage.getAlarm();
@@ -1832,6 +1853,8 @@ export class Registry extends DurableObject<Env> {
     const waits = [
       this.#directory ? await this.#backfillDirectory() : null,
       identityNext,
+      expireOAuthAttempts(sql, now),
+      this.#quarantinedCredentials(now),
       guidanceEnabled(this.env) ? this.#setup.next() : null,
       sql.exec<{ at: number | null }>("SELECT MIN(next_at) AS at FROM installation_checks").one().at,
       sql.exec<{ at: number | null }>("SELECT MIN(next_at) AS at FROM watch_notices").one().at,

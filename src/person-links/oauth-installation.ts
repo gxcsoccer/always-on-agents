@@ -19,7 +19,7 @@ export function pinnedOrganization(sql: SqlStorage, tenant: string, app: string)
     for (const r of sql.exec<{ org: string }>(
       `SELECT DISTINCT json_extract(p.realm,'$[1]') AS org FROM directory_places p
       WHERE p.tenant=? AND p.channel IN ('feishu_dm','feishu_group') AND json_valid(p.realm)
-      AND json_extract(p.realm,'$[0]')=? AND EXISTS(SELECT 1 FROM directory_people e WHERE e.place=p.place AND e.at>0) LIMIT 2`,
+      AND json_extract(p.realm,'$[0]')=? AND EXISTS(SELECT 1 FROM directory_people e WHERE e.place=p.place AND e.tenant=p.tenant AND e.active=1 AND e.at>0) LIMIT 2`,
       tenant,
       app,
     ))
@@ -59,4 +59,17 @@ export function recordVerifiedOrganization(
     tenant,
     app,
   );
+  if (previous !== null) {
+    if (sql.exec("SELECT 1 FROM sqlite_master WHERE name='person_oauth_attempts'").toArray().length)
+      sql.exec("DELETE FROM person_oauth_attempts WHERE tenant=? AND app=?", tenant, app);
+    if (
+      sql.exec("SELECT 1 FROM sqlite_master WHERE name='person_oauth_credentials'").toArray().length
+    )
+      sql.exec(
+        "UPDATE person_oauth_credentials SET status='quarantined' WHERE tenant=? AND app=? AND status<>'suspended'",
+        tenant,
+        app,
+      );
+    return true;
+  }
 }
