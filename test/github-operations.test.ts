@@ -12,7 +12,7 @@ import type { Ctx } from "../src/connectors/declarations";
 import { GitHubOperations } from "../src/brain/github-operations";
 import { OperationChat } from "../src/brain/github-operation-chat";
 import { BrainStore } from "../src/brain/store";
-import { grantName } from "../src/connectors/github-grant";
+import { GithubGrant, grantName } from "../src/connectors/github-grant";
 import {
   DAY,
   operationQuestion,
@@ -758,6 +758,52 @@ describe("recovering the target lock of a GitHub operation", () => {
         expect(send.mock.calls[0][2]).not.toBe(send.mock.calls[1][2]);
       });
     } finally {now.mockRestore(); place.mockRestore();}
+  });
+  it("caps short rate limits at five attempts across restarts and ignores an outsider's denial", async () => {
+    const r = {...await fixture(), repo:"acme/repeated-throttle"}, start = Date.now();
+    const clock = vi.spyOn(Date,"now").mockReturnValue(start);
+    const place = vi.spyOn(places,"operationPlaceStands").mockResolvedValue(true);
+    try {
+      await runInDurableObject(env.BRAIN.getByName("op:repo:" + r.repo), async (_,state) => {
+        const db = new BrainStore(state);
+        const send = vi.fn(async () => {
+          await ops.chat({...actor, id:r.id, event:"foreign-deny", person:"ou_foreign", button:"deny"});
+          return {state:"not_sent",status:429,why:"throttled",retryAt:Date.now()+1000};
+        });
+        const outcome = vi.fn(async () => {});
+        const e = {...env, BRAIN:{getByName:()=>({githubBasisStands:async()=>true,githubOperationOutcome:outcome})},
+          GITHUB_GRANTS:{getByName:()=>({sees:async()=>({...r.personal,push:true}),operationStands:async()=>true,sendClaimedOperation:send})}} as any;
+        const ops = new GitHubOperations(db,e), runner = () => new OperationRunner(db,e,ops);
+        expect(await ops.open(r)).toBe(true);
+        runner().track(r);
+        await ops.chat({...actor,id:r.id,event:"card",button:"approve"});
+        for (let n = 0; n < 5; n++) {
+          const at = start + n*30_000;
+          clock.mockReturnValue(at);
+          await runner().settle(at);
+          expect(send).toHaveBeenCalledTimes(n+1);
+          if (n < 4) expect(runner().nextWakeAt()).toBe(at+30_000);
+        }
+        expect(ops.row(r.id).phase).toBe("withdrawn");
+        expect(db.rows("SELECT request FROM github_operation_locks WHERE request=?",r.id)).toEqual([]);
+        await runner().settle(Date.now());
+        expect(outcome).toHaveBeenCalledWith(r, expect.objectContaining({state:"refused",throttleEnded:true}),false);
+        expect(send).toHaveBeenCalledTimes(5);
+      });
+    } finally {clock.mockRestore();place.mockRestore();}
+  });
+  it.each([true,false])("checks the broker's duplicate marker before declaring an expired send unsent: %s", async sent => {
+    const r = await fixture(), id = r.id, nonce = "once", repoBrain = "op:repo:" + r.repo;
+    const until = Date.now()-1;
+    const ticket: WriteTicket = {credential:"personal",account:r.personal!.account,started:until-30_000,until};
+    const e = {...env,BRAIN:{getByName:()=>({githubOperationHeld:async()=>({request:r,ticket})})}} as any;
+    await runInDurableObject(env.GITHUB_GRANTS.getByName(r.personal!.grant), async (_,state) => {
+      const grant = new GithubGrant(state,e);
+      await state.storage.put("operation_sends",sent ? {[id+":"+nonce]:until} : {});
+      const read = vi.spyOn(grant,"readOperationResult").mockResolvedValue({state:"unknown",why:"readback"});
+      expect((await grant.sendClaimedOperation(repoBrain,id,nonce)).state).toBe(sent ? "unknown" : "not_sent");
+      expect(read).toHaveBeenCalledTimes(sent ? 1 : 0);
+    });
   });
   it.each(["veto card", "new words"])("does not reuse an approval after a late %s during a throttled send", async mode => {
     const r = {...await fixture(), repo: mode === "veto card" ? "acme/veto-card" : "acme/late-words"};

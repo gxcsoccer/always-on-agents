@@ -88,6 +88,11 @@ describe("formal review can only use the original person's grant", () => {
       false,
     );
   });
+  it("treats a permission 403 on a personal review as terminal", async () => {
+    vi.stubGlobal("fetch", async () => Response.json({message:"Forbidden"}, {status:403,headers:{"retry-after":"1"}}));
+    expect(await sendApprovedWrite("fixture",proposal(),{credential:"personal",account:35,started:Date.now(),until:Date.now()+30_000}))
+      .toMatchObject({state:"refused",status:403});
+  });
   it("defers a personal review on a secondary rate limit without reading it back", async () => {
     const at = Date.now(), reply = vi.fn(async () => Response.json({message:"secondary rate limit"}, {status:403}));
     vi.stubGlobal("fetch", reply);

@@ -1,3 +1,4 @@
+import type { SendAttempt } from "../connectors/github-approved-write";
 import type { OperationJournal, OperationRow } from "./durable-operations";
 import type { BrainStore } from "./store";
 
@@ -55,19 +56,29 @@ export function githubOperationJournal(store: BrainStore): OperationJournal<Stor
 
 
 /** Only the nonce that owns the outstanding claim can release it. A later attempt must win a fresh claim. */
-export function releaseUnsentClaim(store: BrainStore, id: string, nonce: string, result: string | null, due: number) {
+export function releaseUnsentClaim(store: BrainStore, id: string, nonce: string,
+  attempt: Extract<SendAttempt, {state: "not_sent"}>, expires: number) {
   store.transaction(() => {
-    if (!result && store.rows("SELECT 1 FROM github_operation_inputs WHERE request=? AND state='after_claim' LIMIT 1", id).length) {
-      result = JSON.stringify({state: "refused", why: "new caller input arrived before the retry"});
-      due = Date.now();
+    const row = store.rows<{throttle_count:number}>(
+      `SELECT j.throttle_count FROM github_operation_jobs j JOIN github_operations o USING(id)
+       WHERE j.id=? AND j.nonce=? AND j.result IS NULL AND o.phase='claimed'`, id, nonce,
+    )[0];
+    if (!row) return;
+    const limited = attempt.retryAt !== undefined && (attempt.status === 429 || attempt.status === 403);
+    const count = row.throttle_count + Number(limited);
+    const now = Date.now();
+    const due = Math.max(attempt.retryAt ?? now, limited ? now + 30_000 : now);
+    let refusal = attempt.retryAt === undefined ? attempt.why : undefined;
+    let throttleEnded = false;
+    if (limited && (count >= 5 || due >= expires)) {
+      refusal = "GitHub throttling exhausted the approved attempts or deadline";
+      throttleEnded = true;
     }
-    const released = store.rows(
-      `UPDATE github_operation_jobs SET result=?, due=?, nonce=NULL, ticket=NULL
-       WHERE id=? AND nonce=? AND result IS NULL AND EXISTS(
-         SELECT 1 FROM github_operations WHERE id=? AND phase='claimed') RETURNING id`,
-      result, due, id, nonce, id,
-    );
-    if (!released.length) return;
+    if (!refusal && store.rows("SELECT 1 FROM github_operation_inputs WHERE request=? AND state='after_claim' LIMIT 1", id).length)
+      refusal = "new caller input arrived before the retry";
+    const result = refusal ? JSON.stringify({state: "refused", why: refusal, status: attempt.status, ...(throttleEnded && {throttleEnded})}) : null;
+    store.sql.exec("UPDATE github_operation_jobs SET result=?, due=?, throttle_count=?, nonce=NULL, ticket=NULL WHERE id=?",
+      result, result ? now : Math.min(due, expires), count, id);
     store.sql.exec("DELETE FROM github_operation_locks WHERE request=?", id);
     store.sql.exec("UPDATE github_operations SET phase=?, revision=revision+1 WHERE id=?", result ? "withdrawn" : "approved", id);
   });

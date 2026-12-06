@@ -19,6 +19,7 @@ export type OperationReceipt = {
   reviewId?: number;
   signature?: "verified" | "unverified" | "unknown";
   status?: number;
+  throttleEnded?: true;
 };
 /** A definite pre-send stop or an explicit throttle can release this ticket. Ambiguous delivery uses readback. */
 export type SendAttempt = OperationReceipt | (Omit<OperationReceipt, "state"> & {state: "not_sent"; retryAt?: number});

@@ -687,6 +687,7 @@ export const MIGRATIONS: string[] = [
    CREATE TRIGGER IF NOT EXISTS clear_worker_reply_readings AFTER UPDATE OF closed ON outbox
    WHEN OLD.closed IS NULL AND NEW.closed IS NOT NULL AND OLD.ask IS NOT NULL
    BEGIN DELETE FROM worker_reply_readings WHERE ask=OLD.idem; END;`,
+  `ALTER TABLE github_operation_jobs ADD COLUMN throttle_count INTEGER NOT NULL DEFAULT 0;`,
 ];
 
 /** What a timer's kept place says of when it was set (timer_where.before): before places were kept (its place is made out as it first fires), or that none could be made out then, and it is to be set anew. */

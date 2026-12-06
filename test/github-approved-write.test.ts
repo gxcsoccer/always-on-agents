@@ -141,6 +141,13 @@ describe("only a frozen close or merge can be sent", () => {
       expect(await targetStands(get, request(frozen.ok!))).toBe(mode === "same");
     },
   );
+  it("treats a permission 403 on merge as terminal even with quota headers", async () => {
+    const r = request((await freezeWrite(api(), repo, 33, 7, {kind:"merge",method:"squash"})).ok!);
+    vi.stubGlobal("fetch", async () => Response.json({message:"Resource not accessible by integration"},
+      {status:403,headers:{"retry-after":"1","x-ratelimit-remaining":"0"}}));
+    expect(await sendApprovedWrite("fixture",r,{credential:"installation",account:77,started:Date.now(),until:Date.now()+30_000}))
+      .toMatchObject({state:"refused",status:403});
+  });
   it.each([429, 403])("defers an approved write until GitHub's rate limit clears (%i)", async status => {
     const r = request((await freezeWrite(api(), repo, 33, 7, {kind: "merge", method: "squash"})).ok!);
     const at = Date.now();

@@ -2428,10 +2428,11 @@ export class GithubGrant extends DurableObject<Env> {
     if(!claimed || claimed.ticket.credential!=="personal")return denied;
     const {request:r,ticket}=claimed;
     if(!r.personal || r.personal.grant!==this.ctx.id.name || r.personal.account!==ticket.account ||
-       scopeName({tenant:parseScope(r.origin.brain).tenant,kind:"repo",id:r.repo})!==repoBrain || Date.now()>=ticket.until)return denied;
+       scopeName({tenant:parseScope(r.origin.brain).tenant,kind:"repo",id:r.repo})!==repoBrain)return denied;
     const attemptKey = id + ":" + nonce;
     const prior = await this.ctx.storage.get<Record<string,number>>("operation_sends");
     if (prior?.[id] === ticket.until || prior?.[attemptKey] === ticket.until) return this.readOperationResult(r,ticket);
+    if (Date.now() >= ticket.until) return denied;
     const held=await this.#acting(r.personal);
     const input=await signedPayload(this.env,r);
     if(typeof held!=="object" || await this.#writable(held,r.repo,r.repoId)!=="yes" || !await recheckOperation(this.env, getWith(held.token),r,input))return denied;

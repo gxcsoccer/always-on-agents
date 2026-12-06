@@ -113,7 +113,7 @@ export class OperationRunner {
         return;
       }
       if (ticket.dispatchStarted === false && j.nonce) {
-        releaseUnsentClaim(this.store, r.id, j.nonce, null, Math.min(Date.now(), j.expires));
+        releaseUnsentClaim(this.store, r.id, j.nonce, {state:"not_sent", why:"expired before dispatch", retryAt:Date.now()}, j.expires);
         return;
       }
       const unknown: OperationReceipt = {
@@ -261,10 +261,7 @@ export class OperationRunner {
       return sendApprovedWrite(token, r, claimed.ok.ticket, input, async () => !!(await signedPayload(this.env, r)));
     }, await sendBinding(this.env, r));
     if (result.state === "not_sent") {
-      const terminal = result.retryAt === undefined
-        ? JSON.stringify({state: "refused", why: result.why, status: result.status})
-        : null;
-      releaseUnsentClaim(this.store, r.id, claimed.ok.nonce, terminal, Math.min(result.retryAt ?? Date.now(), j.expires));
+      releaseUnsentClaim(this.store, r.id, claimed.ok.nonce, result, j.expires);
       return;
     }
     await this.finish(r, result, claimed.ok.nonce);

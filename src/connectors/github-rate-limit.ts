@@ -26,10 +26,13 @@ export function retryAt(response: Response, text: string): number | undefined {
 const SECONDARY_LIMIT_WAIT_MS = 60_000;
 
 export function throttledWrite(response: Response, body: unknown) {
-  if (!heldOff(response, body)) return;
+  const message = (body as {message?: unknown} | null)?.message;
+  // GitHub can include quota headers on ordinary permission failures too.
+  if (response.status !== 429 && !(response.status === 403 && typeof message === "string" &&
+      /\b(?:secondary rate limit|(?:api )?rate limit (?:exceeded|reached)|abuse detection(?: mechanism)?)\b/i.test(message))) return;
   const retryAfter = response.headers.get("retry-after");
   const date = retryAfter && !Number.isFinite(Number(retryAfter)) ? Date.parse(retryAfter) : NaN;
   const retry = retryAt(response, String((body as {message?: unknown} | null)?.message ?? ""));
   return {state: "not_sent" as const, why: "GitHub rate limited the write", status: response.status,
-    retryAt: Number.isFinite(date) && date > Date.now() ? date : retry ?? Date.now() + SECONDARY_LIMIT_WAIT_MS};
+    retryAt: Math.max(Date.now() + 30_000, Number.isFinite(date) ? date : retry ?? Date.now() + SECONDARY_LIMIT_WAIT_MS)};
 }
