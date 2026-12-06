@@ -29,7 +29,7 @@ The owner made these decisions on 2026-12-06 after reviewing the trade-offs.
 
 **Final confirmation and uniqueness.** The original browser shows the signed-in web account, the verified chat account and **Sharing scope**. Use the [Account panel’s wording](../../apps/console/src/ChatIdentityPanel.tsx): “This workspace will show your authorizations and workflows in Feishu. You can revoke your own authorizations and stop your own workflows. Private chat history will not appear.” Use the configured channel name. Showing private history requires the separate stage B consent. Within a workspace, one chat identity can link to one web member, and each member can link to one chat identity. When the same pair confirms OAuth over an existing code-based link, atomically replace its generation. Dependent access must validate the new generation. A conflict with either entry leaves the existing link intact.
 
-**When the callback cannot finish.** Show one sentence and a **Start linking again** action leading to account settings on the console. A new attempt requires a signed-in member. Keep account names, organization names and the other member’s details out of these messages.
+**When the callback cannot finish.** Show one sentence. Once the initiating session and membership have been verified, **Start linking again** opens that workspace’s account settings. Otherwise, offer a link to the console home. A new attempt requires a signed-in member. Keep account names, organization names and the other member’s details out of these messages.
 
 | Callback outcome | Message |
 | --- | --- |

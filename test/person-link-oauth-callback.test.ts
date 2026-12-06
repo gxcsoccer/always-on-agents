@@ -848,3 +848,65 @@ it("marks existing OAuth generations during Registry startup before any identity
     expect(sql.exec("SELECT oauth FROM person_links WHERE tenant=?",f.tenant).toArray()).toEqual([{oauth:1}]);
   });
 });
+
+it("re-arms each outstanding renewal state when the Registry starts", async () => {
+  const f = await active("identity-startup-alarm");
+  await f.url(); // The pending browser attempt expires later than the refresh watchdog.
+  await runInDurableObject(reg(), async (_, ctx) => {
+    for (const status of ["retry", "refreshing", "key_unavailable"]) {
+      const due = Date.now() + 30_000;
+      ctx.storage.sql.exec("UPDATE person_oauth_credentials SET status=?,due=? WHERE tenant=?", status, due, f.tenant);
+      await ctx.storage.deleteAlarm();
+      const startup = vi.spyOn(ctx, "waitUntil");
+      try {
+        new Registry(ctx, { ...env, PERSON_IDENTITY_LINKING: f.tenant } as unknown as Env);
+        await Promise.all(startup.mock.calls.map(([work]) => work));
+      } finally {
+        startup.mockRestore();
+      }
+      expect(await ctx.storage.getAlarm(), status).toBe(due);
+    }
+  });
+});
+
+it.each(["expiry", "organization", "retry"])("reconnects only a definitively suspended link before the alarm (%s)", async reason => {
+  const f = await active("identity-relink-" + reason);
+  if (reason === "expiry") await dbRows("UPDATE person_oauth_credentials SET expires=0 WHERE tenant=?", f.tenant);
+  if (reason === "organization") {
+    await dbRows("UPDATE feishu_apps SET identity_org='foreign' WHERE tenant=? AND app_id=?", f.tenant, f.app);
+    f.mismatch();
+  }
+  if (reason === "retry") await dbRows("UPDATE person_oauth_credentials SET status='retry',due=? WHERE tenant=?", Date.now()+60_000, f.tenant);
+  const status = await request("web/agents/" + f.tenant + "/identity", undefined, f.me.cookie);
+  expect(await status.json()).toMatchObject({ link: { state: reason === "retry" ? "temporarily_unconfirmed" : "suspended" } });
+  f.provider.wrongSubject = true;
+  const result = await callback(await f.url(), f.me.cookie);
+  if (reason === "retry") {
+    expect(result.status).toBe(409);
+    expect(await dbRows("SELECT status FROM person_oauth_credentials WHERE tenant=?", f.tenant)).toEqual([{status:"retry"}]);
+    return;
+  }
+  expect(result.status).toBe(303);
+  const attempt = new URL(result.headers.get("location")!).searchParams.get("identity_attempt");
+  expect((await request(f.base + "/confirm", { attempt }, f.me.cookie)).status).toBe(200);
+  expect((await reg().lookupViewerLink(f.tenant, f.me.entry))?.entry.subject).toBe("ou_other");
+});
+
+it("returns a failed authorization to the workspace proven by the browser session", async () => {
+  const f = await flow("identity-error-return");
+  const account = "/a/" + f.tenant + "/settings/account";
+  const notReady = await f.start();
+  expect(await notReady.json()).toMatchObject({restart_url: account});
+  await f.verify(f.org);
+  f.fail();
+  const url = await f.url();
+  const otherSession = await member(f.me.sub, f.me.email);
+  const wrongSession = await callback(url + "&tenant=" + f.tenant, otherSession);
+  expect(wrongSession.status).toBe(403);
+  const neutral = await wrongSession.text();
+  expect(neutral).toContain('href="/"');
+  expect(neutral).not.toContain(f.tenant);
+  const failed = await callback(url + "&tenant=ignored", f.me.cookie);
+  expect(failed.status).toBe(502);
+  expect(await failed.text()).toContain('href="' + account + '"');
+});
