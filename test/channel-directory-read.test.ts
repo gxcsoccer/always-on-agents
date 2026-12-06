@@ -1500,9 +1500,9 @@ it("bounds legacy timer indexing to two owner pages per alarm and persists a par
   expect(await reg.scheduleTimerBackfill(isolated)).toBe(false);
 });
 
-it("checks two timer candidates per list request and pages past groups the viewer has left", async () => {
+it.each([1, 2])("checks two timer candidates and pages past %i groups the viewer has left", async (left) => {
   for (let i=0;i<4;i++) {
-    const chat="oc_page_timer_"+i, scope=group(chat), id="tmr_page_"+i;
+    const chat = `oc_page_timer_${left}_${i}`, scope = group(chat), id = "tmr_page_" + i;
     const target=JSON.stringify({connector:"feishu",address:{app_id:app,chat_id:chat}});
     const d={connector:"feishu",person:member.subject,origin:{app_id:app,tenant_key:org},
       place:target,created_at:1,repos:[],grants:[],made_from:[]};
@@ -1513,11 +1513,13 @@ it("checks two timer candidates per list request and pages past groups the viewe
     });
     await reg.indexConsoleTimers(scope,[id],true);
   }
-  const [first]=await reg.consoleTimerCandidates(tenant,"");
+  const candidates = await reg.consoleTimerCandidates(tenant, "");
+  const formerGroups = candidates.slice(0, left).map((c) => c.scope.split(":").at(-1)!);
   const calls:string[]=[];
-  provider(url=>members(url.pathname.includes(first.scope.split(":").at(-1)!) ? 0 : 2),calls);
+  provider(url => members(formerGroups.some((id) => url.pathname.includes(id)) ? 0 : 2), calls);
   const page=await (await get("workflows?kind=timer")).json<any>();
-  expect(page.items).toHaveLength(1);
+  expect(page.items).toHaveLength(2 - left);
+  expect(page.nextCursor).toBeTruthy();
   expect(calls.filter(path=>path.endsWith("/members"))).toHaveLength(2);
   const next=await (await get("workflows?kind=timer&cursor="+encodeURIComponent(page.nextCursor))).json<any>();
   expect(next.items).toHaveLength(2);
