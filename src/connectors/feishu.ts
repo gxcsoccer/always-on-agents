@@ -1455,7 +1455,8 @@ export function approvalCard(ask: NonNullable<OutboundMessage["ask"]>, to: "chat
       },
       // What the wider approval covers is said before it is given.
       ...(ask.can_approve && ask.standing_offered ? [{ tag: "note", elements: [plain("“这个任务不再问”：这个任务之后再推送这些分支时不再询问，包括可能改写分支历史的推送；删除分支、其他分支和标签仍会询问。")] }] : []),
-      { tag: "note", elements: [plain(`${to === "chat" && ask.kind !== "github" ? "也可以 @我 并" : "也可以"}直接回复这张卡片，${ask.can_approve ? "说同意或拒绝" : "说拒绝"}。`)] },
+      { tag: "note", elements: [plain(to === "chat" && ask.kind === "github" ? "回复时请 @ 我。"
+        : `${to === "chat" ? "也可以 @我 并" : "也可以"}直接回复这张卡片，${ask.can_approve ? "说同意或拒绝" : "说拒绝"}。`)] },
     ],
   };
 }

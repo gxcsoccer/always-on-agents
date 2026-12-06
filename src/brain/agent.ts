@@ -647,8 +647,8 @@ export class BrainAgent extends DurableObject<Env> {
     if (this.#store.stops.fenced("run", r.origin.run) || this.#store.stops.fenced("task", r.origin.task)) return;
     const visible = await operationPlaceStands(this.env, r).catch(() => false);
     this.#sayFixed(r.id + ":question-wait", r.origin.target, visible
-      ? "暂时无法核实 GitHub 确认问题。操作仍在等待，确认期限内会重试。"
-      : "先前的操作仍在等待核验，确认期限内会重试。");
+      ? "暂时连不上 GitHub，没法确认你的回复。我会在期限内再试。"
+      : "上一个操作还在等 GitHub 那边确认，我会在期限内再试。");
     await this.#wakeBy(Date.now());
   }
 
