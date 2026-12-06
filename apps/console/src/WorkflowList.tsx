@@ -61,18 +61,17 @@ function priority(row: WorkflowRow) {
   return 2;
 }
 
-function listHeading(rows: WorkflowRow[], limited: boolean) {
+function listHeading(rows: WorkflowRow[]) {
   const mine = rows.filter(row => row.kind === "timer" && row.status === "active" && row.attention === "viewer" && row.read.pausedCount);
   const others = rows.filter(row => row.kind === "timer" && row.status === "active" && row.attention !== "viewer" && row.read.pausedCount);
   const stopped = rows.filter(row => row.status === "stopped").length;
   const paused = rows.filter(row => row.status === "paused").length;
   const active = rows.length - mine.length - others.length - paused - stopped;
-  const prefix = limited ? "本页" : "";
-  const headline = mine.length ? prefix + mine.length + " 个定时在等你确认"
-    : others.length ? prefix + others.length + " 个在等别人处理"
-    : stopped === rows.length ? prefix + "工作流均已停止"
-    : paused ? prefix + paused + " 个工作流已暂停"
-    : !stopped ? prefix + "工作流都在运行" : prefix + active + " 个工作流在运行";
+  const headline = mine.length ? mine.length + " 个定时在等你确认"
+    : others.length ? others.length + " 个在等别人处理"
+    : stopped === rows.length ? "工作流均已停止"
+    : paused ? paused + " 个工作流已暂停"
+    : !stopped ? "工作流都在运行" : active + " 个工作流在运行";
   const descriptions = [];
   const row = mine.length === 1 ? mine[0] : undefined;
   if (row?.kind === "timer" && row.read.state === "all_paused" && !row.read.incomplete && row.read.firstPausedAt != null && row.read.totalCount === 1) {
@@ -100,7 +99,7 @@ function rowView(row: WorkflowRow, channel?: string) {
   const last = row.lastTurn && runStatus(row.lastTurn.outcome);
   const today = usage(row);
   return { status, at: row.lastTurn?.at, stoppedAt: row.stoppedAt,
-    note: trigger(row, true), setter: undefined,
+    note: trigger(row, { groupChannel: channel }), setter: undefined,
     facts: [why(row), pauseNotice(row), today.label, today.detail, last?.label].filter(Boolean).join(" · ") };
 }
 
@@ -112,12 +111,12 @@ export function WorkflowIndex({ agent, id, params, navigate, onExpired }: {
   const kind = filters.find(item => item.value === params.get("kind"))?.value ?? "all";
   const base = "/a/" + encodeURIComponent(agent) + "/workflows";
   const read = useCallback((_path: string, _data: undefined, signal: AbortSignal) => readWorkflowListPage(agent, cursor, signal), [agent, cursor]);
-  const { data, error, refresh } = useWorkFeed(base + "?" + new URLSearchParams(cursor ? { cursor } : {}), onExpired, read);
+  const { data, error, refresh } = useWorkFeed(base + "?" + new URLSearchParams(cursor ? { cursor } : {}), onExpired, read, 30_000);
   const rows = data?.items ?? [];
   const channel = useContext(WorkspaceChannels).find(item => item.id === "feishu")?.display_name;
   const more = Boolean(cursor || data?.nextCursor);
   const empty = data && !rows.length && !more && !data.incomplete;
-  const heading = rows.length && !error ? listHeading(rows, more || !!data?.incomplete) : undefined;
+  const heading = rows.length && !error ? listHeading(rows) : undefined;
   function path(filter: Kind, page: string | null, ref?: string) {
     const search = new URLSearchParams();
     if (page) search.set("cursor", page);
@@ -128,13 +127,13 @@ export function WorkflowIndex({ agent, id, params, navigate, onExpired }: {
   return (
     <ListPage aria-labelledby="workspace-title" headline={heading?.headline ?? (error ? "暂时无法查看工作流"
       : empty ? "还没有工作流" : data?.incomplete ? "部分工作流暂时无法确认" : data ? "本页没有工作流" : "正在读取工作流…")}
-      summary={heading?.summary ?? (empty ? hint : undefined)} contentClassName="workflow-index">
+      summary={heading?.summary ?? (empty ? hint : undefined)} contentClassName={id ? "workflow-index workflow-index-open" : "workflow-index"}>
       {error ? <p role="alert">暂时无法查看工作流。 <Button onClick={refresh}>再查一次</Button></p>
         : !data ? <p role="status">正在读取工作流…</p>
         : empty ? <Button onClick={() => navigate("/a/" + encodeURIComponent(agent))}>去对话</Button>
         : <>
           {!!rows.length && <Tabs.Root value={kind} onValueChange={value => navigate(path(value as Kind, cursor))}>
-            <TabList label={more ? "本页工作流类型" : "工作流类型"} items={filters.map(filter => ({
+            <TabList label="工作流类型" items={filters.map(filter => ({
               ...filter, count: rows.filter(row => matches(row, filter.value)).length,
             }))} />
             {filters.map(filter => <Tabs.Content key={filter.value} value={filter.value}>
