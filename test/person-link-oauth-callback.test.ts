@@ -778,6 +778,32 @@ it("releases a quarantined pairing and permits fresh consent to the newly verifi
   expect(after!.generation).toBeGreaterThan(before!.generation);
 });
 
+it("releases quarantined credentials only for the installation reporting the conflict", async () => {
+  const f = await active("identity-quarantine-relink");
+  const unaffected = [
+    { tenant: f.tenant, app: "cli_previous_install" },
+    { tenant: "identity-other-tenant", app: f.app },
+  ];
+  for (const { tenant, app } of unaffected) {
+    // Older installations can still have quarantined rows after their link is gone.
+    await dbRows(
+      `INSERT INTO person_oauth_credentials
+         (person_key,tenant,web,session,app,org,chat,name,attempt,kid,sealed,authorized,issued,expires,due,status)
+       SELECT person_key,?,web,session,?,org,chat,name,?,'','',authorized,issued,expires,due,'quarantined'
+       FROM person_oauth_credentials WHERE tenant=? AND app=? AND status='active'`,
+      tenant, app, tenant + "/" + app, f.tenant, f.app,
+    );
+  }
+
+  await f.verify("different-organization");
+
+  expect(await dbRows("SELECT status FROM person_oauth_credentials WHERE tenant=? AND app=?", f.tenant, f.app)).toEqual([]);
+  for (const { tenant, app } of unaffected) {
+    expect(await dbRows("SELECT status FROM person_oauth_credentials WHERE tenant=? AND app=?", tenant, app))
+      .toEqual([{ status: "quarantined" }]);
+  }
+});
+
 it("shows saved temporary metadata only to its signed-in member without contacting the provider",async()=>{
   const f=await active("identity-private-status"), path="web/agents/"+f.tenant+"/identity";
   const other=await browser("identity-status-other");
