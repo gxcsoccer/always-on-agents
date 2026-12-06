@@ -563,7 +563,9 @@ describe("workflow console", () => {
     const headers = backend(entry(owner));
     const [mine] = (await list(headers)).authorizations;
     const affects = {timers:[{id:timer,name:"Review reminder"}],workflows:[{id,name:"My reviews"},{id:paused,name:"Manually paused"}].sort((a,b)=>a.id.localeCompare(b.id))};
-    expect(await (await get(headers,"/"+mine.id)).json()).toMatchObject({affects});
+    // This legacy reminder has no recorded timer_where or original session. Its destination cannot be verified.
+    expect((await (await get(headers,"/"+mine.id)).json<any>()).affects)
+      .toEqual({timers:[], workflows:affects.workflows, hasHiddenDependents:true});
     const first = await revoke(headers,mine.id,mine.authorization.version!);
     expect(await first.json()).toEqual({id:mine.id,state:"revoked",affects});
     const pauseReason = {code:"grant_revoked",authorization:{id:mine.id,member:owner.openId}};
