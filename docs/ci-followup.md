@@ -18,6 +18,8 @@ Set `mode` to `on` to allow automatic diagnosis, or `off` for subscriptions and 
 
 ## Enabling repair
 
+Do not enable the `GITHUB_CI_REPAIR` push stage until the Worker can independently verify the proposed changes and all push safeguards in #448 pass.
+
 `GITHUB_CI_REPAIR` defaults to an empty list. Add a separate entry matching the active tenant, repository name, numeric ID and epoch. Use `stage: "prepare"` to allow a sandbox to prepare a fix. Use `stage: "push"` to let it request approval on the original PR.
 
 ```json

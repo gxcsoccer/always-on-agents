@@ -36,6 +36,10 @@ Record the following bindings alongside the stage flags. The CI settings are JSO
 
 ## When to advance or roll back
 
+Do not enable the `GITHUB_CI_REPAIR` push stage until the Worker can independently verify the proposed changes and all push safeguards in #448 pass.
+
+Do not enable `TEAM_WORKFLOWS=dispatch` (stages 5 and 6) until all six dispatch requirements in #449 are met, including recovery of interrupted writes and bounded retries.
+
 The times below are recommended **minimum observation periods** for this rollout. Start the clock when the target is serving the new version. Extend it until the listed traffic has actually occurred. At every stage, apply the signal checks below. Hold promotion on an unexplained mismatch or missing evidence. For a wrong audience, unapproved effect or duplicate send, run that row's rollback immediately.
 
 | Stage | Apply | Minimum soak and evidence to advance | Roll back one stage |
