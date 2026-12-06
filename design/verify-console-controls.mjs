@@ -33,7 +33,10 @@ const server = createServer(async (req, res) => {
   const request = new URL(req.url, "http://localhost");
   const path = request.pathname;
   if (path.startsWith("/v1/web/")) {
-    if (path.endsWith("/invitations/accept")) {
+    if (req.headers["x-sample-signed-out"]) {
+      const status = path.endsWith("/session") ? 401 : 503;
+      res.writeHead(status, { "Content-Type": "application/json" }).end('{"error":"暂时无法登录，请重试。"}');
+    } else if (path.endsWith("/invitations/accept")) {
       await new Promise(resolve => setTimeout(resolve, 2200));
       res.writeHead(409, { "Content-Type": "application/json" }).end('{"error":"sample"}');
     } else {
@@ -56,6 +59,33 @@ async function walk(origin, captures, baseline) {
   const snapshot = async (name, w, theme) => {
     if (captures) await page.screenshot({path:captures + "/" + name + "-" + w + "-" + theme + ".png"});
   };
+  async function checkSigninHorizon() {
+    const width = 2576, height = 1674;
+    await page.cdp("Emulation.setDeviceMetricsOverride", {width, height, deviceScaleFactor: 1, mobile: false});
+    await page.cdp("Emulation.setEmulatedMedia", {features: [{name: "prefers-color-scheme", value: "light"}]});
+    await page.cdp("Network.enable", {});
+    await page.cdp("Network.setExtraHTTPHeaders", {headers: {"X-Sample-Signed-Out": "1"}});
+    await page.goto(origin);
+    await page.waitForSelector('main [role="alert"] button:text-is("重试登录")');
+    // Sample a vertical strip clear of the form, across both former edges of the shadow.
+    const {data} = await page.cdp("Page.captureScreenshot", {format: "png",
+      clip: {x: 258, y: 800, width: 1, height: 330, scale: 1}});
+    const jump = await page.evaluate(async png => {
+      const image = new Image();
+      image.src = "data:image/png;base64," + png;
+      await image.decode();
+      const canvas = document.createElement("canvas");
+      canvas.width = image.width;
+      canvas.height = image.height;
+      const ctx = canvas.getContext("2d");
+      ctx.drawImage(image, 0, 0);
+      const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+      let max = 0;
+      for (let i = 4; i < pixels.length; i++) max = Math.max(max, Math.abs(pixels[i] - pixels[i - 4]));
+      return max;
+    }, data);
+    assert(jump < 10, "Sign-in glow has a hard edge: adjacent pixels differ by " + jump);
+  }
   async function checkFidelity(phone) {
     const root = origin + "/a/acme";
     const title = async (name, headline = name) => {
@@ -444,6 +474,7 @@ async function walk(origin, captures, baseline) {
       }
       console.log(width,theme,{contrast,linkWraps:wraps,icon:enabled.icon,hit:enabled.hit});
     }
+    if (!baseline) await checkSigninHorizon();
   } finally { await task.finish({keep:[]}); }
 }
 try {
