@@ -46,7 +46,7 @@ export async function repositoryCandidates(ask: RepositoryDiscovery, installatio
       paths=["/user/repos?"];
       break;
     case "owner":
-      paths=[`/${ask.collection}/${ask.owner}/repos?type=${ask.publicOnly || ask.collection==="users" ? "public" : "all"}`];
+      paths=ask.collection==="users" ? [`/users/${ask.owner}/repos?type=owner`] : [`/orgs/${ask.owner}/repos?type=${ask.publicOnly ? "public" : "all"}`];
       // The named-user endpoint only lists public repositories. Private collaborations live in the asker's own list.
       if (ask.collection==="users" && !ask.publicOnly) paths.push("/user/repos?visibility=private");
       break;

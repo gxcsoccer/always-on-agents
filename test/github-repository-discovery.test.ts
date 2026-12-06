@@ -93,6 +93,10 @@ describe("repository discovery", () => {
     owned.members.push(actor.account);
     const owner=PRIVATE.split("/")[0], other="unrelated/fixture";
     const otherRow={...owned,id:842,full_name:other};
+    const outside=owner+"/outside-installation", outsideRow={...owned,id:843,full_name:outside,installation:"989",members:[actor.account]};
+    world.repos.set(outside,outsideRow);
+    const personal=await actor.grant();
+    expect(await personal.sees(outside,outsideRow.id)).toMatchObject({account:actor.account});
     const ctx={env,scope:{tenant:TENANT,kind:"user",id:actor.openId},person:actor.openId,origin:{app_id:CHAT_APP,tenant_key:ORG},
       unsteered:async()=>true,protectRead:vi.fn()} as unknown as ToolContext;
     const reads:string[]=[];
@@ -102,8 +106,8 @@ describe("repository discovery", () => {
       if (![`/orgs/${owner}/repos`,`/users/${owner}/repos`,"/user/repos"].includes(url.pathname)) return original(input,init);
       expect(new Headers(init?.headers).get("authorization")).toMatch(/^Bearer /);
       reads.push(url.pathname);
-      if (url.pathname.startsWith("/users/")) return Response.json([]);
-      return Response.json([owned,otherRow,publicRepo]);
+      if (url.pathname.startsWith("/users/")) {expect(url.searchParams.get("type")).toBe("owner"); return Response.json([]);}
+      return Response.json([owned,otherRow,publicRepo,outsideRow]);
     });
     try {
       const get=(path:string)=>githubApi.run(ctx,{repo:"",method:"GET",path,body:null});
@@ -111,6 +115,7 @@ describe("repository discovery", () => {
         const response=await get(path);
         expect(response).toMatchObject({scope:"requester-visible tenant installations",complete:true,candidates:expect.arrayContaining([PRIVATE])});
         expect(JSON.stringify(response)).not.toContain(other);
+        expect(JSON.stringify(response)).not.toContain(outside);
       }
       expect(reads).toEqual(["/user/repos",`/orgs/${owner}/repos`,`/users/${owner}/repos`,"/user/repos"]);
       expect(ctx.protectRead).toHaveBeenCalled();
@@ -131,15 +136,16 @@ describe("repository discovery", () => {
       if (url.host!=="api.github.com") return original(input,init);
       paths.push(url.pathname);
       expect(new Headers(init?.headers).has("authorization")).toBe(false);
-      expect(url.searchParams.get("type")).toBe("public");
+      expect(url.searchParams.get("type")).toBe(url.pathname.startsWith("/users/") ? "owner":"public");
       return Response.json([{id:50,full_name:"owner/visible",private:false},{id:51,full_name:"owner/hidden",private:true},{id:52,full_name:"another/visible",private:false}]);
     });
     try{
       const get=(path:string)=>githubApi.run(ctx,{repo:"",method:"GET",path,body:null});
       expect(await get("/orgs/owner/repos")).toMatchObject({scope:"public",candidates:["owner/visible"],complete:true});
+      expect(await get("/users/owner/repos?type=public")).toMatchObject({scope:"public",candidates:["owner/visible"],complete:true});
       expect(await get("/user/repos")).toHaveProperty("error");
       expect(ctx.protectRead).not.toHaveBeenCalled();
-      expect(paths).toEqual(["/orgs/owner/repos"]);
+      expect(paths).toEqual(["/orgs/owner/repos","/users/owner/repos"]);
     }finally{spy.mockRestore();}
   });
 
