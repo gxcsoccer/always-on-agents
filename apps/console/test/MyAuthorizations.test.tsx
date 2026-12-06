@@ -25,3 +25,36 @@ it.each([
     vi.unstubAllGlobals();
   }
 });
+
+it.each([
+  ["unavailable", false, 200, 200, "自己的账号"],
+  ["none", false, 200, 200, "自己的账号"],
+  ["pending", false, 200, 200, "自己的账号"],
+  ["linked", false, 200, 200, "自己的账号"],
+  ["none", true, 500, 200, "暂时无法核对你的授权"],
+  ["linked", true, 503, 200, "暂时无法确认聊天身份"],
+  ["linked", false, 503, 200, "暂时无法确认聊天身份"],
+  ["linked", true, 200, 503, "暂时无法确认聊天身份"],
+  ["none", false, 500, 200, "自己的账号"],
+] as const)("renders verified grants and distinguishes read failures", async (state, empty, identityStatus, listStatus, expected) => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("fetch", async (url: string) => {
+    if (url.endsWith("/identity")) return Response.json(
+      state === "unavailable" ? { linking: "unavailable", link: null } : { linking: "available", link: { state } },
+      { status: identityStatus },
+    );
+    return Response.json(listStatus === 503 ? { error: "chat_verification_unavailable" } : {
+      authorizations: empty ? [] : [{ id: "mine", authorization: { providerLogin: "自己的账号", version: "one", state: "active" } }],
+      can: { viewMembers: true }, nextPage: null,
+    }, { status: listStatus });
+  });
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(<MyAuthorizations name="Acme" agent="sample" navigate={vi.fn()} onExpired={vi.fn()} />));
+    expect(host.textContent).toContain(expected);
+  } finally {
+    await act(async () => root.unmount());
+    vi.unstubAllGlobals();
+  }
+});
