@@ -5,6 +5,7 @@ import { WorkspaceNavigation, WorkspaceToolbar } from "./components/WorkspaceToo
 import { TimerPanel, type TimerFeedback } from "./TimerPanel";
 import { api, ApiError } from "./api";
 import { useWorkFeed } from "./WorkFeed";
+import { useWorkflowRun } from "./use-workflow-run";
 import { WorkflowIndex } from "./WorkflowList";
 import { RunDetails } from "./RunDetails";
 import { dateTime, runStatus, sameRun, type RunTarget } from "./run-status";
@@ -71,10 +72,8 @@ function WorkflowView({ agent, id, params, navigate, onExpired, works, detail, r
   const attempt = useRef<{ version: string; key: string } | null>(null);
   const controller = useRef<AbortController | null>(null);
   useEffect(() => () => controller.current?.abort(), []);
-  const run =
-    item && params.get("turn") && params.get("scope")
-      ? { turn_id: params.get("turn")!, scope: params.get("scope")! }
-      : undefined;
+  const turns = item?.recentTurns ?? [];
+  const { target: run, rememberMerge } = useWorkflowRun(params, turns);
   const baseline = params.get("cursor")
     ? new URLSearchParams({ cursor: params.get("cursor")! })
     : new URLSearchParams();
@@ -87,6 +86,10 @@ function WorkflowView({ agent, id, params, navigate, onExpired, works, detail, r
     }
   }
   const baseQuery = baseline.size ? "?" + baseline : "";
+  const invalidPath = (params.has("turn") || params.has("scope")) && !run ? base + "/" + id + baseQuery : undefined;
+  useEffect(() => {
+    if (invalidPath) navigate(invalidPath, true);
+  }, [invalidPath, navigate]);
   const triggerRef = useRef<HTMLElement | null>(null);
   const wasOpen = useRef(false);
   useEffect(() => {
@@ -175,7 +178,6 @@ function WorkflowView({ agent, id, params, navigate, onExpired, works, detail, r
       />
     </div>
   );
-  const turns = item?.recentTurns ?? [];
   const linked = new Set(turns.filter((t) => sameRun(t.run, run)).map((t) => t.workId));
   return (
     <div className="run-layout" data-open={!!run || undefined}>
@@ -255,7 +257,10 @@ function WorkflowView({ agent, id, params, navigate, onExpired, works, detail, r
           returnTarget={() => triggerRef.current}
           escapeScope={() => triggerRef.current}
           works={works.filter((w) => linked.has(w.id))}
-          openMerged={(r) => openRun(r, true)}
+          openMerged={(r) => {
+            rememberMerge(r);
+            openRun(r, true);
+          }}
           close={() => navigate(base + "/" + id + baseQuery, true)}
           context={item.name}
           openRepository={(repository) =>

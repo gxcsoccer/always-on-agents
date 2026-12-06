@@ -4,6 +4,7 @@ import { WorkspaceChannels } from "./workspace";
 import { ApiError } from "./api";
 import { placePath } from "./PlaceDirectory";
 import { RunDetails } from "./RunDetails";
+import { useWorkflowRun } from "./use-workflow-run";
 import { dateTime, sameRun, type RunTarget } from "./run-status";
 import {
   day,
@@ -184,12 +185,7 @@ export function TimerPanel(props: Props) {
     (timer.place.channel === "web" ? base : placePath(base, undefined, timer.place.id));
   const turn = params.get("turn"),
     scope = params.get("scope");
-  const requested = turn && scope ? { turn_id: turn, scope } : undefined;
-  const merged = useRef<{ origin: RunTarget; next: RunTarget } | undefined>(undefined);
-  const direct = recentRuns.find(entry => sameRun(entry.run, requested))?.run;
-  const mergedFrom = sameRun(requested, merged.current?.next) ? merged.current?.origin : undefined;
-  const origin = direct ?? recentRuns.find(entry => sameRun(entry.run, mergedFrom))?.run;
-  const target = origin ? requested : undefined;
+  const { target, rememberMerge } = useWorkflowRun(params, recentRuns);
   const returnRun = useRef<RunTarget | undefined>(undefined);
   const runLink = () => {
     const record = recentRuns.findIndex((run) => sameRun(run.run, returnRun.current));
@@ -222,7 +218,7 @@ export function TimerPanel(props: Props) {
     const tick = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(tick);
   }, [turn, scope]);
-  if (target && origin)
+  if (target)
     return (
       <RunDetails
         key={JSON.stringify(target)}
@@ -237,7 +233,7 @@ export function TimerPanel(props: Props) {
         close={() => navigate(runPath(), true)}
         openMerged={(run) => {
           // RunDetails passes the merged target from the currently visible server response.
-          merged.current = { origin, next: run };
+          rememberMerge(run);
           navigate(runPath(run), true);
         }}
       />
@@ -300,7 +296,7 @@ export function TimerPanel(props: Props) {
           const note = repositoryExplanation(repo, place);
           const state =
             repo.state === "normal"
-              ? "正常"
+              ? undefined
               : repo.state === "pending_confirmation" ||
                   repo.next === "reply_to_prompt" ||
                   repo.next === "request_prompt"
@@ -310,7 +306,7 @@ export function TimerPanel(props: Props) {
             <div key={repo.repo} style={{ paddingBlock: "var(--aoa-space-2)" }}>
               <div className="aoa-panel__title" style={{ justifyContent: "space-between" }}>
                 <code style={{ font: "var(--aoa-type-code)" }}>{repo.repo}</code>
-                <strong style={{ font: "var(--aoa-type-body-strong)" }}>{state}</strong>
+                {state && <strong style={{ font: "var(--aoa-type-body-strong)" }}>{state}</strong>}
               </div>
               {note && <p className="aoa-panel__note">{note}</p>}
               {mayAct.length > 1 && repoAction(repo)}

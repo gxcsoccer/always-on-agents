@@ -2,6 +2,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
 import { WorkspaceChannels } from "../src/workspace";
+import { dateTime } from "../src/run-status";
 import { WorkReceipt, RunDetails } from "../src/RunDetails";
 
 it("keeps unrecorded durations out of the panel and opens the scoped trace in place", async () => {
@@ -27,6 +28,7 @@ it("keeps unrecorded durations out of the panel and opens the scoped trace in pl
     expect(host.querySelector("h2 .status-mark")).toBeNull();
     const rows = host.querySelector(".detail-records")!.textContent;
     expect(rows).toContain("你发起请求");
+    expect(rows).not.toMatch(/\d+\/\d+/);
     expect(rows).toContain("在云端运行哨兵测试2 秒");
     expect(rows).not.toMatch(/0 秒|hidden|receive/);
     const address = location.href;
@@ -93,4 +95,16 @@ it("opens the legacy work receipt with the same status and technical disclosure"
     expect(button.getAttribute("aria-expanded")).toBe("true");
     expect(host.querySelector(".detail-technical")).not.toBeNull();
   } finally { await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
+});
+
+
+it("formats run times with local calendar days, including days in earlier years", () => {
+  vi.useFakeTimers();
+  try {
+    vi.setSystemTime(new Date(2026, 11, 6, 18));
+    expect(dateTime(new Date(2026, 11, 6, 11).getTime())).toBe("今天 11:00");
+    expect(dateTime(new Date(2026, 11, 5, 11).getTime())).toBe("昨天 11:00");
+    expect(dateTime(new Date(2026, 11, 4, 11).getTime())).toBe("12 月 4 日 11:00");
+    expect(dateTime(new Date(2025, 11, 6, 11).getTime())).toBe("2025 年 12 月 6 日 11:00");
+  } finally { vi.useRealTimers(); }
 });

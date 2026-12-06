@@ -7,6 +7,9 @@ import type {
 } from "../../../src/run-panel";
 import type { Attention } from "./ui/controls";
 
+import { dateTime } from "./workflow-date";
+export { dateTime };
+
 export type RunTarget = RunReference;
 export type { WebRunReference, RunPanel };
 export const sameRun = (a?: RunTarget | null, b?: RunTarget | null) =>
@@ -106,14 +109,6 @@ export function duration(ms: number) {
     return Math.floor(minutes / 60) + " 小时" + (minutes % 60 ? " " + (minutes % 60) + " 分" : "");
   return minutes + " 分" + (seconds % 60 ? " " + (seconds % 60) + " 秒" : "");
 }
-export const dateTime = (at: number) =>
-  new Intl.DateTimeFormat("zh-CN", {
-    month: "numeric",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-    hourCycle: "h23",
-  }).format(at);
 export function elapsed(
   run: Pick<WebRunReference, "ended_at" | "started_at" | "outcome">,
   now: number,

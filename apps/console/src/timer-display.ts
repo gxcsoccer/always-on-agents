@@ -1,16 +1,11 @@
 import type { TimerDetail, TimerListItem, TimerRepository } from "../../../src/workflow-types";
 import type { Place } from "../../../src/channel-directory-types";
 import type { RunOutcome } from "../../../src/run-panel";
-import { timeOf } from "./work";
-import { calendarDay } from "./workflow-date";
+import { monthDay, timeOf } from "./work";
+import { calendarDay, dateTime as runDate } from "./workflow-date";
 
-const monthDay = (at: number) => {
-  const date = new Date(at);
-  const year = date.getFullYear() !== new Date().getFullYear() ? date.getFullYear() + " 年 " : "";
-  return year + (date.getMonth() + 1) + " 月 " + date.getDate() + " 日";
-};
 export const day = monthDay;
-export const runDate = (at: number) => calendarDay(at) + " " + timeOf(at);
+export { runDate };
 
 export function timerPlace(place: Place | undefined, chatChannel?: string) {
   if (!place) return undefined;

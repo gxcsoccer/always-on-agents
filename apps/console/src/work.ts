@@ -53,16 +53,19 @@ export interface WorkDetail extends WorkSummary {
 
 export { WORK_PAGE_SIZE } from "../../../src/web/work-list";
 
-const date = new Intl.DateTimeFormat("zh-CN", { month: "long", day: "numeric" });
+export function monthDay(at: number) {
+  const date = new Date(at);
+  const year = date.getFullYear() === new Date().getFullYear() ? "" : date.getFullYear() + " 年 ";
+  return year + (date.getMonth() + 1) + " 月 " + date.getDate() + " 日";
+}
+
 export function dayOf(at: number) {
   const day = new Date(at);
   const today = new Date();
   if (day.toDateString() === today.toDateString()) return "今天";
   today.setDate(today.getDate() - 1);
   if (day.toDateString() === today.toDateString()) return "昨天";
-  return day.getFullYear() === new Date().getFullYear()
-    ? date.format(day)
-    : day.toLocaleDateString("zh-CN");
+  return monthDay(at);
 }
 
 export function timeOf(at: number) {
