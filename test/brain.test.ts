@@ -319,12 +319,47 @@ describe("inbox and runs", () => {
 });
 
 describe("timers and memory", () => {
+  it("retries a newly created timer's failed index write before the timer fires",async () => {
+    const {name,stub}=brain(), tenant=name.split(":")[0];
+    const db=(env as any).REGISTRY.getByName("global");
+    await db.indexConsoleTimers(name,[],true);
+    await runInDurableObject(db,(_,s)=>{
+      s.storage.sql.exec("CREATE TABLE timer_index_fixture(scope TEXT PRIMARY KEY)");
+      s.storage.sql.exec("INSERT INTO timer_index_fixture VALUES(?)",name);
+      s.storage.sql.exec("CREATE TRIGGER timer_index_fixture_failure BEFORE INSERT ON console_timer_refs WHEN NEW.scope IN (SELECT scope FROM timer_index_fixture) BEGIN SELECT RAISE(ABORT,'fixture temporary failure'); END");
+    });
+    try {
+      model.replies([call("set_timer",{delay_seconds:600,note:"check the deploy",repeat_every_seconds:null})],[say("")]);
+      await stub.ingest(message("check the deploy in 10 minutes"));
+      await wake(stub);
+      expect(await db.consoleTimerCandidates(tenant,"")).toEqual([]);
+      const retry=await runInDurableObject(stub,async(_,s)=>({
+        at:Number(s.storage.sql.exec<{value:string}>("SELECT value FROM meta WHERE key='timer_index_retry'").one().value),
+        alarm:await s.storage.getAlarm(),
+      }));
+      expect(retry.at).toBeGreaterThan(Date.now());
+      expect(retry.alarm).toBeGreaterThan(0);
+      expect(retry.alarm).toBeLessThanOrEqual(retry.at);
+      await runInDurableObject(db,(_,s)=>s.storage.sql.exec("DELETE FROM timer_index_fixture").toArray());
+      await runInDurableObject(stub,(_,s)=>s.storage.sql.exec("UPDATE meta SET value='1' WHERE key='timer_index_retry'").toArray());
+      await wake(stub);
+      expect(await db.consoleTimerCandidates(tenant,"")).toHaveLength(1);
+    } finally {
+      await runInDurableObject(db,(_,s)=>{
+        s.storage.sql.exec("DROP TRIGGER timer_index_fixture_failure");
+        s.storage.sql.exec("DROP TABLE timer_index_fixture");
+      });
+    }
+  });
+
   it("turns a due timer into an event in the conversation that set it", async () => {
     const { stub } = brain();
     model.replies([call("set_timer", { delay_seconds: 600, note: "check the deploy", repeat_every_seconds: null })], [say("")]);
     await stub.ingest(message("check the deploy in 10 minutes"));
     await wake(stub);
-    expect((await stub.inspect()).outbox).toHaveLength(0);
+    const setup=await runInDurableObject(stub,(_i:unknown,state:DurableObjectState)=>
+      state.storage.sql.exec("SELECT text,status FROM outbox WHERE idem LIKE 'timer-note:%'").toArray());
+    expect(setup).toMatchObject([{status:"sent"}]); // Private sent text is cleared after delivery.
 
     await runInDurableObject(stub, (_instance: unknown, state: DurableObjectState) => {
       state.storage.sql.exec("UPDATE timers SET due_at = 1");
@@ -336,7 +371,7 @@ describe("timers and memory", () => {
     expect(turn.content).toContain("timer");
     expect(turn.content).toContain("check the deploy");
     const state = await stub.inspect();
-    expect(state.outbox).toMatchObject([{ text: "deploy is fine" }]);
+    expect(state.outbox.map((m:any)=>m.text)).toContain("deploy is fine");
     expect(state.timers[0].status).toBe("done");
   });
 
@@ -2102,6 +2137,26 @@ describe("tasks and approvals", () => {
     await wake(scope.stub);
     expect(JSON.stringify(modelCalls.map((c) => c.input))).toMatch(/has not been delivered|nobody here has answered|no reply so far/);
     expect(await answersSent(id)).toHaveLength(0);
+  });
+
+  it("redraws an approval code that would be read as a refusal", async () => {
+    const random = crypto.getRandomValues.bind(crypto);
+    const draws = [[3, 4, 11, 21], [0, 1, 2, 3]]; // DENY, then ABCD
+    const spy = vi.spyOn(crypto, "getRandomValues").mockImplementation(buffer => {
+      if (buffer instanceof Uint8Array && buffer.length === 4 && draws.length) {
+        buffer.set(draws.shift()!);
+        return buffer;
+      }
+      return random(buffer);
+    });
+    try {
+      const { stub, id, code } = await taskAwaitingApproval();
+      expect(code).toBe("ABCD");
+      expect((await reply(stub, id, "carol", `approve ${code}`)).error).toMatch(/only bob/);
+      expect(await answersSent(id)).toHaveLength(0);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it("lets only the requester approve in a shared scope, even with the code", async () => {

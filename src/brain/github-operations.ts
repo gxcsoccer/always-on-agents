@@ -9,7 +9,7 @@ import { grantName } from "../connectors/github-grant";
 import {
   interpretReply,
   postApprovalQuestion,
-  pristine,
+  commentIntegrity,
   pullComments,
   type CiComment,
 } from "../connectors/github-ci-approval";
@@ -105,7 +105,18 @@ export class GitHubOperations {
     });
     return accepted;
   }
+  private asking = new Map<string, Promise<"reask" | "waiting" | undefined>>();
+
   async askGithub(id: string) {
+    const pending = this.asking.get(id);
+    if (pending) return pending;
+    const work = this.postOrRecoverQuestion(id);
+    this.asking.set(id, work);
+    try { return await work; }
+    finally { this.asking.delete(id); }
+  }
+
+  private async postOrRecoverQuestion(id: string): Promise<"reask" | "waiting" | undefined> {
     const row = this.row(id);
     if (!active(row) || row.github_question || row.question_started===2) return;
     const r = JSON.parse(row.proposal) as OperationRequest;
@@ -117,15 +128,15 @@ export class GitHubOperations {
       r.op.kind==="close" && r.op.object==="issue" ? "issue-close" : "review",
       r.installation,
       r.repoId,
-    );
-    if (token?.installation !== r.installation || !token) return;
+    ).catch(() => undefined);
+    if (token?.installation !== r.installation || !token) return "waiting";
     const body = operationQuestion(r, "github");
     const current = this.row(id);
     if (!active(current) || current.github_question) return;
-    if (!(await this.env.BRAIN.getByName(r.origin.brain).githubBasisStands(r))) return;
+    if (!(await this.env.BRAIN.getByName(r.origin.brain).githubBasisStands(r).catch(() => false))) return "waiting";
     const started =
       this.store.rows(
-        "UPDATE github_operations SET question_started=1 WHERE id=? AND question_started=0 AND phase='pending' AND expires>? RETURNING id",
+        "UPDATE github_operations SET question_started=1 WHERE id=? AND question_started=0 AND phase IN ('pending','approved') AND expires>? RETURNING id",
         id,
         Date.now(),
       ).length > 0;
@@ -138,7 +149,14 @@ export class GitHubOperations {
       const matches = (await pullComments(token.token, r))?.filter(
         (c) => c.bot && c.appId === this.env.GITHUB_APP_ID && c.body === body,
       );
-      if (matches?.length === 1 && (await pristine(token.token, r, matches[0]))) q = matches[0];
+      if (!matches) return "waiting";
+      if (matches.length === 1) {
+        const intact = await commentIntegrity(token.token, r, matches[0]);
+        if (intact === null) return "waiting";
+        if (intact) q = matches[0];
+      }
+      // A complete scan could not recover the original receipt. Never replace that question under an old approval.
+      if (!q) return this.row(id)?.phase === "approved" ? "reask" : "waiting";
     }
     if (q?.appId && q.appId === this.env.GITHUB_APP_ID && q.bot)
       this.store.sql.exec(
@@ -183,6 +201,19 @@ export class GitHubOperations {
     );
   }
 
+  private inactiveAnswer(row: StoredOperation | undefined, input: OperationAnswer) {
+    if (row?.phase !== "claimed") return "closed" as const;
+    // A new decision cannot undo a dispatched write. If that attempt proves unsent,
+    // however, an old approval cannot authorize a second attempt over this person's input.
+    if (input.button !== "approve" && this.eligible(JSON.parse(row.proposal), input))
+      this.store.sql.exec(
+        `INSERT OR IGNORE INTO github_operation_inputs(request,event,state)
+         SELECT ?,?,'after_claim' WHERE EXISTS(SELECT 1 FROM github_operation_jobs WHERE id=? AND result IS NULL)`,
+        input.id, "feishu:" + input.event, input.id,
+      );
+    return "late" as const;
+  }
+
   /** The verified Feishu receive path ends at this transaction. It stores no button queue. */
   fileWords(input: OperationAnswer): string {
     const row = this.row(input.id);
@@ -201,12 +232,12 @@ export class GitHubOperations {
         event,
       )[0];
       if (existing)
-        return existing.state === "checking"
+        return existing.state === "after_claim" ? "late" : existing.state === "checking"
           ? "filed"
           : existing.state === "uncertain" || existing.state === "clarify"
             ? "uncertain"
             : row.phase;
-      if (!active(row)) return row.phase === "claimed" ? "late" : "closed";
+      if (!active(row)) return this.inactiveAnswer(row, input);
       this.store.sql.exec(
         "INSERT OR IGNORE INTO github_operation_inputs(request,event,state,evidence) VALUES (?,?,'checking',?)",
         input.id,
@@ -296,13 +327,13 @@ export class GitHubOperations {
   async chat(input: OperationAnswer) {
     if (githubWriteMode(this.env) === "off") return this.verifyChat(input);
     const row = this.row(input.id);
-    if (!active(row)) return row?.phase === "claimed" ? "late" : "closed";
+    if (!active(row)) return this.inactiveAnswer(row, input);
     const verify = await callerVerifier(this.env, JSON.parse(row.proposal), !!input.button);
     return verify ? verify(this, input) : "ineligible";
   }
   async verifyChat(input: OperationAnswer) {
     const row = this.row(input.id);
-    if (!active(row)) return row?.phase === "claimed" ? "late" : "closed";
+    if (!active(row)) return this.inactiveAnswer(row, input);
     const r = JSON.parse(row.proposal) as OperationRequest;
     if (!r.personal || !this.eligible(r, input)) return "ineligible";
     const event = "feishu:" + input.event;

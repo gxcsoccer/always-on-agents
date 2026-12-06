@@ -1,3 +1,4 @@
+import { throttledWrite } from "./github-rate-limit";
 import { signedReadback, signedStands, sendSigned, type SignedInput } from "./github-signed-commit";
 import { reviewReadback, sendPersonalReview, type ReviewArgs } from "./github-personal-review";
 import { isCommitId } from "../git-object-id";
@@ -16,14 +17,20 @@ export type OperationReceipt = {
   why: string;
   oid?: string;
   reviewId?: number;
+  needsNewApproval?: true;
   signature?: "verified" | "unverified" | "unknown";
   status?: number;
+  throttleEnded?: true;
 };
+/** A definite pre-send stop or an explicit throttle can release this ticket. Ambiguous delivery uses readback. */
+export type SendAttempt = OperationReceipt | (Omit<OperationReceipt, "state"> & {state: "not_sent"; retryAt?: number});
 export interface WriteTicket {
   credential: "personal" | "installation";
   account: number;
   started: number;
   until: number;
+  /** Absent on older tickets whose send status is unknown. */
+  dispatchStarted?: boolean;
 }
 const record = (value: unknown): Record<string, any> | undefined =>
   value && typeof value === "object" && !Array.isArray(value)
@@ -300,12 +307,12 @@ export async function sendApprovedWrite(
   input?: SignedInput,
   stillLive?: () => Promise<boolean>,
   accepted?: () => void,
-): Promise<OperationReceipt> {
+): Promise<SendAttempt> {
   const op = r.op;
   if (op.kind === "signed")
     return input
       ? sendSigned(token, r, t, input, stillLive, accepted)
-      : { state: "refused", why: "approved signed input is no longer available" };
+      : { state: "not_sent", why: "approved signed input is no longer available" };
   if (op.kind === "review") return sendPersonalReview(token, r, op, t, accepted);
   if (op.kind !== "close" && op.kind !== "merge")
     return { state: "refused", why: "unsupported operation" };
@@ -356,7 +363,9 @@ export async function sendApprovedWrite(
         ? receipt
         : { state: "reached", why: "GitHub reports closed; attribution could not be verified" };
     }
-    if ([400, 401, 403, 404, 405, 409, 410, 422, 429].includes(response.status))
+    const throttle = throttledWrite(response, result);
+    if (throttle) return throttle;
+    if ([400, 401, 403, 404, 405, 409, 410, 422].includes(response.status))
       return {
         state: "refused",
         status: response.status,

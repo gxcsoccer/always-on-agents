@@ -13,6 +13,7 @@ import {
   type OperationReceipt,
 } from "../connectors/github-approved-write";
 import type { OperationRequest, OperationDecision } from "../connectors/github-operation";
+import { releaseUnsentClaim } from "./github-operation-journal";
 import { GitHubOperations } from "./github-operations";
 import { BrainStore } from "./store";
 
@@ -60,9 +61,9 @@ export class OperationRunner {
       id,
       nonce,
     )[0];
-    return row?.ticket
-      ? { request: JSON.parse(row.proposal), ticket: JSON.parse(row.ticket) }
-      : null;
+    if (!row?.ticket) return null;
+    const ticket = JSON.parse(row.ticket) as WriteTicket;
+    return ticket.dispatchStarted === false ? null : { request: JSON.parse(row.proposal), ticket };
   }
   async settle(now: number) {
     const rows = this.store.rows<Job>(
@@ -82,6 +83,12 @@ export class OperationRunner {
         /* Alarm retries the recorded stage; it can never mint a second ticket. */
       }
     }
+  }
+  private async explainWait(r: OperationRequest) {
+    const event = "notice:question-wait";
+    if (this.store.rows("SELECT 1 FROM github_operation_inputs WHERE request=? AND event=?", r.id, event).length) return;
+    await this.env.BRAIN.getByName(r.origin.brain).githubOperationQuestionWaiting(r);
+    this.store.sql.exec("INSERT OR IGNORE INTO github_operation_inputs(request,event,state) VALUES(?,?,'notified')", r.id, event);
   }
   private async finish(r: OperationRequest, result: OperationReceipt, nonce?: string | null) {
     const receipt = { id: r.id, outcome: result.state, encoded: JSON.stringify(result) };
@@ -109,6 +116,10 @@ export class OperationRunner {
           ticket.until,
           j.id,
         );
+        return;
+      }
+      if (ticket.dispatchStarted === false && j.nonce) {
+        releaseUnsentClaim(this.store, r.id, j.nonce, {state:"not_sent", why:"expired before dispatch", retryAt:Date.now()}, j.expires);
         return;
       }
       const unknown: OperationReceipt = {
@@ -153,10 +164,20 @@ export class OperationRunner {
     if (j.phase === "pending") {
       if (j.question_started === 2 && !r.personal)
         await this.finish(r, { state: "refused", why: "the GitHub approval question was refused" });
-      else if (!j.github_question && r.installation) await this.approvals.askGithub(r.id);
+      else if (!j.github_question && r.installation && await this.approvals.askGithub(r.id) === "waiting") await this.explainWait(r);
       return;
     }
     if (j.phase !== "approved" || !j.winner) return;
+    if (r.installation && !j.github_question && j.question_started !== 2) {
+      const recovery = await this.approvals.askGithub(r.id);
+      if (recovery === "waiting") await this.explainWait(r);
+      const current = this.approvals.row(r.id);
+      if (recovery === "reask" && current.phase === "approved" && !current.github_question) {
+        this.approvals.lifecycle.journal.withdraw(r.id, true);
+        await this.finish(r, {state: "refused", why: "original GitHub question could not be verified", needsNewApproval: true});
+      }
+      return;
+    }
     const winner = JSON.parse(j.winner) as OperationDecision;
     const person = winner.via === "feishu";
     let token: string | undefined;
@@ -211,7 +232,8 @@ export class OperationRunner {
             credential: person ? "personal" : "installation",
             account,
             started,
-            until: started + 30000,
+            until: Math.min(started + 30000, j.expires),
+            dispatchStarted: false,
           },
         };
       },
@@ -221,6 +243,7 @@ export class OperationRunner {
       }),
     );
     if ("not" in claimed) {
+      if (claimed.not === "GitHub discussion temporarily unavailable") await this.explainWait(r);
       if (
         [
           "requester's conversation or repository access changed",
@@ -237,23 +260,27 @@ export class OperationRunner {
     }
     // The owner has just won the durable claim. Keep the native send bound to this
     // request in this isolate; a serialized ticket cannot recreate the invocation.
-    const result = await sendAfterGithubClaim(r.id, async () =>
-      person && r.personal
-        ? await this.env.GITHUB_GRANTS.getByName(r.personal.grant).sendClaimedOperation(
-            this.store.scopeName(),
-            r.id,
-            claimed.ok.nonce,
-          )
-        : token
-          ? await sendApprovedWrite(
-              token,
-              r,
-              claimed.ok.ticket,
-              await signedPayload(this.env, r),
-              async () => !!(await signedPayload(this.env, r)),
-            )
-          : { state: "unknown" as const, why: "execution credential unavailable" }, await sendBinding(this.env, r)
-    );
+    const result = await sendAfterGithubClaim(r.id, async () => {
+      const input = person ? undefined : await signedPayload(this.env, r);
+      // A crash before this write is proof no sender was entered. From this point onward
+      // only an explicit non-execution receipt or provider readback can settle the attempt.
+      const marked = this.store.rows(
+        `UPDATE github_operation_jobs SET ticket=json_set(ticket,'$.dispatchStarted',json('true'))
+         WHERE id=? AND nonce=? AND result IS NULL AND json_extract(ticket,'$.dispatchStarted')=0
+         AND json_extract(ticket,'$.until')>? RETURNING id`,
+        r.id, claimed.ok.nonce, Date.now(),
+      );
+      if (!marked.length) throw Error("send ticket is no longer live");
+      if (person && r.personal)
+        return this.env.GITHUB_GRANTS.getByName(r.personal.grant).sendClaimedOperation(
+          this.store.scopeName(), r.id, claimed.ok.nonce);
+      if (!token) return { state: "not_sent", why: "execution credential unavailable" };
+      return sendApprovedWrite(token, r, claimed.ok.ticket, input, async () => !!(await signedPayload(this.env, r)));
+    }, await sendBinding(this.env, r));
+    if (result.state === "not_sent") {
+      releaseUnsentClaim(this.store, r.id, claimed.ok.nonce, result, j.expires);
+      return;
+    }
     await this.finish(r, result, claimed.ok.nonce);
   }
 }

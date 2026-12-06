@@ -26,7 +26,7 @@ type Request = {
   current(): Promise<boolean>;
 };
 const miss = (): Result => ({ status: 404, body: { error: "unavailable" } });
-const external = (channel?: Place["channel"]) =>
+const external = (channel?: DirectoryQuery["channel"]) =>
   !channel || channel === "github" || channel === "feishu_group";
 const notices = () => ["large_groups_omitted"] as ["large_groups_omitted"];
 const end: Position = { parent: "", inside: false, key: null, finished: true };

@@ -18,6 +18,23 @@ function within<T>(use: (store: BrainStore, state: DurableObjectState) => T | Pr
 afterEach(() => vi.restoreAllMocks());
 
 describe("the steps a Brain's database is brought up to date by", () => {
+  it("releases existing terminal timer notices while preserving the status text for pending deliveries", async () => {
+    await within((store,state) => {
+      store.sql.exec("DROP TRIGGER clear_timer_status_notice");
+      for (const status of ["pending","void","sent"]) {
+        const idem="timer-read-paused:"+status;
+        store.sql.exec("INSERT INTO outbox(idem,target,text,status,next_at,created_at) VALUES(?,'{}','',?,0,0)",idem,status);
+        store.setMeta("timer_status_notice:"+idem,"fixture");
+      }
+      store.setMeta("schema_version","72");
+      migrate(state.storage);
+      const records=()=>store.rows("SELECT key FROM meta WHERE key GLOB 'timer_status_notice:*'");
+      expect(records()).toEqual([{key:"timer_status_notice:timer-read-paused:pending"}]);
+      store.sql.exec("UPDATE outbox SET status='void' WHERE idem='timer-read-paused:pending'");
+      expect(records()).toEqual([]);
+    });
+  });
+
   it("scrubs legacy private system prompts while preserving live sends and approval state", async () => {
     await within((store, state) => {
       const live = ["pending", "draft", "reconciling"];
@@ -158,11 +175,28 @@ describe("the steps a Brain's database is brought up to date by", () => {
     });
   });
 
+  it("starts existing GitHub jobs with no throttles and preserves their count when step 74 is replayed", async () => {
+    await within((store, state) => {
+      store.sql.exec("ALTER TABLE github_operation_jobs DROP COLUMN throttle_count");
+      store.sql.exec("INSERT INTO github_operation_jobs(id, due) VALUES ('waiting', 1)");
+      const count = () => store.rows("SELECT throttle_count FROM github_operation_jobs WHERE id = 'waiting'");
+      store.setMeta("schema_version", "73");
+      migrate(state.storage);
+      expect(count()).toEqual([{ throttle_count: 0 }]);
+      store.sql.exec("UPDATE github_operation_jobs SET throttle_count = 3 WHERE id = 'waiting'");
+      store.setMeta("schema_version", "73");
+      migrate(state.storage);
+      expect(count()).toEqual([{ throttle_count: 3 }]);
+    });
+  });
+
   it("are only ever added at the end: a database that had the earlier ones gets the new one, and none again", async () => {
     // Where each of the latest sits, by number: a step put in before one that databases already ran is never run for them.
     const at = (table: string) => MIGRATIONS.findIndex((step) => step.includes(`CREATE TABLE IF NOT EXISTS ${table} `));
     expect([at("task_lends"), at("latest_states"), at("approvals_void")]).toEqual([41, 42, 43]);
-    expect(MIGRATIONS).toHaveLength(72);
+    expect(MIGRATIONS).toHaveLength(74);
+    expect(MIGRATIONS[72]).toContain("CREATE TRIGGER IF NOT EXISTS clear_timer_status_notice");
+    expect(MIGRATIONS[73]).toBe("SELECT 1;");
     expect(at("worker_reply_readings")).toBe(71);
     expect([at("timer_probes"), at("budget_controls")]).toEqual([69, 69]);
     expect(at("setup_disclosures")).toBe(68);

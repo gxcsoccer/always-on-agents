@@ -90,7 +90,11 @@ const NOTICES = {
   delegationOutside: { en: "This time I did not use the authorisation of whoever set this reminder: this chat now has people from outside the organisation in it.", zh: "这次没有使用设置这个提醒的人的授权：这个群现在有组织外的成员。" },
   delegationWithdrawn: { en: "This time I did not use the authorisation of whoever set this reminder: what they said in setting it was taken back or changed.", zh: "这次没有使用设置这个提醒的人的授权：设置提醒时说的话已经被撤回或修改。" },
   delegationUnknown: { en: "This time I did not use the authorisation of whoever set this reminder: it could not be confirmed just now.", zh: "这次没有使用设置这个提醒的人的授权：暂时无法确认。" },
-  delegationLapsed: { en: "The GitHub authorisation of whoever set this reminder has lapsed; they have to authorise again themselves and then ask again.", zh: "设置这个提醒的人的 GitHub 授权已经失效，需要本人重新授权后再说一次。" },
+  timerSetupNote: {en:"Scheduled task: {note}",zh:"定时任务：{note}"},
+  timerNewerPrompt: {en:"A newer confirmation was sent in this conversation. Please reply directly to that message to resume the read.",zh:"这个会话里已经发了新的确认消息。请直接回复那条消息，确认恢复读取。"},
+  timerPendingPrompt: {en:"A new confirmation is waiting for delivery. When it appears in this conversation, reply directly to that message to resume the read.",zh:"新的确认消息正在等待送达。等它出现在这个会话里，请直接回复那条消息，确认恢复读取。"},
+  timerReadPaused: {en:"Scheduled task “{note}” has paused repository reads{repos}. The person who set it can open Workflows to check its status and confirm the read when access is available.",zh:"定时任务「{note}」的仓库读取已暂停{repos}。请设置人打开工作流查看原因，等权限可用后确认恢复。"},
+  delegationLapsed: { en: "The GitHub authorisation of whoever set this reminder has lapsed; they can reconnect the same account and open Workflows to check any remaining paused reads.", zh: "设置这个提醒的人的 GitHub 授权已经失效，请设置人重新授权同一个账号，再打开工作流查看是否还有暂停的读取。" },
   // What a reminder reads, said where it was set as it is set; and what it could not read when it fired, and why (RFC #236).
   timerReads: { en: "Reminder set: when it fires, it reads {repos} with the GitHub authorisation of whoever set it.", zh: "提醒已设：到点用设置人的 GitHub 授权读 {repos}。" },
   timerNoScope: { en: "This reminder was set without saying which repository it reads, so it read none. To have it read one, whoever set it can set it again, writing the repository out.", zh: "这个提醒设置时没有说明要读哪个仓库，到点没有读。要读的话，请设置这个提醒的人重设一次，并写出仓库名。" },
@@ -221,6 +225,13 @@ export class Outbox implements Wakes {
     if (!target) throw new Error("there is nowhere to send a message in this conversation");
     const now = Date.now();
     const already = this.#s.rows("SELECT 1 FROM outbox WHERE idem = ?", idem).length > 0;
+    if (!already && bound?.authored && runId && !ask && !review) {
+      const place=placeOf(target);
+      const lines=this.#s.rows<{target:string|null;text:string}>("SELECT target,text FROM setup_disclosures WHERE run_id=? AND idem LIKE 'timer-note:%' ORDER BY rowid",runId);
+      for (const line of lines) if (!text.split("\n").includes(line.text) && line.target && (line.target===target || place && placeOf(line.target)===place) &&
+        !this.#s.rows("SELECT 1 FROM outbox WHERE run_id=? AND target=? AND authored=1 AND instr(text,?)>0 AND status IN ('pending','sent','reconciling','draft') LIMIT 1",runId,target,line.text).length)
+        text+="\n"+line.text;
+    }
     this.#s.sql.exec(
       "INSERT OR IGNORE INTO outbox (idem, run_id, target, text, next_at, created_at, ask, review, continuation, interaction, reads, authored) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       idem,
@@ -315,19 +326,30 @@ export class Outbox implements Wakes {
 
   /** A setup confirmation can still be in flight after its run ends. Wait for delivery to its original audience. */
   #settleDisclosures(): void {
-    const due = this.#s.rows<{ idem: string; run_id: string; target: string | null; text: string }>(
-      "SELECT d.* FROM setup_disclosures d JOIN runs r ON r.id = d.run_id WHERE r.status != 'running'",
+    const due = this.#s.rows<{ idem: string; run_id: string; session_id:string; target: string | null; text: string }>(
+      "SELECT d.*,r.session_id FROM setup_disclosures d JOIN runs r ON r.id = d.run_id WHERE r.status != 'running' ORDER BY d.idem DESC",
     );
     for (const row of due) {
+      if (!this.#s.rows("SELECT 1 FROM setup_disclosures WHERE idem=?",row.idem).length) continue;
       const place = placeOf(row.target);
-      const replies = this.#s.rows<{ status: string; target: string }>(
-        "SELECT status, target FROM outbox WHERE run_id = ? AND authored = 1 AND ask IS NULL AND review IS NULL",
+      const note=row.idem.startsWith("timer-note:");
+      const replies = this.#s.rows<{ status: string; target: string; text:string }>(
+        "SELECT status, target,text FROM outbox WHERE run_id = ? AND authored = 1 AND ask IS NULL AND review IS NULL",
         row.run_id,
-      ).filter(reply => row.target === reply.target || (place !== undefined && placeOf(reply.target) === place));
+      ).filter(reply => (!note || reply.text.includes(row.text)) && (row.target === reply.target || (place !== undefined && placeOf(reply.target) === place)));
       const sent = replies.some(reply => reply.status === "sent");
       if (!sent && replies.some(reply => ["pending", "draft", "reconciling"].includes(reply.status))) continue;
       this.#s.transaction(() => {
-        if (row.target && !sent) {
+        if (row.target && !sent && note) {
+          this.enqueue(row.idem,row.session_id,row.run_id,row.text,undefined,undefined,{target:row.target,private:true});
+        } else if (row.target && !sent) {
+          const noteId=row.idem.replace(/^timer-setup:/,"timer-note:");
+          const line=this.#s.rows<{text:string}>("SELECT text FROM setup_disclosures WHERE idem=? AND target=? AND run_id=?",noteId,row.target,row.run_id)[0];
+          if (line) {
+            this.enqueue(row.idem,row.session_id,row.run_id,row.text+"\n"+line.text,undefined,undefined,{target:row.target,private:true});
+            this.#s.sql.exec("DELETE FROM setup_disclosures WHERE idem IN (?,?)",row.idem,noteId);
+            return;
+          }
           const now = Date.now();
           this.#s.sql.exec("INSERT OR IGNORE INTO outbox (idem, target, text, private, next_at, created_at) VALUES (?, ?, ?, 1, ?, ?)", row.idem, row.target, row.text, now, now);
         }
@@ -423,8 +445,9 @@ export class Outbox implements Wakes {
           this.#s.sql.exec("UPDATE outbox SET text = ? WHERE id = ? AND status = 'pending'", text, row.id);
           row.text = text;
         }
-        if (String(row.idem).startsWith("reminder_confirm:")) {
-          const how = await this.#b.confirmGate(String(row.idem)).catch(() => "plain" as const);
+        const timerStatus = String(row.idem).startsWith("timer-read-paused:");
+        if (timerStatus || String(row.idem).startsWith("reminder_confirm:")) {
+          const how = await this.#b.confirmGate(String(row.idem)).catch(() => timerStatus ? "void" as const : "plain" as const);
           if (how === "void") {
             // (An attempt begun and never heard of keeps that, whatever ended it: whether it arrived is not known. Decided
             // once, for the outbox's own record and the notice's alike.)

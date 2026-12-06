@@ -31,6 +31,7 @@ export interface ToolHost {
   listTimers(): unknown;
   cancelTimer(id: string): unknown;
   /** The setter's reply agreeing to a reminder's notice (RFC #257 §24.5.4): the system settles which notice, and grants exactly what it showed. */
+  requestTimerPrompt(call:string,timer:string|null,repo:string|null): Promise<unknown>;
   confirmReminder(notice?: string): Promise<unknown>;
   /** Hands a piece of work to one of the workers this run has. */
   /** (`attach`: messages of this conversation, by their refs, whose words the worker is to be given beside the brief.) */
@@ -115,6 +116,12 @@ export const RESOLVE_REVIEW_TARGETS: ToolDefinition = tool(
 export const REVIEW_ACK_GUIDANCE = "After handing over all selected PRs, send one brief acknowledgement in your own words with send_message, then finish. The system sends the combined result separately.";
 export const FEISHU_REVIEW_GUIDANCE = "In Feishu a request to review a PR (review 下, 仔细 review, 在 PR 里 comment) means hand it to a worker offering review_pr and post the review. For a context-dependent target or short follow-up to a review request, call resolve_review_targets first, even if an older PR is the only one visible in your transcript. The tool can check newer messages from this conversation. Use hand_over with one of the workers listed for review_pr, repository and review_pr once per selected PR. A github_api skim cannot complete the review. A formal Approve or Request changes vote is proposed with github_api in the requester's own name. If the choice among nearby PRs is unclear ask which, and keep explicit private feedback in chat. An open, merged or closed PR is eligible. For a bare number or a repository supplied after a clarification, use only the targets resolve_review_targets verifies. If it asks for the repository, ask the requester once. If every handover is refused, explain it once. Keep individual failures out of the acknowledgement. " + REVIEW_ACK_GUIDANCE;
 
+export const REQUEST_TIMER_PROMPT = tool(
+  "request_timer_confirmation",
+  "When the person who set a timer asks to restore a paused repository read or asks for a fresh confirmation, request a new confirmation in this conversation. This grants nothing. Use confirm_reminder only for their later agreement to a delivered prompt. If more than one timer or repository matches, ask which one.",
+  { timer: {...nullable("string"),description:"Timer ID from list_timers, or null when unambiguous."},
+    repository:{...nullable("string"),description:"Repository owner/name, or null when unambiguous."} },
+);
 export const LIST_REPO_WATCHES: ToolDefinition = tool(
   "list_repo_watches",
   "Say which GitHub repositories this group chat watches for new issues and pull requests (see github_watch_repo), when someone here asks. You give nothing: the system says the list here itself, as it stands when it is sent, so do not repeat it or guess at it.",
@@ -369,6 +376,8 @@ function route(host: ToolHost, call: ToolCall, a: Record<string, any>): unknown 
       return host.listTimers();
     case "cancel_timer":
       return host.cancelTimer(text(a.id, "id", 200));
+    case "request_timer_confirmation":
+      return host.requestTimerPrompt(call.call_id,a.timer == null ? null : text(a.timer,"timer",200),a.repository == null ? null : text(a.repository,"repository",200).toLowerCase());
     case "confirm_reminder":
       return host.confirmReminder(typeof a.notice === "string" && a.notice.trim() !== "" ? a.notice.trim() : undefined);
     case "hand_over": {

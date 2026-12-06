@@ -1,3 +1,4 @@
+import { timerDetailRef } from "../src/timer-console-index";
 import {
   useAuthorizationWait, chats, useGithubLending, usePersonalHandoff, useDraftPull, usePullUndo, useGroupLink,
   useReviewRequests, useProposalReplies,
@@ -3088,6 +3089,7 @@ describe("reminding people where several talk", () => {
       model.replies(step(String(n), true), [say("")]);
       await fire();
       expect(last()).toBe(String(n));
+      expect(here.heard().filter(line => line === "定时任务：下一个数")).toHaveLength(1);
     }
     model.replies(step("4，数完啦。", false, [ann.openId]), [say("")]);
     await fire();
@@ -7491,9 +7493,9 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       expect(notice).not.toMatch(/old internal note|内部说明|github_read|编号/);
     });
 
-    it("allows a neutral status when an old reminder pauses and no notice can be sent", async () => {
+    it("sends one neutral status when an old reminder pauses without a confirmable repository", async () => {
       const { group } = await member("reminder-unavailable");
-      model.replies([sets()], [say("")]);
+      model.replies([sets("每周项目状态")], [say("")]);
       await group.says(`每天检查 ${PRIVATE} 的 issue`);
       await rowsOf(group.stub, "UPDATE timers SET delegation = json_remove(delegation, '$.grants')");
       world.repos.delete(PRIVATE);
@@ -7502,9 +7504,115 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       expect(await pendingsOf(group.stub)).toEqual([]);
       expect(await rowsOf(group.stub, "SELECT id FROM outbox WHERE idem LIKE 'reminder_confirm:%'")).toEqual([]);
       const feedback = String(toolOutputs()[0].error);
-      expect(feedback).toContain("If nothing was read, say the scheduled check could not run");
-      expect(feedback).toContain("Omit repository and account details");
-      expect(feedback).not.toMatch(/already asked|already queued|say nothing/i);
+      expect(feedback).toContain("Do not send another status or confirmation request");
+      const notices=()=>group.heard().filter(text=>text.includes("等权限可用后确认恢复"));
+      expect(notices()).toHaveLength(1);
+      expect(notices()[0]).toContain("每周项目状态");
+      expect(notices()[0]).not.toContain(PRIVATE);
+      model.replies([reads({ repo: PRIVATE, what: "issue", number: 7 })], [say("")]);
+      await fire(group.stub);
+      expect(notices()).toHaveLength(1);
+    });
+
+    it("sends a fresh timer status after a previous shared notice was voided before delivery", async () => {
+      const {group}=await member("reminder-void-status");
+      model.replies([sets("每周状态")],[say("")]);
+      await group.says(`每天检查 ${PRIVATE} 的 issue`);
+      await rowsOf(group.stub,"UPDATE timers SET delegation=json_remove(delegation,'$.grants')");
+      world.repos.delete(PRIVATE);
+      world.messagesHeld=true;
+      const attempt=async()=>{
+        model.replies([reads({repo:PRIVATE,what:"issue",number:7})],[say("")]);
+        await fire(group.stub);
+      };
+      await attempt();
+      expect(await rowsOf(group.stub,"SELECT idem FROM outbox WHERE idem LIKE 'timer-read-paused:%'")).toHaveLength(1);
+      const statusMeta=()=>rowsOf(group.stub,"SELECT key FROM meta WHERE key LIKE 'timer_status_notice:%'");
+      expect(await statusMeta()).toHaveLength(1);
+      await rowsOf(group.stub,"UPDATE outbox SET status='void' WHERE idem LIKE 'timer-read-paused:%'");
+      expect(await statusMeta()).toHaveLength(0);
+      world.messagesHeld=false;
+      await attempt();
+      expect(await rowsOf(group.stub,"SELECT status FROM outbox WHERE idem LIKE 'timer-read-paused:%' ORDER BY id")).toEqual([{status:"void"},{status:"sent"}]);
+      expect(group.heard().filter(line=>line.includes("等权限可用后确认恢复"))).toHaveLength(1);
+    });
+
+    it("combines three unavailable reads into one timer status and names only repositories visible on delivery", async () => {
+      const { ann, group } = await member("reminder-status-episode");
+      const third = "acme/episode-third";
+      const original = {...world.repos.get(PRIVATE)!, id:1035, full_name:third, members:[ann.account]};
+      world.repos.set(third,original);
+      const repositories = [PRIVATE, VAULT, third];
+      model.replies([sets("每周项目状态", 86400, repositories)], [say("")]);
+      await group.says(`每天检查 ${repositories.join("、")} 的 issue`);
+      await rowsOf(group.stub,"UPDATE timers SET delegation=json_remove(delegation,'$.grants')");
+
+      for (const repo of repositories) world.repos.delete(repo);
+      world.messagesHeld = true;
+      model.replies(...repositories.map(repo => [reads({repo,what:"issue",number:7})]),[say("")]);
+      await fire(group.stub);
+      const status = () => rowsOf(group.stub,"SELECT idem,status FROM outbox WHERE idem LIKE 'timer-read-paused:%'");
+      expect(await status()).toHaveLength(1);
+      expect(await rowsOf(group.stub,"SELECT key FROM meta WHERE key LIKE 'reminder_pause:%'")).toHaveLength(3);
+      world.repos.set(third,{...original,private:false,visibility:"public"});
+      world.messagesHeld = false;
+      await rowsOf(group.stub,"UPDATE outbox SET next_at=0 WHERE idem LIKE 'timer-read-paused:%'");
+      await rest(group.stub);
+      const lines = group.heard().filter(line => line.includes("等权限可用后确认恢复"));
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain("每周项目状态");
+      expect(lines[0]).toContain(third);
+      expect(lines[0]).not.toContain(PRIVATE);
+      expect(lines[0]).not.toContain(VAULT);
+    });
+
+    it.each(["live","expired"])("the original setter can replace a %s chat prompt and only a reply to the new message grants the read", async (state) => {
+      const {group} = await member("fresh-timer-question-"+state);
+      model.replies([sets()], [say("")]);
+      await group.says(`每天检查 ${PRIVATE} 的 issue`);
+      await rowsOf(group.stub,"UPDATE timers SET delegation=json_remove(delegation,'$.grants')");
+      model.replies([reads({repo:PRIVATE,what:"issue",number:7})],[say("")]);
+      await fire(group.stub);
+      const [old]=await pendingsOf(group.stub);
+      expect(old.delivered).toBeDefined();
+      if (state==="expired") await rowsOf(group.stub,"UPDATE meta SET value=json_set(value,'$.delivered.at',1) WHERE key=?","reminder_confirm:"+old.id);
+      model.replies([call("request_timer_confirmation",{timer:null,repository:null})],[say("")]);
+      await group.says("麻烦再发一次确认，我想让这个提醒重新检查。");
+      const prompts=await pendingsOf(group.stub);
+      expect(prompts.find(p=>p.id===old.id)?.state).toBe("void");
+      const fresh=prompts.filter(p=>p.state==="asked");
+      expect(fresh).toHaveLength(1);
+      expect(fresh[0].delivered?.subject).toBeTruthy();
+      expect(JSON.parse(await delegationOf(group.stub)).grants).toBeUndefined();
+      model.replies([call("confirm_reminder",{notice:null})],[say("")]);
+      await group.replies(old.delivered.subject.replace("feishu:message:",""),"我同意恢复读取");
+      expect(group.heard().some(text=>text.includes("请直接回复那条消息") || text.includes("reply directly to that message"))).toBe(true);
+      expect(JSON.parse(await delegationOf(group.stub)).grants).toBeUndefined();
+      model.replies([call("confirm_reminder",{notice:null})],[say("")]);
+      await group.replies(fresh[0].delivered.subject.replace("feishu:message:",""),"确认，按这条消息写的恢复读取");
+      expect(JSON.parse(await delegationOf(group.stub)).grants[0]).toMatchObject({repo:PRIVATE,basis:{kind:"personal"}});
+    });
+
+    it("restores a private repository read from the original setter's current personal authorization", async () => {
+      const chat = "console-personal-timer", {ann,group} = await member(chat);
+      model.replies([sets()], [say("")]);
+      await group.says(`每天检查 ${PRIVATE} 的 issue`);
+      const [{id}] = await rowsOf(group.stub,"SELECT id FROM timers");
+      await rowsOf(group.stub,"UPDATE timers SET delegation=json_remove(delegation,'$.grants')");
+      const ref = await timerDetailRef(TENANT+":chat:"+chat,id);
+      const url = "https://agent.test/v1/agents/"+TENANT+"/workflows/"+ref;
+      const {api_key} = await registry().createTenant(TENANT,TENANT);
+      const entry = {issuer:"feishu",realm:JSON.stringify([ann.who.chat_app_id,ann.who.tenant_key]),subject:ann.openId};
+      const headers = {Authorization:"Bearer "+api_key,"X-Aoa-Viewer":JSON.stringify({entry})};
+      const read = () => exports.default.fetch(new Request(url,{headers}));
+      const before = await (await read()).json<any>();
+      expect(before.read.repositories).toMatchObject([{repo:PRIVATE,resume:{basis:"personal",repoId:world.repos.get(PRIVATE)!.id}}]);
+      const item = before.read.repositories[0];
+      const res = await exports.default.fetch(new Request(url+"/timer-reads/"+item.resume.itemRef+"/resume",{method:"POST",
+        headers:{...headers,"If-Match":'"'+before.etag+'"',"Idempotency-Key":"personal-confirm"}, body:"{}"}));
+      expect(await res.json()).toEqual({state:"resumed"});
+      expect((await (await read()).json<any>()).read.repositories[0]).toMatchObject({repo:PRIVATE,state:"normal",resume:null});
+      expect(JSON.parse(await delegationOf(group.stub)).grants[0].basis).toMatchObject({kind:"personal",account:ann.account});
     });
 
     it("names the account being confirmed when the setter connects a different GitHub account", async () => {
@@ -8905,7 +9013,11 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       }
       await rest(group.stub);
       await rest(group.stub);
-      expect(group.heard()).toEqual([delivery === "silent" ? expect.stringContaining(`设置人的 GitHub 授权读 ${PRIVATE}`) : confirmation]);
+      const [timer]=await rowsOf(group.stub,"SELECT note FROM timers");
+      const messages=group.heard();
+      expect(messages).toHaveLength(1);
+      expect(messages[0]).toContain(delivery==="silent" ? `设置人的 GitHub 授权读 ${PRIVATE}` : confirmation);
+      expect(messages[0]).toContain(timer.note);
       expect(await rowsOf(group.stub, "SELECT * FROM setup_disclosures")).toEqual([]);
     });
 
@@ -10280,6 +10392,7 @@ describe("asking for reviews in a person's name, and a timer doing it as whoever
     expect(notice).toContain(`读 ${PRIVATE}`);
     expect(notice).toContain("#5");
     expect(notice).toContain("请求 review");
+    expect(notice.split("\n").at(-1)).toBe("定时任务：看 PR 并安排 reviewer");
     expect(toolOutputs()[0].disclose).toContain(notice);
   });
 

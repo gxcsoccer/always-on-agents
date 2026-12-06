@@ -1,8 +1,9 @@
+import { throttledWrite } from "./github-rate-limit";
 import type { Env } from "../env";
 import { isCommitId } from "../git-object-id";
 import { githubFetch } from "./github-call";
 import type { OperationRequest, GitHubOperation } from "./github-operation";
-import type { OperationReceipt, WriteTicket } from "./github-approved-write";
+import type { OperationReceipt, SendAttempt, WriteTicket } from "./github-approved-write";
 import { getWith, type Get } from "./github-reviewers";
 
 type Signed = Extract<GitHubOperation, { kind: "signed" }>;
@@ -344,14 +345,14 @@ export async function sendSigned(
   input: SignedInput,
   stillLive?: () => Promise<boolean>,
   accepted?: () => void,
-): Promise<OperationReceipt> {
+): Promise<SendAttempt> {
   const get = getWith(token);
   if (
     !(await signedStands(get, r, input)) ||
     (stillLive && !(await stillLive())) ||
     Date.now() >= t.until
   )
-    return { state: "refused", why: "the approved commit, branch or grant changed" };
+    return { state: "not_sent", why: "the approved commit, branch or grant changed" };
   try {
     const response = await githubFetch(
       "https://api.github.com/graphql",
@@ -368,9 +369,11 @@ export async function sendSigned(
       },
       { entry: "sandbox", credential: t.credential },
     );
-    if ([400, 401, 403, 404, 409, 422, 429].includes(response.status))
+    const data = await response.json().catch(() => null) as any;
+    const throttle = throttledWrite(response, data);
+    if (throttle) return throttle;
+    if ([400, 401, 403, 404, 409, 422].includes(response.status))
       return { state: "refused", why: "GitHub refused the commit", status: response.status };
-    const data = (await response.json()) as any;
     const oid = data?.data?.createCommitOnBranch?.commit?.oid;
     if (response.ok && !data?.errors && r.op.kind === "signed" && isCommitId(oid, r.op.head.length)) {
       accepted?.();

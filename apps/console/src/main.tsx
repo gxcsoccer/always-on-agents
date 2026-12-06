@@ -5,6 +5,8 @@ import { workspacePageAgent, matchConsoleRoute } from "../../../src/web/console-
 import type { PlacesPage } from "../../../src/channel-directory-types";
 import {
   PlaceView,
+  PlaceLoading,
+  DirectoryRetry,
   DirectoryNotice,
   DirectoryScope,
   useDirectoryPage,
@@ -13,7 +15,7 @@ import {
 import { ChatIdentityPanel } from "./ChatIdentityPanel";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Dialog } from "radix-ui";
-import { ConversationPage, FormPage } from "./ui/templates";
+import { ConversationPage, FormPage, ListPage } from "./ui/templates";
 import { WorkbenchIcon } from "./components/WorkbenchIcon";
 import avatar from "../../../brand/avatars-blob/png/manbo.png";
 import "../../../brand/spec/moon.css";
@@ -21,6 +23,7 @@ import "./style.css";
 import "./components/components.css";
 import { Button, Panel, PanelRow } from "./ui";
 import { Chat, type Message } from "./Chat";
+import { GroupRoom, useGroupList, GroupListRows } from "./GroupRoom";
 import { WorkspaceChannels } from "./workspace";
 import { RunDetails, WorkReceipt } from "./RunDetails";
 import {
@@ -415,8 +418,11 @@ export function App() {
   const workflowsPage = route?.page === "workflows";
   const worksPage = route?.page === "works";
   const base = agent ? "/a/" + agent.id : "";
+  const scopedList = !route?.id && params.has("place") && (worksPage || workflowsPage);
   const directoryRoute = !!agent && route?.page === "chat" && (params.has("places") || params.has("place"));
-  const directoryCursor = directoryRoute ? params.get("directoryPage") || undefined : undefined;
+  const group = useGroupList({agent:agent?.id ?? "", viewer:viewer?.email ?? "", params, expired:refreshIdentity},
+    scopedList && agent ? params.get("place") : null, worksPage ? "works" : "workflows");
+  const directoryCursor = directoryRoute || scopedList ? params.get("directoryPage") || undefined : undefined;
   const directory = useDirectoryPage<PlacesPage>(
     viewer?.email,
     agent && !inSettings
@@ -428,7 +434,9 @@ export function App() {
     refreshIdentity,
   );
   const places = directory.data?.items ?? [];
-  const placeId = directoryRoute ? params.get("place") : null;
+  const placeId = directoryRoute || scopedList ? params.get("place") : null;
+  const groupRun = worksPage && group.ready ? group.works.data?.items.find(item =>
+    sameRun(item.run, {scope:params.get("scope") ?? "", turn_id:params.get("turn") ?? ""})) : undefined;
   const directoryIndex = directoryRoute && placeId === null;
   const roomPath = (id: string) => placePath(base, directoryCursor, id);
   const rooms = workspaceRooms(agent, places, roomPath);
@@ -637,6 +645,23 @@ export function App() {
           )}
           {missingAgent && agent ? (
             <section className="page"><MissingPage workspace={agent.id} /></section>
+          ) : agent && scopedList ? (
+            <ListPage headline={group.ready ? (worksPage ? "工作" : "工作流") : null}
+              toolbar={{
+                navigation,
+                context: group.place?.name,
+                action: <Action onClick={() => navigate(group.path("messages"))}>返回{group.place?.name || "会话"}</Action>,
+              }}
+              detail={groupRun?.run && <RunDetails agent={agent.id} target={groupRun.run} works={[]} context={groupRun.title}
+                  close={() => navigate(group.path("works", undefined, group.cursor))}
+                  onExpired={refreshIdentity} now={Date.now()} />}>
+              {group.lost ? <MissingPage workspace={agent.id} /> : group.failure ? (
+                <p role="alert">暂时无法读取群内记录。 <DirectoryRetry read={group.failure} /></p>
+              ) : !group.ready ? <PlaceLoading /> : <>
+                <GroupListRows list={group} section={worksPage ? "works" : "workflows"} navigate={navigate} />
+
+              </>}
+            </ListPage>
           ) : agent && directoryRoute ? (
             placeId !== null ? (
               <ConversationPage>
@@ -648,6 +673,11 @@ export function App() {
                   navigation={navigation}
                   expired={refreshIdentity}
                   unavailable={() => openDirectory()}
+                  renderGroup={place => (
+                    <GroupRoom place={place} agent={agent.id} name={agent.name}
+                      viewer={viewer.email} params={params} navigation={navigation}
+                      navigate={navigate} expired={refreshIdentity} />
+                  )}
                 />
               </ConversationPage>
             ) : (
@@ -850,7 +880,7 @@ export function App() {
                 agent={agent}
                 active={privateChat}
                 target={
-                  params.get("turn") && params.get("scope")
+                  privateChat && params.get("turn") && params.get("scope")
                     ? { turn_id: params.get("turn")!, scope: params.get("scope")! }
                     : undefined
                 }

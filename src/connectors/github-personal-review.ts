@@ -1,8 +1,9 @@
+import { throttledWrite } from "./github-rate-limit";
 import { restrictedSource } from "./github-review-source";
 import { githubFetch } from "./github-call";
 import { getWith, type Get } from "./github-reviewers";
 import type { OperationRequest } from "./github-operation";
-import type { OperationReceipt, WriteTicket } from "./github-approved-write";
+import type { OperationReceipt, SendAttempt, WriteTicket } from "./github-approved-write";
 
 export type ReviewRequest = Extract<OperationRequest["op"], { kind: "review" }>;
 export type ReviewArgs = {
@@ -113,9 +114,9 @@ export async function sendPersonalReview(
   op: ReviewRequest,
   t: WriteTicket,
   accepted?: () => void,
-): Promise<OperationReceipt> {
+): Promise<SendAttempt> {
   if (t.credential !== "personal" || r.installation || t.account !== r.personal?.account)
-    return { state: "refused", why: "only the approved human reviewer can cast this vote" };
+    return { state: "not_sent", why: "only the approved human reviewer can cast this vote" };
   try {
     const response = await githubFetch(
       "https://api.github.com/repos/" + r.repo + "/pulls/" + r.number + "/reviews",
@@ -142,7 +143,9 @@ export async function sendPersonalReview(
         reviewId: (result as { id: number }).id,
       };
     }
-    if ([400, 401, 403, 404, 405, 409, 410, 422, 429].includes(response.status))
+    const throttle = throttledWrite(response, result);
+    if (throttle) return throttle;
+    if ([400, 401, 403, 404, 405, 409, 410, 422].includes(response.status))
       return {
         state: "refused",
         status: response.status,

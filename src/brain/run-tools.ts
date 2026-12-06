@@ -1,3 +1,4 @@
+import { requestTimerPrompt } from "./console-timer";
 import type { WorkflowWords } from "./workflow-chat-view";
 import { declaredSchedule, githubChangeProbe, prepareGithubTriggers, triggerMode, type GithubTriggers } from "../connectors/github-trigger-dispatch";
 import { checkLowApproval } from "./github-low-approvals";
@@ -28,12 +29,12 @@ import { observeReminder } from "../connectors/github-reminder-authority";
 import { personalProof, readDiscussion, readingIdentity, reminderGrant } from "../connectors/github-read";
 import { standsInChat } from "../connectors/feishu-docs";
 import { firingItemOf, noteFiringItem } from "./basis";
-import { answered, openHere, queueNotice, cancelTimer, confirm as confirmItem, pause as pauseItem, noticeIdem as confirmIdem, openFor as openConfirm, pendingKey, sameItem } from "./reminder-confirm";
+import { answered, pauseNotice, queuePausedStatus, openHere, queueNotice, cancelTimer, confirm as confirmItem, pause as pauseItem, noticeIdem as confirmIdem, openFor as openConfirm, pendingKey, sameItem } from "./reminder-confirm";
 import { type PlatformStanding, UNVERIFIABLE_REQUEST, basisHolds, basisOf, freeze, pinBasis, pinsAt, pinsOf, resolveBasis } from "./basis";
 import { AS_HEARD, type Delegation, type Mark, delegationOf, delegationStands, firingOf, firingStands, markNow, markNowOf, markOf, noteMarks, sayLapsed, sayOnScope, tellOnce, toSync, usedWell, writesStand, keptAnchorsHold } from "./delegation";
 import { standingOfMark } from "./revisions";
 import { type WorkEnd, workIs } from "./work";
-import { connector, isOn, type ConnectorTool, type Waiting, isSettled, isWaiting } from "../connectors";
+import { connector, connectorForTool, isOn, type ConnectorTool, type Waiting, isSettled, isWaiting } from "../connectors";
 import type { ReminderGrant, WriteTuple } from "../connectors/types";
 
 import type { Env } from "../env";
@@ -41,6 +42,7 @@ import { pinnedReview, type Worker } from "../workers/types";
 import { chainLevels, scopeName, type Target } from "../events";
 import { type History, readsHistory } from "./history";
 import type { Outbox } from "./outbox";
+import { inputAuthority } from "./turn-runs";
 import { placeOf, type Reminders } from "./reminders";
 import { MAX_LOADED_INDEX, MAX_LOADED_INSTRUCTIONS } from "./prompt";
 import { ItemPaused, NotKnownYet } from "./tasks";
@@ -62,6 +64,7 @@ export const READ_OUTSIDE = "this run has read text from outside through a tool.
 
 /** What a run's tools need from the Brain they are part of. */
 export interface RunToolsHost {
+  timerIndexChanged?(): void;
   readonly env: Env;
   workflow?(event: InboxRow, call: string, words: WorkflowWords): Promise<unknown>;
   /** Tells the registry where this conversation stands on the messages it holds something of, as far as it can now (see syncHolders). */
@@ -321,16 +324,24 @@ export class RunTools {
     if (!d) return;
     // Kept paused (a definite difference): whatever is or is not asked now, it is not read again until confirmed.
     pauseItem(this.#s, timer, paused.repo, paused.why, paused.source);
-    if (openConfirm(this.#s, timer, paused.repo)) return;
+    const already = () => {
+      const n = pauseNotice(this.#s,timer,paused.repo);
+      return !!openConfirm(this.#s,timer,paused.repo) || !!n && (n.delivered || n.status==="sent" || n.neutral && n.status==="pending");
+    };
+    if (already()) return;
     const identity = await readingIdentity(this.#b.env, this.#s.scope(), paused.repo);
     const item = await reminderGrant(this.#b.env, this.#s.scope(), d.origin, d.person, d.place, paused.repo, identity);
-    if (typeof item !== "object") return;
     const firing = this.#b.requests.basis(run.id)[0]?.source_id;
     if (!firing) return;
     this.#s.transaction(() => {
       // (As it stands after those waits: the reminder not called off nor set again, and what it was set with standing.)
-      if (openConfirm(this.#s, timer, paused.repo)) return;
+      if (already()) return;
       if (this.#s.rows<{ status: string }>("SELECT status FROM timers WHERE id = ?", timer)[0]?.status === "cancelled" || delegationOf(this.#s, timer)?.created_at !== d.created_at || delegationStands(this.#s, timer, d.created_at) !== "live") return;
+      if (!d.place) return;
+      if (typeof item !== "object") {
+        queuePausedStatus(this.#s,this.#b.outbox,timer,paused.repo,run.session_id,d.place);
+        return;
+      }
       queueNotice(this.#s, this.#b.outbox, { timer, made: d.created_at, setter: d.person, session_id: run.session_id, place: d.place, item, firing }, paused.why);
     });
   }
@@ -339,6 +350,9 @@ export class RunTools {
     await this.#pauseItem(run, timer, paused).catch(() => undefined);
     const pending = openConfirm(this.#s, timer, paused.repo);
     const status = pending && this.#s.rows<{ status: string }>("SELECT status FROM outbox WHERE idem = ?", confirmIdem(pending.id))[0]?.status;
+    const previous=pauseNotice(this.#s,timer,paused.repo);
+    if (!pending && previous && (previous.delivered || previous.status==="sent" || previous.status==="pending"))
+      return "A fixed status notice is queued or has already reached the original place. Do not send another status or confirmation request. Continue any unaffected items.";
     if (!pending || (!pending.delivered && status !== "pending" && status !== "sent")) {
       return "No notice is queued or known to have been delivered. Give one neutral status line about what could be read. If nothing was read, say the scheduled check could not run. Omit repository and account details and do not ask for confirmation.";
     }
@@ -368,6 +382,13 @@ export class RunTools {
     const own = [...said].reverse().find((each) => facts(each).repliesTo !== undefined) ?? said.at(-1);
     if (!own) return { ok: false, note: `${nothing}.` };
     const found = answered(this.#s, acting.person, run.session_id, place, { ...facts(own), ...(notice !== undefined ? { notice } : {}) });
+    if (found === "newer_delivered" || found === "newer_pending") {
+      const mark = markNow(this.#s, own);
+      if (!mark || standingOfMark(this.#s, mark) !== "stands" || !place) return {ok:false, note:nothing};
+      const message = this.#b.outbox.notice(found === "newer_delivered" ? "timerNewerPrompt" : "timerPendingPrompt",run.session_id);
+      this.#b.outbox.notify("timer-prompt-replaced:"+own.source_id,run.session_id,null,message,undefined,{target:own.reply_to ?? place});
+      return {ok:false, state:found, note:"The person has been told to reply to the new confirmation. Do not send a second notice."};
+    }
     if (found === "none") return { ok: false, note: `There is no notice of a reminder here, waiting for this person to confirm, that this message answers (already answered, out of date, not theirs, or not yet delivered when they wrote); ${nothing}.` };
     if (found === "which") {
       // (The ones this message could mean, in the order they were delivered; each shown only as far as the one guard on
@@ -377,6 +398,7 @@ export class RunTools {
       for (const [at, each] of candidates.entries()) open_notices.push((await this.#b.noticeShowable(each.id).catch(() => false)) ? { notice: each.id, position: at + 1, repo: each.item.repo, repo_id: each.item.repo_id } : { notice: each.id, position: at + 1, details: "hidden" });
       return { ok: false, open_notices, note: `More than one notice of a reminder here waits for this person's confirmation. If their message makes plain which one they mean (position is the order they were sent in), call this again with that notice's id; if you are not sure, ask them which; ${nothing} so far.` };
     }
+    if (found.requestedBy?.includes(own.source_id)) return {ok:false,note:"The request for a fresh prompt cannot confirm it. The setter must reply after delivery."};
     const mark = markNow(this.#s, own);
     if (!mark) return { ok: false, note: `The message this would rest on was taken back or changed; ${nothing}.` };
     // Where several people talk: a chat of the organisation's own, with them still in it, now (as the notice was shown).
@@ -864,6 +886,10 @@ export class RunTools {
           const asked = this.#b.reminders.asked(run.id);
           const kept = asked ? JSON.stringify({ ...asked, ...(stopAfterReminding && repeat !== null ? { stop_after_reminding: true } : {}) }) : null;
           sql.exec("INSERT INTO timers (id, due_at, every_s, session_key, note, data, created_at, delegation) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", id, Date.now() + delaySeconds * 1_000, repeat, session.session_key, note, kept, Date.now(), made ? JSON.stringify(made) : null);
+          if (this.#s.scope().kind === "user" || this.#s.scope().kind === "chat") {
+            this.#s.setMeta("timer_index_pending:" + id, id);
+            if (!this.#s.meta("timer_index_retry")) this.#s.setMeta("timer_index_retry", "1");
+          }
           if (probe) sql.exec("INSERT INTO timer_probes(timer,resource) VALUES (?,?)", id, JSON.stringify(probe));
           // (Where word of those messages being taken back is to reach this conversation: told to the registry, owed until it has it.)
           if (made) toSync(this.#s, [...made.made_from, ...(made.writes ?? []).flatMap((each) => each.marks)].map((each) => each.subject));
@@ -871,6 +897,32 @@ export class RunTools {
           // Where it was set: where it speaks when it fires, wherever the conversation has gone by then.
           // (Of a run with no place of its own kept, where its messages go; of one that has none at all, none: it is not thereby one from before.)
           sql.exec("INSERT OR IGNORE INTO timer_where (timer_id, target) SELECT ?1, COALESCE((SELECT target FROM run_place WHERE run_id = ?2), CASE WHEN NOT EXISTS (SELECT 1 FROM run_place WHERE run_id = ?2) THEN (SELECT target FROM sessions WHERE id = ?3) END)", id, run.id, run.session_id);
+          const target = this.#s.rows<{target:string|null}>("SELECT target FROM timer_where WHERE timer_id=?",id)[0]?.target;
+          const place = placeOf(target);
+          const inputs = this.#b.requests.basis(run.id);
+          const people = inputs.map(event => {
+            if (event.kind !== "message" || !event.principal) return null;
+            const principal = JSON.parse(event.principal);
+            const samePlace = target && (event.reply_to === target || (place && placeOf(event.reply_to) === place));
+            if (principal.kind !== "human" || !principal.id || !samePlace) return null;
+            const data = JSON.parse(event.data ?? "{}");
+            if (data.card) return null;
+            return {
+              person: JSON.stringify([event.source,principal.id]),
+              entry: inputAuthority({...event,principal,data,text:event.text ?? undefined,
+                reply_to:event.reply_to ? JSON.parse(event.reply_to) : undefined},this.#s.scope()).entry,
+            };
+          });
+          const person = people[0];
+          const humanSetup = person && people.every(each => each?.person === person.person);
+          if (!made && humanSetup && person.entry && people.every(each => JSON.stringify(each?.entry) === JSON.stringify(person.entry)))
+            this.#s.setMeta("timer_creator:"+id,JSON.stringify(person.entry));
+          // Only a person setting a timer gets a setup confirmation. An autonomous next step has nobody to confirm to.
+          if (made || humanSetup) {
+            const noteLine = this.#b.outbox.notice("timerSetupNote",run.session_id).replace("{note}",()=>note);
+            sql.exec("INSERT INTO setup_disclosures(idem,run_id,target,text) SELECT ?,?,target,? FROM timer_where WHERE timer_id=?",
+              "timer-note:"+id,run.id,noteLine,id);
+          }
           // Keep the fallback with the timer so an interrupted tool call returns the same disclosure.
           if (made) {
             const facts: string[] = [];
@@ -888,12 +940,16 @@ export class RunTools {
           }
         });
       }
+      if (this.#s.meta("timer_index_pending:" + id)) this.#b.timerIndexChanged?.();
       // A replayed call set nothing new: it is told when the timer it set fires next, or, if
       // that timer has fired for the last time or been cancelled since, that it will not.
       const stored = this.#s.rows<{ due_at: number; status: string }>("SELECT due_at, status FROM timers WHERE id = ?", id)[0];
       if (stored.status !== "active") return { ok: true, id, status: stored.status };
-      const disclosure = this.#s.rows<{ text: string }>("SELECT text FROM setup_disclosures WHERE idem = ? AND run_id = ?", `timer-setup:${id}`, run.id)[0];
-      return { ok: true, id, fires_at: new Date(stored.due_at).toISOString(), ...(disclosure ? { disclose: `Include these facts in your confirmation to the requester, in your own words: ${disclosure.text}` } : {}) };
+      const facts = this.#s.rows<{text:string}>(
+        "SELECT text FROM setup_disclosures WHERE run_id=? AND idem IN (?,?) ORDER BY CASE idem WHEN ? THEN 0 ELSE 1 END",
+        run.id, `timer-setup:${id}`, `timer-note:${id}`, `timer-setup:${id}`,
+      ).map(row => row.text).join("\n");
+      return { ok: true, id, fires_at: new Date(stored.due_at).toISOString(), ...(facts && { disclose: `Include these facts in your confirmation to the requester: ${facts}` }) };
     };
 
     // One item of a proposal (design §2 R3): this run's open proposal (not yet carried by a message), merged by pull
@@ -1168,7 +1224,7 @@ export class RunTools {
               // (Noted with the firing's acting basis, as granted: what carries the proposal goes out only while it stands.)
               if (!("error" in made)) noteFiringItem(this.#s, `firing:${run.id}`, acting.delegated.timer, acting.delegated.made, firingItemOf(granted));
               return made;
-            } }), callId: key, sessionKey: String(session.session_key), run: run.id, turnId: this.#s.turns?.from("run", run.id), waits: (interaction) => this.#b.requests.waitsOn(interaction), stillWaits: (request) => this.#b.requests.isWaiting(run.session_id, request), relied: (from, index) => void (from === "said" ? named : relied).add(index), protectRead: under => this.#b.requests.noteSource(run.id, { connector: acting.connector, ...under }), identified: (request, identity, under) => void (identified = { request, identity, under }), outcome: (word) => void (outcome = word), ...(carried ? { resuming: { generation: carried.generation, notAfter, githubOperation } } : {}), ...(after ? { after: { work: after.task, until: after.until, ...(after.on ? { on: after.on } : {}), ...(after.seen ? { seen: after.seen } : {}), ...(after.conditions[name] ? { only_if: after.conditions[name] } : {}), ...(held?.result != null ? { done: true as const } : {}) } } : {}) }, given);
+            } }), callId: key, sessionKey: String(session.session_key), run: run.id, turnId: this.#s.turns?.from("run", run.id), waits: (interaction) => this.#b.requests.waitsOn(interaction), stillWaits: (request) => this.#b.requests.isWaiting(run.session_id, request), relied: (from, index) => void (from === "said" ? named : relied).add(index), protectRead: under => this.#b.requests.noteSource(run.id, { connector: connectorForTool(name), ...under }), identified: (request, identity, under) => void (identified = { request, identity, under }), outcome: (word) => void (outcome = word), ...(carried ? { resuming: { generation: carried.generation, notAfter, githubOperation } } : {}), ...(after ? { after: { work: after.task, until: after.until, ...(after.on ? { on: after.on } : {}), ...(after.seen ? { seen: after.seen } : {}), ...(after.conditions[name] ? { only_if: after.conditions[name] } : {}), ...(held?.result != null ? { done: true as const } : {}) } } : {}) }, given);
           } catch (err) {
             ended("exception");
             throw err;
@@ -1282,7 +1338,7 @@ export class RunTools {
             const byItem = acting.delegated && read ? acting.delegated.grants?.find((each) => `github:${each.repo_id}` === read.identity) : undefined;
             if (byItem && typeof result === "object" && result !== null && !("error" in result)) noteFiringItem(this.#s, `firing:${run.id}`, acting.delegated!.timer, acting.delegated!.made, firingItemOf(byItem));
             if (read && typeof result === "object" && result !== null && !("error" in result)) {
-              this.#b.requests.noteSource(run.id, { connector: acting.connector, tool: name, args: JSON.stringify(read.request), identity: read.identity, ...read.under });
+              this.#b.requests.noteSource(run.id, { connector: connectorForTool(name), tool: name, args: JSON.stringify(read.request), identity: read.identity, ...read.under });
             }
             // Words for the person alone: sent to them directly by the system, and not given to the model.
             if (typeof result === "object" && result !== null && "direct" in result) {
@@ -1561,6 +1617,24 @@ export class RunTools {
         })),
       }),
       cancelTimer: (id) => ({ ok: true, cancelled: cancelTimer(this.#s, id) }),
+      requestTimerPrompt: async (call, id, repo) => {
+        const acting = this.#b.actingFor(run.id);
+        const inputs = this.#b.requests.basis(run.id);
+        const place = this.#s.rows<{target:string|null}>("SELECT target FROM run_place WHERE run_id=?",run.id)[0]?.target;
+        const origin = placeOf(place);
+        if (!origin || !place || acting?.connector !== "feishu" || acting.delegated || !inputs.length ||
+          this.#b.requests.continuationOf(run.id) || !inputs.every(e => e.source === "feishu" && e.kind === "message" &&
+            JSON.parse(e.principal).kind === "human" && JSON.parse(e.principal).id === acting.person && !JSON.parse(e.data ?? "{}").card && placeOf(e.reply_to) === origin))
+          return {state:"forbidden"};
+        const entry = {issuer:"feishu",realm:JSON.stringify([acting.origin.app_id,acting.origin.tenant_key]),subject:acting.person};
+        const viewer = {tenant:this.#s.scope().tenant,entry,role:"member" as const};
+        const timers = id ? [{id}] : this.#s.rows<{id:string}>(`SELECT t.id FROM timers t JOIN sessions s ON s.session_key=t.session_key
+          WHERE s.id=? AND json_extract(t.delegation,'$.person')=? AND t.status IN ('active','done') ORDER BY t.created_at DESC LIMIT 2`,run.session_id,acting.person);
+        if (timers.length !== 1) return {state:timers.length ? "ambiguous_timer" : "unavailable"};
+        const state = await requestTimerPrompt(this.#b.env,this.#s,this.#b.outbox,viewer,timers[0].id,
+          {session:run.session_id, place, repository:repo, key:"chat:"+run.id+":"+call, requestedBy:inputs.map(e=>e.source_id)});
+        return typeof state === "object" ? {state:"rate_limited",retryAfter:state.retryAfter} : {state};
+      },
       confirmReminder: async (notice) => this.#confirmReminder(run, notice),
 
       handOver: async (callId, name, title, brief, options, continueFrom, replaces, then = [], attach = []) => {
@@ -1920,16 +1994,18 @@ export function eligibleSource(reads: Read[], acting: Acting | undefined, toolsO
   // An answer written from several things rests on all of them: none of them alone is its source,
   // whichever of them the person can still point at.
   const distinct = [...new Map(reads.map((each) => [`${each.connector}\u0000${each.identity}`, each])).values()];
-  if (distinct.length !== 1 || distinct[0].connector !== acting.connector) return undefined;
+  if (distinct.length !== 1) return undefined;
   const eligible = distinct.flatMap((each) => {
     const tool = tools.find((candidate) => candidate.name === each.tool);
+    // Older rows name the conversation. New rows name the owner of the tool offered here.
+    if (!tool || (each.connector !== acting.connector && each.connector !== connectorForTool(tool.name))) return [];
     let request: Record<string, unknown>;
     try {
       request = JSON.parse(each.args) as Record<string, unknown>;
     } catch {
       return [];
     }
-    return tool?.links && own.some((message) => tool.links!(message, request, kept)) ? [{ tool: each.tool, request, identity: each.identity }] : [];
+    return tool.links && own.some((message) => tool.links!(message, request, kept)) ? [{ tool: each.tool, request, identity: each.identity }] : [];
   });
   return eligible.length === 1 ? eligible[0] : undefined;
 }

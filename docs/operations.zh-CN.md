@@ -109,6 +109,10 @@ curl --fail-with-body -X POST "$PUBLIC_ORIGIN/v1/admin/tenants/$TENANT_ID/web-ow
 
 GitHub 授权详情的 `recentUses` 含使用时间 `at` 和运行引用 `run: {scope, turn_id}`。个人凭据实际用于业务读取或经批准的写入、且 GitHub 确认请求后，每轮运行记录一次。当前授权最多保留最近 20 轮，最长 30 天。打开详情时逐项核对运行的当前可见范围。过去未记录、已经清除或无权查看的运行不会出现。
 
+定时器详情 `workflows/{detailRef}` 的 `recentRuns` 按触发时间从新到旧排列，范围是该定时器在原会话中最近 20 次有记录的触发。多次触发合并到同一轮时只显示一次。每项含 `at`、`outcome` 和 `run`。有权打开运行面板时，`run` 含 `scope`、`turn_id`。普通提醒可以只有结果，`run` 为 `null`。和其他受众共享的运行会省略，没有留存记录时返回空数组。列表仍只展示 `lastRun`。
+
+GitHub 授权详情通过 `affects.workflows[]` 返回可见工作流的 `id` 和 `name`。可见的 `affects.timers[]` 还含 `detailRef`，用于打开 `workflows/{detailRef}?kind=timer`。无权查看的依赖统一用 `hasHiddenDependents: true` 表示。旧数据仍在建立索引时，`affects.incomplete: true` 表示之后再读可能看到更多条目。
+
 POST 和 DELETE 都要发送 `X-AOA-Web: 1` 和 `Content-Type: application/json`，浏览器提供与 `PUBLIC_ORIGIN` 一致的 `Origin`。继续按接口要求发送并发控制头，例如撤销授权和停止工作流所需的 `If-Match` 和 `Idempotency-Key`。会话缺失或过期返回 401，CSRF 校验失败返回 403，无权访问的 agent 或资源返回 404，当前来源未配置网页登录返回 503。可信后端继续在 `/v1/agents/{agent}` 使用 Bearer 和 `X-Aoa-Viewer`。使用网页会话时，服务端忽略客户端声明的访问身份和角色。
 
 ## 管理接口
@@ -320,3 +324,7 @@ curl -X PUT -H "authorization: Bearer $ADMIN_KEY" -H "content-type: application/
 1. 在部署用的密钥管理器生成新的 32 字节随机 AES 密钥，用标准 base64 编码并分配唯一版本号。将完整 JSON 对象 `{"active":"v1","keys":{"v1":"<base64 密钥>"}}` 存为 Worker secret `PERSON_LINK_TOKEN_KEYS`。针对目标部署，通过标准输入将 JSON 交给 `pnpm exec wrangler secret put PERSON_LINK_TOKEN_KEYS`。在密钥管理器保留可恢复的副本，命令行参数、日志、Wrangler vars 和 Registry 数据库均不得包含密钥原文。
 2. 轮换时先同时发布新旧两把密钥，写入仍使用旧版。等所有 Worker 实例都能读取两个版本，再将同一份配置的 active 切为新版。此后新写入和成功续期都使用新版。回滚期间保留对两个版本的读取能力。
 3. 检查待确认和生效中的身份凭据，只有引用旧版的凭据都已续期、重新加密或清除后，才移除旧密钥。尚未核实时保留旧版。若密钥遗失导致凭据不可读，暂停关联带来的访问，请成员重新关联。
+
+已批准的 GitHub 写入遇到限流时会释放目标锁。执行器等到 GitHub 指定的重试时间后，重新核验原来的批准和目标，再领取新票据。原确认人在上一张票据仍被占用时按下拒绝，或发来任何新的文字答复，只要随后确认写入未执行，就会取消自动重试。即使尚未判断这段话的含义，也需要重新确认。明确在发出前过期的票据可以释放。发送结果不明或旧票据缺少发送记录时，仍须回读 GitHub 核实。
+
+每次写入重试至少间隔 30 秒。若连续五次尝试均遭限流，或 GitHub 的等待期限超出批准有效期，智能体会停止并通知请求人。权限不足的 403 即使带配额头也会结束操作，只有明确说明限流的 403 才会重试。GraphQL 在 HTTP 200 中返回限流错误时仍走回读，发送前的核验读取遇到限流时仍可能拒绝本次操作。

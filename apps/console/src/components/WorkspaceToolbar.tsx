@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 
 export function WorkspaceToolbar({
+  list,
   navigation,
   title,
   context,
@@ -9,6 +10,7 @@ export function WorkspaceToolbar({
   status,
   action,
 }: {
+  list?: boolean;
   navigation: ReactNode;
   title: string;
   context?: string;
@@ -19,7 +21,7 @@ export function WorkspaceToolbar({
 }) {
   const Title = locationOnly ? "span" : "h1";
   return (
-    <header className="workspace-toolbar" data-detail={leading ? true : undefined}>
+    <header className="workspace-toolbar" data-list={list || undefined} data-detail={leading ? true : undefined}>
       <div className="toolbar-leading">
         {navigation}
         {leading}

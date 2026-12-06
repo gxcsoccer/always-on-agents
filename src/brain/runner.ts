@@ -40,7 +40,7 @@ import { standingOfMark } from "./revisions";
 import { itemState } from "./reminder-confirm";
 import { type BrainStore, type InboxRow, type Row, type RunRow, discussionOf } from "./store";
 import { reviewEnabled } from "../connectors/github-review-access";
-import { FEISHU_REVIEW_GUIDANCE, RESOLVE_REVIEW_TARGETS, LIST_REPO_WATCHES, WORKFLOW_TOOL, READ_HISTORY, READ_SIDE_CHAT, REPLY_SCOPE_SET, TOOLS, type ToolCall, describeTool, executeTool, workTools } from "./tools";
+import { FEISHU_REVIEW_GUIDANCE, RESOLVE_REVIEW_TARGETS, REQUEST_TIMER_PROMPT, LIST_REPO_WATCHES, WORKFLOW_TOOL, READ_HISTORY, READ_SIDE_CHAT, REPLY_SCOPE_SET, TOOLS, type ToolCall, describeTool, executeTool, workTools } from "./tools";
 
 // (How many times a run may ask the model is the tenant's limit: see ../limits.)
 /** How often a run may be (re)entered before it is abandoned: crashes, deploys, model failures. */
@@ -1966,7 +1966,8 @@ export class Runner {
     const workflow = (this.#b.env.TEAM_WORKFLOWS === "shadow" || this.#b.env.TEAM_WORKFLOWS === "dispatch") &&
       acting?.connector === "feishu" && !acting.delegated && this.#b.requests.basis(runId).length === 1 && this.soleAsker(runId) === acting.person
       ? [WORKFLOW_TOOL] : [];
-    const own = [...TOOLS, ...workflow, ...review, ...(readsHistory(this.#s.scope(), this.#sessionKeyOf(runId)) ? [READ_HISTORY] : []), ...side, ...scoping, ...watching, ...handing];
+    const prompt = acting?.connector === "feishu" && !acting.delegated ? [REQUEST_TIMER_PROMPT] : [];
+    const own = [...TOOLS, ...prompt, ...workflow, ...review, ...(readsHistory(this.#s.scope(), this.#sessionKeyOf(runId)) ? [READ_HISTORY] : []), ...side, ...scoping, ...watching, ...handing];
     // (What a hand-over may name as to follow it: what the run may do in the person's name itself.)
     const all = acting ? [...own, ...toolsIn(acting, this.#b.toolsOn).filter((each) => each.hands_to === undefined).map((each) => describeTool(each.name, each.description, { ...each.parameters, replaces: REPLACES }))] : own;
     // The run a task's result starts acts for nobody. Where the person's request said, when it

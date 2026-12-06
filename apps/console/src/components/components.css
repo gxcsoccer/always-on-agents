@@ -297,8 +297,9 @@ svg[data-icon] {
   font: var(--aoa-type-caption);
   color: var(--aoa-secondary);
 }
-.collapsed .toolbar-context {
-  display: block;
+.workspace-toolbar[data-list] {
+  min-height: var(--aoa-layout-toolbar);
+  padding-block: 0;
 }
 .workspace-toolbar :is(.to-chat, .work-crumb, .chat-all) {
   display: inline-flex;

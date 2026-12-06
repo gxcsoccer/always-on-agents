@@ -1,11 +1,15 @@
 import type { Entry } from "./connectors/declarations";
 import { parseScope } from "./events";
+import { GroupMessageAudience } from "./group-message-audience";
+import type { WorkIndexFields } from "./brain/directory-works";
+import { DirectoryWorkIndex } from "./channel-directory-works";
 
 export type DirectoryOrigin =
   | { channel: "web" | "feishu_dm"; entry: Entry }
   | { channel: "feishu_group"; realm: string };
 
 export type DirectoryChange =
+  | {kind:"turn"|"task"; id:string; rev:number; origin:DirectoryOrigin|null; fields:WorkIndexFields|null}
   | {
       kind: "presence";
       id: string;
@@ -34,6 +38,19 @@ export function originKey(origin: DirectoryOrigin) {
 /** The Registry has one row per independently authorized placement. Display data stays in the Brain. */
 export class ChannelDirectoryIndex {
   readonly sql: SqlStorage;
+  private historyAudience?: GroupMessageAudience;
+
+  private workIndex?: DirectoryWorkIndex;
+  works() { return this.workIndex ??= new DirectoryWorkIndex(this.sql); }
+
+  groupHistory() {
+    return this.historyAudience ??= new GroupMessageAudience(this.sql);
+  }
+
+  private historyBoundary(place: string, person: string | null, at: number) {
+    if (this.historyAudience || this.sql.exec("SELECT 1 FROM sqlite_master WHERE name='directory_history_members'").toArray().length)
+      this.groupHistory().boundary(place, person, at);
+  }
   constructor(private storage: DurableObjectStorage) {
     this.sql = storage.sql;
     this.sql.exec(`
@@ -186,6 +203,12 @@ export class ChannelDirectoryIndex {
           this.edge(tenant, place, change.person, true, change.at);
           continue;
         }
+        if (change.kind==="task" || change.kind==="turn") {
+          const place=origin && this.place(owner,origin);
+          if(place && origin && origin.channel!=="feishu_group") this.edge(tenant,place,origin.entry,true,0);
+          this.works().publish(owner,place,change);
+          continue;
+        }
         const previous = this.sql
           .exec<{
             rev: number;
@@ -225,6 +248,7 @@ export class ChannelDirectoryIndex {
       const place = this.place(owner, { channel: "feishu_group", realm });
       this.sql.exec("DELETE FROM directory_excluded WHERE place=?",place);
       if (op === "installed" || op === "removed") {
+        this.historyBoundary(place, null, at);
         this.sql.exec(
           "UPDATE directory_places SET active=?,changed=?,revision=revision+1 WHERE place=? AND (changed<? OR (changed=? AND active>?))",
           Number(op === "installed"),
@@ -242,14 +266,11 @@ export class ChannelDirectoryIndex {
             at,
           );
       } else {
-        for (const subject of people)
-          this.edge(
-            tenant,
-            place,
-            { issuer: "feishu", realm, subject },
-            op === "joined",
-            at,
-          );
+        for (const subject of people) {
+          const person = { issuer: "feishu", realm, subject };
+          this.historyBoundary(place, entryKey(person), at);
+          this.edge(tenant, place, person, op === "joined", at);
+        }
       }
     });
   }
@@ -460,8 +481,8 @@ export class ChannelDirectoryIndex {
   ) {
     const [app, org] = JSON.parse(realm) as [string, string];
     return this.sql
-      .exec<{ version: string; repo: string; at: number }>(
-        `SELECT l.version,l.repo,l.linked_at AS at FROM chat_repo_links l
+      .exec<{ version: string; repo: string; repository: string; at: number }>(
+        `SELECT l.version,l.repo,l.linked_at AS at,cast(l.repo_id AS TEXT) AS repository FROM chat_repo_links l
       JOIN github_installations i ON i.installation_id=l.installation AND i.tenant=l.tenant
       WHERE l.tenant=? AND l.chat=? AND l.app_id=? AND l.tenant_key=? AND l.repo_id_source='verified'
       AND l.repo_id IS NOT NULL AND l.linked_at<=?

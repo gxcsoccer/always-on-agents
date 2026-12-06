@@ -2,7 +2,17 @@ import type { Env } from "./env";
 import { isViewerEntry } from "./connector-viewer";
 import type { Entry } from "./connectors/declarations";
 
-export type DirectoryPilot = { mode: "shadow" | "read"; viewers: Entry[]; callsPerMinute?:number; callsPerSecond?:number };
+export type DirectoryPilot = { mode: "shadow" | "read"; viewers: Entry[]; groupMessages?: boolean; callsPerMinute?:number; callsPerSecond?:number };
+
+export function worksMode(env: Pick<Env, "CONSOLE_CROSS_PLACE_WORKS">, tenant:string) {
+  const value = env.CONSOLE_CROSS_PLACE_WORKS;
+  if (!value || value==="off") return "off";
+  if (value==="read" || value==="shadow") return value;
+  try {
+    const mode=JSON.parse(value)?.[tenant];
+    return mode==="read" || mode==="shadow" ? mode as "read"|"shadow" : "off";
+  } catch { return "off"; }
+}
 
 const within = (n:number|undefined, max:number) => n === undefined || Number.isInteger(n) && n>=1 && n<=max;
 
@@ -22,6 +32,7 @@ export function directoryPilots(
         /^[a-z0-9][a-z0-9-]{0,39}$/.test(tenant) &&
         pilot &&
         (pilot.mode === "shadow" || pilot.mode === "read") &&
+        (pilot.groupMessages === undefined || typeof pilot.groupMessages === "boolean") &&
         Array.isArray(pilot.viewers) &&
         pilot.viewers.length <= 2 &&
         pilot.viewers.every(isViewerEntry) && within(pilot.callsPerMinute,100) && within(pilot.callsPerSecond,5)

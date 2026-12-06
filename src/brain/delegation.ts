@@ -395,8 +395,12 @@ export function sayOnScope(store: BrainStore, outbox: Pick<Outbox, "notify" | "n
 
 export function sayLapsed(store: BrainStore, outbox: Pick<Outbox, "notify" | "notice">, session: string, timer: string): void {
   const place = store.rows<{ target: string | null }>("SELECT target FROM timer_where WHERE timer_id = ?", timer)[0]?.target;
+  if (!place) return; // A lapse belongs only in the original place.
   store.transaction(() => {
     const idem = tellOnce(store, timer, "lapse", "delegationLapsed");
-    if (idem) outbox.notify(idem, session, null, outbox.notice("delegationLapsed", session), undefined, place ? { target: place } : undefined);
+    if (idem) {
+      outbox.notify(idem,session,null,outbox.notice("delegationLapsed",session),undefined,{target:place});
+      store.setMeta("timer_lapse_notice:"+timer,idem);
+    }
   });
 }

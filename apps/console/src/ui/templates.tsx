@@ -1,5 +1,6 @@
 import { Action, TextLink, IconButton } from "./controls";
-import { useEffect, useLayoutEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode, type ComponentProps } from "react";
+import { WorkspaceToolbar } from "../components/WorkspaceToolbar";
 import { WorkbenchIcon } from "../components/WorkbenchIcon";
 import { Dialog } from "radix-ui";
 import { StatusMark, StatusWord } from "./status";
@@ -34,12 +35,14 @@ function PageContent({ children, headline, summary, actions, tabs, beforeHead, c
   );
 }
 
-export function ListPage(props: PageProps) {
-  return (
+export function ListPage({ detail, toolbar, ...props }: PageProps & { detail?: ReactNode; toolbar?: Omit<ComponentProps<typeof WorkspaceToolbar>, "title" | "list"> }) {
+  const shellHeader = toolbar && typeof props.headline === "string" ? <WorkspaceToolbar {...toolbar} list title={props.headline} /> : null;
+  const page = (
     <section className="aoa template-page" data-template="list">
-      <PageContent {...props} />
+      <PageContent {...props} headline={shellHeader ? null : props.headline} />
     </section>
   );
+  return <>{shellHeader}{detail ? <div className="run-layout" data-open>{page}{detail}</div> : page}</>;
 }
 
 export function FormPage(props: PageProps) {
@@ -230,7 +233,7 @@ type RowProps = {
   time?: ReactNode;
   selected?: boolean;
 };
-type OpenRow = { href: string; onOpen?: () => void } | { href?: undefined; onOpen: () => void };
+type OpenRow = { href?: string; onOpen?: () => void };
 export function ListRow({
   title,
   note,
@@ -269,6 +272,7 @@ export function ListRow({
         {content}
       </TextLink>
     );
+  if (!onOpen) return <div className="template-list-row">{content}</div>;
   return (
     <Action
       type="button"

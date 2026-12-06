@@ -1,6 +1,8 @@
+import { consoleTimer, timerDependants, requestTimerPrompt, resumeTimer, type TimerResumeInput } from "./console-timer";
 import { projectBindings, type BindingKey } from "./directory-bindings";
 import { BrainChannelDirectory } from "./channel-directory";
-import { directoryPilot } from "../channel-directory-config";
+import { directoryPilot, worksMode } from "../channel-directory-config";
+import { projectWorks, type WorkKey } from "./directory-works";
 import type { DirectoryChange } from "../channel-directory-index";
 import { appendImpact, type Affects } from "../workflow-types";
 import { adminAttribution, linkIsCurrent, liveViewerAdmin, viewerChatEntry, type ConnectorViewer, type WorkflowViewer } from "../connector-viewer";
@@ -40,11 +42,13 @@ import { webMessages, webQuote, webSessionKey, ensureWebTimeline } from "../web/
 import { workSpan } from "../work-trace";
 import { WORK_PAGE_SIZE, workOrder } from "../web/work-list";
 import { recordWorkSpan, listWorks, workTitle, workRow, workDetail, decisionFor } from "../web/works";
+import { groupConversation } from "./group-conversation";
+import type { GroupReportAccess } from "../group-report-access";
 import { teamWorkflowsEnabled, type Env } from "../env";
 import { type InboundEvent, type Principal, privateSessionKey, scopeName, isPrivateSession, type Target, type WorkerEventKind } from "../events";
 import { messageText, respond } from "../model/openai";
 import { standsInChat } from "../connectors/feishu-docs";
-import { showableReminderGrant } from "../connectors/github-read";
+import { readingIdentity, showableReminderGrant } from "../connectors/github-read";
 import { collectAnchors, delegationOf, sayOnScope, delegationStands, type Mark, markOf, sayLapsed, syncHolders, timersGone, toSync, usedWell, keptAnchorsHold, keptAnchorsNow } from "./delegation";
 import { timerDelegationSummary, UNDELIVERED_FOR_MS, queueNotice, calledOff as confirmCalledOff, noticeText as confirmText, stranded as strandedOf, strandedWake, delivered as confirmDelivered, pendingOf as confirmPending, redact as confirmRedact, undeliverable as confirmUndeliverable } from "./reminder-confirm";
 import { reposIn } from "../connectors/repos-in";
@@ -76,7 +80,7 @@ import { Watch } from "./watch";
 import type { Dest, Mentioned, Opened, SetterEvent, Update } from "../connectors/github-watch";
 import { type Continuation, HAND_OVER, Requests } from "./requests";
 import { currentRevisionFeishu, deliveredReplyText } from "../connectors/feishu";
-import { workflowPage, stopWorkflow, type StopInput } from "./workflow-console";
+import { workflowPage, stopWorkflow, type ProvenWorkflowPlace, type StopInput } from "./workflow-console";
 import { grantImpact, legacyWorkflowIndex, pauseGrantDependents, restoreAccountTimers } from "./workflow-grant-impact";
 import type { GrantImpact, RevokedGrant } from "../workflow-types";
 import { WorkflowChat } from "./workflow-chat";
@@ -274,6 +278,7 @@ export class BrainAgent extends DurableObject<Env> {
       },
     });
     this.#tools = new RunTools(this.#store, {
+      timerIndexChanged: () => this.#listed(),
       workflow: (event, call, words) => this.#workflows.use(event, call, words),
       // Read each time: not the value at construction.
       get env() {
@@ -393,7 +398,7 @@ export class BrainAgent extends DurableObject<Env> {
     migrate(ctx.storage);
     const scope = ctx.id.name?.split(":");
     if (scope && (scope[1] === "user" || scope[1] === "chat") && directoryPilot(env,scope[0]))
-      this.#directory = new BrainChannelDirectory(this.#store);
+      this.#directory = new BrainChannelDirectory(this.#store,worksMode(env,scope[0])!=="off");
     else BrainChannelDirectory.disable(this.#store);
     // If an invocation died between committing work and scheduling the wake-up for it, nothing else
     // would ever schedule it. Any activation of this object repairs that.
@@ -416,9 +421,39 @@ export class BrainAgent extends DurableObject<Env> {
    * registry cannot be told, it is tried again no sooner than a minute later. Beside whatever else
    * is done, and never in its way.
    */
+  #publishingTimers = false;
+  async #publishTimers(scope:string) {
+    const pending = this.#store.rows<{key:string;value:string}>(
+      "SELECT key,value FROM meta WHERE key >= 'timer_index_pending:' AND key < 'timer_index_pending;' LIMIT 64",
+    );
+    if (pending.length) {
+      const retry = Date.now()+60_000;
+      this.#store.setMeta("timer_index_retry",String(retry));
+      // Persist the wake before crossing the Registry RPC boundary.
+      await this.#wakeBy(retry);
+      try {
+        await registry(this.env).indexConsoleTimers(scope,pending.map(row=>row.value));
+      } catch {
+        return;
+      }
+      for (const row of pending) this.#store.sql.exec("DELETE FROM meta WHERE key=?",row.key);
+    }
+    if (this.#store.rows("SELECT 1 FROM meta WHERE key >= 'timer_index_pending:' AND key < 'timer_index_pending;' LIMIT 1").length) {
+      const next = Date.now()+1000;
+      this.#store.setMeta("timer_index_retry",String(next));
+      await this.#wakeBy(next);
+    } else this.#store.sql.exec("DELETE FROM meta WHERE key='timer_index_retry'");
+  }
+
   #listed(): void {
     // Whatever goes wrong in this, also in getting ready to ask, the waking it stands beside goes on as if this were not here.
     try {
+      const scope = this.ctx.id.name;
+      const retry = Number(this.#store.meta("timer_index_retry"));
+      if (scope && retry > 0 && retry <= Date.now() && !this.#publishingTimers) {
+        this.#publishingTimers = true;
+        this.ctx.waitUntil(this.#publishTimers(scope).finally(() => { this.#publishingTimers = false; }));
+      }
       const now = Date.now();
       // (Woken without a name to say: nothing to tell.)
       const name = this.ctx.id.name;
@@ -606,6 +641,17 @@ export class BrainAgent extends DurableObject<Env> {
 
   async githubOperationHeld(id:string,nonce:string): Promise<HeldOperation|null> { return this.#operationRunner.held(id,nonce); }
 
+  async githubOperationQuestionWaiting(r: OperationRequest) {
+    const origin = this.#store.rows<{proposal:string}>("SELECT proposal FROM github_operation_origins WHERE id=?", r.id)[0];
+    if (origin?.proposal !== JSON.stringify(r) || r.origin.brain !== this.#store.scopeName()) return;
+    if (this.#store.stops.fenced("run", r.origin.run) || this.#store.stops.fenced("task", r.origin.task)) return;
+    const visible = await operationPlaceStands(this.env, r).catch(() => false);
+    this.#sayFixed(r.id + ":question-wait", r.origin.target, visible
+      ? "暂时无法核实 GitHub 确认问题。操作仍在等待，确认期限内会重试。"
+      : "先前的操作仍在等待核验，确认期限内会重试。");
+    await this.#wakeBy(Date.now());
+  }
+
   async githubOperationOutcome(r:OperationRequest,result:OperationReceipt,claimed = true) {
     if(r.origin.brain!==this.#store.scopeName())return;
     try {
@@ -615,11 +661,12 @@ export class BrainAgent extends DurableObject<Env> {
     }
     const visible=await operationPlaceStands(this.env,r);
     const detail=result.state==="done"?"操作已完成":result.state==="reached"?"目标状态已达成，归属未确认":result.state==="refused"?"操作未执行":"操作结果未知";
-    const text=visible?[r.repo+(r.number ? " #"+r.number : ""),detail,result.status?"GitHub HTTP "+result.status:"",r.op.kind==="merge" && result.state==="done"?"合并无法撤销。":"",result.oid??"",result.signature ? "GitHub 签名核验："+result.signature : "",result.reviewId?"review #"+result.reviewId:""].filter(Boolean).join(" · "):"GitHub 操作已处理，当前对话无法核对详情。";
+    const text=visible?[r.repo+(r.number ? " #"+r.number : ""),detail,result.needsNewApproval ? "无法核实原 GitHub 确认问题，请重新发起请求并确认。" : "",result.status?"GitHub HTTP "+result.status:"",r.op.kind==="merge" && result.state==="done"?"合并无法撤销。":"",result.oid??"",result.signature ? "GitHub 签名核验："+result.signature : "",result.reviewId?"review #"+result.reviewId:""].filter(Boolean).join(" · "):"GitHub 操作已处理，当前对话无法核对详情。";
     // A stop withdraws unclaimed work. A claimed provider operation can still finish,
     // and its actual receipt belongs at the original destination even after the stop.
     if (!claimed && result.state === "refused" && r.origin.task && this.taskTurnStopped(r.origin.task)) return;
-    this.#sayFixed(r.id+":result",r.origin.target,text);
+    const notice = visible && result.throttleEnded ? " · GitHub 持续限流，已停止重试。若仍需执行，请重新发起确认。" : "";
+    this.#sayFixed(r.id+":result",r.origin.target,text + notice);
     await this.#wakeBy(Date.now());
   }
 
@@ -1004,12 +1051,32 @@ export class BrainAgent extends DurableObject<Env> {
     return { audience:member ? audience : {entry:viewer.entry}, detailed:member && owner, canControl:ownStop || (admin && inputs.length>0), ownStop, attribution, inputs };
   }
 
-  async readTurnPanel(id: string, viewer: ConnectorViewer) {
-    const access = await this.#turnAccess(id,viewer);
+  async readTurnPanel(id: string, viewer: ConnectorViewer, technicalRef?: string) {
+    const access = await this.#turnAccess(id, viewer);
     const turns = this.#store.turns;
     const record = turns?.get(id);
     if (!access || !turns || !record) return null;
-    return turns.panel(record,access.detailed,access.canControl,access.audience);
+    const panel = turns.panel(record, access.detailed, access.canControl, access.audience);
+    if (
+      technicalRef &&
+      access.detailed &&
+      access.inputs.every((input) => ownedBy(access.audience, input.entry)) &&
+      (panel.steps.length || panel.deliveries.length)
+    ) {
+      const hasWebWork =
+        this.#store.scope().kind === "user" &&
+        this.#store.rows(
+          `SELECT 1 FROM turn_origins a JOIN turn_runs r ON r.id=a.turn
+         JOIN tasks t ON t.id=a.source JOIN task_where w ON w.task_id=t.id
+         WHERE a.kind='task' AND coalesce(r.merged_into,r.id)=? AND t.session_key=?
+         AND json_extract(w.target,'$.connector')='web' AND json_extract(w.target,'$.address.session')=? LIMIT 1`,
+          id,
+          webSessionKey,
+          webSessionKey,
+        ).length > 0;
+      if (!hasWebWork) panel.technical_detail = { ref: technicalRef };
+    }
+    return panel;
   }
 
   async stopTurn(id: string, viewer: ConnectorViewer, revision: number) {
@@ -1025,6 +1092,32 @@ export class BrainAgent extends DurableObject<Env> {
     return {result, panel:this.#store.turns.panel(record,access.detailed,false,access.audience)};
   }
 
+  async groupConversation(
+    viewer: ConnectorViewer,
+    realm: string,
+    since: number,
+    mark: { before: number; ceiling: number } | undefined,
+    limit: number,
+    access: GroupReportAccess,
+  ) {
+    return groupConversation(this.#store, viewer, realm, since, mark, limit, access);
+  }
+
+  async directoryWorks(viewer: ConnectorViewer, origin: string, keys: WorkKey[], since: number) {
+    const rows = this.#directory?.works
+      ? projectWorks(this.#store, viewer, origin, keys, since)
+      : [];
+    const version = Number(
+      this.#store.rows<{ seq: number }>(
+        "SELECT seq FROM sqlite_sequence WHERE name='directory_outbox'",
+      )[0]?.seq ?? 0,
+    );
+    const pending =
+      this.#store.rows("SELECT 1 FROM directory_outbox WHERE kind IN ('task','turn') LIMIT 1")
+        .length > 0;
+    return { rows, version, pending };
+  }
+
   async directoryBindings(viewer: ConnectorViewer, origin: string, keys: BindingKey[]) {
     return this.#directory ? projectBindings(this.#store,this.env,viewer,origin,keys) : [];
   }
@@ -1032,11 +1125,30 @@ export class BrainAgent extends DurableObject<Env> {
   async directoryPrepare() { return this.#directory ? {changes:this.#directory.prepare(),lag:this.#directory.lag()} : null; }
   async directoryAck(changes: DirectoryChange[]) { return this.#directory?.ack(changes) ?? false; }
 
+  async consoleTimerIds(after: string) {
+    return this.#store.rows<{id: string}>("SELECT id FROM timers WHERE id>? AND json_extract(data,'$.task_id') IS NULL ORDER BY id LIMIT 64", after).map(row => row.id);
+  }
+
+  async consoleTimerView(viewer: ConnectorViewer, id:string, detail:boolean) {
+    const result = await consoleTimer(this.env,this.#store,viewer,id,detail);
+    return result && (result === "unavailable" ? result : detail ? result.detail : result.item);
+  }
+  async consoleRequestTimerPrompt(viewer:ConnectorViewer,input:TimerResumeInput) {
+    const result = await requestTimerPrompt(this.env,this.#store,this.#outbox,viewer,input.id,input);
+    if (result === "queued") await this.#wakeBy(Date.now());
+    return result;
+  }
+  async consoleResumeTimer(viewer: ConnectorViewer, input:TimerResumeInput) {
+    const result = await resumeTimer(this.env,this.#store,viewer,input);
+    if (result === "resumed") await this.#wakeBy(Date.now());
+    return result;
+  }
+
   async legacyWorkflowIndex() {
     return legacyWorkflowIndex(this.#store);
   }
-  async consoleWorkflows(viewer: WorkflowViewer, id?: string, after?: string, limit?: number) {
-    return workflowPage(this.env,this.#store,viewer,id,after,limit);
+  async consoleWorkflows(viewer: WorkflowViewer, id?: string, after?: string, limit?: number, place?: ProvenWorkflowPlace) {
+    return workflowPage(this.env,this.#store,viewer,id,after,limit,place);
   }
   async consoleStop(viewer: WorkflowViewer, input: StopInput) {
     return stopWorkflow(this.env,this.#store,this.ctx.storage,viewer,input,id => this.#workflows.runtime.remove(id));
@@ -1057,13 +1169,20 @@ export class BrainAgent extends DurableObject<Env> {
   async pauseRevokedGrant(tenant: string, grant: GrantImpact, revoked: RevokedGrant) {
     if (!teamWorkflowsEnabled(this.env)) return {timers:[],workflows:[]};
     const affected = pauseGrantDependents(this.#store,this.ctx.storage,tenant,grant,revoked,
-      id => this.#workflows.runtime.remove(id),(id,generation,def) => this.#workflows.recovery.paused(id,generation,def));
-    if (affected.workflows.length) await this.#wakeBy(Date.now());
+      id => this.#workflows.runtime.remove(id),(id,generation,def) => this.#workflows.recovery.paused(id,generation,def), id=>{
+      const session=this.#store.rows<{id:string}>("SELECT s.id FROM timers t JOIN sessions s ON s.session_key=t.session_key WHERE t.id=?",id)[0];
+      if (session) sayLapsed(this.#store,this.#outbox,session.id,id);
+    });
+    if (affected.workflows.length || affected.timers.length) await this.#wakeBy(Date.now());
     return affected;
   }
-  async authorizationImpact(tenant: string, grant: GrantImpact, visible = true) {
+  async authorizationImpact(tenant: string, grant: GrantImpact, visible: boolean, viewer: ConnectorViewer) {
     const found = grantImpact(this.#store,tenant,grant);
-    if (visible) return found;
+    if (visible) {
+      if (!found.timers.length) return found;
+      const timers = await timerDependants(this.env, this.#store, viewer, found.timers);
+      return { ...found, timers, ...(timers.length < found.timers.length && { hasHiddenDependents: true as const }) };
+    }
     const result: Affects = {timers:[], workflows:[]};
     appendImpact(result,found,false);
     return result;
@@ -1142,6 +1261,8 @@ export class BrainAgent extends DurableObject<Env> {
   async #rearm(): Promise<void> {
     const now = Date.now();
     const candidates: number[] = [];
+    const timerIndexAt = Number(this.#store.meta("timer_index_retry"));
+    if (timerIndexAt > 0) candidates.push(Math.max(now,timerIndexAt));
     const directoryAt = this.#directory?.nextWake(now);
     if (directoryAt != null) candidates.push(directoryAt);
     const cancellation = this.#store.stops.nextWakeAt();
@@ -1524,8 +1645,50 @@ export class BrainAgent extends DurableObject<Env> {
     }
   }
 
+  /** Compose one status line for the original audience immediately before delivery. */
+  async #timerPauseLine(idem: string): Promise<{text:string} | "void"> {
+    const record = this.#store.meta("timer_status_notice:"+idem);
+    if (!record) return "void";
+    const {timer,session,place} = JSON.parse(record);
+    const scope = this.#store.scope();
+    const snapshot = () => {
+      const d = delegationOf(this.#store,timer);
+      const row = this.#store.rows<{note:string;status:string;target:string|null}>(
+        "SELECT t.note,t.status,w.target FROM timers t JOIN timer_where w ON w.timer_id=t.id WHERE t.id=?",timer,
+      )[0];
+      if (!d || d.place !== place || row?.target !== place || row.status === "cancelled" || delegationStands(this.#store,timer,d.created_at) !== "live") return;
+      const prefix = "reminder_pause:"+timer+":";
+      const marked = this.#store.rows<{key:string;value:string}>("SELECT key,value FROM meta WHERE key>=? AND key<? ORDER BY key",prefix,prefix+"￿");
+      if (!marked.some(mark => JSON.parse(mark.value).notice === idem)) return;
+      return {d, note:row.note.slice(0,160) || "定时任务", repos:marked.map(mark => mark.key.slice(prefix.length))};
+    };
+    const state = snapshot();
+    if (!state) return "void";
+    const {d} = state;
+    const names:string[] = [];
+    for (const repo of state.repos) {
+      const previous = d.grants?.find(item => item.repo === repo);
+      try {
+        const identity = await readingIdentity(this.env,scope,repo,undefined,true);
+        const id = identity.kind === "public" ? (identity.id ?? (typeof identity.repository === "object" ? identity.repository.id : undefined)) : undefined;
+        if (id !== undefined && (!previous || previous.repo_id === id)) names.push(repo);
+        else if (previous && (scope.kind === "user" || previous.basis.kind === "chat-bound") &&
+          await showableReminderGrant(this.env,scope,d.origin,d.person,place,previous)) names.push(repo);
+      } catch { /* A name that cannot be verified stays out of this audience's line. */ }
+    }
+    if (scope.kind === "chat" && (d.connector !== "feishu" ||
+      await standsInChat(this.env,d.origin.app_id,scope.id,d.person,d.origin.tenant_key) !== "yes")) return "void";
+    const latest = snapshot();
+    if (!latest || latest.d.created_at !== d.created_at) return "void";
+    const visible = names.filter(repo => latest.repos.includes(repo));
+    const line = this.#outbox.notice("timerReadPaused",session);
+    const repos = visible.length ? (/仓库/.test(line) ? "（"+visible.join("、")+"）" : " ("+visible.join(", ")+")") : "";
+    return {text:line.replace(/\{note\}|\{repos\}/g, key => key === "{note}" ? latest.note : repos)};
+  }
+
   /** See OutboxHost.confirmGate. */
   async #confirmGate(idem: string): Promise<{ text: string } | "plain" | "void"> {
+    if (idem.startsWith("timer-read-paused:")) return this.#timerPauseLine(idem);
     // Whether the reminder and what it was set with still stand, as they are now (read again after any wait).
     const standing = (): ReturnType<typeof confirmPending> | undefined => {
       const pending = confirmPending(this.#store, idem);

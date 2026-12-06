@@ -22,7 +22,7 @@ import {
   someone,
   world,
 } from "./github-world";
-import { call, model, say, wake } from "./helpers";
+import { call, model, say, toolOutputs, wake } from "./helpers";
 
 afterEach(() => vi.unstubAllGlobals());
 const head = "a".repeat(40);
@@ -88,6 +88,19 @@ describe("formal review can only use the original person's grant", () => {
       false,
     );
   });
+  it("treats a permission 403 on a personal review as terminal", async () => {
+    vi.stubGlobal("fetch", async () => Response.json({message:"Forbidden"}, {status:403,headers:{"retry-after":"1"}}));
+    expect(await sendApprovedWrite("fixture",proposal(),{credential:"personal",account:35,started:Date.now(),until:Date.now()+30_000}))
+      .toMatchObject({state:"refused",status:403});
+  });
+  it("defers a personal review on a secondary rate limit without reading it back", async () => {
+    const at = Date.now(), reply = vi.fn(async () => Response.json({message:"secondary rate limit"}, {status:403}));
+    vi.stubGlobal("fetch", reply);
+    const result = await sendApprovedWrite("fixture", proposal(), {credential:"personal", account:35, started:at, until:at+30_000});
+    expect(result).toMatchObject({state:"not_sent", status:403});
+    expect(result.state === "not_sent" && result.retryAt).toBeGreaterThanOrEqual(at + 60_000);
+    expect(reply).toHaveBeenCalledTimes(1);
+  });
   it.each([
     "own",
     "different author",
@@ -134,23 +147,25 @@ describe("formal review can only use the original person's grant", () => {
     expect(accepted).toBe(false); // The POST reply was lost, even if readback later finds a matching review.
     expect(posted).toBe(mode === "app identity" ? 0 : 1);
     expect(receipt.state).toBe(
-      mode === "own" ? "done" : mode === "app identity" ? "refused" : "unknown",
+      mode === "own" ? "done" : mode === "app identity" ? "not_sent" : "unknown",
     );
   });
 });
 
 describe("an explicit formal review request from Feishu", () => {
   beforeEach(setupGithubWorld);
-  it.each(["APPROVE", "REQUEST_CHANGES", "self review", "changed head"])("%s", async (mode) => {
+  it.each(["APPROVE", "REQUEST_CHANGES", "read the PR before requesting changes", "self review", "changed head"])("%s", async (mode) => {
+    const readFirst = mode === "read the PR before requesting changes";
+    const targetRepo = readFirst ? PRIVATE : PUBLIC;
     const person = someone();
-    world.repos.get(PUBLIC)!.members.push(person.account);
+    world.repos.get(targetRepo)!.members.push(person.account);
     const alone = await authorised(person),
       old = globalThis.fetch,
-      repoId = world.repos.get(PUBLIC)!.id;
+      repoId = world.repos.get(targetRepo)!.id;
     let current = head,
       votes = 0,
       actor = mode === "self review" ? person.account : 9527;
-    const verdict = mode === "REQUEST_CHANGES" ? "REQUEST_CHANGES" : "APPROVE",
+    const verdict = mode === "REQUEST_CHANGES" || readFirst ? "REQUEST_CHANGES" : "APPROVE",
       words = verdict === "APPROVE" ? "Looks good." : "Please fix the retry count.";
     vi.stubGlobal("fetch", async (input: any, init?: RequestInit) => {
       const u = new URL(input instanceof Request ? input.url : String(input)),
@@ -160,7 +175,7 @@ describe("an explicit formal review request from Feishu", () => {
           status: "completed",
           output: [say(JSON.stringify({ requested: true }))],
         });
-      if (u.host === "api.github.com" && u.pathname === "/repos/" + PUBLIC + "/pulls/19")
+      if (u.host === "api.github.com" && u.pathname === "/repos/" + targetRepo + "/pulls/19")
         return Response.json({
           id: 71,
           number: 19,
@@ -186,29 +201,35 @@ describe("an explicit formal review request from Feishu", () => {
           state: verdict === "APPROVE" ? "APPROVED" : "CHANGES_REQUESTED",
           body: words,
           commit_id: head,
-          pull_request_url: "https://api.github.com/repos/" + PUBLIC + "/pulls/19",
+          pull_request_url: "https://api.github.com/repos/" + targetRepo + "/pulls/19",
         });
       }
       return old(input, init);
     });
     model.replies(
+      ...(readFirst ? [[call("github_api", { method: "GET", repo: targetRepo, path: "/repos/" + targetRepo + "/pulls/19", body: null })]] : []),
       [
         call("github_api", {
           method: "POST",
-          repo: PUBLIC,
-          path: "/repos/" + PUBLIC + "/pulls/19/reviews",
+          repo: targetRepo,
+          path: "/repos/" + targetRepo + "/pulls/19/reviews",
           body: JSON.stringify({ event: verdict, body: words }),
         }),
       ],
       [say("")],
     );
     await alone.saysViaFeishu(
-      "Please submit a formal " + verdict + " review for " + PUBLIC + "#19: " + words,
+      "Please submit a formal " + verdict + " review for " + targetRepo + "#19: " + words,
     );
     const cards = await rowsOf(
       alone.stub,
       "SELECT idem,receipt,ask FROM outbox WHERE idem LIKE 'gh-op:%' AND ask IS NOT NULL",
     );
+    if (readFirst) {
+      expect(toolOutputs()).toContainEqual(expect.objectContaining({
+        by: "person", status: 200, body: expect.objectContaining({ id: 71, number: 19 }),
+      }));
+    }
     if (mode === "self review") {
       expect(cards).toHaveLength(0);
       expect(votes).toBe(0);
@@ -217,7 +238,7 @@ describe("an explicit formal review request from Feishu", () => {
     expect(cards).toHaveLength(1);
     const card = cards[0],
       id = card.idem;
-    const repoBrain = (env as any).BRAIN.getByName(TENANT + ":repo:" + PUBLIC);
+    const repoBrain = (env as any).BRAIN.getByName(TENANT + ":repo:" + targetRepo);
     const stored = JSON.parse(
       (await rowsOf(repoBrain, "SELECT proposal FROM github_operations WHERE id=?", id))[0]
         .proposal,

@@ -76,7 +76,7 @@ export async function githubAuthorizations(request: Request, url: URL, viewer: C
     if (id === undefined) return {id:link.id,authorization};
     const basis = !teamWorkflowsEnabled(env) ? undefined : await env.GITHUB_GRANTS.getByName(link.name).consoleImpactBasis(viewer.tenant,link);
     const visible = (scope: string) => workflowPlaceVisible(env, parseScope(scope), viewer, who, viewMembers);
-    const affects = await authorizationImpact(env,viewer.tenant,basis,visible);
+    const affects = await authorizationImpact(env,viewer,basis,visible);
     return {id:link.id,authorization,affects,recentUses:await recentAuthorizationUses(env,viewer,link,visible)};
   }));
   if (id !== undefined) return projected[0] ? apiJson(projected[0]) : invisible();

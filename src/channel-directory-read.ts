@@ -1,4 +1,4 @@
-import { liveViewerAdmin, viewerChatEntry, webEntryViewer, type ConnectorViewer } from "./connector-viewer";
+import { liveViewerAdmin, viewerChatEntry, webEntryViewer, workflowViewer, type ConnectorViewer } from "./connector-viewer";
 import { githubEntry, type PlaceVisibility } from "./connectors/github-viewer";
 import { chatFactsFor } from "./connectors/feishu-api";
 import { chatIs, standsInChat } from "./connectors/feishu-docs";
@@ -19,20 +19,26 @@ import {
 } from "./channel-directory-pages";
 import { directoryView } from "./channel-directory-views";
 import { DirectoryQuota, PageCallBudget } from "./channel-directory-budget";
-import type { Place, BindingSummary, Page, PlacesPage, BindingsPage, RecentPlaces, PlaceSearch } from "./channel-directory-types";
+import { GroupSenderNames } from "./group-sender-names";
+import { GroupReportAccess } from "./group-report-access";
+import type { Place, BindingSummary, Page, PlacesPage, BindingsPage, RecentPlaces, PlaceSearch, MessagesPage } from "./channel-directory-types";
 import type { OwnerSummary } from "./brain/directory-bindings";
 import type { DirectoryPilot } from "./channel-directory-config";
 import { registry } from "./registry";
+import { worksMode } from "./channel-directory-config";
+import type { Badge, WorkSummary } from "./channel-directory-types";
+import type { SortKey } from "./channel-directory-works";
+import type { WorkflowItem } from "./workflow-types";
 
 type PageReply =
-  | { status: 200; body: Page<Place | BindingSummary> | PlacesPage | BindingsPage | RecentPlaces | PlaceSearch }
+  | { status: 200; body: Page<Place | BindingSummary> | PlacesPage | BindingsPage | RecentPlaces | PlaceSearch | MessagesPage | Page<WorkflowItem> | Page<WorkSummary> | Badge }
   | { status: 404 | 429 | 503; body: { error: string } };
 const miss = (): PageReply => ({ status: 404, body: { error: "unavailable" } });
 const limited = (error: "directory_viewer_quota" | "directory_proof_limited"): PageReply => ({ status: 429, body: { error } });
 const unavailable = (): PageReply => ({ status: 503, body: { error: "temporarily_unavailable" } });
 type Candidate = { key: string; source?: { version: string; repo: string }; binding?: OwnerSummary };
 type Segment = { a: Audience; candidates: Candidate[]; more: boolean };
-type Proof = { visibility: PlaceVisibility; name: string; unverified?: true; exclude?: "large" | "absent" };
+type Proof = { timerVisible?:boolean; visibility: PlaceVisibility; name: string; unverified?: true; exclude?: "large" | "absent" };
 const ok = (
   items: (Place | BindingSummary)[],
   nextCursor: string | null,
@@ -51,6 +57,7 @@ const ok = (
 });
 
 export class DirectoryReads {
+  private senderNames = new GroupSenderNames();
   private pages: DirectoryPages;
   private quota: DirectoryQuota;
   private running = new Map<string, Promise<PageReply>>();
@@ -63,13 +70,27 @@ export class DirectoryReads {
     this.quota = new DirectoryQuota(index.sql);
   }
 
+  /** The owning Brain has just verified this native timer's audience. A place handle alone grants no access. */
+  timerPlace(viewer:ConnectorViewer,owner:string,origin:string,name:string,pilot:DirectoryPilot): Place | undefined {
+    if (!viewer.entry || !pilot.viewers.some(seat=>ownedBy(viewer,seat))) return;
+    const {tenant}=viewer, admin=viewer.role==="agentAdmin";
+    const record=this.index.sql.exec<{place:string}>("SELECT place FROM directory_places WHERE tenant=? AND owner=? AND origin=? AND active=1",tenant,owner,origin).toArray()[0];
+    if (!record) return;
+    const a=this.index.audiences(tenant,viewer.entry,viewer.linked?.entry ?? null,admin,"",1,record.place)[0];
+    if (!a) return;
+    const person=entryKey(viewer.entry), gen=JSON.stringify([person,viewer.linked?.generation ?? null,admin]);
+    return {id:this.pages.issue(tenant,person,gen,a),channel:a.channel as Place["channel"],name};
+  }
+
   async read(
     primary: ConnectorViewer,
     web: boolean,
     q: DirectoryQuery,
     pilot: DirectoryPilot,
   ): Promise<PageReply> {
-    if (!primary.entry || pilot.mode !== "read") return miss();
+    if (!primary.entry || pilot.mode !== "read" || (q.route === "messages" && !pilot.groupMessages)) return miss();
+    const workRead = q.route==="works" || q.route==="badge";
+    if (workRead && worksMode(this.env,primary.tenant)!=="read") return miss();
     const tenant = primary.tenant,
       person = entryKey(primary.entry);
     // A stored counterpart can nominate a pilot seat. It acquires no read privileges until the provider confirms it.
@@ -97,8 +118,8 @@ export class DirectoryReads {
       pilot.viewers.find((v) => ownedBy({ entry: primary.entry, linked: recorded?.counterpart }, v)) ?? seat;
     const seatId = entryKey(sharedSeat);
     if (!this.quota.start(tenant, seatId)) return limited("directory_viewer_quota");
-    const budget = new PageCallBudget(this.quota, tenant, seatId, pilot);
-    const work = (async () => {
+    const budget = new PageCallBudget(this.quota, tenant, seatId, pilot,q.route==="works"?12:6,workRead);
+    const work = (async ():Promise<PageReply> => {
       try {
         const viewer = web
           ? await webEntryViewer(registry(this.env), tenant, primary.entry!, async () => {
@@ -127,21 +148,22 @@ export class DirectoryReads {
             before?.counterpart.generation === stored()?.counterpart.generation
           );
         };
+        const directoryAdmin = admin && !pilot.groupMessages;
         const answer = q.view
           ? await directoryView({
               index: this.index,
               pages: this.pages,
               viewer,
-              admin,
+              admin: directoryAdmin,
               q,
               snapshot,
               person,
               gen,
-              prove: (a) => this.proof(a, viewer, admin, budget, true),
+              prove: (a) => this.proof(a, viewer, directoryAdmin, budget, true),
               current: async () => !budget.exhausted && (await stillCurrent()),
             })
-          : await this.collect(viewer, admin, q, snapshot, handle, budget, stillCurrent, person, gen);
-        return budget.exhausted ? limited("directory_proof_limited") : answer;
+          : await this.collect(viewer, directoryAdmin && q.route !== "workflows", q, snapshot, handle, budget, stillCurrent, person, gen, pilot.groupMessages === true || (!admin && worksMode(this.env,tenant)==="read"));
+        return budget.exhausted ? q.route === "badge" ? {status:200,body:{pending:true}} : limited("directory_proof_limited") : answer;
       } catch {
         return budget.exhausted ? limited("directory_proof_limited") : unavailable();
       }
@@ -184,6 +206,7 @@ export class DirectoryReads {
       return {
         visibility: requireInternal && unknown && !absent ? "unknown" : state !== "external" && !absent,
         ...(unknown && !absent && { unverified: true as const }),
+        timerVisible: state === "internal" && !absent,
         ...(absent && { exclude: "absent" as const }),
         name: state === "internal" ? named.name || "飞书群" : "飞书群",
       };
@@ -196,6 +219,194 @@ export class DirectoryReads {
       visibility: calls.cutoff || calls.absent ? false : result === "unknown" ? "unknown" : result === "yes",
       ...(calls.cutoff ? { exclude: "large" as const } : calls.absent ? { exclude: "absent" as const } : {}),
       name: named.name || "飞书群",
+    };
+  }
+
+  private async works(
+    viewer: ConnectorViewer,
+    q: DirectoryQuery,
+    snapshot: DirectorySnapshot,
+    handle: { parent: string; child: string; rev: number } | undefined,
+    budget: PageCallBudget,
+    stillCurrent: () => Promise<boolean>,
+    person: string,
+    gen: string,
+  ): Promise<PageReply> {
+    const badge = q.route === "badge",
+      owners = badge ? 4 : 8,
+      groupCap = badge ? 2 : 4;
+    const pending = (): PageReply => (badge ? { status: 200, body: { pending: true } } : limited("directory_proof_limited"));
+    const tenant = viewer.tenant,
+      chat = viewerChatEntry(viewer),
+      index = this.index.works();
+    let marks = snapshot.work ?? { head: index.head(), after: {} };
+    const audience = this.index.audiences(
+      tenant,
+      viewer.entry!,
+      viewer.linked?.entry ?? null,
+      false,
+      "",
+      owners + 1,
+      handle?.parent,
+      snapshot.places,
+    );
+    if (handle && (!audience.length || handle.rev !== audience[0].revision)) return miss();
+    if (
+      audience.length > owners ||
+      audience.filter((a) => a.channel === "feishu_group").length > groupCap
+    )
+      return pending();
+    const admitted: { a: Audience; name: string; since: number }[] = [];
+    let unknown = false;
+    for (const a of audience) {
+      const proof = await this.proof(a, viewer, false, budget);
+      if (budget.exhausted) return pending();
+      if (proof.visibility !== true) {
+        if (handle) return miss();
+        if (proof.visibility === "unknown") unknown = true;
+        if (proof.visibility === false && chat?.realm === a.realm) {
+          this.pages.revoke(tenant, person, a.place);
+          this.index.groupHistory().boundary(a.place, entryKey(chat), Date.now());
+        }
+        continue;
+      }
+      const since =
+        a.channel === "feishu_group" && chat
+          ? this.index.groupHistory().start(a.place, entryKey(chat), Date.now())
+          : 0;
+      admitted.push({ a, name: proof.name, since });
+    }
+    if (badge && unknown) return pending();
+    // A linked source handle has its own lifecycle. Never substitute every item in its parent group.
+    const linkedSource = () =>
+      handle?.child
+        ? this.index
+            .sourceWindow(
+              tenant,
+              parseScope(audience[0].owner).id,
+              audience[0].realm,
+              snapshot.at,
+            )
+            .find((s) => s.version === handle.child)
+        : undefined;
+    const source = linkedSource();
+    if (handle?.child && !source) return miss();
+    const people = [person, ...(viewer.linked ? [entryKey(viewer.linked.entry)] : [])];
+    const badgeKey = JSON.stringify([tenant, gen]);
+    const fingerprint = () =>
+      JSON.stringify(
+        admitted.map(({ a, since }) => [a.place, a.revision, since, index.version(a.place)]),
+      );
+    const progress = badge ? index.badge(badgeKey, fingerprint()) : null;
+    if (progress) marks = progress.mark;
+    const visible: { a: Audience; name: string; key: SortKey; work: Omit<WorkSummary, "place"> }[] =
+      [];
+    let remaining = 64,
+      overflow = false;
+    for (const { a, name, since } of admitted) {
+      const limit = badge ? remaining : Math.min(remaining, Math.min(4, q.limit) + 1);
+      const keys = index.keys(a.place, since, marks, q, people, limit + 1, source?.repository);
+      if (!keys) return miss();
+      if (keys.length > limit) overflow = true;
+      const batch = keys.slice(0, limit);
+      remaining -= batch.length;
+      if (!batch.length && !badge) continue;
+      const projection = await this.env.BRAIN.getByName(a.owner).directoryWorks(
+        viewer,
+        a.origin,
+        batch.map(({ kind, id }) => ({ kind, id })),
+        since,
+      );
+      if (progress) {
+        if (
+          projection.pending ||
+          (progress.checked[a.place] !== undefined &&
+            progress.checked[a.place] !== projection.version)
+        ) {
+          index.saveBadge(badgeKey, null);
+          return pending();
+        }
+        progress.checked[a.place] = projection.version;
+        if (batch.length) marks.after[a.place] = batch[batch.length - 1];
+      }
+      for (const { key, work, issue, repository, validUntil } of projection.rows) {
+        if (progress && validUntil) progress.expires = Math.min(progress.expires, validUntil);
+        if (source && repository !== source.repository) continue;
+        if (
+          (badge && !work.needsMe) ||
+          (q.channel && work.source !== q.channel) ||
+          (!q.cursor && q.status && !(q.status === work.status || (q.status === "issues" && issue)))
+        )
+          continue;
+        const order = batch.find((k) => k.kind === key.kind && k.id === key.id)!;
+        visible.push({ a, name, key: order, work });
+      }
+    }
+    if (!(await stillCurrent()) || (source && linkedSource()?.repository !== source.repository))
+      return miss();
+    for (const { a, since } of admitted) {
+      if (
+        !this.index
+          .audiences(
+            tenant,
+            viewer.entry!,
+            viewer.linked?.entry ?? null,
+            false,
+            "",
+            1,
+            a.place,
+            snapshot.places,
+          )
+          .some((live) => live.revision === a.revision) ||
+        (since && this.index.groupHistory().since(a.place, entryKey(chat!)) !== since)
+      )
+        return miss();
+      snapshot.guards[a.place] = a.revision;
+    }
+    if (progress) {
+      if (progress.expires <= Date.now() || progress.fingerprint !== fingerprint()) {
+        index.saveBadge(badgeKey, null);
+        return pending();
+      }
+      progress.count += visible.length;
+      const more = overflow && progress.count < 100;
+      index.saveBadge(badgeKey, more ? progress : null);
+      if (progress.count >= 100) return { status: 200, body: { atLeast: 100 } };
+      return more ? pending() : { status: 200, body: { count: progress.count } };
+    }
+    const counts = new Map<string, number>(),
+      items: WorkSummary[] = [];
+    const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+    visible.sort(
+      (x, y) =>
+        y.key.attention - x.key.attention ||
+        y.key.updated - x.key.updated ||
+        cmp(x.a.place, y.a.place) ||
+        cmp(x.key.id, y.key.id) ||
+        cmp(x.key.kind, y.key.kind),
+    );
+    for (const row of visible) {
+      const n = counts.get(row.a.place) ?? 0;
+      if (n === 4 || items.length === q.limit) continue;
+      counts.set(row.a.place, n + 1);
+      marks.after[row.a.place] = row.key;
+      items.push({
+        ...row.work,
+        place: {
+          id: this.pages.issue(tenant, person, gen, row.a),
+          name: row.name,
+          channel: row.a.channel as Place["channel"],
+        },
+      });
+    }
+    const hasMore = visible.length > items.length;
+    if (!hasMore && overflow) return pending();
+    const nextCursor = hasMore
+      ? this.pages.save(tenant, person, gen, q, { ...snapshot, work: marks })
+      : undefined;
+    return {
+      status: 200,
+      body: { items, ...(nextCursor && { nextCursor }), ...(unknown && { incomplete: true }) },
     };
   }
 
@@ -218,6 +429,7 @@ export class DirectoryReads {
     stillCurrent: () => Promise<boolean>,
     person: string,
     gen: string,
+    groupMessages: boolean,
   ): Promise<PageReply> {
     const { tenant } = viewer,
       p = snapshot.position;
@@ -234,9 +446,87 @@ export class DirectoryReads {
         only,
         snapshot.places,
       );
+    if(q.route==="works" || q.route==="badge")
+      return this.works(viewer,q,snapshot,handle,budget,stillCurrent,person,gen);
     const current = handle?.parent || (p.inside ? p.parent : null);
     const window = current ? eligible("", 1, current) : [];
     if (current && !window.length) return miss();
+    if (q.route === "workflows") {
+      const a = window[0];
+      if (!handle || !a || !q.place) return miss();
+      const proof = await this.proof(a, viewer, false, budget);
+      if (proof.visibility !== true) return miss();
+      // Source handles have their own lifecycle. A parent group's definitions do not belong to a repository.
+      const currentSource = () =>
+        !handle.child || this.index.sources(tenant, parseScope(a.owner).id, a.realm, snapshot.at)
+          .some((source) => source.version === handle.child);
+      if (!currentSource()) return miss();
+      const page = handle.child
+        ? { rows: [], incomplete: false }
+        : await this.env.BRAIN.getByName(a.owner).consoleWorkflows(
+            await workflowViewer(this.env, viewer), undefined, p.key ?? "", q.limit + 1,
+            { origin: a.origin, name: proof.name },
+          );
+      if (!(await stillCurrent()) || !this.pages.resolve(tenant, person, gen, q.place) ||
+          eligible("", 1, a.place)[0]?.revision !== a.revision || !currentSource()) return miss();
+      const rows = page.rows.filter((row) => "scope" in row);
+      const items = rows.slice(0, q.limit);
+      snapshot.guards[a.place] = a.revision;
+      const nextCursor = rows.length > q.limit
+        ? this.pages.save(tenant, person, gen, q, {
+            ...snapshot, position: { parent: a.place, key: items[items.length - 1].id, inside: true },
+          })
+        : undefined;
+      return { status: 200, body: { items, ...(nextCursor && { nextCursor }), ...(page.incomplete && { incomplete: true }) } };
+    }
+    if (q.route === "messages") {
+      const a = window[0], chat = viewerChatEntry(viewer);
+      if (!handle || handle.child || !a || !chat || a.channel !== "feishu_group" || a.realm !== chat.realm) return miss();
+      const history = this.index.groupHistory(), key = entryKey(chat);
+      const since = history.since(a.place, key);
+      if (snapshot.messages && snapshot.messages.since !== since) return miss();
+      let liveProof: Promise<Proof> | undefined;
+      const membership = () => liveProof ??= this.proof(a, viewer, false, budget);
+      const sourceAccess = new GroupReportAccess(budget, async () =>
+        (await membership()).visibility === true && history.since(a.place, key) === since,
+      );
+      const data = since
+        ? await this.env.BRAIN.getByName(a.owner).groupConversation(viewer, a.realm, since, snapshot.messages, q.limit, sourceAccess)
+        : { items: [], before: null, ceiling: 0 };
+      const proof = await membership();
+      if (budget.exhausted) return limited("directory_proof_limited");
+      if (proof.visibility !== true) {
+        if (proof.visibility === false) {
+          history.boundary(a.place, key, Date.now());
+          this.pages.revoke(tenant, person, a.place);
+        }
+        return miss();
+      }
+      const currentPage = async () => (await stillCurrent()) && history.since(a.place, key) === since &&
+        this.pages.resolve(tenant, person, gen, q.place!) && eligible("", 1, a.place)[0]?.revision === a.revision;
+      if (!(await currentPage())) return miss();
+      const senders = data.items.flatMap(row => row.sender ? [row.sender] : []);
+      const names = senders.length
+        ? await this.senderNames.forPage(this.env, tenant, a.realm, senders, budget)
+        : new Map<string, string>();
+      if (senders.length && !(await currentPage())) return miss();
+      const admitted = history.start(a.place, key, Date.now());
+      snapshot.guards[a.place] = a.revision;
+      let nextCursor: string | undefined;
+      if (data.before !== null) {
+        snapshot.messages = { since: admitted, before: data.before, ceiling: data.ceiling };
+        nextCursor = this.pages.save(tenant, person, gen, q, snapshot);
+      }
+      const items = data.items.map(({ message, timerId, sender }) => {
+        if (message.author === "person") return { ...message, senderName: names.get(sender ?? "") ?? "群成员" };
+        if (message.kind === "message" && timerId && this.index.sql.exec(
+          "SELECT 1 FROM directory_bindings WHERE owner=? AND kind='timer' AND id=? AND place=?",
+          a.owner, timerId, a.place,
+        ).toArray().length) return { ...message, triggerLabel: "定时任务触发" };
+        return message;
+      });
+      return { status: 200, body: { items, ...(nextCursor && {nextCursor}) } };
+    }
     if (!handle) window.push(...eligible(p.parent, brains + 1 - window.length));
     const groupsAllowed = viewer.linked ? 1 : 2;
     let groups = 0,
@@ -292,7 +582,7 @@ export class DirectoryReads {
     }
     // All Brain projections are collected before the last live group checks. Only one verdict is used per audience.
     const proofs: Proof[] = [];
-    for (const { a } of segments) proofs.push(await this.proof(a, viewer, admin, budget));
+    for (const {a} of segments) proofs.push(await this.proof(a,viewer,admin,budget));
     if (budget.exhausted) return limited("directory_proof_limited");
     if (!(await stillCurrent())) return miss();
     const output: (Place | BindingSummary)[] = [];
@@ -311,8 +601,12 @@ export class DirectoryReads {
       if (live?.revision === a.revision && proof.exclude)
         this.index.exclude(a.place,a.revision,proof.exclude);
       const allowed = live?.revision === a.revision && proof.visibility === true;
-      if (live?.revision !== a.revision || proof.visibility === false)
+      if (live?.revision !== a.revision || proof.visibility === false) {
         this.pages.revoke(tenant, person, a.place);
+        const chat = viewerChatEntry(viewer);
+        if (groupMessages && proof.visibility === false && chat?.realm === a.realm)
+          this.index.groupHistory().boundary(a.place, entryKey(chat), Date.now());
+      }
       if (!allowed && handle) return miss();
       if (
         live?.revision === a.revision &&
@@ -322,6 +616,9 @@ export class DirectoryReads {
       )
         incomplete = true;
       if (allowed) {
+        const chat = viewerChatEntry(viewer);
+        if (groupMessages && a.channel === "feishu_group" && chat?.realm === a.realm)
+          this.index.groupHistory().start(a.place, entryKey(chat), Date.now());
         snapshot.guards[a.place] = a.revision;
         const sources =
           a.channel === "feishu_group"
@@ -336,7 +633,7 @@ export class DirectoryReads {
         });
         if (q.place !== null) scopedPlace = placeFor(q.place, source?.repo);
         for (const c of candidates) {
-          if (q.route === "bindings" && !c.binding) continue;
+          if (q.route === "bindings" && (!c.binding || c.binding.kind==="timer" && proof.timerVisible===false)) continue;
           if (c.source && !sources.some((s) => s.version === c.source!.version)) continue;
           if (output.length === q.limit) break;
           const place = placeFor(this.pages.issue(tenant, person, gen, a, c.source?.version), c.source?.repo);

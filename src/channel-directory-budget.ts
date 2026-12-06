@@ -60,7 +60,16 @@ export class PageCallBudget {
     private tenant: string,
     private seat: string,
     private caps: Pick<DirectoryPilot, "callsPerMinute" | "callsPerSecond"> = {},
+    private maxReads=6,
+    private includingToken=false,
   ) {}
+
+  tryOptionalRead(): boolean {
+    if (this.exhausted || this.readCalls + Number(this.includingToken && this.tokenReserved) >= this.maxReads) return false;
+    if (this.quota.physical(this.tenant, this.seat, Date.now(), this.caps) !== 0) return false;
+    this.readCalls++;
+    return true;
+  }
 
   group(): MembershipBudget & { cutoff: boolean; absent: boolean } {
     const proof = {
@@ -76,7 +85,7 @@ export class PageCallBudget {
         this.exhausted = true;
       },
       reserve: async (kind: "read" | "token") => {
-        if (this.exhausted || this.readCalls >= 6 || (kind === "token" && this.tokenReserved)) {
+        if (this.exhausted || this.readCalls + Number(this.includingToken && this.tokenReserved) >= this.maxReads || (kind === "token" && this.tokenReserved)) {
           this.exhausted = true;
           throw Error("Directory call budget");
         }

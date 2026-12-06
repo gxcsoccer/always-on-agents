@@ -1,9 +1,12 @@
+import type { SendAttempt } from "./github-approved-write";
+import { heldOff } from "./github-rate-limit";
+export { heldOff } from "./github-rate-limit";
 import type { RunReference } from "../run-panel";
 import { workflowPlaceVisible } from "./github-viewer";
 import { liveLinkGeneration } from "../person-links/lookup";
 import type { ViewerAttribution } from "../person-identity";
 import { teamWorkflowsEnabled } from "../env";
-import { queueRevocation, deliverRevocation, retryRevocations, deliveredImpact, queueGrantResume, resumeGrantDependents } from "./github-revoke-impact";
+import { queueRevocation, hasQueuedRevocation, deliverRevocation, retryRevocations, deliveredImpact, queueGrantResume, resumeGrantDependents } from "./github-revoke-impact";
 import type { Affects, GrantImpact } from "../workflow-types";
 import { freezeOperation, recheckOperation, readOperation } from "./github-high-dispatch";
 import { runLowWrite, type LowKey } from "./github-write-dispatch";
@@ -434,20 +437,6 @@ export function undoStopped(code: string): string | undefined {
 /** One answer of a read, as both ways of reading give it (see github-read.ts shaped): its status, its body, and whether GitHub was holding it off. */
 export type ReadAnswer = { status: number; body: unknown; pagination?: { more: boolean; last?: number }; limited?: true; retryAt?: number };
 
-/**
- * Whether GitHub is holding a request off (the one classifier of every read path, and of an undo's look at its
- * repository): a 429; a 403 that says so by its headers (nothing left, or when to come back); or a 403 whose message
- * says a rate limit was exceeded, as GitHub words its secondary limits, whatever the headers
- * (https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api#exceeding-the-rate-limit).
- */
-export function heldOff(response: Response, body?: unknown): boolean {
-  if (response.status === 429) return true;
-  if (response.status !== 403) return false;
-  if (response.headers.get("x-ratelimit-remaining") === "0" || response.headers.has("retry-after")) return true;
-  const message = String((body as { message?: unknown } | null)?.message ?? "");
-  return /rate limit/i.test(message);
-}
-
 /** One answer of a read, read once: its status, its JSON body, and whether it was held off. */
 export async function readAnswer(response: Response): Promise<ReadAnswer> {
   const body = await response.json().catch(() => null);
@@ -799,7 +788,15 @@ export class GithubGrant extends DurableObject<Env> {
       return { state: "revoked" as const, former };
     });
     if (outcome.state !== "revoked") return outcome.state;
-    if (request && teamWorkflowsEnabled(this.env)) {
+    const workflowRevoke = request && teamWorkflowsEnabled(this.env);
+    if (!workflowRevoke || !await hasQueuedRevocation(this.ctx.storage, request.version)) {
+      // An expired credential has no dependents queued for this version. A replay may also
+      // arrive after delivery. Release only the former binding, up to the revoked generation.
+      const was = outcome.former;
+      await registry(this.env).releaseGithubPerson(await grantName(was.who), was.bound === undefined ? undefined : String(was.bound),
+        was.bound === undefined ? undefined : was.binding, was.generation);
+    }
+    if (workflowRevoke) {
       // A committed revoke succeeds even if a destination Brain is unavailable. The grant alarm
       // owns any remaining acknowledgements. An inline callback can finish after the HTTP response.
       const complete = deliverRevocation(this.env,this.ctx.storage,request.version).then(() => true, () => false);
@@ -816,9 +813,6 @@ export class GithubGrant extends DurableObject<Env> {
       const affects = await deliveredImpact(this.ctx.storage, request.version, visible);
       return finished ? { affects } : {affects,pending:true};
     }
-    const was = outcome.former;
-    await registry(this.env).releaseGithubPerson(await grantName(was.who), was.bound === undefined ? undefined : String(was.bound),
-      was.bound === undefined ? undefined : was.binding, was.generation);
     return {affects:{timers:[],workflows:[]}};
   }
 
@@ -2433,13 +2427,17 @@ export class GithubGrant extends DurableObject<Env> {
   }
 
   /** Redeem only the repository Brain's live single-use ticket; the OAuth token stays in this object. */
-  async sendClaimedOperation(repoBrain:string,id:string,nonce:string):Promise<OperationReceipt>{
+  async sendClaimedOperation(repoBrain:string,id:string,nonce:string):Promise<SendAttempt>{
     const claimed=await this.env.BRAIN.getByName(repoBrain).githubOperationHeld(id,nonce);
-    const denied:OperationReceipt={state:"refused",why:"the frozen personal authorization or target changed"};
+    const denied:SendAttempt={state:"not_sent",why:"the frozen personal authorization or target changed"};
     if(!claimed || claimed.ticket.credential!=="personal")return denied;
     const {request:r,ticket}=claimed;
     if(!r.personal || r.personal.grant!==this.ctx.id.name || r.personal.account!==ticket.account ||
-       scopeName({tenant:parseScope(r.origin.brain).tenant,kind:"repo",id:r.repo})!==repoBrain || Date.now()>=ticket.until)return denied;
+       scopeName({tenant:parseScope(r.origin.brain).tenant,kind:"repo",id:r.repo})!==repoBrain)return denied;
+    const attemptKey = id + ":" + nonce;
+    const prior = await this.ctx.storage.get<Record<string,number>>("operation_sends");
+    if (prior?.[id] === ticket.until || prior?.[attemptKey] === ticket.until) return this.readOperationResult(r,ticket);
+    if (Date.now() >= ticket.until) return denied;
     const held=await this.#acting(r.personal);
     const input=await signedPayload(this.env,r);
     if(typeof held!=="object" || await this.#writable(held,r.repo,r.repoId)!=="yes" || !await recheckOperation(this.env, getWith(held.token),r,input))return denied;
@@ -2448,11 +2446,13 @@ export class GithubGrant extends DurableObject<Env> {
       const uses=await tx.get<Record<string,number>>("operation_sends") ?? {};
       const currentUses=Object.fromEntries(Object.entries(uses).filter(([,until])=>until>Date.now()));
       const current=await tx.get<Stored>("grant");
-      if(!this.#same(current,credential) || current?.grant?.version!==held.version || Date.now()>=ticket.until || currentUses[id]!==undefined)return false;
-      await tx.put("operation_sends",{...currentUses,[id]:ticket.until});
+      if (currentUses[id] !== undefined || currentUses[attemptKey] !== undefined) return "duplicate";
+      if(!this.#same(current,credential) || current?.grant?.version!==held.version || Date.now()>=ticket.until)return "not_sent";
+      await tx.put("operation_sends",{...currentUses,[attemptKey]:ticket.until});
       return true;
     });
-    if (!consumed) return this.readOperationResult(r,ticket);
+    if (consumed === "duplicate") return this.readOperationResult(r,ticket);
+    if (consumed === "not_sent") return denied;
     let accepted = false;
     const receipt = await sendApprovedWrite(held.token,r,ticket,input,
       async()=>!!await signedPayload(this.env,r) && this.#same(await this.#load(),credential),

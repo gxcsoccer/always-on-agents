@@ -2653,7 +2653,12 @@ function describeRequest(body: Record<string, unknown>): string {
 /** Four characters a person can read back without ambiguity (no 0/O, 1/I/L). */
 function questionCode(): string {
   const alphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
-  return [...crypto.getRandomValues(new Uint8Array(4))].map((byte) => alphabet[byte % alphabet.length]).join("");
+  // A reference must not itself answer the question when it appears in a person's reply.
+  let code: string;
+  do {
+    code = [...crypto.getRandomValues(new Uint8Array(4))].map((byte) => alphabet[byte % alphabet.length]).join("");
+  } while (readTiedDecision(code, code) !== undefined);
+  return code;
 }
 
 function renderEnding(task: Row, kind: WorkerEventKind, body: Record<string, unknown>): string {

@@ -387,6 +387,9 @@ small,
 .transcript {
   max-width: 720px;
   padding: 32px 24px 28px;
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
 }
 .composer-wrap {
   max-width: 768px;
@@ -426,9 +429,6 @@ small,
   display: flex;
   align-items: center;
   gap: 8px;
-}
-.send-row,
-.quote {
   justify-content: space-between;
 }
 .hint kbd {
@@ -451,11 +451,6 @@ blockquote {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-.transcript {
-  display: flex;
-  flex-direction: column;
-  gap: 24px;
 }
 .chat-day {
   align-self: center;
@@ -874,6 +869,8 @@ blockquote {
   place-items: center;
   background: var(--aoa-track);
   border-radius: var(--aoa-radius-row);
+  color: var(--aoa-secondary);
+  margin-top: 1px;
 }
 .preserve,
 .decision h3,
@@ -902,10 +899,6 @@ blockquote {
 .evidence-heading small {
   font: var(--aoa-type-code);
   color: var(--aoa-secondary);
-}
-.event-icon {
-  color: var(--aoa-secondary);
-  margin-top: 1px;
 }
 .event > div {
   min-width: 0;
@@ -1111,6 +1104,8 @@ blockquote {
   background: var(--aoa-panel);
   padding: 12px;
   border-radius: var(--aoa-radius-control);
+  min-height: 3em;
+  margin: 6px 0 0;
 }
 .work-page .empty,
 .page .empty {
@@ -1182,10 +1177,6 @@ blockquote {
   flex: 1;
   display: flex;
   flex-direction: column;
-}
-.evidence-paper {
-  min-height: 3em;
-  margin: 6px 0 0;
 }
 .decision {
   padding: 12px 20px;
@@ -1386,9 +1377,9 @@ blockquote {
   width: 100%;
   border: 0;
 }
-.aoa-sidebar__head .side-top { width: 100%; margin: 0; }
+.aoa-sidebar__head .side-top { width: 100%; margin: 0; flex: 1; min-width: 0; }
 .drawer .aoa-sidebar__head { padding-right: var(--aoa-space-12); }
-.aoa-sidebar__head .workspace-picker { width: 100%; }
+.aoa-sidebar__head .workspace-picker { width: 100%; min-width: 0; }
 .workspace-settings-page {
   display: grid;
   align-content: start;
@@ -1490,11 +1481,8 @@ blockquote {
   .workflow-row { grid-template-columns:minmax(0,1fr) auto; gap:var(--aoa-space-2); padding-inline:0; }
   .workflow-row > span:nth-child(even) { text-align:right; }
 }
-
-.aoa-sidebar__head .side-top { flex: 1; min-width: 0; }
 .aoa-sidebar__head > button { flex: none; }
 .aoa-sidebar[data-compact="false"] .aoa-sidebar__head > .aoa-nav { flex: 1; min-width: 0; width: auto; }
-.aoa-sidebar__head .workspace-picker { min-width: 0; }
 .aoa-sidebar__head .workspace-picker strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .aoa .directory-group { margin-block: var(--aoa-space-1); }
 .aoa .directory-group .aoa-nav { text-align: start; }
@@ -1507,7 +1495,26 @@ blockquote {
 .place-page .place-history { color: var(--aoa-secondary); margin-bottom: var(--aoa-space-6); }
 .work-list-filters { display: flex; align-items: center; flex-wrap: wrap; gap: var(--aoa-space-3); margin-bottom: var(--aoa-space-4); }
 .work-list-filters > span { font: var(--aoa-type-caption); color: var(--aoa-secondary); }
-.directory-group .directory-notice { margin-inline-start: calc(var(--aoa-space-2) + 16px + var(--aoa-space-2)); }
+.directory-group .directory-notice {
+  display: grid;
+  align-items: center;
+  min-height: var(--aoa-space-row);
+  margin: 0;
+  padding-inline: var(--aoa-space-8) var(--aoa-space-2);
+}
 .directory-channel-label { display: flex; align-items: center; gap: var(--aoa-space-2); padding-inline: var(--aoa-space-2); min-height: var(--aoa-space-row); color: var(--aoa-secondary); font: var(--aoa-type-body); }
 
 .workflow-page > .workflow-rules, .workflow-page > .aoa-panel { margin-block: var(--aoa-space-6); }
+.group-body { padding-inline: var(--aoa-space-6); }
+.group-body .group-column {
+  align-self: flex-start;
+  margin: 0;
+  padding: var(--aoa-space-6) 0;
+  max-width: var(--aoa-layout-content);
+}
+.group-readonly { padding-block: var(--aoa-space-4); color: var(--aoa-secondary); font: var(--aoa-type-caption); }
+.group-links { display: flex; align-items: center; gap: var(--aoa-space-2); color: var(--aoa-secondary); }
+.place-loading { display: grid; gap: var(--aoa-space-4); padding: var(--aoa-space-6); }
+.place-loading i { display: block; height: var(--aoa-space-3); width: min(30%, var(--aoa-layout-time-col)); background: var(--aoa-hover); border-radius: var(--aoa-radius-row); }
+
+.place-loading i + i { width: min(85%, var(--aoa-layout-input-max)); height: var(--aoa-space-10); }

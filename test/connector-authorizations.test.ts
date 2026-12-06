@@ -1,3 +1,4 @@
+import { timerDetailRef } from "../src/timer-console-index";
 import { teamWorkflowsEnabled } from "../src/env";
 import { BrainStore } from "../src/brain/store";
 import { TurnRuns } from "../src/brain/turn-runs";
@@ -9,7 +10,7 @@ import { env, exports } from "cloudflare:workers";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Env } from "../src/env";
 import type { Entry } from "../src/connectors/declarations";
-import { grantName } from "../src/connectors/github-grant";
+import { GithubGrant, grantName } from "../src/connectors/github-grant";
 import { Registry, registry } from "../src/registry";
 import { call, model, say } from "./helpers";
 import { authorised, reported, someone, setupGithubWorld, TENANT, APP, PUBLIC, PRIVATE, useGithubInstallation, world } from "./github-world";
@@ -201,6 +202,54 @@ describe("workbench personal authorizations", () => {
     expect(readOnly.authorization).toMatchObject({ member: entry(first), providerLogin: null });
     expect(readOnly.authorization).not.toHaveProperty("version");
     expect((await revoke(backend(entry(first)), row.id, row.authorization.version!)).status).toBe(200);
+  });
+
+  it("lets the owner bind a different GitHub account after revoking a grant that needs reauthorization", async () => {
+    await setupGithubWorld();
+    tenant = TENANT;
+    bearer = (await db().createTenant(tenant, "Fixture tenant")).api_key;
+    const first = someone(), replacement = someone().account;
+    await authorised(first);
+    const grant = await first.grant();
+    await runInDurableObject(grant, async (_instance, state) => {
+      const held = (await state.storage.get<any>("grant"))!;
+      delete held.grant;
+      await state.storage.put("grant", held);
+    });
+    const owner = backend(entry(first));
+    const [old] = (await list(owner)).authorizations;
+    expect(old.authorization.state).toBe("reauthorization_required");
+    expect((await revoke(owner, old.id, old.authorization.version!)).status).toBe(200);
+    await authorised({ ...first, account: replacement });
+    expect((await first.stored()).bound).toBe(replacement);
+    expect((await revoke(owner, old.id, old.authorization.version!)).status).toBe(200);
+    expect(await db().githubGrantsOf(String(replacement))).toContain(await grantName(first.who));
+  });
+
+  it.each(["off", "shadow", "dispatch"])("clears a lapsed binding and preserves a newer generation on replay with workflows %s", async (mode) => {
+    const owner = newPerson();
+    const stub = await seed(owner);
+    const name = await grantName(owner.who);
+    const [link] = await db().githubAuthorizationBindings(tenant, { owner: name });
+    await runInDurableObject(stub, async (_instance, state) => {
+      const held = (await state.storage.get<Record<string, unknown>>("grant"))!;
+      delete held.grant;
+      await state.storage.put("grant", held);
+    });
+    const [row] = (await list(backend(entry(owner)))).authorizations;
+    expect(row.authorization.state).toBe("reauthorization_required");
+    const request = { id: link.id, key: "lapsed", version: row.authorization.version!, who: owner.who,
+      link, attribution: { actor: entry(owner) }, admin: false };
+    // Exercise the durable object's workflow modes even in CI jobs whose deployment has them off.
+    const revokeInMode = () => runInDurableObject(stub, (_instance, state) =>
+      new GithubGrant(state, { ...deployment, TEAM_WORKFLOWS: mode === "off" ? undefined : mode }).revokeAuthorization(request));
+    expect(await revokeInMode()).toMatchObject({ affects: { timers: [], workflows: [] } });
+    expect(await db().githubPersonGrant(tenant, link.account)).toBeNull();
+
+    // All registry keys match the receipt; only the newer generation protects this claim.
+    expect(await db().claimGithubPerson(tenant, link.account, name, link.binding, 2)).toMatchObject({ how: "new" });
+    expect(await revokeInMode()).toMatchObject({ affects: { timers: [], workflows: [] } });
+    expect(await db().githubPersonGrant(tenant, link.account)).toEqual({ grant: name, binding: link.binding });
   });
 
   it("records successful credential handoff, while reading the projection and checking standing preserve the timestamp", async () => {
@@ -421,7 +470,8 @@ describe("workflow console", () => {
     expect(first.items[0].runsAs).not.toHaveProperty("memberId");
     expect(first.items.map((r:any) => r.id)).toEqual(groupIds.slice(0,20));
     expect(await (await flows(member,"?cursor=" + first.nextCursor)).json()).toMatchObject({items:[{id:groupIds[20]}]});
-    expect(await (await flows(outsider)).json()).toEqual({items:[]});
+    expect(await (await flows(outsider)).json()).toMatchObject({items:[]});
+    expect(await (await flows(outsider,"?kind=workflow")).json()).toEqual({items:[]});
     expect((await flows(member,"/"+privateId)).status).toBe(404);
     expect((await flows(owner,"/"+privateId)).status).toBe(200);
     expect((await flows(outsider,"/"+privateId,{admin:true})).status).toBe(403);
@@ -481,6 +531,18 @@ describe("workflow console", () => {
     });
   });
 
+  it.runIf(teamWorkflowsEnabled(deployment))("bounds legacy work per authorization detail and resumes from the stored index", async () => {
+    const person = newPerson();
+    await seed(person);
+    for (let i = 0; i < 14; i++) await db().noteScope(tenant + ":user:legacy-" + i);
+    const headers = backend(entry(person));
+    const [mine] = (await list(headers)).authorizations;
+    const detail = async () => (await get(headers, "/" + mine.id)).json<any>();
+    expect((await detail()).affects).toEqual({timers:[],workflows:[],incomplete:true});
+    expect((await db().unindexedWorkflowPlaces(tenant)).length).toBe(2);
+    expect((await detail()).affects).toEqual({timers:[],workflows:[]});
+  });
+
   it.runIf(teamWorkflowsEnabled(deployment))("resumes a paused reminder only on same-account authorization and fires the preserved schedule",async () => {
     await setupGithubWorld();
     tenant=TENANT;
@@ -494,20 +556,33 @@ describe("workflow console", () => {
     const timer=crypto.randomUUID(), now=Date.now(), due=now+3600000;
     const authority=await grant.sees(PUBLIC,world.repos.get(PUBLIC)!.id);
     await runInDurableObject(brain,(_,s) => {
+      const session = s.storage.sql.exec<{session_key:string;target:string}>("SELECT session_key,target FROM sessions WHERE target IS NOT NULL LIMIT 1").one();
       const d = {connector:"feishu",person:person.openId,origin:{app_id:person.who.chat_app_id,tenant_key:person.who.tenant_key},
-        made_from:[],created_at:now,tools:["github_read"],place:null,repos:[PUBLIC],
+        made_from:[],created_at:now,tools:["github_read"],place:session.target,repos:[PUBLIC],
         grants:[{repo:PUBLIC,setter:person.openId,basis:{kind:"personal",account:authority.account,generation:authority.generation,mark:authority.mark}}]};
-      s.storage.sql.exec("INSERT INTO timers(id,due_at,session_key,note,delegation,created_at) VALUES(?,?,?,?,?,?)",timer,due,"session","Reminder",JSON.stringify(d),now);
+      s.storage.sql.exec("INSERT INTO timers(id,due_at,session_key,note,delegation,created_at) VALUES(?,?,?,?,?,?)",timer,due,session.session_key,"Reminder",JSON.stringify(d),now);
+      s.storage.sql.exec("INSERT INTO timer_where(timer_id,target) VALUES(?,?)",timer,session.target);
     });
     await db().indexWorkflowPlace(scope,[],[await grantName(person.who)]);
     const headers=backend(entry(person)), [mine]=(await list(headers)).authorizations;
+    const path = "/" + mine.id;
+    const ref = await timerDetailRef(scope, timer);
+    const preview = await (await get(headers, path)).json<any>();
+    expect(preview.affects).toEqual({timers:[{ id:timer, name:"Reminder", detailRef:ref }], workflows:[]});
+    const detail = await exports.default.fetch(new Request("https://api.test/v1/agents/" + tenant + "/workflows/" + ref, {headers}));
+    expect(detail.status).toBe(200);
+    expect(await detail.json()).toMatchObject({id:timer, detailRef:ref, recentRuns:[]});
+    expect((await (await get(operator,path)).json<any>()).affects).toEqual({timers:[],workflows:[],hasHiddenDependents:true});
     expect(await (await revoke(headers,mine.id,mine.authorization.version!)).json()).toMatchObject({affects:{timers:[{id:timer,name:"Reminder"}]}});
+    const episode=()=>runInDurableObject(brain,(_,s)=>s.storage.sql.exec("SELECT 1 FROM delegation_told WHERE timer_id=? AND kind='lapse'",timer).toArray().length);
     const status=()=>runInDurableObject(brain,(_,s)=>s.storage.sql.exec<{status:string}>("SELECT status FROM timers WHERE id=?",timer).one().status);
     await brain.resumeAuthorizationTimers(tenant,await grantName(person.who),String(person.account+1),authority.generation+1);
     expect(await status()).toBe("paused");
+    expect(await episode()).toBe(1);
     await authorised(person);
     await runInDurableObject(grant,(instance:any)=>instance.alarm());
     expect(await status()).toBe("active");
+    expect(await episode()).toBe(0);
     await runInDurableObject(brain,(_,s)=>{
       const timers = new Timers(new BrainStore(s));
       timers.fire(due);
@@ -536,18 +611,21 @@ describe("workflow console", () => {
     const headers = backend(entry(owner));
     const [mine] = (await list(headers)).authorizations;
     const affects = {timers:[{id:timer,name:"Review reminder"}],workflows:[{id,name:"My reviews"},{id:paused,name:"Manually paused"}].sort((a,b)=>a.id.localeCompare(b.id))};
-    expect(await (await get(headers,"/"+mine.id)).json()).toMatchObject({affects});
+    // This legacy reminder has no recorded timer_where or original session. Its destination cannot be verified.
+    expect((await (await get(headers,"/"+mine.id)).json<any>()).affects)
+      .toEqual({timers:[], workflows:affects.workflows, hasHiddenDependents:true});
     const first = await revoke(headers,mine.id,mine.authorization.version!);
     expect(await first.json()).toEqual({id:mine.id,state:"revoked",affects});
     const pauseReason = {code:"grant_revoked",authorization:{id:mine.id,member:owner.openId}};
-    expect(await (await flows(owner,"/"+id)).json()).toMatchObject({status:"paused",generation:2,pausedAt:expect.any(Number),pauseReason});
+    const pausedWorkflow = await (await flows(owner,"/"+id)).json<{pausedAt:number}>();
+    expect(pausedWorkflow).toMatchObject({status:"paused",generation:2,pausedAt:expect.any(Number),pauseReason});
     expect(await (await flows(owner,"/"+paused)).json()).toMatchObject({status:"paused",pauseReason});
     for (const [independent,identity] of [[installation,"installation"],[open,"public"]])
       expect(await (await flows(owner,"/"+independent)).json()).toMatchObject({status:"active",generation:1,runsAs:{kind:identity}});
     const ended = await runInDurableObject(deployment.BRAIN.getByName(scope),(_,state) =>
       state.storage.sql.exec<{status:string;data:string}>("SELECT status,data FROM timers WHERE id=?",timer).one());
     expect(ended.status).toBe("paused");
-    expect(JSON.parse(ended.data).pauseReason).toEqual(pauseReason);
+    expect(JSON.parse(ended.data).pauseReason).toEqual({...pauseReason,at:pausedWorkflow.pausedAt});
     expect(await (await revoke(headers,mine.id,mine.authorization.version!)).json()).toEqual({id:mine.id,state:"revoked",affects});
   });
   it("shows the last twenty actual turns, UTC charges, real work references and unknown legacy usage", async () => {

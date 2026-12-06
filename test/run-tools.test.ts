@@ -2,7 +2,7 @@ import { runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import type { ConnectorTool, ToolContext } from "../src/connectors";
+import { toolsOf, type ConnectorTool, type ToolContext } from "../src/connectors";
 import type { Env } from "../src/env";
 import type { Acting, Continuation } from "../src/brain/requests";
 import { READ_OUTSIDE, RunTools, type RunToolsHost, eligibleSource } from "../src/brain/run-tools";
@@ -815,6 +815,18 @@ describe("the one thing an answer was written from that the person can still poi
     expect(eligibleSource([read("A"), read("A")], acting("see A"), () => [tool])?.identity).toBe("docx:A");
     expect(eligibleSource([read("A")], acting("see B"), () => [tool])).toBeUndefined();
     expect(eligibleSource([], acting("see A"), () => [tool])).toBeUndefined();
+  });
+
+  it("can follow up on a piece of Doubao work offered to its owner in Feishu", () => {
+    const turn = { ...PERSON, said: [{ text: "Continue that work", data: { offered: ["doubao_ask"] } }] };
+    const row = { connector: "doubao", tool: "doubao_ask", args: JSON.stringify({ op: "previous" }), identity: "doubao:grant:previous" };
+    const source = { tool: row.tool, request: { op: "previous" }, identity: row.identity };
+    expect(eligibleSource([row], turn, toolsOf, turn.person)).toEqual(source);
+    // Earlier versions stored the conversation connector on the same read.
+    expect(eligibleSource([{ ...row, connector: "feishu" }], turn, toolsOf, turn.person)).toEqual(source);
+    expect(eligibleSource([{ ...row, connector: "github" }], turn, toolsOf, turn.person)).toBeUndefined();
+    expect(eligibleSource([row], turn, toolsOf, "another-person")).toBeUndefined();
+    expect(eligibleSource([row], PERSON, toolsOf, turn.person)).toBeUndefined();
   });
 
   it("is none for an answer that rested on several, even when only one of them is still in reach", () => {
