@@ -306,6 +306,13 @@ export class Registry extends DurableObject<Env> {
       CREATE INDEX IF NOT EXISTS scope_directory_tenant ON scopes(tenant,name);
       CREATE TABLE IF NOT EXISTS tenant_usage (tenant TEXT NOT NULL, day TEXT NOT NULL, tokens INTEGER NOT NULL, PRIMARY KEY (tenant, day));
     `);
+    ctx.storage.transactionSync(() => {
+      if (this.#addColumn("console_timer_scan_failures", "first_failed_at INTEGER")) {
+        // Earlier versions treated three short failures as a completed scan. Give those owners a full retry window.
+        ctx.storage.sql.exec("DELETE FROM console_timer_scanned WHERE scope IN (SELECT scope FROM console_timer_scan_failures)");
+      }
+      this.#addColumn("console_timer_scan_failures", "abandoned_at INTEGER");
+    });
     // Rows saying a conversation no longer holds a message (written by an earlier version, also one run again between
     // two starts of this) become its floor: looked for at each start by the index on them alone, and folded, all or
     // nothing, only where there are any.
@@ -625,7 +632,10 @@ export class Registry extends DurableObject<Env> {
     const refs = await Promise.all(ids.map(async id => [id, await timerDetailRef(scope, id)] as const));
     this.ctx.storage.transactionSync(() => {
       for (const [id, ref] of refs) this.ctx.storage.sql.exec("INSERT OR IGNORE INTO console_timer_refs VALUES(?,?,?,?)", tenant, ref, scope, id);
-      if (scanned) this.ctx.storage.sql.exec("INSERT OR IGNORE INTO console_timer_scanned VALUES(?)", scope);
+      if (scanned) {
+        this.ctx.storage.sql.exec("INSERT OR IGNORE INTO console_timer_scanned VALUES(?)", scope);
+        this.ctx.storage.sql.exec("DELETE FROM console_timer_scan_failures WHERE scope=?", scope);
+      }
     });
   }
 
@@ -637,7 +647,8 @@ export class Registry extends DurableObject<Env> {
       sql.exec("INSERT OR IGNORE INTO console_timer_backfill VALUES(?,?)", tenant, due);
       await this.#seeTo(sql.exec<{due:number}>("SELECT due FROM console_timer_backfill WHERE tenant=?", tenant).one().due);
     }
-    return pending;
+    return pending || sql.exec(`SELECT 1 FROM console_timer_scan_failures f JOIN scopes s ON s.name=f.scope
+      WHERE s.tenant=? AND f.abandoned_at IS NOT NULL LIMIT 1`,tenant).toArray().length > 0;
   }
 
   /** At most two owner RPCs per alarm. Both the identifier cursor and a failed owner's retry survive restart. */
@@ -664,13 +675,19 @@ export class Registry extends DurableObject<Env> {
           if (ids.length < 64) sql.exec("DELETE FROM console_timer_scan_progress WHERE scope=?",row.name);
           else sql.exec("UPDATE console_timer_scan_progress SET after_id=?, retry=? WHERE scope=?",ids[ids.length-1],now+1000,row.name);
         } catch {
-          const {attempts} = sql.exec<{attempts:number}>(
-            "INSERT INTO console_timer_scan_failures VALUES(?,1) ON CONFLICT(scope) DO UPDATE SET attempts=attempts+1 RETURNING attempts",row.name,
+          const {attempts,first_failed_at} = sql.exec<{attempts:number;first_failed_at:number}>(
+            `INSERT INTO console_timer_scan_failures(scope,attempts,first_failed_at) VALUES(?,1,?)
+             ON CONFLICT(scope) DO UPDATE SET attempts=attempts+1,first_failed_at=coalesce(first_failed_at,excluded.first_failed_at)
+             RETURNING attempts,first_failed_at`,row.name,now,
           ).one();
-          if (attempts >= 3) {
-            // Keep the failure count for inspection. A future native publication can still register any of its timers.
+          if (attempts >= 3 && now-first_failed_at >= 24*60*60_000) {
+            sql.exec("UPDATE console_timer_scan_failures SET abandoned_at=? WHERE scope=?",now,row.name);
             sql.exec("INSERT OR IGNORE INTO console_timer_scanned VALUES(?)",row.name);
             sql.exec("DELETE FROM console_timer_scan_progress WHERE scope=?",row.name);
+            console.log(JSON.stringify({event:"timer_backfill_abandoned",tenant,scope:row.name,attempts,first_failed_at}));
+          } else {
+            const delay = Math.min(6*60*60_000, 60_000 * 2 ** Math.min(attempts-1,9));
+            sql.exec("UPDATE console_timer_scan_progress SET retry=? WHERE scope=?",now+delay,row.name);
           }
         }
       }

@@ -1525,8 +1525,8 @@ it("checks two timer candidates per list request and pages past groups the viewe
   expect(calls.filter(path=>path.endsWith("/members"))).toHaveLength(4);
 });
 
-it("finishes the legacy backfill after three failures from one owner and clears the timer feed flag", async () => {
-  const isolated=tenant+"-failed-scan", scope=isolated+":user:old", id="tmr_fixture_failed_scan";
+it.each(["recover","abandon"] as const)("reports the state of a failing legacy timer scan: %s", async (outcome) => {
+  const isolated=tenant+"-failed-"+outcome, scope=isolated+":user:old", id="tmr_fixture_failed_scan";
   const key=(await reg.createTenant(isolated,"Scan fixture")).api_key;
   const read=async(kind:string)=> (await exports.default.fetch(new Request("https://agent.test/v1/agents/"+isolated+"/workflows?kind="+kind,
     {headers:{Authorization:"Bearer "+key,"X-Aoa-Viewer":JSON.stringify({entry:{issuer:"web",realm:isolated,subject:"web/test"}})}}))).json<any>();
@@ -1539,15 +1539,43 @@ it("finishes the legacy backfill after three failures from one owner and clears 
   try {
     expect(await read("timer")).toEqual({items:[],incomplete:true});
     expect(await read("workflow")).toEqual({items:[]});
-    for(let i=0;i<3;i++) await runInDurableObject(reg,async(instance,s)=>{
+    const tick=()=>runInDurableObject(reg,async(instance,s)=>{
       s.storage.sql.exec("UPDATE console_timer_backfill SET due=0 WHERE tenant=?",isolated);
       s.storage.sql.exec("UPDATE console_timer_scan_progress SET retry=0 WHERE scope=?",scope);
       await instance.alarm();
     });
-    expect(await read("timer")).toEqual({items:[]});
-    expect(await runInDurableObject(reg,(_,s)=>s.storage.sql.exec<{attempts:number}>(
-      "SELECT attempts FROM console_timer_scan_failures WHERE scope=?",scope).one().attempts)).toBe(3);
+    const progress=()=>runInDurableObject(reg,(_,s)=>s.storage.sql.exec<{attempts:number;first_failed_at:number;abandoned_at:number|null;retry:number|null}>(
+      "SELECT f.*,p.retry FROM console_timer_scan_failures f LEFT JOIN console_timer_scan_progress p USING(scope) WHERE f.scope=?",scope).toArray()[0]);
+    for (let i=0;i<3;i++) {
+      const before=Date.now();
+      await tick();
+      const failure=await progress();
+      expect(failure).toMatchObject({attempts:i+1,abandoned_at:null});
+      expect(failure.retry).toBeGreaterThanOrEqual(before+60_000*2**i);
+    }
+    expect(await read("timer")).toEqual({items:[],incomplete:true});
+    if (outcome==="recover") {
+      await runInDurableObject(reg,(_,s)=>s.storage.sql.exec("DROP TRIGGER unavailable_timer_fixture").toArray());
+      await tick();
+      expect(await reg.consoleTimerCandidates(isolated,"")).toMatchObject([{scope,timer:id}]);
+      expect(await progress()).toBeUndefined();
+      expect(await reg.scheduleTimerBackfill(isolated)).toBe(false);
+    } else {
+      await runInDurableObject(reg,(_,s)=>s.storage.sql.exec(
+        "UPDATE console_timer_scan_failures SET first_failed_at=?,attempts=10 WHERE scope=?",Date.now()-23*3_600_000,scope).toArray());
+      const before=Date.now();
+      await tick();
+      expect((await progress()).retry).toBeGreaterThanOrEqual(before+6*3_600_000);
+      await runInDurableObject(reg,(_,s)=>s.storage.sql.exec(
+        "UPDATE console_timer_scan_failures SET first_failed_at=first_failed_at-3600001 WHERE scope=?",scope).toArray());
+      await tick();
+      expect(await progress()).toMatchObject({attempts:12,abandoned_at:expect.any(Number),retry:null});
+      expect(await read("timer")).toEqual({items:[],incomplete:true});
+      expect(await read("workflow")).toEqual({items:[]});
+      expect(await runInDurableObject(reg,(_,s)=>s.storage.sql.exec(
+        "SELECT 1 FROM console_timer_backfill WHERE tenant=?",isolated).toArray())).toEqual([]);
+    }
   } finally {
-    await runInDurableObject(reg,(_,s)=>s.storage.sql.exec("DROP TRIGGER unavailable_timer_fixture").toArray());
+    await runInDurableObject(reg,(_,s)=>s.storage.sql.exec("DROP TRIGGER IF EXISTS unavailable_timer_fixture").toArray());
   }
 });

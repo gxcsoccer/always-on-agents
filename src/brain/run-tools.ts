@@ -382,6 +382,13 @@ export class RunTools {
     const own = [...said].reverse().find((each) => facts(each).repliesTo !== undefined) ?? said.at(-1);
     if (!own) return { ok: false, note: `${nothing}.` };
     const found = answered(this.#s, acting.person, run.session_id, place, { ...facts(own), ...(notice !== undefined ? { notice } : {}) });
+    if (found === "newer_delivered" || found === "newer_pending") {
+      const mark = markNow(this.#s, own);
+      if (!mark || standingOfMark(this.#s, mark) !== "stands" || !place) return {ok:false, note:nothing};
+      const message = this.#b.outbox.notice(found === "newer_delivered" ? "timerNewerPrompt" : "timerPendingPrompt",run.session_id);
+      this.#b.outbox.notify("timer-prompt-replaced:"+own.source_id,run.session_id,null,message,undefined,{target:own.reply_to ?? place});
+      return {ok:false, state:found, note:"The person has been told to reply to the new confirmation. Do not send a second notice."};
+    }
     if (found === "none") return { ok: false, note: `There is no notice of a reminder here, waiting for this person to confirm, that this message answers (already answered, out of date, not theirs, or not yet delivered when they wrote); ${nothing}.` };
     if (found === "which") {
       // (The ones this message could mean, in the order they were delivered; each shown only as far as the one guard on

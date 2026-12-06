@@ -78,9 +78,9 @@ export async function workflowsApi(
   )
     return apiError(400, "invalid_query", "Supply a valid list cursor and kind.");
   const items: import("./workflow-types").WorkflowFeedItem[] = [];
-  let incomplete = false;
   let last: Position | undefined;
   const db = registry(env);
+  let incomplete = !id && !stopping && kind !== "workflow" && await db.scheduleTimerBackfill(viewer.tenant);
   const timerTarget = id && !stopping ? await db.consoleTimerCandidates(viewer.tenant, id, true) : undefined;
   if (kind !== "timer" && !timerCursor && !resuming && !timerTarget?.length) {
     const authority = await workflowViewer(env, viewer);
@@ -140,7 +140,6 @@ export async function workflowsApi(
     }
   }
   if (kind !== "workflow" && !stopping) {
-    if (!id && (await db.scheduleTimerBackfill(viewer.tenant))) incomplete = true;
     const page = timerTarget ?? await db.consoleTimerCandidates(viewer.tenant, timerCursor || "");
     // Two candidate projections per request, including invisible rows. Resume after the last candidate inspected.
     let inspected = timerCursor || "";

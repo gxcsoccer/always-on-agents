@@ -7527,7 +7527,10 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       };
       await attempt();
       expect(await rowsOf(group.stub,"SELECT idem FROM outbox WHERE idem LIKE 'timer-read-paused:%'")).toHaveLength(1);
+      const statusMeta=()=>rowsOf(group.stub,"SELECT key FROM meta WHERE key LIKE 'timer_status_notice:%'");
+      expect(await statusMeta()).toHaveLength(1);
       await rowsOf(group.stub,"UPDATE outbox SET status='void' WHERE idem LIKE 'timer-read-paused:%'");
+      expect(await statusMeta()).toHaveLength(0);
       world.messagesHeld=false;
       await attempt();
       expect(await rowsOf(group.stub,"SELECT status FROM outbox WHERE idem LIKE 'timer-read-paused:%' ORDER BY id")).toEqual([{status:"void"},{status:"sent"}]);
@@ -7563,8 +7566,8 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       expect(lines[0]).not.toContain(VAULT);
     });
 
-    it("the original setter can ask again after a chat prompt expires and only their later reply grants the read", async () => {
-      const {group} = await member("fresh-timer-question");
+    it.each(["live","expired"])("the original setter can replace a %s chat prompt and only a reply to the new message grants the read", async (state) => {
+      const {group} = await member("fresh-timer-question-"+state);
       model.replies([sets()], [say("")]);
       await group.says(`每天检查 ${PRIVATE} 的 issue`);
       await rowsOf(group.stub,"UPDATE timers SET delegation=json_remove(delegation,'$.grants')");
@@ -7572,7 +7575,7 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       await fire(group.stub);
       const [old]=await pendingsOf(group.stub);
       expect(old.delivered).toBeDefined();
-      await rowsOf(group.stub,"UPDATE meta SET value=json_set(value,'$.delivered.at',1) WHERE key=?","reminder_confirm:"+old.id);
+      if (state==="expired") await rowsOf(group.stub,"UPDATE meta SET value=json_set(value,'$.delivered.at',1) WHERE key=?","reminder_confirm:"+old.id);
       model.replies([call("request_timer_confirmation",{timer:null,repository:null})],[say("")]);
       await group.says("麻烦再发一次确认，我想让这个提醒重新检查。");
       const prompts=await pendingsOf(group.stub);
@@ -7580,6 +7583,10 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       const fresh=prompts.filter(p=>p.state==="asked");
       expect(fresh).toHaveLength(1);
       expect(fresh[0].delivered?.subject).toBeTruthy();
+      expect(JSON.parse(await delegationOf(group.stub)).grants).toBeUndefined();
+      model.replies([call("confirm_reminder",{notice:null})],[say("")]);
+      await group.replies(old.delivered.subject.replace("feishu:message:",""),"我同意恢复读取");
+      expect(group.heard().some(text=>text.includes("请直接回复那条消息") || text.includes("reply directly to that message"))).toBe(true);
       expect(JSON.parse(await delegationOf(group.stub)).grants).toBeUndefined();
       model.replies([call("confirm_reminder",{notice:null})],[say("")]);
       await group.replies(fresh[0].delivered.subject.replace("feishu:message:",""),"确认，按这条消息写的恢复读取");

@@ -91,6 +91,8 @@ const NOTICES = {
   delegationWithdrawn: { en: "This time I did not use the authorisation of whoever set this reminder: what they said in setting it was taken back or changed.", zh: "这次没有使用设置这个提醒的人的授权：设置提醒时说的话已经被撤回或修改。" },
   delegationUnknown: { en: "This time I did not use the authorisation of whoever set this reminder: it could not be confirmed just now.", zh: "这次没有使用设置这个提醒的人的授权：暂时无法确认。" },
   timerSetupNote: {en:"Scheduled task: {note}",zh:"定时任务：{note}"},
+  timerNewerPrompt: {en:"A newer confirmation was sent in this conversation. Please reply directly to that message to resume the read.",zh:"这个会话里已经发了新的确认消息。请直接回复那条消息，确认恢复读取。"},
+  timerPendingPrompt: {en:"A new confirmation is waiting for delivery. When it appears in this conversation, reply directly to that message to resume the read.",zh:"新的确认消息正在等待送达。等它出现在这个会话里，请直接回复那条消息，确认恢复读取。"},
   timerReadPaused: {en:"Scheduled task “{note}” has paused repository reads{repos}. The person who set it can open Workflows to check its status and confirm the read when access is available.",zh:"定时任务「{note}」的仓库读取已暂停{repos}。请设置人打开工作流查看原因，等权限可用后确认恢复。"},
   delegationLapsed: { en: "The GitHub authorisation of whoever set this reminder has lapsed; they can reconnect the same account and open Workflows to check any remaining paused reads.", zh: "设置这个提醒的人的 GitHub 授权已经失效，请设置人重新授权同一个账号，再打开工作流查看是否还有暂停的读取。" },
   // What a reminder reads, said where it was set as it is set; and what it could not read when it fired, and why (RFC #236).

@@ -114,7 +114,7 @@ export function queuePausedStatus(store:BrainStore,outbox:Pick<Outbox,"notice"|"
   )[0]?.notice;
   const idem = previous ?? "timer-read-paused:"+crypto.randomUUID();
   store.setMeta(key,JSON.stringify({...old,notice:idem}));
-  store.setMeta("timer_status_notice:"+idem,JSON.stringify({timer,session,place}));
+  if (!previous) store.setMeta("timer_status_notice:"+idem,JSON.stringify({timer,session,place}));
   outbox.notify(idem,session,null,outbox.notice("timerReadPaused",session),undefined,{target:place});
 }
 
@@ -212,16 +212,24 @@ export function delivered(store: BrainStore, idem: string, subject: string | und
  * for them in this conversation and place, delivered before the reply was written. "none", or "which" where more than
  * one could be meant.
  */
-export function answered(store: BrainStore, person: string, session: string, place: string | null, reply: { repliesTo?: string; at?: number; /** The notice the model takes the reply to mean (its reading is trusted; everything else is checked here). */ notice?: string }, now = Date.now()): PendingConfirm | "none" | "which" {
+export function answered(store: BrainStore, person: string, session: string, place: string | null, reply: { repliesTo?: string; at?: number; /** The notice the model takes the reply to mean (its reading is trusted; everything else is checked here). */ notice?: string }, now = Date.now()): PendingConfirm | "none" | "which" | "newer_delivered" | "newer_pending" {
   // (Each by the place it was asked in, as the conversation names it: one whose place cannot be told is not guessed at.)
   const here = placeOf(place);
-  const open = pendings(store).filter((each) => each.state === "asked" && each.setter === person && each.session_id === session && here !== undefined && placeOf(each.place) === here && each.delivered !== undefined && now < each.delivered.at + CONFIRM_FOR_MS);
+  const addressed = pendings(store).filter((each) => each.setter === person && each.session_id === session && here !== undefined && placeOf(each.place) === here);
+  const open = addressed.filter((each) => each.state === "asked" && each.delivered !== undefined && now < each.delivered.at + CONFIRM_FOR_MS);
   // A direct reply answers the notice it replies to, and nothing else: one that replies to anything else answers none.
   // (The model taking it to mean another notice than the one it replies to: the cues disagree, and which is asked.)
   if (reply.repliesTo) {
     const direct = open.find((each) => each.delivered!.subject === reply.repliesTo);
     if (direct && reply.notice !== undefined && reply.notice !== direct.id) return "which";
-    return direct ?? "none";
+    if (direct) return direct;
+    const old = addressed.find(each => each.state === "void" && each.delivered?.subject === reply.repliesTo);
+    if (old) {
+      const replacement = addressed.find(each => each.state === "asked" && each.timer === old.timer && each.made === old.made && each.item.repo === old.item.repo && each.at >= old.at);
+      if (replacement?.delivered && now < replacement.delivered.at + CONFIRM_FOR_MS) return "newer_delivered";
+      if (replacement && !replacement.delivered && now < replacement.at + UNDELIVERED_FOR_MS) return "newer_pending";
+    }
+    return "none";
   }
   // Quoting none: only by when it was written, as the chat service says (not when it arrived), after the notice was delivered;
   // and, where the model says which notice it means, only that one (still open, theirs, here).
