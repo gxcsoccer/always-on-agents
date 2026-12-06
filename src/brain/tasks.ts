@@ -2181,7 +2181,10 @@ export class Tasks implements Wakes {
       // (Whether there is a place to give back goes by what was reported, not by how the task stands here:
       // one ended here as lost, whose worker then repeats a mere progress report, has not been said to have ended.)
       const before = this.#s.rows<{ kind: string }>("SELECT kind FROM task_events WHERE task_id = ? AND seq = ?", taskId, seq)[0];
-      if (before) return { known: true, wake: true, terminal: TERMINAL_TASK.has(task.status) && ["result", "failed", "lost"].includes(before.kind) };
+      if (before) {
+        const terminalReport = ["result", "failed", "lost"].includes(before.kind);
+        return { known: true, wake: terminalReport || before.kind === "needs_input", terminal: terminalReport && TERMINAL_TASK.has(task.status) };
+      }
       // What work came to, or failed on, or asks, reported after the work has ended here: nobody was
       // asked whether what it was allowed under stands, and nothing of it is taken in. So nothing of what it
       // says is kept either, only that it was reported and what was spent.

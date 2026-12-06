@@ -658,17 +658,24 @@ export const admin = (method: string, path: string, body?: unknown) => (exports 
 export const registry = () => (env as any).REGISTRY.getByName("global");
 
 export async function rest(stub: any) {
-  const busy = () =>
+  const pending = () =>
     storageRPC(stub, (_i: unknown, state: DurableObjectState) => {
-      const some = (query: string) => state.storage.sql.exec(query).toArray().length > 0;
-      const run = state.storage.sql.exec("SELECT r.retry_at FROM runs r JOIN meta m ON m.value = r.id WHERE m.key = 'active_run'").toArray()[0] as { retry_at: number | null } | undefined;
-      const next = state.storage.sql.exec("SELECT next_at FROM outbox WHERE status = 'pending' ORDER BY id LIMIT 1").toArray()[0] as { next_at: number } | undefined;
-      return (run !== undefined && !(run.retry_at && run.retry_at > Date.now())) || some("SELECT 1 FROM inbox WHERE status = 'pending'") || (next !== undefined && next.next_at <= Date.now());
+      const sql = state.storage.sql;
+      const now = Date.now();
+      const run = sql.exec<{ retry_at: number | null }>("SELECT r.retry_at FROM runs r JOIN meta m ON m.value = r.id WHERE m.key = 'active_run'").toArray()[0];
+      const next = sql.exec<{ id: number; next_at: number }>("SELECT id, next_at FROM outbox WHERE status = 'pending' ORDER BY id LIMIT 1").toArray()[0];
+      const processing = (run !== undefined && !(run.retry_at && run.retry_at > now)) || sql.exec("SELECT 1 FROM inbox WHERE status = 'pending' LIMIT 1").toArray().length > 0;
+      return { processing, due: next && next.next_at <= now ? next.id : null };
     });
+  let previousDue: number | null = null;
   for (let i = 0; i < 300; i++) {
     await wake(stub);
-    if (!(await busy())) return;
-    await sleep(10);
+    const { processing, due } = await pending();
+    if (!processing && due === null) return;
+    // A wake can leave a newly queued message ready to send. Give that row one immediate
+    // delivery pass. Still yield for an in-flight run or a row that did not advance.
+    if (processing || due === previousDue) await sleep(10);
+    previousDue = due;
   }
   throw new Error("the Brain did not come to rest");
 }

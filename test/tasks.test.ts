@@ -2401,7 +2401,12 @@ describe("tasks, by themselves", () => {
         await tasks.event("t2", 1, "progress", { message: "late" });
         expect(kept("t2").last_progress).toBeNull();
         await tasks.event("t1", 3, "recovered", {});
-        await tasks.event("t1", 4, "something-new" as never, {});
+        // A redelivery is identified by the kind already on record, even if its payload changed.
+        expect(await tasks.event("t1", 2, "result", { text: "redelivered" })).toEqual({ ok: true });
+        expect(await tasks.event("t1", 3, "recovered", {})).toEqual({ ok: true });
+        await tasks.event("t1", 4, "withdrawn", { id: "absent" });
+        expect(await tasks.event("t1", 4, "withdrawn", { id: "absent" })).toEqual({ ok: true });
+        await tasks.event("t1", 5, "something-new" as never, {});
         expect(events()).toEqual([]);
         expect(woken).toEqual([]);
         expect(kept("t1").status).toBe("running");
@@ -2458,13 +2463,15 @@ describe("tasks, by themselves", () => {
     });
 
     it("are taken once: a repeat changes nothing, but does again what may not have happened after the first", async () => {
-      await within(async ({ tasks, task, store, events, woken, slots }) => {
+      await within(async ({ tasks, task, store, events, woken, slots, host }) => {
         task("t1");
-        await tasks.event("t1", 1, "result", { text: "done" });
+        vi.spyOn(host, "wakeBy").mockRejectedValueOnce(new Error("alarm unavailable"));
+        await expect(tasks.event("t1", 1, "result", { text: "done" })).rejects.toThrow("alarm unavailable");
+        expect(woken).toEqual([]);
         expect(await tasks.event("t1", 1, "result", { text: "done differently" })).toEqual({ ok: true });
         expect(store.rows("SELECT 1 FROM task_events")).toHaveLength(1);
         expect(events()).toHaveLength(1);
-        expect(woken).toHaveLength(2);
+        expect(woken).toHaveLength(1);
         expect(slots.released).toEqual(["t1", "t1"]);
       });
     });

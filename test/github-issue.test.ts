@@ -6793,8 +6793,9 @@ describe("a request that waits, asked again as things are now", () => {
     await runInDurableObject(hers.stub, (_i: unknown, state: DurableObjectState) => void state.storage.sql.exec("UPDATE continuations SET until = ? WHERE id = ?", Date.now() - 1_000, request));
     // They authorise elsewhere, later.
     await authorised(ann);
-    await hers.stub.conditionReported("feishu", subject, "late");
+    expect(await hers.stub.conditionReported("feishu", subject, "late")).toEqual({ ok: true });
     await rest(hers.stub);
+    expect(await rowsOf(hers.stub, "SELECT status FROM outbox WHERE idem = ?", `over:${request}`)).toEqual([{ status: "sent" }]);
     expect((await statusOf(hers.stub, request)).status).toBe("expired");
     expect(await tasksOf(hers.stub)).toEqual([]);
   });
