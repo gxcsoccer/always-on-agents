@@ -2104,6 +2104,26 @@ describe("tasks and approvals", () => {
     expect(await answersSent(id)).toHaveLength(0);
   });
 
+  it("redraws an approval code that would be read as a refusal", async () => {
+    const random = crypto.getRandomValues.bind(crypto);
+    const draws = [[3, 4, 11, 21], [0, 1, 2, 3]]; // DENY, then ABCD
+    const spy = vi.spyOn(crypto, "getRandomValues").mockImplementation(buffer => {
+      if (buffer instanceof Uint8Array && buffer.length === 4 && draws.length) {
+        buffer.set(draws.shift()!);
+        return buffer;
+      }
+      return random(buffer);
+    });
+    try {
+      const { stub, id, code } = await taskAwaitingApproval();
+      expect(code).toBe("ABCD");
+      expect((await reply(stub, id, "carol", `approve ${code}`)).error).toMatch(/only bob/);
+      expect(await answersSent(id)).toHaveLength(0);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it("lets only the requester approve in a shared scope, even with the code", async () => {
     const { stub, id, code } = await taskAwaitingApproval();
     expect((await reply(stub, id, "carol", `approve ${code}`)).error).toMatch(/only bob/);
