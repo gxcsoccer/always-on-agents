@@ -1,3 +1,5 @@
+import { oauthResult } from "../person-links/oauth-http";
+import { redirectUri } from "../person-links/oauth";
 import { createRemoteJWKSet, jwtVerify } from "jose";
 import type { Env } from "../env";
 import { scopeName } from "../events";
@@ -125,6 +127,17 @@ export async function handleWeb(request: Request, env: Env, path: string[]): Pro
   }
   if (path[0] !== "agents" || !member.agents.some((a) => a.id === path[1]))
     return error("找不到这个页面。", 404);
+  if (path[2] === "identity" && path[3] === "oauth" && path.length===5) {
+    if (!linkingEnabled(env,path[1])) return json({error:"linking_unavailable"},404);
+    if (!post && path[4]==="config" && member.agents.find(a=>a.id===path[1])?.role==="owner")
+      return json({redirect_uri:redirectUri(env)});
+    if (post && path[4]==="start" && (data.installation===undefined || typeof data.installation==="string"))
+      return oauthResult(await reg.identityOAuthStart(path[1],token,data.installation));
+    const id=post ? data.attempt : url.searchParams.get("attempt");
+    if (typeof id==="string" && /^[0-9a-f-]{36}$/.test(id) && path[4]===(post?"confirm":"confirmation"))
+      return oauthResult(await reg.identityOAuthConfirm(path[1],id,token,post));
+    return json({error:"invalid_link_request"},400);
+  }
   if (path[2] === "identity") return webLinkRoute(env,path[1],token,request,path.slice(3),data);
   const brain = env.BRAIN.getByName(
     scopeName({ tenant: path[1], kind: "user", id: member.person }),

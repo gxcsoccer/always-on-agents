@@ -1,3 +1,5 @@
+import { recordVerifiedOrganization } from "./person-links/oauth-installation";
+import { IdentityOAuth } from "./person-links/oauth";
 import { DirectoryReads } from "./channel-directory-read";
 import type { DirectoryQuery } from "./channel-directory-pages";
 import type { ConnectorViewer } from "./connector-viewer";
@@ -55,6 +57,8 @@ export interface DoubaoApp {
 }
 
 export interface FeishuApp {
+  /** Pinned by authenticated channel ingress; empty marks conflicting observations. */
+  identity_org?: string | null;
   app_id: string;
   tenant: string;
   app_secret: string;
@@ -392,6 +396,8 @@ export class Registry extends DurableObject<Env> {
     // Takings that were given back, by their lease: so that an asking for one of them that arrives late takes nothing.
     this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS leases_returned (lease TEXT PRIMARY KEY, at INTEGER NOT NULL)");
     this.#addColumn("feishu_apps", "transport TEXT NOT NULL DEFAULT 'webhook'");
+    this.#addColumn("feishu_apps", "identity_org TEXT");
+    this.#addColumn("feishu_apps", "identity_org_checked INTEGER NOT NULL DEFAULT 0");
     this.#addColumn("feishu_apps", "oauth_v2 INTEGER NOT NULL DEFAULT 0");
     this.#addColumn("feishu_apps", "oauth_offline INTEGER NOT NULL DEFAULT 0");
     this.#addColumn("feishu_apps", "group_documents INTEGER NOT NULL DEFAULT 0");
@@ -696,6 +702,25 @@ export class Registry extends DurableObject<Env> {
     return (this.#identityStore ??= new PersonLinks(this.ctx.storage));
   }
 
+  async noteIdentityOrganization(tenant:string, app:string, org:string) {
+    if (linkingEnabled(this.env,tenant)) recordVerifiedOrganization(this.ctx.storage.sql,tenant,app,org);
+  }
+  get #oauth() { return new IdentityOAuth(this.ctx.storage,this.env,this.#links); }
+  async identityOAuthStart(tenant:string, session:string, installation?:string) {
+    return this.#oauth.start(tenant,await digest(session),installation);
+  }
+  async identityOAuthCallback(state:string, code:string, session:string) {
+    if (!this.env.PERSON_IDENTITY_LINKING?.trim() || !this.ctx.storage.sql.exec("SELECT 1 FROM sqlite_master WHERE type='table' AND name='person_oauth_attempts'").toArray().length)
+      return {ok:false as const,error:"expired" as const};
+    return this.#oauth.callback(state,code,await digest(session));
+  }
+  async identityOAuthConfirm(tenant:string, attempt:string, session:string, commit:boolean) {
+    const hash=await digest(session);
+    if (commit) await this.#seeTo(Date.now());
+    const result=await this.#oauth.confirm(tenant,attempt,hash,commit);
+    if (commit) await this.#seeTo(Date.now());
+    return result;
+  }
   async personLinkWeb(
     tenant: string,
     session: string,
@@ -853,9 +878,18 @@ export class Registry extends DurableObject<Env> {
     if (!linkingEnabled(this.env, tenant)) return null;
     const sql = this.ctx.storage.sql;
     const before = lookupRecord(sql, tenant, authenticated);
-    if (!before || !await liveChatName(this.env, before.chat)) return null;
+    if (!before || !this.identityCredentialCurrent(tenant,before.counterpart.generation) || !await liveChatName(this.env, before.chat)) return null;
     const current = lookupRecord(sql, tenant, authenticated);
-    return current?.counterpart.generation === before.counterpart.generation ? current.counterpart : null;
+    return current?.counterpart.generation === before.counterpart.generation && this.identityCredentialCurrent(tenant,current.counterpart.generation) ? current.counterpart : null;
+  }
+
+  private identityCredentialCurrent(tenant:string,generation:number) {
+    const sql=this.ctx.storage.sql;
+    if (!sql.exec("SELECT 1 FROM sqlite_master WHERE type='table' AND name='person_oauth_credentials'").toArray().length) return true;
+    const row=sql.exec<{status:string;due:number;expires:number;org:string;pin:string|null}>(`SELECT c.status,c.due,c.expires,c.org,f.identity_org AS pin
+      FROM person_oauth_credentials c LEFT JOIN feishu_apps f ON f.app_id=c.app AND f.tenant=c.tenant
+      WHERE c.tenant=? AND c.generation=?`,tenant,generation).toArray()[0];
+    return !row || (row.status==="active" && row.org===row.pin && row.due>Date.now() && row.expires>Date.now());
   }
 
   async hasWebMember(tenant: string, person: string): Promise<boolean> {
@@ -998,6 +1032,7 @@ export class Registry extends DurableObject<Env> {
     this.ctx.storage.sql.exec(
       `INSERT INTO feishu_apps (app_id, tenant, app_secret, encrypt_key, verification_token, bot_open_id, transport) VALUES (?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(app_id) DO UPDATE SET app_secret = excluded.app_secret, encrypt_key = excluded.encrypt_key,
+         identity_org=CASE WHEN feishu_apps.identity_org='' THEN NULL ELSE feishu_apps.identity_org END,
          verification_token = excluded.verification_token, bot_open_id = excluded.bot_open_id, transport = excluded.transport, token = NULL, token_expires_at = NULL`,
       app.app_id,
       tenant,

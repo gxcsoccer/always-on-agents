@@ -1,0 +1,71 @@
+import type { Env } from "../env";
+import { registry } from "../registry";
+import { SESSION_COOKIE, webCookie, webOriginConfigured } from "../web/session";
+import { callbackPath, refusalText } from "./oauth";
+
+const headers = {
+  "cache-control": "private, no-store",
+  "referrer-policy": "no-referrer",
+  "x-content-type-options": "nosniff",
+};
+export function oauthResult(result: { ok: boolean; error?: keyof typeof refusalText }) {
+  const error = result.error;
+  return Response.json(
+    error ? { error, message: refusalText[error], restart_url: "/settings" } : result,
+    {
+      status: !error
+        ? 200
+        : { expired: 410, session: 403, organization: 403, conflict: 409, not_ready: 503 }[error],
+      headers,
+    },
+  );
+}
+
+export async function oauthCallback(request: Request, env: Env) {
+  const url = new URL(request.url);
+  if (
+    request.method !== "GET" ||
+    !webOriginConfigured(request, env) ||
+    url.protocol !== "https:" ||
+    url.pathname !== callbackPath
+  )
+    return Response.json({ error: "not_found" }, { status: 404, headers });
+  const session = webCookie(request, SESSION_COOKIE);
+  const state = url.searchParams.get("state"),
+    code = url.searchParams.get("code");
+  const result = !session
+    ? { ok: false as const, error: "session" as const }
+    : !state ||
+        url.searchParams.getAll("state").length !== 1 ||
+        url.searchParams.getAll("code").length > 1 ||
+        (code?.length ?? 0) > 4096
+      ? { ok: false as const, error: "expired" as const }
+      : await registry(env)
+          .identityOAuthCallback(state, code ?? "", session)
+          .catch(() => ({ ok: false as const, error: "not_ready" as const }));
+  if (!result.ok) {
+    const page =
+      '<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>账号关联</title><p>' +
+      refusalText[result.error] +
+      '</p><a href="/settings">重新开始关联</a></html>';
+    return new Response(page, {
+      status: { expired: 410, session: 403, organization: 403, conflict: 409, not_ready: 503 }[
+        result.error
+      ],
+      headers: {
+        ...headers,
+        "content-type": "text/html; charset=utf-8",
+        "content-security-policy": "default-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+      },
+    });
+  }
+  const settings = new URL(
+    "/a/" + encodeURIComponent(result.tenant) + "/settings/account",
+    url.origin,
+  );
+  settings.searchParams.set("identity_attempt", result.attempt);
+  return new Response(null, {
+    status: 303,
+    headers: { ...headers, location: settings.toString() },
+  });
+}

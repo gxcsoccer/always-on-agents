@@ -364,35 +364,42 @@ export class PersonLinks {
         return problem(409, "not_confirmed");
       if (current || this.first("SELECT 1 FROM person_links WHERE tenant=? AND chat=?", tenant, a.chat))
         return problem(409, "already_linked");
-      const key =
-        this.first<{ person_key: string }>(
-          "SELECT person_key FROM person_links WHERE tenant=? AND web=?",
-          tenant,
-          who.person,
-        )?.person_key ?? crypto.randomUUID();
-      const seq = this.audit(tenant, key, "web", who.person, "linked", null, a.chat_ref),
-        now = Date.now();
-      this.sql.exec(
-        `INSERT INTO person_links(tenant,web,person_key,chat,name,generation,created,handle) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(tenant,web) DO UPDATE SET
-        handle=excluded.handle,chat=excluded.chat,name=excluded.name,generation=excluded.generation,created=excluded.created`,
-        tenant,
-        who.person,
-        key,
-        a.chat,
-        a.name,
-        seq,
-        now,
-        crypto.randomUUID(),
-      );
+      const key = this.personKey(tenant, who.person);
+      const seq = this.audit(tenant, key, "web", who.person, "linked", null, a.chat_ref);
+      this.writeLink(tenant, who.person, key, a.chat, name, seq, seq);
       this.sql.exec("UPDATE person_link_attempts SET state='linked',generation=? WHERE id=?", seq, id);
-      this.notifyBoth(
-        { tenant, web: who.person, person_key: key, chat: a.chat, name: a.name, generation: seq, created: now },
-        seq,
-        "linked",
-      );
       return { status: 200, body: { state: "linked" }, generation: seq };
     });
   }
+  private personKey(tenant: string, web: string) {
+    return this.first<{person_key:string}>("SELECT person_key FROM person_links WHERE tenant=? AND web=?",tenant,web)?.person_key ?? crypto.randomUUID();
+  }
+
+  private writeLink(tenant:string, web:string, key:string, chat:string, name:string, generation:number, audit:number) {
+    const now=Date.now();
+    this.sql.exec(`INSERT INTO person_links(tenant,web,person_key,chat,name,generation,created,handle) VALUES(?,?,?,?,?,?,?,?)
+      ON CONFLICT(tenant,web) DO UPDATE SET handle=excluded.handle,chat=excluded.chat,name=excluded.name,generation=excluded.generation,created=excluded.created`,
+      tenant,web,key,chat,name,generation,now,crypto.randomUUID());
+    this.notifyBoth({tenant,web,person_key:key,chat,name,generation,created:now},audit,"linked");
+  }
+
+  oauthConflict(tenant:string, web:string, chat:string) {
+    return !!this.first("SELECT 1 FROM person_links WHERE tenant=? AND chat IS NOT NULL AND ((web=? AND chat<>?) OR (chat=? AND web<>?))",
+      tenant,web,chat,chat,web);
+  }
+
+  /** Reserve the generation before WebCrypto seals the provider refresh token. This creates no link. */
+  reserveOAuth(tenant:string, web:string) {
+    const key=this.personKey(tenant,web);
+    return {key,generation:this.audit(tenant,key,"web",web,"oauth_verified")};
+  }
+
+  activateOAuth(tenant:string, web:string, key:string, chat:string, name:string, generation:number) {
+    const previous=this.byWeb(tenant,web)?.generation ?? null;
+    const seq=this.audit(tenant,key,"web",web,"linked",previous);
+    this.writeLink(tenant,web,key,chat,name,generation,seq);
+  }
+
   private unlink(link: Link, actorKind: "web" | "feishu", actor: string, action: "unlinked" | "removed") {
     const next = this.audit(link.tenant, link.person_key, actorKind, actor, action, link.generation);
     this.sql.exec(
