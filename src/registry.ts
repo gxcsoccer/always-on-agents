@@ -839,7 +839,7 @@ export class Registry extends DurableObject<Env> {
       sql.exec("DELETE FROM web_sessions WHERE expires <= ?", now);
       if (identity.expires <= now || sql.exec("SELECT 1 FROM web_logins WHERE nonce = ?", identity.nonce).toArray().length) return null;
       sql.exec("INSERT INTO web_logins VALUES (?, ?)", identity.nonce, identity.expires);
-      applyInvitations(sql, identity.sub, identity.email, now);
+      if (applyInvitations(this.ctx.storage, identity.sub, identity.email, now)) this.ctx.waitUntil(this.#seeTo(now));
       const admitted = sql.exec("SELECT 1 FROM web_members WHERE sub=? LIMIT 1", identity.sub).toArray().length;
       if (!admitted && !pendingOwner(sql, identity.email, now)) return { denied: true };
       sql.exec("INSERT INTO web_accounts (sub, person, email) VALUES (?, ?, ?) ON CONFLICT(sub) DO UPDATE SET email=excluded.email", identity.sub, 'web/' + crypto.randomUUID(), identity.email);
@@ -1084,7 +1084,7 @@ export class Registry extends DurableObject<Env> {
       const viewer = webViewer(sql, hash);
       if (!viewer) return null;
       const now = Date.now();
-      applyInvitations(sql, viewer.sub, viewer.email, now);
+      if (applyInvitations(this.ctx.storage, viewer.sub, viewer.email, now)) this.ctx.waitUntil(this.#seeTo(now));
       const updated = webViewer(sql, hash)!;
       if (updated.agents.length || pendingOwner(sql, viewer.email, now)) {
         // Only the channel kind leaves the registry, once per workspace even with several installations.
@@ -1102,11 +1102,15 @@ export class Registry extends DurableObject<Env> {
   }
 
   async webMembers(session: string, tenant: string, change?: MemberChange) {
-    return manageMembers(this.ctx.storage, { kind: "session", hash: await digest(session) }, tenant, change);
+    const result=manageMembers(this.ctx.storage, { kind: "session", hash: await digest(session) }, tenant, change);
+    if (change?.action==="remove" && "directory" in result) await this.#seeTo(Date.now());
+    return result;
   }
 
   async adminWebMembers(tenant: string, change?: MemberChange) {
-    return manageMembers(this.ctx.storage, { kind: "platform" }, tenant, change);
+    const result=manageMembers(this.ctx.storage, { kind: "platform" }, tenant, change);
+    if (change?.action==="remove" && "directory" in result) await this.#seeTo(Date.now());
+    return result;
   }
 
   async acceptWebOwner(session: string, invite: string) {

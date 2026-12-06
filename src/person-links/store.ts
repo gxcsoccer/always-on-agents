@@ -443,6 +443,24 @@ export class PersonLinks {
     this.unlink(link,"system","identity","suspended");
   }
 
+  /** The caller holds the Registry membership transaction. Check existing schema even when the pilot is disabled. */
+  static forgetMembership(storage: DurableObjectStorage, tenant: string, sub: string, actor: string) {
+    const sql=storage.sql;
+    if (!sql.exec("SELECT 1 FROM sqlite_master WHERE name='person_links'").toArray().length) return false;
+    const web=sql.exec<{person:string}>("SELECT person FROM web_accounts WHERE sub=?",sub).toArray()[0]?.person;
+    if (!web) return false;
+    const links=new PersonLinks(storage);
+    const link=links.byWeb(tenant,web);
+    if (link) links.unlink(link,"system",actor,"removed");
+    sql.exec("DELETE FROM person_link_attempts WHERE tenant=? AND web=?",tenant,web);
+    sql.exec("DELETE FROM person_links WHERE tenant=? AND web=?",tenant,web);
+    for (const table of ["person_oauth_attempts","person_oauth_credentials","person_oauth_relink"]) {
+      if(sql.exec("SELECT 1 FROM sqlite_master WHERE name=?",table).toArray().length)
+        sql.exec(`DELETE FROM ${table} WHERE tenant=? AND web=?`,tenant,web);
+    }
+    return !!link;
+  }
+
   private unlink(link: Link, actorKind: "web" | "feishu" | "system", actor: string, action: "unlinked" | "removed" | "suspended") {
     const next = this.audit(link.tenant, link.person_key, actorKind, actor, action, link.generation);
     this.sql.exec(
