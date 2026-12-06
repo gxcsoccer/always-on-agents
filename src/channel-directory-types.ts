@@ -5,6 +5,7 @@ export type Place = {
   id: string;
   channel: "feishu_group" | "feishu_dm" | "github" | "webhook" | "web";
   name: string;
+  groupMessages?: true;
 };
 export type WorkSummary = {
   id: string;

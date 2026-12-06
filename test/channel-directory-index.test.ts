@@ -262,6 +262,21 @@ it("backfills no more than twelve owners in one registry alarm, then finishes th
     oldestUnscannedAt: null,
   });
 });
+it("republishes the waiting turn when its continuation card is delivered or closed",async()=>{
+  await runInDurableObject(env.BRAIN.getByName(tenant+":user:card-index"),(_i,state)=>{
+    const s = new BrainStore(state, "record");
+    new BrainChannelDirectory(s,true);
+    const turn = s.turns!.admit("request","req", {kind:"chat", entry:{issuer:"web",realm:tenant,subject:"viewer"}}, 1);
+    s.sql.exec("INSERT INTO continuations(id,session_id,events,connector,tool,args,target,subject,condition,generation,interaction,until,status,created_at) VALUES('req','s','[]','web','tool','{}','{}','viewer','condition',1,'card',100,'waiting',1)");
+    s.sql.exec("INSERT INTO outbox(idem,target,text,status,next_at,created_at,interaction) VALUES('notice','{}','','pending',0,1,'card')");
+    for (const change of ["status='sent'", "closed='{}'"]) {
+      s.sql.exec("DELETE FROM directory_outbox");
+      s.sql.exec("UPDATE outbox SET "+change+" WHERE idem='notice'");
+      expect(s.rows("SELECT id FROM directory_outbox WHERE kind='turn'")).toEqual([{id:turn}]);
+    }
+  });
+});
+
 it("replays old work on resuming work capture without re-enabling it on a directory-only restart",async()=>{
   await runInDurableObject(env.BRAIN.getByName(tenant+":user:replay-seat"),(_i,state)=>{
     const s=new BrainStore(state);

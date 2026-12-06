@@ -164,7 +164,7 @@ export class DirectoryReads {
               prove: (a) => this.proof(a, viewer, directoryAdmin, budget, true),
               current: async () => !budget.exhausted && (await stillCurrent()),
             })
-          : await this.collect(viewer, directoryAdmin && q.route !== "workflows", q, snapshot, handle, budget, stillCurrent, person, gen, pilot.groupMessages === true || (!admin && worksMode(this.env,tenant)==="read"));
+          : await this.collect(viewer, directoryAdmin && q.route !== "workflows", q, snapshot, handle, budget, stillCurrent, person, gen, pilot.groupMessages === true, pilot.groupMessages === true || (!admin && worksMode(this.env,tenant)==="read"));
         return budget.exhausted ? q.route === "badge" ? {status:200,body:{pending:true}} : limited("directory_proof_limited") : answer;
       } catch {
         return budget.exhausted ? limited("directory_proof_limited") : unavailable();
@@ -432,6 +432,7 @@ export class DirectoryReads {
     person: string,
     gen: string,
     groupMessages: boolean,
+    trackGroupHistory: boolean,
   ): Promise<PageReply> {
     const { tenant } = viewer,
       p = snapshot.position;
@@ -606,7 +607,7 @@ export class DirectoryReads {
       if (live?.revision !== a.revision || proof.visibility === false) {
         this.pages.revoke(tenant, person, a.place);
         const chat = viewerChatEntry(viewer);
-        if (groupMessages && proof.visibility === false && chat?.realm === a.realm)
+        if (trackGroupHistory && proof.visibility === false && chat?.realm === a.realm)
           this.index.groupHistory().boundary(a.place, entryKey(chat), Date.now());
       }
       if (!allowed && handle) return miss();
@@ -619,7 +620,7 @@ export class DirectoryReads {
         incomplete = true;
       if (allowed) {
         const chat = viewerChatEntry(viewer);
-        if (groupMessages && a.channel === "feishu_group" && chat?.realm === a.realm)
+        if (trackGroupHistory && a.channel === "feishu_group" && chat?.realm === a.realm)
           this.index.groupHistory().start(a.place, entryKey(chat), Date.now());
         snapshot.guards[a.place] = a.revision;
         const sources =
@@ -633,7 +634,11 @@ export class DirectoryReads {
           channel: repo === undefined ? (a.channel as Place["channel"]) : "github",
           name: repo ?? proof.name,
         });
-        if (q.place !== null) scopedPlace = placeFor(q.place, source?.repo);
+        if (q.place !== null) {
+          scopedPlace = placeFor(q.place, source?.repo);
+          if (groupMessages && q.route === "bindings" && scopedPlace.channel === "feishu_group" && chat?.realm === a.realm)
+            scopedPlace.groupMessages = true;
+        }
         for (const c of candidates) {
           if (q.route === "bindings" && (!c.binding || c.binding.kind==="timer" && proof.timerVisible===false)) continue;
           if (c.source && !sources.some((s) => s.version === c.source!.version)) continue;
