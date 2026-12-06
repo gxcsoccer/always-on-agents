@@ -12,7 +12,7 @@ import type { Item } from "../model/openai";
 import type { Said } from "./runner";
 import type { NoticeKey, Outbox } from "./outbox";
 import { type WorkEnd, workIs } from "./work";
-import { anchorsStand, delegationOf, delegationStands, firingOf, writesStand } from "./delegation";
+import { anchorsStand, delegationOf, delegationStands, firingOf, operationExpiryNoticePrefix, writesStand } from "./delegation";
 import { firingLive } from "./reminder-confirm";
 import { firingBasisOf } from "./basis";
 import { type PlatformStanding, UNVERIFIABLE_REQUEST, freeze, requestsHold, requireHeld, resolveBasis, sameBasis } from "./basis";
@@ -901,13 +901,13 @@ export class Requests implements Wakes {
   #expireOperation(record: Continuation): void {
     this.endRequest(record.id, "expired", "the operation authorisation wait expired");
     if (this.#b.env.RUN_OUTCOMES === "record" && record.target) {
-      this.#b.enqueueMessage(`operation-expired:${record.id}`, record.session_id, null,
+      this.#b.enqueueMessage(operationExpiryNoticePrefix + record.id, record.session_id, null,
         this.#b.notice("operationExpired", record.session_id), undefined, undefined, { target: record.target });
     }
   }
 
   async #expiryNoticeGate(row: Row): Promise<"send" | "void" | "unasked"> {
-    const id = String(row.idem).slice("operation-expired:".length);
+    const id = String(row.idem).slice(operationExpiryNoticePrefix.length);
     const record = this.#s.rows<Continuation>("SELECT * FROM continuations WHERE id=? AND status='expired' AND target=?", id, row.target)[0];
     if (!record?.person || !this.#b.noticeIs("operationExpired", row.text)) return "void";
     const kept = JSON.parse(record.events);
@@ -1033,7 +1033,7 @@ export class Requests implements Wakes {
    *     person has written here that has not been handled yet: they may be calling it off.
    */
   async gate(row: Row): Promise<"send" | "hold" | "wait" | "void" | "unasked"> {
-    if (String(row.idem).startsWith("operation-expired:")) return this.#expiryNoticeGate(row).catch(() => "unasked");
+    if (String(row.idem).startsWith(operationExpiryNoticePrefix)) return this.#expiryNoticeGate(row).catch(() => "unasked");
     if (row.interaction) return this.#s.rows("SELECT 1 FROM continuations WHERE interaction = ? AND status = 'waiting' AND until > ? LIMIT 1", row.interaction, Date.now()).length > 0 ? "send" : "void";
     // Word of how a way in fared is for a request that still waits on it, and for no other.
     const about = toldOf(String(row.idem));

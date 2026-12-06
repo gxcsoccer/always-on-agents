@@ -3,6 +3,8 @@ import { runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Env } from "../src/env";
 import type { ChatMessage } from "../src/web/history";
+import type { RunPanel } from "../src/run-panel";
+import { attentionFor, type WorkSummary } from "../apps/console/src/work";
 import { call, installFakeModel, model, modelCalls, say, task, wake } from "./helpers";
 import { invite, member, reg, request } from "./web-session";
 
@@ -32,7 +34,7 @@ async function webStopSession(text = "Please check the receipt.") {
 }
 
 // Model HTTP is held at its real request boundary. Always release it, even on an assertion failure.
-async function holdWebModel(fixture: Awaited<ReturnType<typeof webStopSession>>, run: () => Promise<void>) {
+async function holdWebModel(fixture: Awaited<ReturnType<typeof webStopSession>>, run: () => Promise<void>, chatSends?: string[]) {
   installFakeModel();
   model.replies([call("send_message", { text: "This late answer must not be delivered." })], [say("")]);
   let entered!: () => void;
@@ -41,6 +43,11 @@ async function holdWebModel(fixture: Awaited<ReturnType<typeof webStopSession>>,
   const released = new Promise<void>(resolve => { release = resolve; });
   const fake = globalThis.fetch;
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    if (chatSends && url.host === "open.feishu.cn" && (init?.method ?? "GET") === "POST") {
+      chatSends.push(url.pathname);
+      return Response.json({ code: 0 });
+    }
     entered();
     await released;
     return fake(input, init);
@@ -159,6 +166,73 @@ async function openWorkerConfirmation() {
   const respond = () => request(workPath + "/decision", { question: decision.id, option: "allow" }, owner);
   return { work, panel, brain, stop, respond, say: (text: string) => request(root + "/messages", { id: crypto.randomUUID(), text }, owner), history:fixture.history, detail:() => request(workPath,undefined,owner), reload: () => request(run + query, undefined, owner) };
 }
+
+// #407 1.3–1.5. The browser reads the real Worker routes backed by Durable Objects.
+// The model and sandbox worker are scripted. The outbound chat provider is observed at its HTTP boundary.
+describe.runIf(env.RUN_OUTCOMES === "record")("visibility dogfood in the web conversation", () => {
+  it("1.3 follows one running handoff from the reply to its action timeline and stop control", async () => {
+    const card = await openWorkerConfirmation();
+    const active = await (await card.reload()).json<RunPanel>();
+    const rows = await card.history();
+    expect(rows.some(row => row.author === "agent" && row.run?.turn_id === active.turn_id)).toBe(true);
+    expect(active).toMatchObject({ outcome: "waiting_confirmation", can: { stop: true }, ended_at: null });
+    expect(active.started_at).toEqual(expect.any(Number));
+    expect(active.steps.length).toBeGreaterThan(0);
+    expect(active.steps.map(step => step.started_at)).toEqual(active.steps.map(step => step.started_at).sort((a,b) => a-b));
+    await card.stop();
+    const stopped = await (await card.reload()).json<RunPanel>();
+    expect(stopped.outcome).toBe("stopped");
+    expect(stopped.revision).toBeGreaterThan(active.revision);
+  });
+
+  it("1.4 stops before the delayed answer and delivers no follow-up to web or chat", async () => {
+    const fixture = await webStopSession();
+    const ref = fixture.accepted.run!;
+    const run = fixture.root + "/runs/" + ref.turn_id;
+    const query = "?" + new URLSearchParams({ scope: ref.scope });
+    const historyBefore = (await fixture.history()).filter(row => row.author === "agent");
+    const chatSends: string[] = [];
+    await holdWebModel(fixture, async () => {
+      const current = await request(run + query, undefined, fixture.owner);
+      const panel = await current.json<RunPanel>();
+      expect(panel.can.stop).toBe(true);
+      const response = await request(run + "/stop" + query, { expected_revision: panel.revision }, fixture.owner);
+      expect(response.status).toBe(200);
+    }, chatSends);
+    expect(await (await request(run + query, undefined, fixture.owner)).json()).toMatchObject({ outcome:"stopped",can:{stop:false} });
+    expect((await fixture.history()).filter(row => row.author === "agent")).toEqual(historyBefore);
+    expect(chatSends).toEqual([]);
+  });
+
+  it("1.5 shows a failed web work under the console filter and gives outsiders the ordinary missing-run response", async () => {
+    installFakeModel();
+    const fixture = await webStopSession("请检查示例文件");
+    const { root, owner, brain } = fixture;
+    model.replies([call("hand_over", {worker:"sandbox",title:"检查示例",brief:"检查示例文件",repository:null,continue_from:null})], [say("")]);
+    await wake(brain);
+    async function works() {
+      const response = await request(root + "/works", undefined, owner);
+      expect(response.status).toBe(200);
+      return (await response.json<{ works: WorkSummary[] }>()).works;
+    }
+    const [work] = await works();
+    expect(attentionFor(work)).toBeUndefined();
+    await brain.taskEvent(work.id, 1, "failed", {error:"fixture read failed"});
+    model.replies([say("")]);
+    await wake(brain);
+    expect((await works()).filter(row => attentionFor(row) === "fail").map(row => row.id)).toEqual([work.id]);
+    const sub = crypto.randomUUID(), email = sub + "@gmail.com";
+    expect((await request(root + "/members", {action:"invite",email,role:"member"}, owner)).status).toBe(200);
+    const guest = await member(sub,email);
+    const ref = fixture.accepted.run!;
+    const panel = (id: string, cookie: string) => request(root + "/runs/" + id + "?" + new URLSearchParams({scope:ref.scope}), undefined, cookie);
+    expect((await panel(ref.turn_id,owner)).status).toBe(200);
+    const hidden = await panel(ref.turn_id,guest), missing = await panel(crypto.randomUUID(),guest);
+    expect(hidden.status).toBe(404);
+    expect(missing.status).toBe(404);
+    expect(await hidden.text()).toBe(await missing.text());
+  });
+});
 
 describe.runIf(env.RUN_OUTCOMES === "record")("stopping while the worker is waiting for a decision", () => {
   let card: Awaited<ReturnType<typeof openWorkerConfirmation>>;

@@ -215,14 +215,17 @@ function requestGuardKeys(store: BrainStore): string[] {
   return store.rows<{ guard: string }>("SELECT guard FROM outbox WHERE status IN ('pending', 'draft') AND guard LIKE '%request|%'").flatMap((row) => (JSON.parse(row.guard) as { condition?: string }[]).flatMap((each) => /^request\|(task_requests:.+)$/.exec(each.condition ?? "")?.[1] ?? []));
 }
 
-/**
- * The ids of the requests whose acting bases what is still under way rests on, by work lent a person's own authorisation
- * (RFC #257 §24.4): work that is kept, and what is still to go out on such work. Held while so; let go after.
- */
+export const operationExpiryNoticePrefix = "operation-expired:";
+
+/** Requests still needed by work, active watches, or an outbox notice that revalidates its source. */
 export function requestsInUse(store: BrainStore): string[] {
   const keys = [...store.rows<{ key: string }>("SELECT m.key FROM meta m JOIN tasks t ON m.key = 'task_requests:' || t.id WHERE m.key LIKE 'task_requests:%'").map((row) => row.key), ...requestGuardKeys(store)];
   const watches = store.rows<{ basis: string }>("SELECT basis FROM setter_watches WHERE ended = 0").map((row) => row.basis);
-  return [...new Set([...keys.flatMap((key) => JSON.parse(store.meta(key) ?? "[]") as string[]), ...watches])];
+  const notices = store.rows<{ idem: string }>(
+    "SELECT idem FROM outbox WHERE status = 'pending' AND idem GLOB ?",
+    operationExpiryNoticePrefix + "*",
+  ).map(row => row.idem.slice(operationExpiryNoticePrefix.length));
+  return [...new Set([...keys.flatMap((key) => JSON.parse(store.meta(key) ?? "[]") as string[]), ...watches, ...notices])];
 }
 
 /**

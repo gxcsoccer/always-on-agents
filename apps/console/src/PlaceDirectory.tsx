@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useState } from "react";
-import type { BindingSummary, Page, Place, PlacesPage } from "../../../src/channel-directory-types";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
+import type { BindingsPage, Place, PlacesPage } from "../../../src/channel-directory-types";
+import { WorkspaceToolbar } from "./components/WorkspaceToolbar";
 import { api, ApiError } from "./api";
 import { state as workflowState } from "./workflow-display";
 import { Button, Panel, PanelRow } from "./ui";
@@ -152,79 +153,89 @@ export function DirectoryNotice({
 
 export function PlaceView({
   agent,
-  place,
+  placeId,
+  navigation,
   viewer,
   expired,
   unavailable,
-  loading,
 }: {
   agent: string;
-  place?: Place;
+  placeId: string;
+  navigation: ReactNode;
   viewer: string;
   expired: () => void;
   unavailable: () => void;
-  loading: boolean;
 }) {
   const [cursor, setCursor] = useState("");
-  const query = new URLSearchParams(place ? { place: place.id } : {});
+  const query = new URLSearchParams({ place: placeId });
   if (cursor) query.set("cursor", cursor);
-  const read = useDirectoryPage<Page<BindingSummary>>(
+  const read = useDirectoryPage<BindingsPage>(
     viewer,
-    place ? "agents/" + agent + "/bindings?" + query : null,
+    placeId ? "agents/" + agent + "/bindings?" + query : null,
     expired,
   );
-  if (!place || (read.status === 404 && !cursor))
-    return (
-      <section className="aoa place-page">
-        <p role="status">{loading ? "正在读取会话…" : "此会话暂时不可用。"}</p>
-        {!loading && <Button onClick={unavailable}>返回会话目录</Button>}
-      </section>
-    );
   const data = read.data;
+  const place = data?.place;
   return (
-    <section className="aoa place-page">
-      <p className="place-history">这里暂未展示这个会话的历史消息。</p>
-      <Panel title="此处的工作流">
-        {read.status ? (
-          <p role="alert">
-            {read.status === 404 ? (
-              "此页已不可用。"
-            ) : (
-              <>
-                暂时无法读取工作流。 <Retry retry={read.retry} retryAt={read.retryAt} />
-              </>
-            )}
-          </p>
-        ) : !data ? (
-          <p role="status">正在读取工作流…</p>
+    <>
+      <WorkspaceToolbar
+        navigation={navigation}
+        title={place?.name ?? "会话"}
+        context={place ? placeKinds[place.channel] + " · 只读" : undefined}
+      />
+      <section className="aoa place-page">
+        {!placeId || (read.status === 404 && !cursor) ? (
+          <>
+            <p role="status">此会话暂时不可用。</p>
+            <Button onClick={unavailable}>返回会话目录</Button>
+          </>
         ) : (
           <>
-            {data.items.map((item) => (
-              <PanelRow
-                key={JSON.stringify([item.kind, item.id])}
-                title={item.name}
-                description={
-                  (item.kind === "timer" ? "定时" : "事件触发") +
-                  " · " +
-                  workflowState({ status: item.standing })
-                }
-              />
-            ))}
-            {!data.items.length && !data.incomplete && !data.nextCursor && (
-              <p>{cursor ? "本页没有可见的工作流。" : "这里还没有可见的工作流。"}</p>
-            )}
-            {data.incomplete && (
-              <p>
-                部分工作流暂时无法确认。 <Retry retry={read.retry} />
-              </p>
-            )}
+            <p className="place-history">这里暂未展示这个会话的历史消息。</p>
+            <Panel title="此处的工作流">
+              {read.status ? (
+                <p role="alert">
+                  {read.status === 404 ? (
+                    "此页已不可用。"
+                  ) : (
+                    <>
+                      暂时无法读取工作流。 <Retry retry={read.retry} retryAt={read.retryAt} />
+                    </>
+                  )}
+                </p>
+              ) : !data ? (
+                <p role="status">正在读取工作流…</p>
+              ) : (
+                <>
+                  {data.items.map((item) => (
+                    <PanelRow
+                      key={JSON.stringify([item.kind, item.id])}
+                      title={item.name}
+                      description={
+                        (item.kind === "timer" ? "定时" : "事件触发") +
+                        " · " +
+                        workflowState({ status: item.standing })
+                      }
+                    />
+                  ))}
+                  {!data.items.length && !data.incomplete && !data.nextCursor && (
+                    <p>{cursor ? "本页没有可见的工作流。" : "这里还没有可见的工作流。"}</p>
+                  )}
+                  {data.incomplete && (
+                    <p>
+                      部分工作流暂时无法确认。 <Retry retry={read.retry} />
+                    </p>
+                  )}
+                </>
+              )}
+              {cursor && <button onClick={() => setCursor("")}>返回第一页</button>}
+              {data?.nextCursor && (
+                <button onClick={() => setCursor(data.nextCursor!)}>下一页工作流 ›</button>
+              )}
+            </Panel>
           </>
         )}
-        {cursor && <button onClick={() => setCursor("")}>返回第一页</button>}
-        {data?.nextCursor && (
-          <button onClick={() => setCursor(data.nextCursor!)}>下一页工作流 ›</button>
-        )}
-      </Panel>
-    </section>
+      </section>
+    </>
   );
 }
