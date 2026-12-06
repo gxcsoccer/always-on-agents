@@ -4,6 +4,8 @@
 
 ## What the sidebar opens
 
+Workflow, work detail and settings links can be opened directly or refreshed. The browser and Worker use the [same page routes](../../src/web/console-routes.ts). The page loads its data under the current viewer’s session.
+
 The live-membership pilot supports Feishu groups of up to **100 members**. Larger groups are omitted from the sidebar, 全部工作 and the badge even for their members. The sidebar shows every pilot viewer the same fixed line, 「部分大群暂不在这里显示」 (“Some large groups are omitted here”). It appears even when the viewer belongs to no such group and carries no group name, ID or count.
 
 **全部工作** shows individual runs and tasks across the viewer’s places. Its badge counts outstanding decisions this person can answer. A new comment, a failed run or a long-running task can appear in the list without increasing the badge. Today the web handler serves the signed-in web member’s private work through one Brain. A task and its linked turn represent one list item. Independent firings remain separate items. [Web route](../../src/web/http.ts) · [Current work rows](../../src/web/works.ts) · [Existing list order](../../src/web/work-list.ts)

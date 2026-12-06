@@ -257,16 +257,29 @@ it("reconnects and pages backwards across messages sharing the same timestamp wi
 it("serves the current shell on a bookmarked route even when the browser validates an earlier build", async () => {
   const assets = {
     fetch: async (request: Request) => {
-      expect(new URL(request.url).pathname).toBe("/");
+      expect(request.url).toBe(origin + "/");
       expect(request.headers.has("if-none-match")).toBe(false);
       return new Response(request.method === "HEAD" ? null : "current bundle", {
-        headers: { ETag: '"new"', "Cache-Control": "public,max-age=3600" },
+        headers: { ETag: '"new"', "Content-Type": "text/html", "Cache-Control": "public,max-age=3600" },
       });
     },
   };
   for (const path of [
     "/",
     "/a/web-claim",
+    "/a/web-claim/workflows",
+    "/a/web-claim/workflows/" + "a".repeat(64),
+    "/a/web-claim/settings",
+    "/a/web-claim/settings/github",
+    "/a/web-claim/settings/authorizations",
+    "/a/web-claim/settings/authorizations/" + "a".repeat(32),
+    "/a/web-claim/settings/account",
+    "/a/web-claim/settings/account?section=identity",
+    "/a/web-claim/?places",
+    "/a/web-claim?place=room-1&turn=turn-1",
+    "/a/web-claim?turn=turn-1",
+    "/a/web-claim/workflows/",
+    "/settings",
     "/a/web-claim/members",
     "/a/web-claim/works",
     "/a/web-claim/works/fca7f579-f439-454d-bf70-9e6b300e1840",
@@ -279,12 +292,36 @@ it("serves the current shell on a bookmarked route even when the browser validat
         { ...env, ASSETS: assets } as unknown as Env,
         {} as ExecutionContext,
       );
-      expect(response.status).toBe(200);
+      expect(response.status, method + " " + path).toBe(200);
+      expect(response.headers.get("Content-Type")).toContain("text/html");
       expect(response.headers.get("Cache-Control")).toBe("no-store");
       expect(response.headers.has("etag")).toBe(false);
       expect(await response.text()).toBe(method === "HEAD" ? "" : "current bundle");
     }
   }
+});
+
+it("keeps unknown paths, writes and API requests out of the console shell", async () => {
+  const assets = { fetch: vi.fn() };
+  const fetch = (path: string, method = "GET") => worker.fetch(
+    new Request(origin + path, { method }),
+    { ...env, ASSETS: assets } as unknown as Env,
+    {} as ExecutionContext,
+  );
+  for (const path of [
+    "/a/web-claim/unknown", "/a/web-claim/settings/other", "/a/web-claim/workflows/short",
+    "/a/web-claim/settings/authorizations/short", "/a/web-claim/works/not-a-uuid",
+    "/a/-invalid/works", "/a/" + "a".repeat(41), "/a/web-claim//works", "/v1/unknown",
+  ]) {
+    const response = await fetch(path);
+    expect(response.status, path).toBe(404);
+    expect(await response.json()).toEqual({ error: "not found" });
+  }
+  expect((await fetch("/a/web-claim/workflows", "POST")).status).toBe(404);
+  const api = await fetch("/v1/web/session");
+  expect(api.status).toBe(401);
+  expect(api.headers.get("Content-Type")).toContain("application/json");
+  expect(assets.fetch).not.toHaveBeenCalled();
 });
 
 it("admits only verified invited Gmail accounts, then binds the role to the Google subject and isolates private chats", async () => {
