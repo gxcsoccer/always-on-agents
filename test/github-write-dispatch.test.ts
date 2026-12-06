@@ -4,6 +4,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { checkLowApproval, lowHolds, lowReply, queueLowQuestion } from "../src/brain/github-low-approvals";
 import { BrainStore } from "../src/brain/store";
 import * as feishu from "../src/connectors/feishu";
+import { contentDigest } from "../src/connectors/feishu-content";
 import { githubComment } from "../src/connectors/github-grant";
 import { githubWriteMode } from "../src/connectors/github-dispatch";
 import { githubApi } from "../src/connectors/github-read";
@@ -11,7 +12,7 @@ import { isWaiting, type ToolContext } from "../src/connectors/types";
 import type { Env } from "../src/env";
 import { model, say } from "./helpers";
 import { scopeName } from "../src/events";
-import { authorised, CHAT_APP, ORG, PUBLIC, comments, consent, done, linkOn, reported, setupGithubWorld, someone, TENANT, world } from "./github-world";
+import { APP, authorised, CHAT_APP, ORG, PUBLIC, comments, consent, done, linkOn, reported, rowsOf, setupGithubWorld, someone, TENANT, world } from "./github-world";
 
 // A reviewed package opts one low tool into once. The production package remains steered.
 vi.mock("../src/agent.config", async original => {
@@ -151,4 +152,33 @@ it("delivers the reviewed question and resumes the original public tool on a rep
   await chat.saysViaFeishu("请再补充一句评论。");
   expect(world.commentWrites).toHaveLength(2);
   expect(world.sent.filter(message => JSON.stringify(message.content).includes("请直接回复这条消息"))).toHaveLength(1);
+});
+
+it.runIf(githubWriteMode(env as Env) === "github-write")("accepts a group reply mentioning only the bot for the original once question", async () => {
+  await setupGithubWorld();
+  const person = someone();
+  await authorised(person);
+  const group = person.at("oc_once_group");
+  reported(PUBLIC, 9, "Item");
+  model.replies([comments(PUBLIC, 9)], [say("")]);
+  await group.saysViaFeishu("请在 " + PUBLIC + " 的 #9 下评论。");
+  const prompts = world.sent.flatMap((message, index) => JSON.stringify(message.content).includes("请直接回复这条消息") ? [index + 1] : []);
+  expect(prompts).toHaveLength(1);
+  expect(world.commentWrites).toHaveLength(0);
+  model.keep(0);
+  model.replies([say("")]);
+  const parent = "om_sent_" + prompts[0];
+  await group.saysViaFeishu("@_user_2 不同意", parent, [{ key: "@_user_2", id: { open_id: "ou_other" }, name: "Other" }]);
+  expect(await rowsOf(group.stub, "SELECT decision FROM github_low_questions")).toEqual([{ decision: null }]);
+  expect(world.commentWrites).toHaveLength(0);
+  model.replies(...done("已评论"));
+  const reply = await group.saysViaFeishu("同意", parent);
+  const original = world.received.get(reply)!;
+  const digest = await contentDigest(APP, "text", original.body.content, original.mentions);
+  expect(digest).toMatch(/^[a-f0-9]{64}$/);
+  expect(await rowsOf(group.stub, "SELECT decision,event,digest FROM github_low_questions")).toEqual([
+    { decision: "allow", event: reply, digest },
+  ]);
+  await group.later();
+  expect(world.commentWrites).toHaveLength(1);
 });

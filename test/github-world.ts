@@ -704,13 +704,16 @@ export function someone(tenant = TENANT, app = APP, org = ORG) {
     });
     const event = (...args: Parameters<typeof envelope>) => normalize(app, envelope(...args))!.event;
     // Same server metadata for a link preview and a human edit; the latter changes the returned body.
-    const saysViaFeishu = async (text: string, parent?: string) => {
-      const body = envelope(text, [], undefined, parent);
+    const saysViaFeishu = async (text: string, parent?: string, mentions: unknown[] = []) => {
+      const body = envelope(text, mentions, undefined, parent);
       const m = body.event.message;
       world.received.set(m.message_id, {
         message_id: m.message_id, msg_type: m.message_type, body: { content: m.content },
         create_time: m.create_time, update_time: String(Number(m.create_time) + 4000), updated: true,
-        mentions: (m.mentions ?? []).map((entry: any) => ({ key: entry.key, id: app.app_id, id_type: "app_id", name: entry.name })),
+        mentions: (m.mentions ?? []).map((entry: any) => {
+          const bot = entry.id.open_id === app.bot_open_id;
+          return { key: entry.key, id: bot ? app.app_id : entry.id.open_id, id_type: bot ? "app_id" : "open_id", name: entry.name };
+        }),
       });
       if (app.transport === "webhook") {
         if (!app.encrypt_key) throw new Error("The test webhook needs a signing key");
