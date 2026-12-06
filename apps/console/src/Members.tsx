@@ -1,3 +1,4 @@
+import { Input } from "./ui/controls";
 import { Button, TabList } from "./ui";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Dialog, Tabs } from "radix-ui";
@@ -201,7 +202,7 @@ export function Members({
                 }}
               >
                 <div className="invite-controls">
-                  <input
+                  <Input
                     autoFocus
                     type="email"
                     required

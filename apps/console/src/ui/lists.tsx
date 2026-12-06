@@ -1,7 +1,8 @@
+import { Action, TextLink, Input } from "./controls";
 import { WorkbenchIcon } from "../components/WorkbenchIcon";
 import type { ReactNode } from "react";
 import { RadioGroup, Tabs as RadixTabs } from "radix-ui";
-import { IconSearch } from "@tabler/icons-react";
+import { IconSearch } from "./icons";
 import { Glyph, type Attention } from "./controls";
 
 export type WorkRow = {
@@ -53,7 +54,7 @@ export function WorkRows({
           </>
         );
         return row.href ? (
-          <a
+          <TextLink
             className="aoa-row"
             key={row.id}
             href={row.href}
@@ -64,32 +65,25 @@ export function WorkRows({
             }}
           >
             {content}
-          </a>
+          </TextLink>
         ) : (
-          <button type="button" key={row.id} className="aoa-row" onClick={() => onOpen(row)}>
+          <Action type="button" key={row.id} className="aoa-row" onClick={() => onOpen(row)}>
             {content}
-          </button>
+          </Action>
         );
       })}
     </div>
   );
 }
 type Option = { value: string; label: string };
-export function Filters({
-  label,
-  options,
-  value,
-  onChange,
-  children,
-}: {
+type SegmentProps = {
   label: string;
   options: Option[];
   value: string;
   onChange: (value: string) => void;
-  children?: ReactNode;
-}) {
+};
+export function Segment({ label, options, value, onChange }: SegmentProps) {
   return (
-    <div className="aoa-filters">
       <RadioGroup.Root
         className="aoa-seg"
         aria-label={label}
@@ -97,14 +91,15 @@ export function Filters({
         onValueChange={onChange}
       >
         {options.map((item) => (
-          <RadioGroup.Item key={item.value} value={item.value}>
+          <RadioGroup.Item className="aoa-segment" key={item.value} value={item.value}>
             {item.label}
           </RadioGroup.Item>
         ))}
       </RadioGroup.Root>
-      {children}
-    </div>
   );
+}
+export function Filters({ children, ...props }: SegmentProps & { children?: ReactNode }) {
+  return <div className="aoa-filters"><Segment {...props} />{children}</div>;
 }
 export function SearchField({
   label,
@@ -116,15 +111,18 @@ export function SearchField({
   onChange: (value: string) => void;
 }) {
   return (
-    <label className="aoa-input">
-      <Glyph icon={IconSearch} inline />
-      <input
-        type="search"
-        aria-label={label}
-        placeholder={label}
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-      />
+    <label className="aoa-field-target">
+      <span className="aoa-input">
+        <Glyph icon={IconSearch} inline />
+        <Input
+          insideLabel
+          type="search"
+          aria-label={label}
+          placeholder={label}
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+        />
+      </span>
     </label>
   );
 }
@@ -144,7 +142,6 @@ export function TabList({
           key={item.value}
           value={item.value}
           disabled={disabled || !!item.unavailable}
-          title={item.unavailable}
           aria-description={item.unavailable}
         >
           {item.label ?? item.value}

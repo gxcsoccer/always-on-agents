@@ -18,6 +18,8 @@ Webhook 订阅 `check_run`、`check_suite`、`workflow_run`、`status` 和 `pull
 
 ## 启用修复
 
+在 Worker 能独立核验拟推送的改动、且 #448 中的各项推送保护均通过验收前，禁止启用 `GITHUB_CI_REPAIR` 的 `push` 阶段。
+
 `GITHUB_CI_REPAIR` 默认为空列表。需要单独添加与已启用的租户、仓库名、数字 ID 和 epoch 完全匹配的一项。`stage` 设为 `prepare` 可在沙箱准备补丁，设为 `push` 可在原 PR 请求批准。
 
 ```json

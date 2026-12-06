@@ -77,6 +77,8 @@ Tokens are issued per installation and narrowed to the one repository a task wor
 
 ### With a webhook on one repository
 
+Do not enable watches with per-repository webhook secrets until incoming events are checked against the registered numeric repository ID (#450).
+
 For development, or for a single repository without an App:
 
 ```bash

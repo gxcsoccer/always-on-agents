@@ -1,3 +1,4 @@
+import { Action, TextLink } from "./ui/controls";
 import { useEffect, useRef, useState } from "react";
 import type { AttemptReceipt, Stage } from "../../../src/run-panel";
 import { api, ApiError } from "./api";
@@ -208,9 +209,9 @@ export function RunDetails({
       />
       <header className="run-panel-bar">
         <b>详情</b>
-        <button ref={closeButton} type="button" aria-label="关闭详情" onClick={close}>
+        <Action ref={closeButton} type="button" aria-label="关闭详情" onClick={close}>
           <WorkbenchIcon name="close" />
-        </button>
+        </Action>
       </header>
       <div className="run-panel-body">
         {error && (
@@ -318,7 +319,7 @@ export function RunDetails({
       {panel && works.length > 0 && (
         <footer>
           {works.map((work) => (
-            <a
+            <TextLink standalone
               key={work.id}
               onClick={(e) => {
                 if (e.button === 0 && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey) {
@@ -336,7 +337,7 @@ export function RunDetails({
             >
               {works.length > 1 ? work.title + " · " : ""}技术细节{" "}
               <WorkbenchIcon name="next" size={14} />
-            </a>
+            </TextLink>
           ))}
         </footer>
       )}

@@ -1,3 +1,4 @@
+import { Action } from "./ui/controls";
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import type { BindingsPage, Place, PlacesPage } from "../../../src/channel-directory-types";
 import { WorkspaceToolbar } from "./components/WorkspaceToolbar";
@@ -160,9 +161,9 @@ function Retry({ read }: { read: Pick<DirectoryRead, "retryAt" | "retry" | "retr
   }, [retryAt]);
   const remaining = Math.max(0, Math.ceil(((retryAt ?? 0) - now) / 1000));
   return (
-    <button type="button" onClick={retry} disabled={retrying || remaining > 0}>
+    <Action type="button" onClick={retry} disabled={retrying || remaining > 0}>
       {retrying ? "正在重试…" : remaining ? remaining + " 秒后重试" : "重试"}
-    </button>
+    </Action>
   );
 }
 export function DirectoryScope({ read }: { read: DirectoryRead }) {
@@ -200,14 +201,14 @@ export function DirectoryNotice({
       {cursor && read.status === 404 && <p>此页已不可用。</p>}
       <div>
         {cursor && (
-          <button type="button" onClick={first}>
+          <Action type="button" onClick={first}>
             返回会话首页
-          </button>
+          </Action>
         )}
         {page?.nextCursor && (
-          <button type="button" onClick={() => next(page.nextCursor!)}>
+          <Action type="button" onClick={() => next(page.nextCursor!)}>
             下一页会话 ›
-          </button>
+          </Action>
         )}
       </div>
     </div>
@@ -286,9 +287,9 @@ export function PlaceView({
                   )}
                 </>
               )}
-              {cursor && <button onClick={() => setCursor("")}>返回第一页</button>}
+              {cursor && <Action onClick={() => setCursor("")}>返回第一页</Action>}
               {data?.nextCursor && (
-                <button onClick={() => setCursor(data.nextCursor!)}>下一页工作流 ›</button>
+                <Action onClick={() => setCursor(data.nextCursor!)}>下一页工作流 ›</Action>
               )}
             </Panel>
           </>

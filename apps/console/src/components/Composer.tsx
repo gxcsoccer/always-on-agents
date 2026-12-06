@@ -97,7 +97,7 @@ export function Composer({
           <div className={moon ? "aoa-composer__quote" : "quote"}>
             <span>{quoteMarkdown ? <QuoteText text={quote} /> : quote}</span>
             <IconButton label="取消引用" disabled={busy} onClick={dismissQuote}>
-              <WorkbenchIcon name="close" size={14} />
+              <WorkbenchIcon name="close" />
             </IconButton>
           </div>
         )}
@@ -124,15 +124,9 @@ export function Composer({
         />
         <div className={moon ? "aoa-composer__foot" : "send-row"}>
           <small>{small ? "补充到这件工作" : `发给 ${name}`}</small>
-          <button
-            type="submit"
-            title="发送"
-            className={moon ? "aoa-send" : "primary send"}
-            disabled={!draft.trim() || busy}
-            aria-label="发送"
-          >
+          <IconButton className="aoa-send" type="submit" label="发送" disabled={!draft.trim() || busy}>
             <WorkbenchIcon name="send" />
-          </button>
+          </IconButton>
         </div>
       </div>
       {!small && !moon && (

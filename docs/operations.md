@@ -117,6 +117,8 @@ Every request carries `authorization: Bearer $ADMIN_KEY`. There is one admin key
 
 ### Tenants and registrations
 
+Do not enable watches with per-repository webhook secrets until incoming events are checked against the registered numeric repository ID (#450).
+
 | Request | Body | Effect |
 |---|---|---|
 | `POST /v1/admin/tenants` | `{"id","name"}` | Creates a tenant and returns an API key for it, once. Calling it again for the same tenant issues a further key; earlier keys stay valid. Only a hash of each key is stored. |

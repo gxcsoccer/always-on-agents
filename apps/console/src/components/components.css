@@ -37,19 +37,7 @@
 }
 .section-tabs > button:disabled {
   color: var(--aoa-secondary);
-  opacity: 0.55;
-}
-.icon-button {
-  display: inline-grid;
-  place-items: center;
-  flex: none;
-  width: 32px;
-  height: 32px;
-  padding: 0;
   color: var(--aoa-secondary);
-}
-.icon-button:enabled:hover {
-  color: var(--aoa-ink);
 }
 svg[data-icon] {
   display: block;
@@ -326,7 +314,6 @@ svg[data-icon] {
 }
 .crumb-separator {
   color: var(--aoa-secondary);
-  opacity: 0.65;
 }
 .work-context {
   display: flex;
@@ -343,28 +330,6 @@ svg[data-icon] {
     border-inline-start: 1px solid var(--aoa-line);
     padding-inline-start: 10px;
   }
-}
-.sidebar-toggle,
-.drawer-close {
-  border-radius: var(--aoa-radius-pill);
-}
-.shortcut-tooltip {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  padding: 5px 7px 5px 11px;
-  border-radius: var(--aoa-radius-pill);
-  background: var(--aoa-ink);
-  color: var(--aoa-on-ink);
-  font: var(--aoa-type-label);
-  box-shadow: var(--aoa-shadow-popover);
-  z-index: var(--aoa-z-toast);
-}
-.shortcut-tooltip kbd {
-  padding: 1px 6px;
-  border-radius: var(--aoa-radius-pill);
-  background: color-mix(in srgb, currentColor 18%, transparent);
-  font: inherit;
 }
 .workspace-toolbar .mobile-toggle {
   display: none;
@@ -411,17 +376,6 @@ svg[data-icon] {
   }
 }
 @media (pointer: coarse) {
-  .icon-button {
-    min-width: 44px;
-    min-height: 44px;
-  }
-  .send-row .send {
-    width: 44px;
-    height: 44px;
-    margin-inline-end: -6px;
-    border: 6px solid transparent;
-    background-clip: padding-box;
-  }
 
   .drawer .side-top {
     margin-right: 48px;

@@ -1,3 +1,4 @@
+import { Action } from "./ui/controls";
 import { navigationScope, returnToWork, settingsOrigin } from "./settings-navigation";
 import { MissingPage } from "./MissingPage";
 import { workspacePageAgent, matchConsoleRoute } from "../../../src/web/console-routes";
@@ -12,7 +13,7 @@ import {
 import { ChatIdentityPanel } from "./ChatIdentityPanel";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Dialog } from "radix-ui";
-import { ConversationPage } from "./ui/templates";
+import { ConversationPage, FormPage } from "./ui/templates";
 import { WorkbenchIcon } from "./components/WorkbenchIcon";
 import avatar from "../../../brand/avatars-blob/png/manbo.png";
 import "../../../brand/spec/moon.css";
@@ -237,7 +238,7 @@ function Conversation({
     <>
       {error && (
         <div className="notice" role="alert">
-          {error} <button onClick={() => setRetry((i) => i + 1)}>重试</button>
+          {error} <Action onClick={() => setRetry((i) => i + 1)}>重试</Action>
         </div>
       )}
       <div className="run-layout" data-open={panelOpen || undefined}>
@@ -465,27 +466,23 @@ export function App() {
     });
   if (viewer === undefined)
     return (
-      <main className="center">
+      <FormPage headline="工作台">
         <p role="status">{error || "正在打开工作台…"}</p>
         {error && (
-          <button className="secondary" onClick={load}>
+          <Button onClick={load}>
             重试
-          </button>
+          </Button>
         )}
-      </main>
+      </FormPage>
     );
   if (missingAgent && !agent) return <main className="center"><MissingPage /></main>;
   if (viewer === null) return <Login signedIn={load} />;
   if (invite)
     return (
-      <main className="center">
-        <section className="single">
-          <img src={avatar} alt="" />
-          <h1>接受工作台邀请</h1>
-          <p>你将用 {viewer.email} 成为受邀 agent 的所有者。</p>
+      <FormPage headline="接受工作台邀请" summary={`你将用 ${viewer.email} 成为受邀 agent 的所有者。`}>
           {error && <p role="alert">{error}</p>}
-          <button
-            className="primary"
+          <Button
+            variant="primary"
             disabled={busy}
             onClick={() =>
               action(async () => {
@@ -498,10 +495,10 @@ export function App() {
             }
           >
             接受邀请
-          </button>{" "}
-          <button onClick={logout}>切换账号</button>
+          </Button>{" "}
+          <Action onClick={logout}>切换账号</Action>
           <p>
-            <button
+            <Action
               onClick={() => {
                 sessionStorage.removeItem(inviteKey);
                 setInvite(null);
@@ -510,10 +507,9 @@ export function App() {
               }}
             >
               返回工作台
-            </button>
+            </Action>
           </p>
-        </section>
-      </main>
+      </FormPage>
     );
   const channelNames = agent?.chat_channels.map((channel) => channel.display_name) ?? [];
   const area = inSettings
@@ -764,12 +760,12 @@ export function App() {
                   onExpired={refreshIdentity}
                 />
               ) : (
-                <section className="page">
+                <FormPage headline="成员">
                   <p>只有所有者和管理员可以打开成员管理页。</p>
-                  <button className="secondary" onClick={() => navigate("/a/" + agent.id)}>
+                  <Button onClick={() => navigate("/a/" + agent.id)}>
                     返回对话
-                  </button>
-                </section>
+                  </Button>
+                </FormPage>
               )
             ) : worksPage ? (
               workId ? (
@@ -798,7 +794,7 @@ export function App() {
                 <>
                   {feed.error && (
                     <p className="notice" role="alert">
-                      {feed.error} <button onClick={feed.refresh}>重试</button>
+                      {feed.error} <Action onClick={feed.refresh}>重试</Action>
                     </p>
                   )}
                   <WorkList
@@ -816,7 +812,7 @@ export function App() {
               ) : (
                 <div className="loading" role="status">
                   {feed.error || "正在读取工作…"}{" "}
-                  {feed.error && <button onClick={feed.refresh}>重试</button>}
+                  {feed.error && <Action onClick={feed.refresh}>重试</Action>}
                 </div>
               )
             ) : null
@@ -824,10 +820,10 @@ export function App() {
             <section className="page">
               {!viewer.agents.length && <p>请让管理员添加你的 Gmail，或打开所有者邀请链接。</p>}
               {viewer.agents.map((a) => (
-                <button className="agent-row" key={a.id} onClick={() => navigate("/a/" + a.id)}>
+                <Action className="agent-row" key={a.id} onClick={() => navigate("/a/" + a.id)}>
                   <img src={avatar} alt="" />
                   {a.name} <small>{roleName[a.role]}</small>
-                </button>
+                </Action>
               ))}
             </section>
           )}

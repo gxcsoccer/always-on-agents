@@ -1,3 +1,4 @@
+import { Action } from "./ui/controls";
 import { Filters } from "./ui";
 import { useEffect, useRef, useState } from "react";
 import { WorkbenchIcon } from "./components/WorkbenchIcon";
@@ -64,9 +65,9 @@ function Evidence({ step, tab }: { step?: Step; tab: string }) {
         <h3>{files.length} 个文件</h3>
         <div className="file-list">
           {files.map((f, i) => (
-            <button key={f.path} aria-pressed={f === selected} onClick={() => chooseFile(i)}>
+            <Action key={f.path} aria-pressed={f === selected} onClick={() => chooseFile(i)}>
               {f.path}
-            </button>
+            </Action>
           ))}
         </div>
         <pre className="diff" aria-label={selected.path}>
@@ -166,9 +167,9 @@ function Bench({
             </Slider.Root>
           )}
           {live && (
-            <button aria-pressed={following} onClick={follow}>
+            <Action aria-pressed={following} onClick={follow}>
               跟随最新
-            </button>
+            </Action>
           )}
         </footer>
       )}
@@ -225,7 +226,7 @@ function Decision({
       <h3 className="preserve">{decision.question}</h3>
       <div>
         {decision.options.map((o) => (
-          <button
+          <Action
             key={o.id}
             disabled={sending}
             aria-pressed={choice === o.id}
@@ -236,7 +237,7 @@ function Decision({
               <strong>{o.label}</strong>
               <small>{o.consequence}</small>
             </span>
-          </button>
+          </Action>
         ))}
       </div>
       <footer className="aoa">
@@ -356,7 +357,7 @@ export function WorkPage({
             {composer}
             {work.state === "已完成" && (
               <footer className="work-ended">
-                做完了。要接着做，<button onClick={chat}>回到对话</button>。
+                做完了。要接着做，<Action onClick={chat}>回到对话</Action>。
               </footer>
             )}
           </section>

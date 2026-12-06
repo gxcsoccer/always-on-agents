@@ -68,6 +68,10 @@ Include the generated digest in the same change. `pnpm typecheck` verifies it.
 
 Tests replace the network. Some faults have appeared only on a deployment, for example an option the Workers `fetch` does not accept, or a WebSocket frame arriving in a different form. If your change touches a connector, the outbound proxy or the sandbox, say in the pull request whether you were able to try it against the real thing.
 
+## Console interaction changes
+
+Run `pnpm console:verify-controls` with Ego Lite and its Chromium browser available locally. The check builds the console, serves a local sample workspace and exercises control states in light and dark themes at desktop and phone widths. The headless Workers CI runner does not install Ego Lite. Record the commit, command and exit status in the PR alongside `pnpm check`. Use the sample workspace for screenshots.
+
 ## Reporting bugs and proposing changes
 
 Open an issue. For a bug, the most useful report says what you did, what you expected and what happened, with the scope's state from `GET /v1/admin/scopes/:scope` if you have it (check it for anything private first).

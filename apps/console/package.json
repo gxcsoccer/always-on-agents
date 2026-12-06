@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "dev": "vp dev",
-    "build": "vp build",
+    "build": "vp build && node ../../design/check-console-font.mjs",
     "check": "tsc --noEmit",
     "test": "vitest run"
   },

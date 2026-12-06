@@ -36,6 +36,10 @@ stage() {
 
 ## 何时推进，何时回退
 
+在 Worker 能独立核验拟推送的改动、且 #448 中的各项推送保护均通过验收前，禁止启用 `GITHUB_CI_REPAIR` 的 `push` 阶段。
+
+在 #449 的六项工作流派发要求全部通过验收前，禁止启用 `TEAM_WORKFLOWS=dispatch`（阶段 5 和 6）。其中包括恢复中断的写入，以及限制重试次数。
+
 表中时间是本手册**建议的最短观察期**，从目标开始运行新版本算起。还没出现表中要求的流量，就延长观察。每阶段都检查下节的信号。出现无法解释的差异或缺少验证证据时，停在当前阶段。消息发错群、未经批准就写入或重复发送时，立即执行该行的回退命令。
 
 | 阶段 | 执行 | 最短观察期与通过条件 | 一条命令退回上一阶段 |
@@ -77,6 +81,8 @@ stage() {
 第 6 阶段用完整网页身份已列入测试租户 `connector_admins` 的成员检验成功路径。用 `GET runs/{id}?scope=…` 读取已记录的聊天轮次；对仍在运行且 `can.stop` 为真的聊天轮次，向 `POST runs/{id}/stop?scope=…` 提交 `expected_revision`，值取面板当前的 `revision`。换用未关联的普通网页成员读取同一受保护轮次，应返回 404。POST 和 DELETE 需要同源 `Origin`、`X-AOA-Web: 1` 和 `Content-Type: application/json`。
 
 身份关联 #320 的 A 阶段合入后将增加一个开关，届时再补入阶段表。[身份关联 RFC](https://github.com/gxcsoccer/always-on-agents/issues/320)
+
+部署后运行 `pnpm console:verify-origin "$PUBLIC_ORIGIN"`，核对工作台实际使用的字体、预加载地址和许可文件。
 
 ### 先用测试数据演练
 

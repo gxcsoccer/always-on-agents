@@ -1,4 +1,5 @@
 import { QuoteText } from "../Prose";
+import { Action, TextLink } from "./controls";
 import { StatusWord } from "./status";
 import type { ComponentProps, ReactNode } from "react";
 import { Composer as MessageInput } from "../components/Composer";
@@ -27,13 +28,13 @@ export function ReplyStatus({ label, level, duration, onDetails, detailLabel, co
         </>
       )}
       <span aria-hidden="true">·</span>
-      <button
+      <Action
         type="button"
         aria-label={detailLabel}
         onClick={(event) => onDetails(event.currentTarget)}
       >
         详情
-      </button>
+      </Action>
     </div>
   );
 }
@@ -151,9 +152,9 @@ export function Steps({
                 <div className="aoa-tl__chips">
                   {step.evidence.map((item) =>
                     item.href ? (
-                      <a href={item.href} key={item.label}>
+                      <TextLink href={item.href} key={item.label}>
                         {item.label}
-                      </a>
+                      </TextLink>
                     ) : (
                       <span key={item.label}>{item.label}</span>
                     ),

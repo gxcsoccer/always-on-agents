@@ -33,9 +33,9 @@ it("includes only recorded accountability facts and preserves explicit negative 
   expect(host.textContent).toBe("你设定");
 });
 
-it.each([false, true])(
-  "moves focus into detail and returns it on Escape (docked=%s)",
-  async (docked) => {
+it.each([[false, false], [true, false], [false, true], [true, true]])(
+  "moves focus into detail and returns it on Escape (docked=%s, trigger removed=%s)",
+  async (docked, remove) => {
     vi.stubGlobal("matchMedia", (media: string) => ({
       media,
       matches: docked,
@@ -49,7 +49,10 @@ it.each([false, true])(
       const [open, setOpen] = useState(false);
       return (
         <>
-          <button onClick={() => setOpen(true)}>打开记录</button>
+          <main className="workspace">
+            <h1>工作记录</h1>
+            {(!remove || !open) && <button onClick={() => setOpen(true)}>打开记录</button>}
+          </main>
           {open && (
             <DetailPanel headline="这次运行" onClose={() => setOpen(false)}>
               已收到
@@ -65,6 +68,8 @@ it.each([false, true])(
       await act(async () => trigger.click());
       const panel = document.querySelector('[data-template="detail"]')!;
       expect(panel.tagName === "ASIDE").toBe(docked);
+      const name = panel.getAttribute("aria-labelledby")!.split(" ").map(id => document.getElementById(id)?.textContent).join(" ");
+      expect(name).toBe(docked ? "详情 这次运行" : "详情 · 这次运行");
       await vi.waitFor(() => expect(panel.contains(document.activeElement)).toBe(true));
       await act(async () =>
         document.activeElement!.dispatchEvent(
@@ -73,7 +78,7 @@ it.each([false, true])(
       );
       await vi.waitFor(() => {
         expect(document.querySelector('[data-template="detail"]')).toBeNull();
-        expect(document.activeElement).toBe(trigger);
+        expect(document.activeElement).toBe(remove ? host.querySelector("h1") : trigger);
       });
     } finally {
       await act(async () => root.unmount());

@@ -36,6 +36,10 @@ Record the following bindings alongside the stage flags. The CI settings are JSO
 
 ## When to advance or roll back
 
+Do not enable the `GITHUB_CI_REPAIR` push stage until the Worker can independently verify the proposed changes and all push safeguards in #448 pass.
+
+Do not enable `TEAM_WORKFLOWS=dispatch` (stages 5 and 6) until all six dispatch requirements in #449 are met, including recovery of interrupted writes and bounded retries.
+
 The times below are recommended **minimum observation periods** for this rollout. Start the clock when the target is serving the new version. Extend it until the listed traffic has actually occurred. At every stage, apply the signal checks below. Hold promotion on an unexplained mismatch or missing evidence. For a wrong audience, unapproved effect or duplicate send, run that row's rollback immediately.
 
 | Stage | Apply | Minimum soak and evidence to advance | Roll back one stage |
@@ -77,6 +81,8 @@ Sign in as an invited test member and use the same-origin session cookie. Under 
 For the stage 6 positive case, use a test member whose exact web entry is already on the test tenant’s `connector_admins` list. Read a recorded chat turn with `GET runs/{id}?scope=…`. On an open chat turn with `can.stop`, send `POST runs/{id}/stop?scope=…` with the current panel revision in `expected_revision`. Check the same protected run as an ordinary unlinked web member (404). POST and DELETE require the same-origin `Origin`, `X-AOA-Web: 1` and `Content-Type: application/json`.
 
 Stage A of identity linking in #320 will add one more flag when it lands. [Identity linking RFC](https://github.com/gxcsoccer/always-on-agents/issues/320)
+
+Run `pnpm console:verify-origin "$PUBLIC_ORIGIN"` after deployment to check that the site preloads and serves the licensed font used by the console.
 
 ### Rehearse with fixtures
 

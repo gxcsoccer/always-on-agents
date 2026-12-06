@@ -1,3 +1,4 @@
+import { Input, Tooltip } from "../ui/controls";
 import { type ReactNode, useState } from "react";
 import { DropdownMenu } from "radix-ui";
 import {
@@ -15,7 +16,7 @@ import {
   IconUser,
   IconMessages,
   IconWorld,
-} from "@tabler/icons-react";
+} from "../ui/icons";
 import { Badge, Glyph, IconButton, Sidebar, SidebarRow } from "../ui";
 import { WorkbenchIcon } from "./WorkbenchIcon";
 import avatar from "../../../../brand/avatars-blob/png/manbo.png";
@@ -80,22 +81,23 @@ export function WorkspaceSidebar({
   const channels = groupRooms(
     rooms.filter((room) => matches(room.name) || matches(room.channelName)),
   );
+  const pickerLabel = "切换工作台，" + (agent?.name ?? "我的 agent");
   const picker = viewer.agents.length > 0 && (
     <div className="side-top">
       <DropdownMenu.Root>
-        <DropdownMenu.Trigger
-          className="menu-trigger workspace-picker"
-          aria-label={"切换工作台，" + (agent?.name ?? "我的 agent")}
-          title={agent?.name ?? "切换工作台"}
-        >
-          <img src={avatar} alt="" />
-          {!compact && (
-            <>
-              <strong>{agent?.name ?? "我的 agent"}</strong>
-              <WorkbenchIcon name="switchWorkspace" />
-            </>
-          )}
-        </DropdownMenu.Trigger>
+        {compact ? (
+          <Tooltip side="right" label={pickerLabel}>
+            <DropdownMenu.Trigger aria-describedby={undefined} className="aoa-action menu-trigger workspace-picker" aria-label={pickerLabel}>
+              <img src={avatar} alt="" />
+            </DropdownMenu.Trigger>
+          </Tooltip>
+        ) : (
+          <DropdownMenu.Trigger className="aoa-action menu-trigger workspace-picker" aria-label={pickerLabel}>
+            <img src={avatar} alt="" />
+            <strong>{agent?.name ?? "我的 agent"}</strong>
+            <WorkbenchIcon name="switchWorkspace" />
+          </DropdownMenu.Trigger>
+        )}
         <DropdownMenu.Portal>
           <DropdownMenu.Content
             className="menu identity-menu workspace-menu"
@@ -217,7 +219,7 @@ export function WorkspaceSidebar({
       onSettings={() => navigate(base + "/settings")}
     >
       {searching && !compact && (
-        <input
+        <Input
           className="directory-search"
           aria-label="搜索本页会话和工作"
           placeholder="搜索本页会话和工作"

@@ -1,3 +1,4 @@
+import { Action } from "./ui/controls";
 import { useEffect, useRef } from "react";
 import { WorkbenchIcon, type WorkbenchIconName } from "./components/WorkbenchIcon";
 import { Prose } from "./Prose";
@@ -46,7 +47,7 @@ function Progress({
           </summary>
           <div className="progress-rows">
             {steps.map((step, i) => (
-              <button
+              <Action
                 key={step.id}
                 aria-pressed={active === start + i}
                 onClick={() => select(start + i)}
@@ -54,7 +55,7 @@ function Progress({
                 <WorkbenchIcon name="step" />
                 <span>{step.text || step.label}</span>
                 <small>{timeOf(step.at)}</small>
-              </button>
+              </Action>
             ))}
           </div>
         </details>
@@ -94,24 +95,24 @@ export function WorkTimeline({
         if (step.label === "补充")
           return (
             <div className="request" key={step.id}>
-              <button
+              <Action
                 className="event-meta"
                 onClick={() => select(start)}
                 aria-label={"查看补充 · " + timeOf(step.at)}
               >
                 {step.actor} · 补充 <time>{timeOf(step.at)}</time>
                 <WorkbenchIcon name="disclosure" />
-              </button>
+              </Action>
               <p>{step.text}</p>
             </div>
           );
         if (step.label === "确认回执" || step.label === "决定已提交")
           return (
-            <button key={step.id} className="receipt-line" onClick={() => select(start)}>
+            <Action key={step.id} className="receipt-line" onClick={() => select(start)}>
               <WorkbenchIcon name="done" />
               {step.text}
               <time>{timeOf(step.at)}</time>
-            </button>
+            </Action>
           );
         const result = step.label === "结果";
         const text = step.text || step.label;
@@ -127,14 +128,14 @@ export function WorkTimeline({
                 <small>{timeOf(step.at)}</small>
               </div>
               {lead && <Prose text={lead} />}
-              <button
+              <Action
                 className="step-link"
                 aria-pressed={active === start}
                 onClick={() => select(start)}
               >
                 {result ? "查看完整结果" : "查看步骤"}
                 <WorkbenchIcon name="disclosure" />
-              </button>
+              </Action>
             </div>
           </article>
         );
