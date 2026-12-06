@@ -58,7 +58,7 @@ Include the generated digest in the same change. `pnpm typecheck` verifies it.
 ## How the code is written
 
 - **Comments say why, not what.** Most functions here carry a sentence about the decision behind them. Keep that up, especially where the reason is a failure someone once observed.
-- **Authorization is decided by code, on the principal of an event, never on message text and never by the model.** If a change makes a decision depend on what a message says, it should read that from the person's own message (see `readDecision`), and fail closed when unsure.
+- **Authorization is decided by code, on the principal of an event.** Code decides who may answer, binds the answer to one frozen question, and decides what action follows. Approvals are natural replies, so a model may read that person's own reply to that question, but only to classify it into a fixed set of outcomes (for example approve, decline, unclear). An unclear or uncertain reading fails closed. The model never chooses the principal, the question, the action or its scope, and text from anyone else never counts. See `readDecision` and `interpretReply`.
 - **Nothing is trusted because of where it claims to come from.** A connector verifies a request before believing any field in it. What a sandboxed worker says about itself is information, not fact.
 - **Every side effect of a tool is idempotent**, keyed by the tool call id, because a run can be re-entered after a crash.
 - **Logs and status carry fixed words and numbers**, not text that came from outside.
