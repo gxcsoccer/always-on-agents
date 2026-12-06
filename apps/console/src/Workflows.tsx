@@ -1,5 +1,5 @@
 import { Action } from "./ui/controls";
-import { useContext, useEffect, useRef, useState } from "react";
+import { createContext, useContext, useEffect, useRef, useState } from "react";
 import type { WorkflowDetailResponse, WorkflowFeedDetail } from "../../../src/workflow-types";
 import { WorkspaceNavigation, WorkspaceToolbar } from "./components/WorkspaceToolbar";
 import { TimerPanel, type TimerFeedback } from "./TimerPanel";
@@ -23,6 +23,8 @@ import {
   why,
   workflowPageTitle,
 } from "./workflow-display";
+export const LinkedWorkPolling = createContext<((active: boolean) => void) | null>(null);
+
 type Props = {
   agent: string;
   id?: string;
@@ -30,7 +32,6 @@ type Props = {
   navigate: (path: string, replace?: boolean) => void;
   onExpired: () => void;
   works: WorkSummary[];
-  onLinkedWorksChange?: (active: boolean) => void;
 };
 export function Workflows(props: Props) {
   const { agent, id, params, navigate, onExpired } = props;
@@ -62,7 +63,7 @@ export function Workflows(props: Props) {
     </div>
   );
 }
-function WorkflowView({ agent, id, params, navigate, onExpired, works, onLinkedWorksChange, detail, refresh, invalidate }: Props & { id: string; detail: WorkflowDetailResponse; refresh: () => void; invalidate: () => void }) {
+function WorkflowView({ agent, id, params, navigate, onExpired, works, detail, refresh, invalidate }: Props & { id: string; detail: WorkflowDetailResponse; refresh: () => void; invalidate: () => void }) {
   const navigation = useContext(WorkspaceNavigation);
   const path = "agents/" + agent + "/workflows/" + id,
     base = "/a/" + agent + "/workflows";
@@ -74,6 +75,7 @@ function WorkflowView({ agent, id, params, navigate, onExpired, works, onLinkedW
   useEffect(() => () => controller.current?.abort(), []);
   const turns = item?.recentTurns ?? [];
   const { target: run, verifying, via, onRead } = useWorkflowRun(params, turns);
+  const onLinkedWorksChange = useContext(LinkedWorkPolling);
   const showingLinkedWorks = Boolean(run && item);
   useEffect(() => {
     if (!showingLinkedWorks) return;

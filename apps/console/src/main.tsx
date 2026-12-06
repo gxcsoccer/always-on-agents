@@ -37,7 +37,7 @@ import {
   type RunPanel,
 } from "./run-status";
 import { GitHubSettings, MyAuthorizations } from "./ChannelAccess";
-import { Workflows } from "./Workflows";
+import { LinkedWorkPolling, Workflows } from "./Workflows";
 import { workflowPageTitle } from "./workflow-display";
 import { Members } from "./Members";
 import { canManageAgent, roleName, sessionViewer, workspaceRooms, type SessionResponse, type Agent, type Viewer } from "./workspace";
@@ -657,6 +657,7 @@ export function App() {
     <Dialog.Root open={drawer} onOpenChange={openDrawer}>
       <div className={"shell" + (collapsed ? " collapsed" : "")}>
         <WorkspaceNavigation.Provider value={navigation}>
+        <LinkedWorkPolling.Provider value={setWorkflowReadsWorks}>
         <WorkspaceChannels.Provider value={agent?.chat_channels ?? []}>
         <aside
           id="workspace-sidebar"
@@ -769,7 +770,6 @@ export function App() {
               navigate={navigate}
               onExpired={refreshIdentity}
               works={works}
-              onLinkedWorksChange={setWorkflowReadsWorks}
             />
           ) : agent && channelSettings ? (
             <FormPage aria-labelledby="workspace-title" contentClassName="workspace-settings-page">
@@ -967,6 +967,7 @@ export function App() {
           )}
         </main>
         </WorkspaceChannels.Provider>
+        </LinkedWorkPolling.Provider>
         </WorkspaceNavigation.Provider>
       </div>
     </Dialog.Root>
