@@ -236,7 +236,7 @@ async function authorizeMember() {
   expect((await consoleRequest(key, other, "authorizations/" + row.id)).status).toBe(404);
   const detail = await consoleRequest(key, member, "authorizations/" + row.id);
   expect(detail.status).toBe(200);
-  expect(await detail.json()).toEqual({...row,affects:{timers:[],workflows:[]}});
+  expect(await detail.json()).toEqual({ ...row, affects: { timers: [], workflows: [] }, recentUses: [] });
   const readiness = await consoleRequest(key, member, "readiness?repository=" + encodeURIComponent(PRIVATE));
   expect(readiness.status).toBe(200);
   expect(await readiness.json()).toMatchObject({

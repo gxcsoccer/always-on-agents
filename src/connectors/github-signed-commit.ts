@@ -343,6 +343,7 @@ export async function sendSigned(
   t: WriteTicket,
   input: SignedInput,
   stillLive?: () => Promise<boolean>,
+  accepted?: () => void,
 ): Promise<OperationReceipt> {
   const get = getWith(token);
   if (
@@ -371,8 +372,10 @@ export async function sendSigned(
       return { state: "refused", why: "GitHub refused the commit", status: response.status };
     const data = (await response.json()) as any;
     const oid = data?.data?.createCommitOnBranch?.commit?.oid;
-    if (response.ok && !data?.errors && r.op.kind === "signed" && isCommitId(oid, r.op.head.length))
+    if (response.ok && !data?.errors && r.op.kind === "signed" && isCommitId(oid, r.op.head.length)) {
+      accepted?.();
       return signedReadback(get, r, t, oid);
+    }
     if (
       response.ok &&
       data?.data?.createCommitOnBranch === null &&

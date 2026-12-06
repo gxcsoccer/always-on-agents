@@ -299,13 +299,14 @@ export async function sendApprovedWrite(
   t: WriteTicket,
   input?: SignedInput,
   stillLive?: () => Promise<boolean>,
+  accepted?: () => void,
 ): Promise<OperationReceipt> {
   const op = r.op;
   if (op.kind === "signed")
     return input
-      ? sendSigned(token, r, t, input, stillLive)
+      ? sendSigned(token, r, t, input, stillLive, accepted)
       : { state: "refused", why: "approved signed input is no longer available" };
-  if (op.kind === "review") return sendPersonalReview(token, r, op, t);
+  if (op.kind === "review") return sendPersonalReview(token, r, op, t, accepted);
   if (op.kind !== "close" && op.kind !== "merge")
     return { state: "refused", why: "unsupported operation" };
   const merge = op.kind === "merge";
@@ -334,12 +335,14 @@ export async function sendApprovedWrite(
       { entry: "grant", credential: t.credential },
     );
     const result = record(await response.json().catch(() => null));
-    if (response.status === 200 && merge && result?.merged === true && isCommitId(result.sha))
+    if (response.status === 200 && merge && result?.merged === true && isCommitId(result.sha)) {
+      accepted?.();
       return {
         state: "done",
         why: "GitHub confirmed the merge; it cannot be undone",
         oid: result.sha,
       };
+    }
     if (
       response.status === 200 &&
       !merge &&
@@ -347,6 +350,7 @@ export async function sendApprovedWrite(
       result.number === r.number &&
       result.state === "closed"
     ) {
+      accepted?.();
       const receipt = await operationReadback(getWith(token), r, t);
       return receipt.state === "done"
         ? receipt

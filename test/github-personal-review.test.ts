@@ -1,5 +1,6 @@
 import { assertConnectorParity } from "./assert-connector-parity";
 import { env } from "cloudflare:workers";
+import { runInDurableObject } from "cloudflare:test";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { approvedRoute, sendApprovedWrite } from "../src/connectors/github-approved-write";
 import { reviewSourcesVisible } from "../src/connectors/github-personal-review";
@@ -123,12 +124,14 @@ describe("formal review can only use the original person's grant", () => {
       };
       return Response.json(mode === "two matches" ? [row, { ...row, id: 124 }] : [row]);
     });
+    let accepted = false;
     const receipt = await sendApprovedWrite("personal", r, {
       account: 35,
       credential: mode === "app identity" ? "installation" : "personal",
       started: at,
       until: at + 30000,
-    });
+    }, undefined, undefined, () => { accepted = true; });
+    expect(accepted).toBe(false); // The POST reply was lost, even if readback later finds a matching review.
     expect(posted).toBe(mode === "app identity" ? 0 : 1);
     expect(receipt.state).toBe(
       mode === "own" ? "done" : mode === "app identity" ? "refused" : "unknown",
@@ -237,6 +240,17 @@ describe("an explicit formal review request from Feishu", () => {
     await wake(repoBrain);
     await rest(alone.stub);
     expect(votes).toBe(mode === "changed head" ? 0 : 1);
+    if (env.RUN_OUTCOMES === "record") {
+      const history = await runInDurableObject(await person.grant(), (_i,state) =>
+        state.storage.get<{items:{run:{scope:string;turn_id:string}}[]}>("console-run-uses"));
+      const uses = history?.items ?? [];
+      expect(uses).toHaveLength(mode === "changed head" ? 0 : 1);
+      if (uses.length) {
+        expect(uses[0].run.scope).toBe(TENANT + ":user:" + person.openId);
+        const turns = await rowsOf(alone.stub, "SELECT turn FROM turn_origins WHERE kind='run' AND turn=?",uses[0].run.turn_id);
+        expect(turns.length).toBeGreaterThan(0);
+      }
+    }
     const result = JSON.parse(
       (await rowsOf(repoBrain, "SELECT result FROM github_operation_jobs WHERE id=?", id))[0]
         .result,

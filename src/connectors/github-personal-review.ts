@@ -112,6 +112,7 @@ export async function sendPersonalReview(
   r: OperationRequest,
   op: ReviewRequest,
   t: WriteTicket,
+  accepted?: () => void,
 ): Promise<OperationReceipt> {
   if (t.credential !== "personal" || r.installation || t.account !== r.personal?.account)
     return { state: "refused", why: "only the approved human reviewer can cast this vote" };
@@ -133,12 +134,14 @@ export async function sendPersonalReview(
       { entry: "grant", credential: "personal" },
     );
     const result = await response.json().catch(() => null);
-    if ((response.status === 200 || response.status === 201) && matches(result, r, op, t))
+    if ((response.status === 200 || response.status === 201) && matches(result, r, op, t)) {
+      accepted?.();
       return {
         state: "done",
         why: "GitHub confirmed the personal review on the approved commit",
         reviewId: (result as { id: number }).id,
       };
+    }
     if ([400, 401, 403, 404, 405, 409, 410, 422, 429].includes(response.status))
       return {
         state: "refused",

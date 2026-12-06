@@ -11,7 +11,8 @@ import type { Env } from "../src/env";
 import type { Entry } from "../src/connectors/declarations";
 import { grantName } from "../src/connectors/github-grant";
 import { Registry, registry } from "../src/registry";
-import { authorised, someone, setupGithubWorld, TENANT, APP, PUBLIC, PRIVATE, useGithubInstallation, world } from "./github-world";
+import { call, model, say } from "./helpers";
+import { authorised, reported, someone, setupGithubWorld, TENANT, APP, PUBLIC, PRIVATE, useGithubInstallation, world } from "./github-world";
 
 const deployment = env as unknown as Env;
 const db = () => registry(deployment);
@@ -90,10 +91,10 @@ describe("workbench personal authorizations", () => {
     expect(adminRows.find(r => r.id === mine.id)?.authorization).toEqual({ ...mine.authorization, member: entry(first) });
     const peer = adminRows.find(r => r.id !== mine.id)!;
     expect(peer.authorization).toEqual({ ...summary, member: entry(other), providerLogin: "holder-" + other.account });
-    expect(await (await get(admin, "/" + peer.id)).json()).toEqual({...peer, affects:{timers:[],workflows:[]}});
+    expect(await (await get(admin, "/" + peer.id)).json()).toEqual({...peer, recentUses:[], affects:{timers:[],workflows:[]}});
     const operatorAssertingAdmin = { ...admin, ...operator };
     expect((await list(operatorAssertingAdmin)).authorizations).toEqual(adminRows.map(r => ({ id: r.id, authorization: summary })));
-    expect(await (await get(operator, "/" + peer.id)).json()).toEqual({ id: peer.id, authorization: summary, affects:{timers:[],workflows:[]} });
+    expect(await (await get(operator, "/" + peer.id)).json()).toEqual({ id: peer.id, authorization: summary, recentUses:[], affects:{timers:[],workflows:[]} });
     expect((await get(member, "/" + peer.id)).status).toBe(404);
     expect((await get(member, "/" + await grantName(first.who))).status).toBe(404);
     const [peerAsOwner] = (await list(backend(entry(other)))).authorizations;
@@ -213,10 +214,97 @@ describe("workbench personal authorizations", () => {
     expect(before.authorization.linkedAt).toEqual(expect.any(Number));
     expect(before.authorization.lastUsedAt).toEqual(expect.any(Number));
     await (await first.grant()).standing();
-    expect(await (await get(member, "/" + before.id)).json()).toEqual({...before,affects:{timers:[],workflows:[]}});
+    expect(await (await get(member, "/" + before.id)).json()).toEqual({...before,recentUses:[],affects:{timers:[],workflows:[]}});
     expect((await revoke(member, before.id, before.authorization.version!)).status).toBe(200);
     expect((await (await first.grant()).status()).authorised).toBe(false);
   });
+
+  it.runIf(deployment.RUN_OUTCOMES === "record")("links a real private chat read to its recorded turn and excludes a rejected or timed-out request", async () => {
+    await setupGithubWorld();
+    tenant = TENANT;
+    bearer = (await db().createTenant(tenant, "Fixture tenant")).api_key;
+    const owner = someone(), headers = backend(entry(owner));
+    world.repos.get(PRIVATE)!.members = [owner.account];
+    reported(PRIVATE, 7, "Fixture issue");
+    const alone = await authorised(owner);
+    const scope = tenant + ":user:" + owner.openId;
+    model.replies([call("github_read", {repo:PRIVATE, what:"issue", number:7})], [say("")]);
+    await alone.says(`请读一下 ${PRIVATE} 的第七个 issue`);
+    const [mine] = (await list(headers)).authorizations;
+    const detail = async () => (await get(headers, "/" + mine.id)).json<any>();
+    const { recentUses } = await detail();
+    expect(recentUses).toHaveLength(1);
+    expect(recentUses[0].run.scope).toBe(scope);
+    const panel = await exports.default.fetch(new Request("https://console.test/v1/agents/" + tenant + "/runs/" +
+      recentUses[0].run.turn_id + "?scope=" + encodeURIComponent(scope), {headers}));
+    expect(panel.status).toBe(200);
+    const grant = await owner.grant(), path = "/repos/" + PRIVATE + "/issues/7", upstream = globalThis.fetch;
+    let timeout = false;
+    vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
+      if (new URL(input instanceof Request ? input.url : input.toString()).pathname !== path) return upstream(input,init);
+      if (timeout) return Promise.reject(Error("timed out"));
+      return Promise.resolve(new Response(null,{status:403}));
+    });
+    const denied = () => grant.read(PRIVATE,world.repos.get(PRIVATE)!.id,{what:"api",path},undefined,false,undefined,undefined,
+      {scope,turn_id:"another-turn"});
+    expect(await denied()).toMatchObject({answers:[{status:403}]});
+    timeout = true;
+    expect(await denied()).toBe("unreachable");
+    const history = await runInDurableObject(grant, (_i,state) => state.storage.get<any>("console-run-uses"));
+    expect(history.items).toEqual(recentUses);
+  });
+
+  it.runIf(deployment.RUN_OUTCOMES === "record")("records personal business reads forward, proves their native panels, and forgets purged or replaced turns", async () => {
+    await setupGithubWorld();
+    tenant = TENANT;
+    bearer = (await db().createTenant(tenant, "Fixture tenant")).api_key;
+    const owner = someone();
+    await authorised(owner);
+    const grant = await owner.grant(), scope = tenant + ":user:" + owner.openId;
+    const repoId = world.repos.get(PUBLIC)!.id;
+    const headers = backend(entry(owner));
+    const [mine] = (await list(headers)).authorizations;
+    const detail = async () => (await get(headers, "/" + mine.id)).json<any>();
+    expect((await detail()).recentUses).toEqual([]);
+    await grant.sees(PUBLIC, repoId);
+    const raw = () => runInDurableObject(grant, (_i, state) => state.storage.get<{items:{at:number;run:{scope:string;turn_id:string}}[]}>("console-run-uses"));
+    expect(await raw()).toBeUndefined();
+    const turns = await runInDurableObject(deployment.BRAIN.getByName(scope), (_i,state) => {
+      const ledger = new TurnRuns(state.storage.sql);
+      return Array.from({length:22}, (_,i) => ledger.admit("fixture",String(i),{kind:"chat",entry:entry(owner)},Date.now()));
+    });
+    const read = (id?:string) => grant.read(PUBLIC,repoId,{what:"api", path:"/repos/" + PUBLIC},undefined,false,undefined,undefined,
+      id ? {scope,turn_id:id} : undefined);
+    await read();
+    expect(await raw()).toBeUndefined();
+    for (const id of turns) expect(await read(id)).toMatchObject({answers:[{status:200}]});
+    await read(turns[21]);
+    const observed = (await raw())!;
+    expect(observed.items.map(item => item.run.turn_id)).toEqual(turns.slice(-20).reverse());
+    expect(observed.items.every(item => Object.keys(item).sort().join() === "at,run" &&
+      Object.keys(item.run).sort().join() === "scope,turn_id")).toBe(true);
+    const visible = await detail();
+    expect(visible.recentUses).toEqual(observed.items);
+    expect((await list(headers)).authorizations[0]).not.toHaveProperty("recentUses");
+    expect((await (await get(operator, "/" + mine.id)).json<any>()).recentUses).toEqual([]);
+    await runInDurableObject(deployment.BRAIN.getByName(scope), (_i,state) => {
+      state.storage.sql.exec("DELETE FROM turn_runs WHERE id=?",turns[21]);
+    });
+    await runInDurableObject(grant, async (_i,state) => {
+      const history = await state.storage.get<any>("console-run-uses");
+      history.items[1].at = Date.now() - 31*86400000;
+      await state.storage.put("console-run-uses",history);
+    });
+    expect((await detail()).recentUses.map((item:any) => item.run.turn_id)).toEqual(turns.slice(2,20).reverse());
+    expect((await raw())!.items).toHaveLength(19);
+    await runInDurableObject(grant, async (_i,state) => {
+      const record = await state.storage.get<any>("grant");
+      await state.storage.put("grant",{...record,generation:record.generation+1});
+    });
+    expect((await detail()).recentUses).toEqual([]);
+    await read(turns[4]);
+    expect((await raw())!.items.map(item=>item.run.turn_id)).toEqual([turns[4]]);
+  }, 20_000);
 
   it("coalesces repeated uses, recording a first use, a different grant, or a stale observation immediately", async () => {
     await setupGithubWorld();
