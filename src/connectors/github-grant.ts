@@ -6,7 +6,7 @@ import { workflowPlaceVisible } from "./github-viewer";
 import { liveLinkGeneration } from "../person-links/lookup";
 import type { ViewerAttribution } from "../person-identity";
 import { teamWorkflowsEnabled } from "../env";
-import { queueRevocation, deliverRevocation, retryRevocations, deliveredImpact, queueGrantResume, resumeGrantDependents } from "./github-revoke-impact";
+import { queueRevocation, hasQueuedRevocation, deliverRevocation, retryRevocations, deliveredImpact, queueGrantResume, resumeGrantDependents } from "./github-revoke-impact";
 import type { Affects, GrantImpact } from "../workflow-types";
 import { freezeOperation, recheckOperation, readOperation } from "./github-high-dispatch";
 import { runLowWrite, type LowKey } from "./github-write-dispatch";
@@ -788,7 +788,15 @@ export class GithubGrant extends DurableObject<Env> {
       return { state: "revoked" as const, former };
     });
     if (outcome.state !== "revoked") return outcome.state;
-    if (request && teamWorkflowsEnabled(this.env)) {
+    const workflowRevoke = request && teamWorkflowsEnabled(this.env);
+    if (!workflowRevoke || !await hasQueuedRevocation(this.ctx.storage, request.version)) {
+      // An expired credential has no dependents queued for this version. A replay may also
+      // arrive after delivery. Release only the former binding, up to the revoked generation.
+      const was = outcome.former;
+      await registry(this.env).releaseGithubPerson(await grantName(was.who), was.bound === undefined ? undefined : String(was.bound),
+        was.bound === undefined ? undefined : was.binding, was.generation);
+    }
+    if (workflowRevoke) {
       // A committed revoke succeeds even if a destination Brain is unavailable. The grant alarm
       // owns any remaining acknowledgements. An inline callback can finish after the HTTP response.
       const complete = deliverRevocation(this.env,this.ctx.storage,request.version).then(() => true, () => false);
@@ -805,9 +813,6 @@ export class GithubGrant extends DurableObject<Env> {
       const affects = await deliveredImpact(this.ctx.storage, request.version, visible);
       return finished ? { affects } : {affects,pending:true};
     }
-    const was = outcome.former;
-    await registry(this.env).releaseGithubPerson(await grantName(was.who), was.bound === undefined ? undefined : String(was.bound),
-      was.bound === undefined ? undefined : was.binding, was.generation);
     return {affects:{timers:[],workflows:[]}};
   }
 

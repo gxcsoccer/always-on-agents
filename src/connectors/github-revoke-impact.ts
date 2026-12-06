@@ -13,6 +13,10 @@ type Intent = {
   generation: number;
 };
 const prefix = "console-pause:";
+export async function hasQueuedRevocation(storage: DurableObjectStorage, version: string) {
+  return (await storage.get<Intent>(prefix + version)) !== undefined;
+}
+
 export async function queueRevocation(
   tx: DurableObjectTransaction,
   tenant: string,
