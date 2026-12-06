@@ -43,6 +43,7 @@ export function Message({
   speaker,
   name,
   time,
+  triggerLabel,
   avatar,
   quote,
   quoteMarkdown,
@@ -55,6 +56,7 @@ export function Message({
   speaker: "agent" | "mine" | "member";
   name: string;
   time?: string;
+  triggerLabel?: string;
   avatar?: string;
   quote?: string;
   quoteMarkdown?: boolean;
@@ -78,7 +80,8 @@ export function Message({
       <div className="aoa-msg__body">
         <div className="aoa-msg__who">
           {name}
-          {time && <time>{time}</time>}
+          {time && <time className="aoa-msg__meta">{time}</time>}
+          {triggerLabel && <small className="aoa-msg__meta">{triggerLabel}</small>}
         </div>
         <div
           className={"aoa-bubble aoa-bubble--" + speaker}

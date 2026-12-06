@@ -278,11 +278,14 @@
 }
 .aoa-msg__who {
   display: flex;
+  flex-wrap: wrap;
+  max-width: 100%;
+  overflow-wrap: anywhere;
   align-items: baseline;
   gap: var(--aoa-space-2);
   font: var(--aoa-type-label);
 }
-.aoa-msg__who time {
+.aoa-msg__meta {
   color: var(--aoa-secondary);
   font: var(--aoa-type-caption);
 }

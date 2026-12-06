@@ -132,6 +132,29 @@ it("exposes proved empty lists and pages by group, links only recorded turns, an
   expect(host.textContent).not.toContain("构建好了吗");
 });
 
+it("labels group messages with their supplied sender and delivered reports with their trigger", async () => {
+  const items = [
+    { id: "1", at: 1, author: "person", kind: "message", senderName: "小林", text: "查看构建" },
+    { id: "2", at: 2, author: "person", kind: "message", senderName: "群成员", text: "还有一项" },
+    { id: "3", at: 3, author: "person", kind: "message", text: "旧消息" },
+    { id: "4", at: 4, author: "agent", kind: "message", text: "已回复" },
+    { id: "5", at: 5, author: "agent", kind: "message", triggerLabel: "定时任务触发", text: "已巡检" },
+    { id: "6", at: 6, author: "agent", kind: "delivery", state: "failed" },
+  ];
+  fetcher.mockImplementation(async (url) =>
+    Response.json(String(url).endsWith("/messages") ? { items } : { place, items: [] }),
+  );
+  await show();
+  const messages = [...host.querySelectorAll(".group-column article.aoa-msg")];
+  expect(messages.map((row) => row.getAttribute("aria-label"))).toEqual([
+    "小林", "群成员", "群成员", "安溥", "安溥", "安溥",
+  ]);
+  expect(messages.map((row) => row.querySelector(".aoa-msg__who small")?.textContent)).toEqual([
+    undefined, undefined, undefined, undefined, "定时任务触发", undefined,
+  ]);
+  expect(messages[4].querySelector(".aoa-bubble")?.textContent).toBe("已巡检");
+});
+
 it("uses the configured channel and workspace names only after a proved empty history", async () => {
   fetcher.mockResolvedValue(Response.json({ items: [] }));
   await act(async () =>

@@ -22,11 +22,12 @@ import { Action, ListRow, Message } from "./ui";
 
 // The view reads the representations served by the group-history and cross-place works endpoints.
 type GroupMessage = { id: string; at: number; replyTo?: string } & (
-  | { kind: "message"; author: "person"; text: string | null }
+  | { kind: "message"; author: "person"; senderName?: string; text: string | null }
   | {
       kind: "message";
       author: "agent";
       text: string | null;
+      triggerLabel?: string;
       run?: WebRunReference | null;
     }
   | {
@@ -313,7 +314,10 @@ export function GroupRoom(props: Props) {
                       return (
                         <Message
                           key={row.id}
-                          name={row.author === "agent" ? name : "群成员"}
+                          name={row.author === "person" ? row.senderName || "群成员" : name}
+                          triggerLabel={
+                            row.kind === "message" && row.author === "agent" ? row.triggerLabel : undefined
+                          }
                           avatar={row.author === "agent" ? avatar : undefined}
                           time={timeOf(row.at)}
                           speaker={row.author === "agent" ? "agent" : "member"}
