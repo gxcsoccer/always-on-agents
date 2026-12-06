@@ -11,7 +11,6 @@ import {
 } from "./PlaceDirectory";
 import { ChatIdentityPanel } from "./ChatIdentityPanel";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { createRoot } from "react-dom/client";
 import { Dialog } from "radix-ui";
 import { WorkbenchIcon } from "./components/WorkbenchIcon";
 import avatar from "../../../brand/avatars-blob/png/manbo.png";
@@ -322,7 +321,7 @@ function readInvite() {
   }
   return sessionStorage.getItem(inviteKey);
 }
-function App() {
+export function App() {
   useSidebarMenuFocus();
   const [invite, setInvite] = useState(readInvite);
   const [viewer, setViewer] = useState<(Viewer & { navigationScope: string }) | null | undefined>();
@@ -365,6 +364,7 @@ function App() {
     return () => narrow.removeEventListener("change", closeOnDesktop);
   }, [drawer]);
   const load = useCallback(async () => {
+    setError("");
     try {
       const current = await api<Viewer>("session");
       setViewer({ ...current, navigationScope: await navigationScope(current.email).catch(() => "") });
@@ -467,7 +467,6 @@ function App() {
       setViewer(null);
       navigate("/", true);
     });
-  if (missingAgent && !agent) return <main className="center"><MissingPage /></main>;
   if (viewer === undefined)
     return (
       <main className="center">
@@ -479,6 +478,7 @@ function App() {
         )}
       </main>
     );
+  if (missingAgent && !agent) return <main className="center"><MissingPage /></main>;
   if (viewer === null) return <Login signedIn={load} />;
   if (invite)
     return (
@@ -874,4 +874,3 @@ function App() {
     </Dialog.Root>
   );
 }
-createRoot(document.getElementById("root")!).render(<App />);

@@ -327,6 +327,7 @@ it("returns an HTML 404 only for browser workspace links", async () => {
   const existing = await request("/a/web-claim/old-link", "text/html");
   const missing = await request("/a/no-such-workspace/old-link", "text/html");
   expect([existing.status, await existing.text()]).toEqual([missing.status, await missing.text()]);
+  expect(Object.fromEntries(existing.headers)).toEqual(Object.fromEntries(missing.headers));
   expect(assets.fetch).toHaveBeenCalledTimes(4);
 });
 
