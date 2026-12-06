@@ -1,6 +1,6 @@
 import { MissingPage } from "./MissingPage";
 import { Action } from "./ui/controls";
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import type { BindingsPage, Place, PlacesPage } from "../../../src/channel-directory-types";
 import { WorkspaceToolbar } from "./components/WorkspaceToolbar";
 import { api, ApiError } from "./api";
@@ -60,7 +60,9 @@ export function useDirectoryPage<T>(
   viewer: string | undefined,
   path: string | null,
   expired: () => void,
+  { active = true, minInterval = 0 }: { active?: boolean; minInterval?: number } = {},
 ) {
+  const lastRead = useRef<{ key: string; revision: number; at: number }>(undefined);
   const key = JSON.stringify([viewer, path]);
   const [state, setState] = useState<DirectoryState<T>>();
   const retainedUntil = state?.key === key && state.viewerQuota && state.verifiedAt !== undefined
@@ -89,10 +91,12 @@ export function useDirectoryPage<T>(
   }, [key]);
   useEffect(() => {
     if (!path || !viewer) {
+      lastRead.current = undefined;
       setState(undefined);
       return;
     }
     setState((previous) => previous?.key === key ? previous : undefined);
+    if (!active) return;
     const controller = new AbortController();
     let reading = false;
     let retryAfter = 0;
@@ -107,6 +111,8 @@ export function useDirectoryPage<T>(
         Date.now() < retryAfter
       )
         return;
+      const previous = lastRead.current;
+      if (previous?.key === key && previous.revision === revision && Date.now() < previous.at + minInterval) return;
       reading = true;
       hasRead = true;
       const verifiedAt = Date.now();
@@ -125,6 +131,7 @@ export function useDirectoryPage<T>(
         }));
         if (status === 401) expired();
       } finally {
+        if (minInterval && !controller.signal.aborted) lastRead.current = { key, revision, at: Date.now() };
         reading = false;
       }
     }
@@ -142,7 +149,7 @@ export function useDirectoryPage<T>(
       controller.abort();
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [key, path, viewer, revision, expired]);
+  }, [key, path, viewer, revision, expired, active, minInterval]);
   return { ...(state?.key === key ? state : {}), retry };
 }
 export type DirectoryRead = ReturnType<typeof useDirectoryPage<PlacesPage>>;
@@ -240,7 +247,7 @@ export function PlaceView({
   viewer: string;
   expired: () => void;
   unavailable: () => void;
-  renderGroup?: (place: Place) => ReactNode;
+  renderGroup?: (place: Place, fallback: ReactNode) => ReactNode;
 }) {
   const [cursor, setCursor] = useState("");
   const query = new URLSearchParams({ place: placeId });
@@ -257,7 +264,8 @@ export function PlaceView({
       return <MissingPage workspace={agent} navigation={navigation} />;
     if (!data && !read.status) return <PlaceLoading />;
   }
-  if (place?.channel === "feishu_group" && renderGroup) return renderGroup(place);
+  if (place?.channel === "feishu_group" && place.groupMessages && renderGroup)
+    return renderGroup(place, <PlaceView {...{ agent, placeId, navigation, viewer, expired, unavailable }} />);
   const empty = data && !read.status && !data.items.length && !data.incomplete && !data.nextCursor;
   return (
     <>

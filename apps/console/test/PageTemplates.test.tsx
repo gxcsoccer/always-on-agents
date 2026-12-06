@@ -130,13 +130,84 @@ it.each([
         />,
       ),
     );
-    const row = host.querySelector(".workflow-row")!;
-    expect(row.textContent).toContain("发送失败");
-    expect(row.textContent).toContain("今天已用 " + (Number(tokens) * 10) + "%");
+    const row = host.querySelector(".template-list-row")!;
+    const status = row.querySelector(".template-row-status")!;
+    expect(status.textContent).toContain(marked);
+    const facts = row.getAttribute("aria-description");
+    expect(facts).toContain("发送失败");
+    expect(facts).toContain("今天已用 " + (Number(tokens) * 10) + "%");
     expect(row.querySelectorAll(".status-mark")).toHaveLength(1);
-    expect(row.querySelector("b .status-mark")?.parentElement?.textContent).toContain(marked);
   } finally {
     await act(async () => root.unmount());
+    vi.unstubAllGlobals();
+  }
+});
+
+it("renders mixed timer and event records with scoped links and the viewer's actual attention", async () => {
+  const makeTimer = (id: string, state: string, attention: string | null, status = "active") => ({
+    kind: "timer", id, detailRef: "detail-" + id, name: id, status, attention, setter: null, isSetter: false,
+    schedule: { nextDueAt: null, repeatEverySeconds: 86400 }, lastRun: null,
+    read: { state, pausedCount: Number(state !== "normal"), totalCount: 2, firstPausedAt: null, notice: "none" },
+  });
+  const mixed = {
+    id: "mixed-workflow", name: "事件与定时", status: "active", trigger: { kind: "mixed", events: [] },
+    createdBy: { memberId: "named", name: "小林" }, scope: { kind: "chat", name: "发布协作" }, limits: { dailyTokens: 0 }, usageToday: { tokens: 0, turns: 0 },
+  };
+  vi.stubGlobal("fetch", vi.fn(async () => Response.json({ items: [
+    mixed, { ...makeTimer("other", "partly_paused", "other"), setter: { name: "小林" } },
+    { ...makeTimer("mine", "all_paused", "viewer"), setter: { name: "小林" }, isSetter: true },
+    makeTimer("stopped", "all_paused", "viewer", "stopped"),
+  ] })));
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  const navigate = vi.fn();
+  const expired = () => {};
+  const render = async (params: string) => act(async () => root.render(<Workflows
+    agent="sample" params={new URLSearchParams(params)} navigate={navigate} onExpired={expired} works={[]} />));
+  try {
+    await render("");
+    expect(host.querySelector("h1")?.textContent).toBe("1 个定时在等你确认");
+    const rows = [...host.querySelectorAll<HTMLAnchorElement>(".template-list-row")];
+    expect(rows.map(row => row.querySelector(".template-row-status")?.textContent)).toEqual(["待确认，未检查", "部分仓库暂停检查", "运行中", ""]);
+    expect(rows.map(row => row.querySelector(".status-mark")?.getAttribute("data-attention"))).toEqual(["wait", "unsure", undefined, undefined]);
+    expect(rows[2].querySelector(".template-row-status .sr-only")?.textContent).toBe("运行中");
+    expect(rows[3].querySelector(".template-time")?.textContent).toBe("已停止");
+    expect(rows[2].querySelector(".template-row-main small")?.textContent).toBe("事件与定时触发 · 群 发布协作");
+    expect(rows.map(row => row.querySelector(".workflow-setter")?.textContent)).toEqual([undefined, "小林设定", undefined, undefined]);
+    expect(rows[0].pathname).toBe("/a/sample/workflows/detail-mine");
+    expect([...host.querySelectorAll('[role="tab"]')].map(el => el.textContent)).toEqual(["全部4", "定时4", "事件触发1"]);
+    await render("kind=event&cursor=next");
+    expect(host.querySelector("h1")?.textContent).toBe("1 个定时在等你确认");
+    expect(host.querySelector(".access-pager")?.textContent).toContain("类型筛选与计数仅含本页");
+    expect(host.querySelectorAll(".template-list-row")).toHaveLength(1);
+    expect(host.querySelector<HTMLAnchorElement>(".template-list-row")?.search).toBe("?cursor=next&kind=event");
+  } finally {
+    await act(async () => root.unmount());
+    vi.unstubAllGlobals();
+  }
+});
+
+
+it("keeps burst visibility changes within one workflow refresh interval", async () => {
+  vi.useFakeTimers();
+  const http = vi.fn(async () => Response.json({ items: [] }));
+  vi.stubGlobal("fetch", http);
+  const root = createRoot(document.createElement("div"));
+  try {
+    await act(async () => root.render(<Workflows agent="sample" params={new URLSearchParams()}
+      navigate={() => {}} onExpired={() => {}} works={[]} />));
+    await act(async () => {
+      for (let i = 0; i < 12; i++) {
+        document.dispatchEvent(new Event("visibilitychange"));
+        await vi.advanceTimersByTimeAsync(100);
+      }
+    });
+    expect(http).toHaveBeenCalledTimes(1);
+    await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+    expect(http).toHaveBeenCalledTimes(2);
+  } finally {
+    await act(async () => root.unmount());
+    vi.useRealTimers();
     vi.unstubAllGlobals();
   }
 });

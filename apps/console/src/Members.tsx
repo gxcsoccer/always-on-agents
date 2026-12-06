@@ -11,6 +11,7 @@ import type {
 import { gmail } from "../../../src/web/member-types";
 import { api, ApiError } from "./api";
 
+import { monthDay } from "./work";
 import { roleName } from "./workspace";
 
 type Form =
@@ -314,11 +315,11 @@ export function Members({
                               {pending
                                 ? "已邀请 · 待登录"
                                 : row.joinedAt
-                                  ? new Date(row.joinedAt).toLocaleDateString("zh-CN") + " 加入"
+                                  ? monthDay(row.joinedAt) + " 加入"
                                   : "—"}
                               {pending && row.expires && (
                                 <small>
-                                  {new Date(row.expires).toLocaleDateString("zh-CN")} 到期
+                                  {monthDay(row.expires)} 到期
                                 </small>
                               )}
                             </td>

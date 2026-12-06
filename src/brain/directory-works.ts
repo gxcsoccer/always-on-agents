@@ -1,5 +1,5 @@
 import { originKey, type DirectoryOrigin } from "../channel-directory-index";
-import type { WorkSummary } from "../channel-directory-types";
+import { issueRunOutcomes, type WorkSummary } from "../channel-directory-types";
 import type { ConnectorViewer } from "../connector-viewer";
 import type { Entry } from "../connectors/declarations";
 import { ownedBy } from "../person-identity";
@@ -37,13 +37,6 @@ type Task = {
   addressed: number | null;
 };
 const finished = new Set(["succeeded", "failed", "lost", "cancelled"]);
-const issues = new Set([
-  "unknown",
-  "execution_error",
-  "send_failed",
-  "incomplete",
-  "delivery_unconfirmed",
-]);
 
 function taskWork(s: BrainStore, id: string): Native | null {
   const t = s.rows<Task>(
@@ -244,7 +237,7 @@ function turnWork(s: BrainStore, id: string): Native | null {
     startedAt: turn.started,
     endedAt: turn.ended,
     updatedAt: turn.decided,
-    issue: issues.has(turn.outcome),
+    issue: issueRunOutcomes.has(turn.outcome),
     recipient: decision ? person : null,
     validUntil: decision?.until,
     run: s.stops.inputs(id).every((p) => p.entry !== null)

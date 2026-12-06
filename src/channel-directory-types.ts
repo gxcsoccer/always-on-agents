@@ -5,7 +5,16 @@ export type Place = {
   id: string;
   channel: "feishu_group" | "feishu_dm" | "github" | "webhook" | "web";
   name: string;
+  groupMessages?: true;
 };
+export const issueRunOutcomes: ReadonlySet<RunOutcome> = new Set([
+  "unknown",
+  "execution_error",
+  "send_failed",
+  "incomplete",
+  "delivery_unconfirmed",
+]);
+
 export type WorkSummary = {
   id: string;
   source: Place["channel"] | "timer";

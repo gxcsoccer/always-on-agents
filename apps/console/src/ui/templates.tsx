@@ -1,4 +1,4 @@
-import { Action, TextLink, IconButton } from "./controls";
+import { Action, TextLink, IconButton, Tooltip } from "./controls";
 import { useEffect, useLayoutEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode, type ComponentProps } from "react";
 import { WorkspaceToolbar } from "../components/WorkspaceToolbar";
 import { WorkbenchIcon } from "../components/WorkbenchIcon";
@@ -36,12 +36,18 @@ function PageContent({ children, headline, summary, actions, tabs, beforeHead, c
   );
 }
 
-export function ListPage({ detail, toolbar, ...props }: PageProps & { detail?: ReactNode; toolbar?: Omit<ComponentProps<typeof WorkspaceToolbar>, "title" | "list"> }) {
+export function ListPage({ detail, toolbar, workspaceToolbar, ...props }: PageProps & { detail?: ReactNode; workspaceToolbar?: ReactNode; toolbar?: Omit<ComponentProps<typeof WorkspaceToolbar>, "title" | "list"> }) {
   const shellHeader = toolbar && typeof props.headline === "string" ? <WorkspaceToolbar {...toolbar} list title={props.headline} /> : null;
   const page = (
     <section className="aoa template-page" data-template="list" aria-labelledby={shellHeader ? "workspace-title" : props["aria-labelledby"]}>
       <PageContent {...props} headline={shellHeader ? null : props.headline} />
     </section>
+  );
+  if (workspaceToolbar) return (
+    <div className="run-layout" data-open={detail ? true : undefined}>
+      <div className="workspace" style={{ flex: 1 }}>{workspaceToolbar}{page}</div>
+      {detail}
+    </div>
   );
   return <>{shellHeader}{detail ? <div className="run-layout" data-open>{page}{detail}</div> : page}</>;
 }
@@ -65,6 +71,7 @@ export function ConversationPage({ children, hidden }: { children: ReactNode; hi
 type DetailProps = PageProps & {
   onClose: () => void;
   context?: ReactNode;
+  focusTitle?: boolean;
   footer?: ReactNode;
   accountability?: ReactNode;
   returnTarget?: () => HTMLElement | null;
@@ -89,6 +96,7 @@ export function DetailPanel({
   footer,
   accountability,
   context,
+  focusTitle,
   onClose,
   returnTarget,
   escapeScope,
@@ -114,13 +122,15 @@ export function DetailPanel({
   }, []);
   const sideSheet = fitsSheet ?? false;
   const panelBody = useRef<HTMLDivElement>(null);
+  const titleElement = useRef<HTMLSpanElement>(null);
+  const initialFocus = focusTitle ? titleElement : panelBody;
   const lastTarget = useRef<HTMLElement | null>(null);
   useEffect(() => {
     lastTarget.current = returnTarget?.() ?? lastTarget.current;
   });
   useEffect(() => {
-    if (sideSheet) panelBody.current?.focus({ preventScroll: true });
-  }, [sideSheet]);
+    if (sideSheet) initialFocus.current?.focus({ preventScroll: true });
+  }, [sideSheet, initialFocus]);
   const restoreFocus = () => {
     const target = returnTarget?.() ?? lastTarget.current;
     if (target?.isConnected) {
@@ -161,8 +171,14 @@ export function DetailPanel({
   const content = (
     <>
       <div className="template-detail-bar">
-        <span id={id + "-label"}>详情{context && <small className="detail-context">{context}</small>}</span>
-        <IconButton onClick={close} label="关闭详情">
+        <span id={id + "-label"} ref={titleElement} tabIndex={focusTitle ? -1 : undefined}>详情{context && <small className="detail-context">{context}</small>}</span>
+        <IconButton onClick={close} label="关闭详情" onKeyDownCapture={(event) => {
+          if (focusTitle && event.key === "Escape") {
+            event.preventDefault();
+            event.stopPropagation();
+            close();
+          }
+        }}>
           <WorkbenchIcon name="close" />
         </IconButton>
       </div>
@@ -210,7 +226,7 @@ export function DetailPanel({
             aria-describedby={undefined}
             onOpenAutoFocus={(event) => {
               event.preventDefault();
-              panelBody.current?.focus({ preventScroll: true });
+              initialFocus.current?.focus({ preventScroll: true });
             }}
             onCloseAutoFocus={(event) => {
               event.preventDefault();
@@ -234,7 +250,7 @@ type RowProps = {
   time?: ReactNode;
   selected?: boolean;
 };
-type OpenRow = { href?: string; onOpen?: () => void };
+type OpenRow = { href?: string; onOpen?: () => void; description?: string };
 export function ListRow({
   title,
   note,
@@ -244,6 +260,7 @@ export function ListRow({
   selected,
   href,
   onOpen,
+  description,
 }: RowProps & OpenRow) {
   const content = (
     <>
@@ -257,11 +274,12 @@ export function ListRow({
       <span className="template-time">{time}</span>
     </>
   );
-  if (href)
-    return (
+  if (href) {
+    const link = (
       <TextLink
         href={href}
         aria-current={selected ? "true" : undefined}
+        aria-description={description}
         className="template-list-row"
         onClick={(e) => {
           if (onOpen && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey) {
@@ -273,6 +291,8 @@ export function ListRow({
         {content}
       </TextLink>
     );
+    return description ? <Tooltip label={description}>{link}</Tooltip> : link;
+  }
   if (!onOpen) return <div className="template-list-row">{content}</div>;
   return (
     <Action
@@ -290,12 +310,17 @@ export function RecordRow({
   time,
   level,
   href,
+  onOpen,
+  fitTime,
 }: {
   children: ReactNode;
   time?: ReactNode;
   level?: Attention;
   href?: string;
+  onOpen?: () => void;
+  fitTime?: boolean;
 }) {
+  const layout = fitTime ? { gridTemplateColumns: "minmax(0, 1fr) auto" } : undefined;
   const content = (
     <>
       <span>{children}</span>
@@ -303,11 +328,13 @@ export function RecordRow({
     </>
   );
   return href ? (
-    <TextLink className="template-record" href={href}>
+    <TextLink className="template-record" style={layout} href={href} onClick={e => {
+      if (onOpen && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) { e.preventDefault(); onOpen(); }
+    }}>
       {content}
     </TextLink>
   ) : (
-    <div className="template-record" data-attention={level}>{level && <StatusMark level={level} />}{content}</div>
+    <div className="template-record" style={layout} data-attention={level}>{level && <StatusMark level={level} />}{content}</div>
   );
 }
 export function AccountabilityLine({

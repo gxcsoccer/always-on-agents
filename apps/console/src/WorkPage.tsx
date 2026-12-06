@@ -1,9 +1,8 @@
 import { Action } from "./ui/controls";
-import { Filters, ListPage } from "./ui";
 import { useEffect, useRef, useState } from "react";
 import { WorkbenchIcon } from "./components/WorkbenchIcon";
 import { Prose } from "./Prose";
-import { Button, EmptyState, TabList, WorkRows } from "./ui";
+import { Button, TabList } from "./ui";
 import { WorkStatus } from "./components/WorkStatus";
 import { IconButton } from "./components/IconButton";
 import { SectionTabs } from "./components/SectionTabs";
@@ -11,11 +10,7 @@ import { TraceView } from "./components/TraceView";
 import { WorkTimeline } from "./WorkTimeline";
 import { Slider, Tabs } from "radix-ui";
 import {
-  attentionFor,
-  updatedLabel,
   timeOf,
-  WORK_PAGE_SIZE,
-  type WorkSummary,
   type Step,
   type WorkDetail,
 } from "./work";
@@ -377,94 +372,5 @@ export function WorkPage({
         <TraceView spans={work.trace ?? []} />
       </Tabs.Content>
     </Tabs.Root>
-  );
-}
-
-export function WorkList({
-  rows,
-  issuesOnly,
-  filter,
-  page,
-  changePage,
-  open,
-  chat,
-}: {
-  rows: WorkSummary[];
-  issuesOnly: boolean;
-  filter: (issues: boolean) => void;
-  chat: () => void;
-  page: number;
-  changePage: (page: number) => void;
-  open: (id: string) => void;
-}) {
-  const issues = rows.filter((work) => ["fail", "unsure"].includes(attentionFor(work) ?? ""));
-  const shown = issuesOnly ? issues : rows;
-  const pages = Math.ceil(shown.length / WORK_PAGE_SIZE);
-  const current = Math.min(page, Math.max(0, pages - 1));
-  const start = current * WORK_PAGE_SIZE;
-  return (
-    <ListPage aria-labelledby="workspace-title">
-      <div className="work-list-filters">
-        <Filters
-          label="工作筛选"
-          value={issuesOnly ? "issues" : "all"}
-          options={[
-            { value: "all", label: "与我有关" },
-            { value: "issues", label: "需排查" },
-          ]}
-          onChange={(value) => filter(value === "issues")}
-        />
-        <span>当前网页私聊 · {shown.length} 件</span>
-      </div>
-      <WorkRows
-        rows={shown.slice(start, start + WORK_PAGE_SIZE).map((w) => ({
-          id: w.id,
-          title: w.title,
-          note: [w.worker, w.author].filter(Boolean).join(" · "),
-          source: w.place,
-          result: w.state,
-          level: attentionFor(w),
-          time: updatedLabel(w.updatedAt),
-          dateTime: new Date(w.updatedAt).toISOString(),
-          fullTime: new Date(w.updatedAt).toLocaleString("zh-CN"),
-          href: location.pathname.replace(/\/$/, "") + "/" + encodeURIComponent(w.id),
-        }))}
-        onOpen={(row) => open(row.id)}
-        empty={
-          <EmptyState
-            title={issuesOnly ? "当前没有需排查的工作" : "还没有工作"}
-            reason={
-              issuesOnly
-                ? "这里显示失败、失去联系或等待启动回执的工作。"
-                : "在对话里，把第一件事交给它。"
-            }
-            action={
-              issuesOnly ? (
-                <Button onClick={() => filter(false)}>查看全部工作</Button>
-              ) : (
-                <Button onClick={chat}>去对话</Button>
-              )
-            }
-          />
-        }
-      />
-      {pages > 1 && (
-        <nav className="list-pager" aria-label="工作分页">
-          <IconButton disabled={!current} onClick={() => changePage(current - 1)} label="上一页">
-            <WorkbenchIcon name="previous" />
-          </IconButton>
-          <span>
-            {current + 1} / {pages}
-          </span>
-          <IconButton
-            disabled={current + 1 >= pages}
-            onClick={() => changePage(current + 1)}
-            label="下一页"
-          >
-            <WorkbenchIcon name="next" />
-          </IconButton>
-        </nav>
-      )}
-    </ListPage>
   );
 }
