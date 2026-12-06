@@ -113,6 +113,55 @@ it.each([200, 503, 403])("renders the first visible rows while the continuation 
   }
 });
 
+it("keeps the complete workflow page and its cursor after a poll or retry fails on page two", async () => {
+  vi.useFakeTimers();
+  const next = "events";
+  const http = servePages([
+    { items: [timer], nextCursor: "timer.initial" },
+    { items: [{ ...timer, detailRef: "second", name: "已显示的后续工作流" }], nextCursor: next },
+  ]);
+  const host = document.createElement("div"), root = createRoot(host);
+  const navigate = vi.fn();
+  const failContinuation = () => http
+    .mockResolvedValueOnce(Response.json({ items: [{ ...timer, name: "未完成的更新" }], nextCursor: "timer.failed" }))
+    .mockResolvedValueOnce(Response.json({}, { status: 503 }));
+  try {
+    await act(async () => root.render(<WorkflowIndex agent="acme" params={new URLSearchParams()} navigate={navigate} onExpired={vi.fn()} />));
+    expect(host.textContent).toContain("已显示的后续工作流");
+    failContinuation();
+    await act(() => vi.advanceTimersByTimeAsync(30_000));
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain("未能全部更新");
+    expect(host.textContent).toContain("已显示的后续工作流");
+    failContinuation();
+    await act(async () => host.querySelector<HTMLButtonElement>('[role="alert"] button')!.click());
+    expect(host.textContent).toContain("已显示的后续工作流");
+    expect(host.textContent).not.toContain("未完成的更新");
+    await act(async () => [...host.querySelectorAll("button")].find(b => b.textContent === "下一页")!.click());
+    expect(navigate).toHaveBeenCalledWith("/a/acme/workflows?cursor=" + next);
+  } finally {
+    await act(async () => root.unmount());
+    vi.useRealTimers();
+  }
+});
+
+it("shows a retryable error when an empty first page has a failed continuation", async () => {
+  const http = servePages([{ items: [], nextCursor: "timer.failed" }]);
+  http.mockResolvedValueOnce(Response.json({}, { status: 503 }));
+  const host = document.createElement("div"), root = createRoot(host);
+  try {
+    await act(async () => root.render(<WorkflowIndex agent="acme" params={new URLSearchParams()} navigate={vi.fn()} onExpired={vi.fn()} />));
+    expect(host.querySelector("h1")?.textContent).toBe("暂时无法查看工作流");
+    expect(host.querySelector('[role="alert"] button')).not.toBeNull();
+    expect(host.textContent).not.toContain("本页没有工作流");
+    expect(host.textContent).not.toContain("下一页");
+    http.mockResolvedValueOnce(Response.json({ items: [timer] }));
+    await act(async () => host.querySelector<HTMLButtonElement>('[role="alert"] button')!.click());
+    expect(host.querySelector("a")?.textContent).toContain(timer.name);
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
+
 it("ignores a late continuation from a previous workspace", async () => {
   const http = servePages([{ items: [timer], nextCursor: "timer.more" }]);
   let finish!: (r: Response) => void;

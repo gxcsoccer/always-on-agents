@@ -337,7 +337,17 @@ svg[data-icon] {
 }
 @media (min-width: 901px) {
   :is(.workspace[data-private-chat] > .workspace-toolbar, .workspace-toolbar[data-conversation]) {
+    display: contents;
+  }
+  :is(.workspace[data-private-chat] > .workspace-toolbar, .workspace-toolbar[data-conversation]) > :not(h1) {
     display: none;
+  }
+  :is(.workspace[data-private-chat] > .workspace-toolbar, .workspace-toolbar[data-conversation]) > h1 {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    clip-path: inset(50%);
+    overflow: hidden;
   }
 }
 @media (max-width: 900px) {

@@ -16,7 +16,7 @@ export function useWorkFeed<T>(
   load?: (path: string, data: undefined, signal: AbortSignal, publish: (data: T) => void) => Promise<T>,
   refreshIntervalMs = 5000,
 ) {
-  const [state, setState] = useState<{ path: string; data?: T; loadingMore?: boolean; error?: string; status?: number }>();
+  const [state, setState] = useState<{ path: string; data?: T; complete?: boolean; loadingMore?: boolean; error?: string; status?: number }>();
   const [revision, setRevision] = useState(0);
   const refresh = useCallback(() => setRevision((v) => v + 1), []);
   const invalidate = useCallback(() => {
@@ -32,23 +32,20 @@ export function useWorkFeed<T>(
     let timer: ReturnType<typeof setTimeout>;
     let reading = false;
     let nextFocusReadAt = 0;
-    let settled = false;
     async function read() {
       if (!path || controller.signal.aborted || document.hidden || reading) return;
       clearTimeout(timer);
       reading = true;
-      let latestPartial: T | undefined;
       try {
         const data = load
           ? await load(path, undefined, controller.signal, partial => {
-              latestPartial = partial;
               // A routine poll keeps its complete page visible until the replacement is ready.
-              if (!settled && !controller.signal.aborted) setState({ path, data: partial, loadingMore: true });
+              if (!controller.signal.aborted) setState(old =>
+                old?.path === path && old.complete ? old : { path, data: partial, loadingMore: true });
             })
           : await api<T>(path, undefined, controller.signal);
         if (!controller.signal.aborted) {
-          settled = true;
-          setState({ path, data });
+          setState({ path, data, complete: true });
         }
       } catch (e) {
         if (controller.signal.aborted) return;
@@ -59,12 +56,12 @@ export function useWorkFeed<T>(
         }
         const error = e instanceof Error ? e.message : "请求失败，请重试。";
         const inaccessible = e instanceof ApiError && (e.status === 403 || e.status === 404);
-        if (inaccessible) settled = false;
         setState((old) => ({
+          ...(!inaccessible && old?.path === path ? old : {}),
           path,
+          loadingMore: false,
           error,
           status: e instanceof ApiError ? e.status : undefined,
-          data: inaccessible ? undefined : latestPartial ?? (old?.path === path ? old.data : undefined),
         }));
       } finally {
         reading = false;

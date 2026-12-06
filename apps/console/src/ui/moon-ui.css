@@ -328,8 +328,8 @@
   text-wrap: pretty;
 }
 .aoa-bubble--agent {
-  padding-inline: 0;
-  background: transparent;
+  border: 1px solid var(--aoa-line);
+  background: color-mix(in srgb, var(--aoa-panel) 96%, var(--aoa-accent));
 }
 .aoa-bubble--mine {
   border-radius: var(--aoa-radius-panel) var(--aoa-radius-tag) var(--aoa-radius-panel)

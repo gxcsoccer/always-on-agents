@@ -115,6 +115,7 @@ export function WorkflowIndex({ agent, id, params, navigate, onExpired }: {
   const rows = data?.items ?? [];
   const channel = useContext(WorkspaceChannels).find(item => item.id === "feishu")?.display_name;
   const more = Boolean(cursor || data?.nextCursor);
+  const unavailable = error && !rows.length;
   const empty = data && !error && !rows.length && !more && !data.incomplete;
   const heading = rows.length ? listHeading(rows) : undefined;
   const headline = loadingMore && rows.length ? `已读取 ${rows.length} 个工作流` : heading?.headline;
@@ -126,10 +127,10 @@ export function WorkflowIndex({ agent, id, params, navigate, onExpired }: {
   }
   const hint = "在对话里说明要定时做什么，或者什么事发生时做什么。";
   return (
-    <ListPage aria-labelledby="workspace-title" headline={headline ?? (error && !data ? "暂时无法查看工作流"
+    <ListPage aria-labelledby="workspace-title" headline={headline ?? (unavailable ? "暂时无法查看工作流"
       : loadingMore ? "正在读取工作流…" : empty ? "还没有工作流" : data?.incomplete ? "部分工作流暂时无法确认" : data ? "本页没有工作流" : "正在读取工作流…")}
       summary={(loadingMore ? undefined : heading?.summary) ?? (empty ? hint : undefined)} contentClassName={id ? "workflow-index work-list-rows work-list-rows-open" : "workflow-index work-list-rows"}>
-      {error && !data ? <p role="alert">暂时无法查看工作流。 <Button onClick={refresh}>再查一次</Button></p>
+      {unavailable ? <p role="alert">暂时无法查看工作流。 <Button onClick={refresh}>再查一次</Button></p>
         : !data ? <p role="status">正在读取工作流…</p>
         : empty ? <Button onClick={() => navigate("/a/" + encodeURIComponent(agent))}>去对话</Button>
         : <>
