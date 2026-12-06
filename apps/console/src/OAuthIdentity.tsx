@@ -101,7 +101,7 @@ export function OAuthIdentity({ agent, channel, attempt, navigate, onExpired }: 
     clearTimeout(navigationTimer.current);
     departing.current = false;
     setBusy(false);
-    setNotice("授权页还没有打开，可以重新发起关联。");
+    setNotice("授权页没有打开，可以再点一次关联。");
   }
   const accountPage = "/a/" + encodeURIComponent(agent) + "/settings/account";
   const identity = "agents/" + encodeURIComponent(agent) + "/identity";
@@ -196,7 +196,7 @@ export function OAuthIdentity({ agent, channel, attempt, navigate, onExpired }: 
         if (error instanceof ApiError && error.status === 401) onExpired?.();
         if (action === "unlink" && error instanceof ApiError && error.status === 412) refresh(value => value + 1);
         else if (action === "unlink" && (!(error instanceof ApiError) || error.status >= 500)) {
-          setNotice("未能确认解除结果，请稍后重新核对账号。");
+          setNotice("不确定有没有解除成功，请稍后刷新看看。");
         } else setView({ state: "error", message: accountError(error) });
       }
     } finally { if (!controller.signal.aborted && !departing.current) setBusy(false); }

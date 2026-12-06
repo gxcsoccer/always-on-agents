@@ -215,7 +215,7 @@ it.each(["timeout", "pageshow"])("unlocks the start after %s", async reason => {
     expect(host.querySelector("button")?.disabled).toBe(true);
     if (reason === "timeout") {
       await act(async () => vi.advanceTimersByTimeAsync(12_000));
-      expect(document.activeElement?.textContent).toContain("授权页还没有打开");
+      expect(document.activeElement?.textContent).toContain("授权页没有打开，可以再点一次关联。");
     } else {
       reply(account);
       await act(async () => window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true })));
@@ -238,7 +238,7 @@ it.each([200, 503])("keeps the linked member visible until an unlink is confirme
   else {
     expect(host.textContent).toContain("阿澄");
     expect(document.activeElement).toBe(host.querySelector('[role="alert"]'));
-    expect(document.activeElement?.textContent).toContain("解除结果");
+    expect(document.activeElement?.textContent).toContain("不确定有没有解除成功，请稍后刷新看看。");
   }
 });
 
