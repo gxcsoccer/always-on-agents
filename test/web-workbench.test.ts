@@ -317,14 +317,17 @@ it("returns an HTML 404 only for browser workspace links", async () => {
     expect(await html.text()).toBe(method === "HEAD" ? "" : "console");
   }
   for (const [path, accept] of [
-    ["/a/example/missing.js", "text/html"], ["/v1/unknown", "text/html"],
+    ["/a/example/missing.json", "text/html"], ["/a/example/missing", ""], ["/a/example/missing.js", "text/html"], ["/v1/unknown", "text/html"],
     ["/a/example/missing", "text/html;q=0"], ["/a/example/missing", "application/json,text/html;q=0.2"],
   ]) {
     const res = await request(path, accept);
     expect(res.status).toBe(404);
     expect(await res.json()).toEqual({ error: "not found" });
   }
-  expect(assets.fetch).toHaveBeenCalledTimes(2);
+  const existing = await request("/a/web-claim/old-link", "text/html");
+  const missing = await request("/a/no-such-workspace/old-link", "text/html");
+  expect([existing.status, await existing.text()]).toEqual([missing.status, await missing.text()]);
+  expect(assets.fetch).toHaveBeenCalledTimes(4);
 });
 
 it("keeps unknown paths, writes and API requests out of the console shell", async () => {

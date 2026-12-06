@@ -16,9 +16,12 @@ type ConsoleRoute = {
   id?: string;
 };
 
+const workspacePath = /^\/a\/([a-z0-9][a-z0-9-]{0,39})(\/.*)?$/;
+
 // Only extensionless workspace links are browser page candidates.
-export function isWorkspacePagePath(path: string): boolean {
-  return /^\/a\/[a-z0-9][a-z0-9-]{0,39}(?:\/[a-zA-Z0-9_-]+)+\/?$/.test(path);
+export function workspacePageAgent(path: string): string | undefined {
+  const match = workspacePath.exec(path);
+  if (match?.[2] && /^(?:\/[a-zA-Z0-9_-]+)+\/?$/.test(match[2])) return match[1];
 }
 
 export function matchConsoleRoute(pathname: string): ConsoleRoute | undefined {
@@ -26,7 +29,7 @@ export function matchConsoleRoute(pathname: string): ConsoleRoute | undefined {
   if (pathname === "/settings") return { page: "settings" };
   if (pathname === "/account/agents") return { page: "agents" };
 
-  const match = /^\/a\/([a-z0-9][a-z0-9-]{0,39})(\/.*)?$/.exec(pathname);
+  const match = workspacePath.exec(pathname);
   if (!match) return;
   const path = (match[2] ?? "").replace(/\/$/, "");
   for (const [page, pattern] of agentPages) {

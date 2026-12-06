@@ -1,6 +1,6 @@
 import { navigationScope, returnToWork, settingsOrigin } from "./settings-navigation";
-import { matchConsoleRoute } from "../../../src/web/console-routes";
-import { isWorkspacePagePath, matchConsoleRoute } from "../../../src/web/console-routes";
+import { MissingPage } from "./MissingPage";
+import { workspacePageAgent, matchConsoleRoute } from "../../../src/web/console-routes";
 import type { PlacesPage } from "../../../src/channel-directory-types";
 import {
   PlaceView,
@@ -387,7 +387,8 @@ function App() {
     void load();
   }, [load]);
   const route = matchConsoleRoute(path);
-  const agent = viewer?.agents.find((a) => a.id === route?.agent);
+  const missingAgent = !route ? workspacePageAgent(path) : undefined;
+  const agent = viewer?.agents.find((a) => a.id === (route?.agent ?? missingAgent));
   const membersPage = route?.page === "members";
   const settingsHome = route?.page === "settings";
   const githubSettings = route?.page === "github";
@@ -421,7 +422,7 @@ function App() {
   const roomPath = (id: string) => placePath(base, directoryCursor, id);
   const rooms = workspaceRooms(agent, places, roomPath);
   const openDirectory = (cursor?: string) => navigate(placePath(base, cursor));
-  const privateChat = !!agent && !inSettings && !worksPage && !workflowsPage && !directoryRoute;
+  const privateChat = !!agent && !missingAgent && !inSettings && !worksPage && !workflowsPage && !directoryRoute;
   const issuesOnly = params.get("status") === "issues";
   const workId = worksPage ? route.id : undefined;
   const feed = useWorkFeed<{ works: WorkSummary[] }>(
@@ -466,6 +467,7 @@ function App() {
       setViewer(null);
       navigate("/", true);
     });
+  if (missingAgent && !agent) return <main className="center"><MissingPage /></main>;
   if (viewer === undefined)
     return (
       <main className="center">
@@ -614,7 +616,7 @@ function App() {
           {!(agent && workId) && placeId === null && (
             <WorkspaceToolbar
               navigation={navigation}
-              title={pageTitle}
+              title={missingAgent ? agent?.name ?? "工作台" : pageTitle}
               context={privateChat ? "网页私聊" : undefined}
             />
           )}
@@ -623,7 +625,9 @@ function App() {
               {error}
             </p>
           )}
-          {agent && directoryRoute ? (
+          {missingAgent && agent ? (
+            <section className="page"><MissingPage workspace={agent.id} /></section>
+          ) : agent && directoryRoute ? (
             placeId !== null ? (
               <PlaceView
                 key={viewer.email + "/" + agent.id + "/" + placeId}
@@ -826,7 +830,7 @@ function App() {
               ))}
             </section>
           )}
-          {agent && (
+          {agent && !missingAgent && (
             <div className="conversation-pane" hidden={!privateChat}>
               <Conversation
                 key={viewer.email + "/" + agent.id}
@@ -870,16 +874,4 @@ function App() {
     </Dialog.Root>
   );
 }
-const missingPage = isWorkspacePagePath(location.pathname) && !matchConsoleRoute(location.pathname);
-createRoot(document.getElementById("root")!).render(
-  missingPage ? (
-    <main className="center">
-      <section className="single">
-        <img src={avatar} alt="" />
-        <h1>找不到这个页面</h1>
-        <p>请检查链接，或回到工作台继续。</p>
-        <a href="/">回到工作台</a>
-      </section>
-    </main>
-  ) : <App />,
-);
+createRoot(document.getElementById("root")!).render(<App />);

@@ -1,4 +1,4 @@
-import { isWorkspacePagePath, matchConsoleRoute } from "./web/console-routes";
+import { workspacePageAgent, matchConsoleRoute } from "./web/console-routes";
 /**
  * The Worker entry: a stateless ingress. It authenticates, works out which tenant and scope a
  * request belongs to, and hands it to that scope's Brain. It holds no state and does no work itself,
@@ -33,7 +33,7 @@ export default {
     try {
       if (url.pathname === "/healthz") return json({ ok: true });
       const knownPage = matchConsoleRoute(url.pathname);
-      const missingPage = !knownPage && isWorkspacePagePath(url.pathname) && acceptsHtml(request);
+      const missingPage = !knownPage && workspacePageAgent(url.pathname) && acceptsHtml(request);
       if (env.ASSETS && (request.method === "GET" || request.method === "HEAD") && (knownPage || missingPage)) {
         // Each release names a different script. An old shell validator must not select a
         // 304 for the new deep link, or the browser can request a bundle that was retired.
