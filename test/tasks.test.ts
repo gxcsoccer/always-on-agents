@@ -2401,7 +2401,12 @@ describe("tasks, by themselves", () => {
         await tasks.event("t2", 1, "progress", { message: "late" });
         expect(kept("t2").last_progress).toBeNull();
         await tasks.event("t1", 3, "recovered", {});
-        await tasks.event("t1", 4, "something-new" as never, {});
+        // A redelivery is identified by the kind already on record, even if its payload changed.
+        expect(await tasks.event("t1", 2, "result", { text: "redelivered" })).toEqual({ ok: true });
+        expect(await tasks.event("t1", 3, "recovered", {})).toEqual({ ok: true });
+        await tasks.event("t1", 4, "withdrawn", { id: "absent" });
+        expect(await tasks.event("t1", 4, "withdrawn", { id: "absent" })).toEqual({ ok: true });
+        await tasks.event("t1", 5, "something-new" as never, {});
         expect(events()).toEqual([]);
         expect(woken).toEqual([]);
         expect(kept("t1").status).toBe("running");

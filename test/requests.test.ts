@@ -265,14 +265,27 @@ describe("requests that wait, by themselves", () => {
   it("has every waiting request of a subject asked again when its connector reports, and wakes the Brain", async () => {
     await within(async ({ requests, request, hints, woken }) => {
       request("r_mine");
+      request("r_also_mine");
       request("r_other_subject", { subject: "grant_2" });
       request("r_other_connector", { connector: "github" });
       request("r_ended", { status: "done" });
       const before = Date.now();
       expect(await requests.conditionReported("feishu", "grant_1", "authorised")).toEqual({ ok: true });
-      expect(hints()).toEqual(["r_mine:reported:authorised"]);
+      expect(hints().sort()).toEqual(["r_also_mine:reported:authorised", "r_mine:reported:authorised"]);
       expect(woken).toHaveLength(1);
       expect(woken[0]).toBeGreaterThanOrEqual(before + 50);
+    });
+  });
+
+  it("acknowledges a condition report without waking a Brain that has no matching wait", async () => {
+    await within(async ({ requests, request, hints, woken }) => {
+      request("r_other_subject", { subject: "grant_2" });
+      request("r_other_connector", { connector: "github" });
+      request("r_ended", { status: "expired" });
+
+      expect(await requests.conditionReported("feishu", "grant_1", "authorised")).toEqual({ ok: true });
+      expect(hints()).toEqual([]);
+      expect(woken).toEqual([]);
     });
   });
 
