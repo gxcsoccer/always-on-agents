@@ -1,6 +1,7 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { App } from "../src/main";
 import { WorkspaceSearch } from "../src/components/WorkspaceSearch";
 
 const agent = { id: "acme", name: "Acme", role: "owner" as const, chat_channels: [] };
@@ -48,4 +49,26 @@ it.each([
   const dialog = document.querySelector('[role="dialog"]')!;
   expect(dialog.querySelector('[role="option"]')?.textContent?.includes(match.title) ?? false).toBe(hasMatch);
   expect(dialog.querySelector('[role="status"]')?.textContent ?? null).toBe(note);
+});
+
+it.each(["MacIntel", "Linux x86_64"])("opens search only with the platform shortcut on %s", async platform => {
+  vi.stubGlobal("navigator", Object.create(window.navigator, { platform: { value: platform } }));
+  vi.stubGlobal("fetch", async (url: string) => Response.json(url.endsWith("/session")
+    ? { email: "owner@example.invalid", agents: [agent] } : { channels: [], works: [], items: [] }));
+  const digest = vi.spyOn(crypto.subtle, "digest").mockResolvedValue(new ArrayBuffer(32));
+  history.replaceState(null, "", "/a/acme/settings");
+  try {
+    await act(() => root.render(<App />));
+    const mac = platform === "MacIntel";
+    for (const expected of [false, true]) {
+      const metaKey = expected === mac;
+      const event = new KeyboardEvent("keydown", { key: "k", metaKey, ctrlKey: !metaKey, bubbles: true, cancelable: true });
+      await act(() => { window.dispatchEvent(event); });
+      expect(event.defaultPrevented).toBe(expected);
+      expect(!!document.querySelector(".aoa-command")).toBe(expected);
+    }
+  } finally {
+    history.replaceState(null, "", "/");
+    digest.mockRestore();
+  }
 });
