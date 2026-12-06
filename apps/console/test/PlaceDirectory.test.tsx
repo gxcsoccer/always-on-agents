@@ -113,11 +113,14 @@ it("limits the directory wait and ignores invalid Retry-After values", () => {
   }
 });
 it("starts a new wait on a second 429 and clears the notice on viewer switch", async () => {
-  const limited = () => new Response("{}", { status: 429, headers: { "Retry-After": "1" } });
-  http.mockResolvedValueOnce(limited()).mockResolvedValueOnce(limited());
+  const limited = (seconds: number) => new Response("{}", { status: 429, headers: { "Retry-After": String(seconds) } });
+  http.mockResolvedValueOnce(limited(1)).mockResolvedValueOnce(limited(4));
   await act(async () => root.render(<Directory viewer="one" />));
   await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
   await act(async () => host.querySelector("button")!.click());
+  expect(host.querySelector("button")!.textContent).toBe("4 秒后重试");
+  await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+  expect(host.querySelector("button")!.textContent).toBe("1 秒后重试");
   expect(host.querySelector("button")!.disabled).toBe(true);
   expect(host.querySelector('[role="alert"]')!.textContent).not.toContain("秒");
   http.mockResolvedValueOnce(ok({ items: [] }));
