@@ -314,3 +314,9 @@ The agent needs a configured web workbench and Feishu app. The app must be able 
 4. A registered agent admin can list active links and remove an individual pairing using the handle and generation from that list. Changes are audited and both entries are notified. The web API's routes, response shapes, polling interval and errors are in the [browser contract](../src/person-links/web-contract.ts).
 
 Code issuance allows three attempts per web member per ten minutes. Five unsuccessful guesses lock the sending account for ten minutes. Aggregate limits also apply. The browser receives a Unix-millisecond retry time on a 429. This pilot provides pairing and a live lookup. Each resource reader and any history-sharing feature have their own access checks.
+
+### Identity OAuth encryption keys
+
+1. In the deployment secret manager generate a fresh 32-byte random AES key, encoded in standard base64. Give it a unique version label. Store the full JSON object `{"active":"v1","keys":{"v1":"<base64 key>"}}` as the Worker secret `PERSON_LINK_TOKEN_KEYS`. Supply the JSON on stdin to `pnpm exec wrangler secret put PERSON_LINK_TOKEN_KEYS` for the target deployment. Keep the recoverable copy in the secret manager. Shell arguments, logs, Wrangler vars and the Registry database must contain no key bytes.
+2. To rotate, first publish a ring containing both keys with the old version active. Once all Worker instances can read both versions, publish the same ring with the new version active. New writes and successful refreshes then use the new key. During rollback keep both keys readable.
+3. Retire the old key only after checking that pending and active identity credentials referencing its version have all been renewed, re-encrypted or erased. If that cannot be verified, keep the old version. If a lost key makes a grant unreadable, suspend linked access and ask the member to link again.

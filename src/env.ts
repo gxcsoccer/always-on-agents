@@ -30,6 +30,8 @@ export interface Env {
   CONSOLE_CHANNEL_DIRECTORY?: string;
   /** Comma-separated tenant IDs enabled for self-service web/Feishu identity linking. */
   PERSON_IDENTITY_LINKING?: string;
+  /** Versioned AES keys for the identity module, supplied as a Worker secret. */
+  PERSON_LINK_TOKEN_KEYS?: string;
   BRAIN_MODEL: string;
   /** Optional: a cheap model that first filters updates of watched repositories before they are judged (RFC #231); unset, none is filtered first. */
   WATCH_FILTER_MODEL?: string;
