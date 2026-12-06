@@ -23,6 +23,7 @@ import avatar from "../../../../brand/avatars-blob/png/manbo.png";
 import {
   canManageAgent,
   groupRooms,
+  workspaceChannelName,
   roleName,
   type WorkspaceRoom,
   type Agent,
@@ -88,7 +89,7 @@ export function WorkspaceSidebar({
   );
   for (const group of recentChannels) {
     const id = group.channel.startsWith("feishu_") ? "feishu" : group.channel;
-    const name = id === "feishu" ? "飞书" : id === "github" ? "GitHub" : id === "webhook" ? "Webhook" : "网页";
+    const name = workspaceChannelName(agent, id);
     if (group.total !== 0 && (!term || matches(name)) && !channels.some(ch => ch.id === id)) {
       channels.push({ id, name, rooms: [] });
     }

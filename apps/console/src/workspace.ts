@@ -34,6 +34,11 @@ export interface WorkspaceRoom {
   path: string;
 }
 
+export function workspaceChannelName(agent: Agent | undefined, id: string) {
+  return agent?.chat_channels.find(channel => channel.id === id)?.display_name ||
+    (id === "github" ? "GitHub" : id === "webhook" ? "Webhook" : id === "web" ? "网页" : "聊天渠道");
+}
+
 export function workspaceRooms(
   agent: Agent | undefined,
   places: Place[],
@@ -45,8 +50,7 @@ export function workspaceRooms(
     .filter((p) => p.channel !== "web")
     .map((place) => {
       const channel = place.channel.startsWith("feishu_") ? "feishu" : place.channel;
-      const channelName =
-        channel === "feishu" ? "飞书" : channel === "github" ? "GitHub" : "Webhook";
+      const channelName = workspaceChannelName(agent, channel);
       return { channel, channelName, name: place.name, path: pathFor(place.id) };
     });
   rooms.push({

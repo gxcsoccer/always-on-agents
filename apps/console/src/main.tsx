@@ -412,6 +412,15 @@ export function App() {
   const githubSettings = route?.page === "github";
   const authorizations = route?.page === "authorizations";
   const accountSettings = route?.page === "account-settings";
+  useEffect(() => {
+    if (!accountSettings || address !== location.pathname + location.search) return;
+    const url = new URL(location.href);
+    if (!url.searchParams.has("identity_attempt") && !url.searchParams.has("identity_channel")) return;
+    // Retain the callback in this render's route state only, never in browser history.
+    url.searchParams.delete("identity_attempt");
+    url.searchParams.delete("identity_channel");
+    history.replaceState(history.state, "", url.pathname + url.search + url.hash);
+  }, [address, accountSettings]);
   const inSettings = !!(
     membersPage ||
     settingsHome ||

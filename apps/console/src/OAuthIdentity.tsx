@@ -68,12 +68,17 @@ function ConfirmationCard({ record, channel, busy, confirm, cancel }: {
 }
 
 function Unlink({ name, channel, busy, submit }: { name: string; channel: string; busy: boolean; submit: () => void }) {
+  const submitted = useRef(false);
   return <Popover.Root><Popover.Trigger asChild><Button disabled={busy}>解除关联</Button></Popover.Trigger>
-    <Popover.Portal><OverlaySurface><Popover.Content className="aoa-menu identity-step" align="end" sideOffset={4} collisionPadding={12} aria-label="解除账号关联">
+    <Popover.Portal><OverlaySurface><Popover.Content className="aoa-menu identity-step" align="end" sideOffset={4} collisionPadding={12} aria-label="解除账号关联"
+      onCloseAutoFocus={event => {
+        if (submitted.current) event.preventDefault();
+        submitted.current = false;
+      }}>
       <h3>解除{channel}账号关联？</h3>
       <p>解除后，你将无法从这个网页账号查看「{name}」在{channel}中的授权和工作流。已有授权和工作流会保留。</p>
       <div className="identity-actions"><Popover.Close asChild><Button>取消</Button></Popover.Close>
-        <Popover.Close asChild><Button variant="danger" onClick={submit}>确认解除关联</Button></Popover.Close></div>
+        <Popover.Close asChild><Button variant="danger" onClick={() => { submitted.current = true; submit(); }}>确认解除关联</Button></Popover.Close></div>
     </Popover.Content></OverlaySurface></Popover.Portal>
   </Popover.Root>;
 }
@@ -86,6 +91,18 @@ export function OAuthIdentity({ agent, channel, attempt, navigate, onExpired }: 
   const [revision, refresh] = useState(0);
   const request = useRef<AbortController | null>(null);
   const departing = useRef(false);
+  const navigationTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const [notice, setNotice] = useState("");
+  const result = useRef<HTMLParagraphElement>(null);
+  const errorMessage = view.state === "error" ? view.message : notice;
+  useEffect(() => { if (errorMessage) result.current?.focus(); }, [errorMessage]);
+  function resumeStart() {
+    if (!departing.current || document.hidden) return;
+    clearTimeout(navigationTimer.current);
+    departing.current = false;
+    setBusy(false);
+    setNotice("授权页还没有打开，可以重新发起关联。");
+  }
   const accountPage = "/a/" + encodeURIComponent(agent) + "/settings/account";
   const identity = "agents/" + encodeURIComponent(agent) + "/identity";
   const oauth = identity + "/oauth/" + encodeURIComponent(channel.id) + "/";
@@ -95,6 +112,7 @@ export function OAuthIdentity({ agent, channel, attempt, navigate, onExpired }: 
     request.current = controller;
     departing.current = false;
     setBusy(false);
+    setNotice("");
     setView({ state: "loading" });
     let retry: ReturnType<typeof setTimeout> | undefined;
     async function read() {
@@ -135,8 +153,13 @@ export function OAuthIdentity({ agent, channel, attempt, navigate, onExpired }: 
     }
     check();
     window.addEventListener("pageshow", onPageShow);
+    window.addEventListener("focus", resumeStart);
+    document.addEventListener("visibilitychange", resumeStart);
     return () => {
       clearTimeout(retry);
+      clearTimeout(navigationTimer.current);
+      window.removeEventListener("focus", resumeStart);
+      document.removeEventListener("visibilitychange", resumeStart);
       window.removeEventListener("pageshow", onPageShow);
       controller.abort();
       request.current?.abort();
@@ -144,6 +167,7 @@ export function OAuthIdentity({ agent, channel, attempt, navigate, onExpired }: 
   }, [oauth, identity, channel.id, title, attempt, revision, onExpired]);
   async function act(action: "start" | "confirm" | "cancel" | "unlink") {
     if (busy || departing.current) return;
+    setNotice("");
     setBusy(true);
     const controller = new AbortController();
     request.current?.abort();
@@ -157,6 +181,7 @@ export function OAuthIdentity({ agent, channel, attempt, navigate, onExpired }: 
         if (!controller.signal.aborted) {
           window.location.assign(url.href);
           departing.current = true;
+          navigationTimer.current = setTimeout(resumeStart, 12_000);
         }
       } else if (action === "unlink" && view.state === "linked" && view.generation) {
         await api(identity + "/unlink", { generation: view.generation }, controller.signal);
@@ -170,7 +195,9 @@ export function OAuthIdentity({ agent, channel, attempt, navigate, onExpired }: 
       if (!controller.signal.aborted) {
         if (error instanceof ApiError && error.status === 401) onExpired?.();
         if (action === "unlink" && error instanceof ApiError && error.status === 412) refresh(value => value + 1);
-        else setView({ state: "error", message: accountError(error) });
+        else if (action === "unlink" && (!(error instanceof ApiError) || error.status >= 500)) {
+          setNotice("未能确认解除结果，请稍后重新核对账号。");
+        } else setView({ state: "error", message: accountError(error) });
       }
     } finally { if (!controller.signal.aborted && !departing.current) setBusy(false); }
   }
@@ -188,7 +215,8 @@ export function OAuthIdentity({ agent, channel, attempt, navigate, onExpired }: 
       action={view.state === "temporarily_unconfirmed" ? undefined : view.generation ? <Unlink name={view.name} channel={channel.display_name} busy={busy} submit={() => void act("unlink")} /> :
         <Button onClick={() => refresh(value => value + 1)}>重新核对关联</Button>} />}
     {view.state === "confirmation" && <ConfirmationCard record={view.record} channel={channel.display_name} busy={busy} confirm={() => void act("confirm")} cancel={() => void act("cancel")} />}
-    {view.state === "error" && <PanelRow title={view.message} action={<Button variant="quiet" onClick={() => { if (attempt) navigate(accountPage, true); else refresh(value => value + 1); }}>重新开始关联</Button>} />}
+    {errorMessage && <p className="identity-problem" ref={result} role="alert" tabIndex={-1}>{errorMessage}</p>}
+    {view.state === "error" && <div className="identity-actions"><Button variant="quiet" onClick={() => { if (attempt) navigate(accountPage, true); else refresh(value => value + 1); }}>重新开始关联</Button></div>}
   </Panel>;
 }
 

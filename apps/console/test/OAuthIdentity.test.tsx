@@ -1,6 +1,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { App } from "../src/main";
 import { OAuthChannelSettings, OAuthIdentity } from "../src/OAuthIdentity";
 
 const channel = { id: "feishu", display_name: "飞书", linking: "oauth" } as const;
@@ -24,6 +25,7 @@ beforeEach(() => {
 afterEach(async () => {
   await act(async () => root.unmount());
   host.remove();
+  vi.restoreAllMocks();
   vi.resetAllMocks();
   vi.unstubAllGlobals();
 });
@@ -182,4 +184,103 @@ it("declines a non-HTTPS authorization destination and a path masquerading as a 
   reply({ ok: true, authorize_url: "ftp://example.invalid/" });
   await click("关联飞书账号");
   expect(host.textContent).toContain("暂时无法读取账号关联。");
+});
+
+it.each([[409, "conflict", "这个聊天账号暂时无法关联。"], [503, "", "暂时无法读取账号关联。"]] as const)(
+  "announces and focuses a failed start (%d)", async (status, error, message) => {
+    reply({ linking: "available", link: { state: "none" } });
+    await mount(null);
+    reply({ error }, status);
+    await click("关联飞书账号");
+    expect(document.activeElement).toBe(host.querySelector('[role="alert"]'));
+    expect(document.activeElement?.textContent).toBe(message);
+  },
+);
+it("handles an unknown state without offering to link the account", async () => {
+  reply({ linking: "available", link: { state: "unexpected" } });
+  await mount(null);
+  expect(host.querySelector('[role="alert"]')?.textContent).toBe("暂时无法读取账号关联。");
+  expect(host.textContent).not.toContain("关联飞书账号");
+});
+
+it.each(["timeout", "pageshow"])("unlocks the start after %s", async reason => {
+  vi.useFakeTimers();
+  const assign = vi.spyOn(window.location, "assign").mockImplementation(() => {});
+  try {
+    const account = { linking: "available", link: { state: "none" } };
+    reply(account);
+    await mount(null);
+    reply({ ok: true, authorize_url: "https://example.invalid/consent" });
+    await click("关联飞书账号");
+    expect(host.querySelector("button")?.disabled).toBe(true);
+    if (reason === "timeout") {
+      await act(async () => vi.advanceTimersByTimeAsync(12_000));
+      expect(document.activeElement?.textContent).toContain("授权页还没有打开");
+    } else {
+      reply(account);
+      await act(async () => window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true })));
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+    }
+    expect(host.querySelector("button")?.disabled).toBe(false);
+  } finally { assign.mockRestore(); vi.useRealTimers(); }
+});
+
+it.each([200, 503])("keeps the linked member visible until an unlink is confirmed (%d)", async status => {
+  const linked = { linking: "available", link: { state: "linked", display_name: "阿澄", linked_at: 1 } };
+  fetchMock.mockResolvedValueOnce(Response.json(linked, { headers: { ETag: '"7"' } }));
+  await mount(null);
+  await click("解除关联");
+  reply(status === 200 ? { ok: true } : { error: "unavailable" }, status);
+  if (status === 200) reply({ linking: "available", link: { state: "none" } });
+  const submit = [...document.querySelectorAll("button")].find(button => button.textContent === "确认解除关联");
+  await act(async () => submit!.click());
+  if (status === 200) expect(host.textContent).toContain("尚未关联");
+  else {
+    expect(host.textContent).toContain("阿澄");
+    expect(document.activeElement).toBe(host.querySelector('[role="alert"]'));
+    expect(document.activeElement?.textContent).toContain("解除结果");
+  }
+});
+
+
+function settingsSession(role: "member" | "admin", status: number) {
+  vi.spyOn(crypto.subtle, "digest").mockResolvedValue(new ArrayBuffer(32));
+  const http = vi.fn(async (url: string) => {
+    if (url.endsWith("/session")) return Response.json({ email: "lin@example.invalid", agents: [{
+      id: "acme", name: "Acme", role, chat_channels: [{ ...channel, display_name: "团队聊天" }],
+    }] });
+    if (url.endsWith("/config")) return Response.json(status === 200
+      ? { redirect_uri: "https://example.invalid/callback", installed: true } : { error: "unavailable" }, { status });
+    if (url.includes("/confirmation?")) return Response.json(record);
+    return Response.json({ items: [], channels: [], works: [], messages: [] });
+  });
+  vi.stubGlobal("fetch", http);
+  return http;
+}
+
+it.each([
+  ["admin", 404, "找不到这个页面"], ["admin", 503, "现在查不了，请稍后再试。"],
+  ["member", 200, "找不到这个页面"], ["admin", 200, "回调地址"],
+] as const)("shows channel settings according to the viewer and config result (%s, %d)", async (role, status, label) => {
+  const http = settingsSession(role, status);
+  history.replaceState(null, "", "/a/acme/settings/channels/feishu");
+  try {
+    await act(async () => root.render(<App />));
+    expect(host.querySelector("main")?.textContent).toContain(label);
+    expect(host.querySelectorAll("main h1")).toHaveLength(1);
+    expect(http.mock.calls.some(([url]) => url.endsWith("/config"))).toBe(role === "admin");
+    expect(host.querySelector('button[aria-label="复制"]') !== null).toBe(role === "admin" && status === 200);
+  } finally { history.replaceState(null, "", "/"); }
+});
+
+it("removes callback parameters from history and still reads the exact confirmation", async () => {
+  const http = settingsSession("member", 200);
+  history.replaceState({ keep: 1 }, "", "/a/acme/settings/account?lang=zh&identity_channel=feishu&identity_attempt=sample#account");
+  try {
+    await act(async () => root.render(<App />));
+    expect(location.search + location.hash).toBe("?lang=zh#account");
+    expect(history.state).toEqual({ keep: 1 });
+    expect(http.mock.calls.some(([url]) => url.endsWith("/confirmation?attempt=sample"))).toBe(true);
+    expect(host.textContent).toContain("确认关联这两个账号？");
+  } finally { history.replaceState(null, "", "/"); }
 });
