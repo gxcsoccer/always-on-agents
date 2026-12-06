@@ -50,14 +50,14 @@ export function RunDetails({
   context?: string;
   askedHere?: boolean;
   openWork?: (id: string) => void;
-  openRepository: (repository: string) => void;
+  openRepository?: (repository: string) => void;
   agent: string;
   target: RunTarget;
   works: WorkSummary[];
-  openMerged: (target: RunTarget) => void;
+  openMerged?: (target: RunTarget) => void;
   close: () => void;
   onExpired: () => void;
-  onRead: (scope: string, panel: RunPanel) => void;
+  onRead?: (scope: string, panel: RunPanel) => void;
   now: number;
 } & FocusProps) {
   const configured = useContext(WorkspaceChannels);
@@ -70,7 +70,7 @@ export function RunDetails({
   const [submitted, setSubmitted] = useState<RunPanel>();
   const [notice, setNotice] = useState("");
   useEffect(() => {
-    if (panel) onRead(target.scope, panel);
+    if (panel) onRead?.(target.scope, panel);
   }, [panel, target.scope, onRead]);
   const stopController = useRef<AbortController | null>(null);
   useEffect(() => () => stopController.current?.abort(), []);
@@ -89,7 +89,7 @@ export function RunDetails({
         controller.signal,
       );
       if (!controller.signal.aborted) {
-        onRead(target.scope, next);
+        onRead?.(target.scope, next);
         setNotice(runStatus(next.outcome).label);
       }
     } catch (e) {
@@ -145,9 +145,9 @@ export function RunDetails({
               <Button disabled={stopping || submitted === visible} onClick={() => { confirmedRevision.current = visible.revision; }}>
                 {stopping ? "正在停止…" : "停止"}
               </Button>} />}
-          {visible.repository && ["waiting_grant","paused","ineligible"].includes(visible.outcome) &&
+          {openRepository && visible.repository && ["waiting_grant","paused","ineligible"].includes(visible.outcome) &&
             <Button onClick={() => openRepository(visible.repository!)}>查看仓库能用什么</Button>}
-          {visible.outcome === "merged" && visible.merged_into &&
+          {openMerged && visible.outcome === "merged" && visible.merged_into &&
             <Button onClick={() => openMerged({turn_id:visible.merged_into!, scope:target.scope})}>查看合并后的处理</Button>}
         </div>
         <div className="detail-records">

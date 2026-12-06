@@ -1,3 +1,4 @@
+import { MissingPage } from "./MissingPage";
 import { Action } from "./ui/controls";
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import type { BindingsPage, Place, PlacesPage } from "../../../src/channel-directory-types";
@@ -145,7 +146,7 @@ export function useDirectoryPage<T>(
 }
 export type DirectoryRead = ReturnType<typeof useDirectoryPage<PlacesPage>>;
 
-function Retry({ read }: { read: Pick<DirectoryRead, "retryAt" | "retry" | "retrying"> }) {
+export function DirectoryRetry({ read }: { read: Pick<DirectoryRead, "retryAt" | "retry" | "retrying"> }) {
   const { retryAt, retrying, retry } = read;
   const [now, tick] = useState(Date.now);
   useEffect(() => {
@@ -174,7 +175,7 @@ export function DirectoryScope({ read }: { read: DirectoryRead }) {
       {page?.notices?.includes("large_groups_omitted") && <p>部分大群暂不在这里显示</p>}
       {page?.incomplete && (
         <p>
-          部分会话暂时无法确认。 <Retry read={read} />
+          部分会话暂时无法确认。 <DirectoryRetry read={read} />
         </p>
       )}
     </div>
@@ -196,7 +197,7 @@ export function DirectoryNotice({
   return (
     <div className="directory-notice">
       {read.status && read.status !== 404 && (
-        <p><span role="alert">{read.viewerQuota ? "会话目录读取次数已达上限，请稍后重试。" : "暂时无法读取会话。"}</span> <Retry read={read} /></p>
+        <p><span role="alert">{read.viewerQuota ? "会话目录读取次数已达上限，请稍后重试。" : "暂时无法读取会话。"}</span> <DirectoryRetry read={read} /></p>
       )}
       {cursor && read.status === 404 && <p>此页已不可用。</p>}
       <div>
@@ -215,6 +216,14 @@ export function DirectoryNotice({
   );
 }
 
+export function PlaceLoading() {
+  return <div role="status" aria-label="正在读取会话" className="aoa place-loading">
+    {[0, 1].map(row => <div key={row} className="aoa-msg" aria-hidden="true">
+      <span className="aoa-avatar" /><div className="aoa-msg__body"><i /><i /></div>
+    </div>)}
+  </div>;
+}
+
 export function PlaceView({
   agent,
   placeId,
@@ -222,6 +231,7 @@ export function PlaceView({
   viewer,
   expired,
   unavailable,
+  renderGroup,
 }: {
   agent: string;
   placeId: string;
@@ -229,6 +239,7 @@ export function PlaceView({
   viewer: string;
   expired: () => void;
   unavailable: () => void;
+  renderGroup?: (place: Place) => ReactNode;
 }) {
   const [cursor, setCursor] = useState("");
   const query = new URLSearchParams({ place: placeId });
@@ -240,6 +251,12 @@ export function PlaceView({
   );
   const data = read.data;
   const place = data?.place;
+  if (renderGroup && !cursor) {
+    if (!placeId || read.status === 403 || read.status === 404 || (data && !place))
+      return <MissingPage workspace={agent} />;
+    if (!data && !read.status) return <PlaceLoading />;
+  }
+  if (place?.channel === "feishu_group" && renderGroup) return renderGroup(place);
   return (
     <>
       <WorkspaceToolbar
@@ -248,7 +265,7 @@ export function PlaceView({
         context={place ? placeKinds[place.channel] + " · 只读" : undefined}
       />
       <section className="aoa place-page">
-        {!placeId || (read.status === 404 && !cursor) ? (
+        {!data && !read.status && placeId ? <PlaceLoading /> : !placeId || (read.status === 404 && !cursor) ? (
           <>
             <p role="status">此会话暂时不可用。</p>
             <Button onClick={unavailable}>返回会话目录</Button>
@@ -260,7 +277,7 @@ export function PlaceView({
               {read.status ? (
                 <p>
                   <span role="alert">{read.status === 404 ? "此页已不可用。" : "暂时无法读取工作流。"}</span>
-                  {read.status !== 404 && <> <Retry read={read} /></>}
+                  {read.status !== 404 && <> <DirectoryRetry read={read} /></>}
                 </p>
               ) : !data ? (
                 <p role="status">正在读取工作流…</p>
@@ -282,7 +299,7 @@ export function PlaceView({
                   )}
                   {data.incomplete && (
                     <p>
-                      部分工作流暂时无法确认。 <Retry read={read} />
+                      部分工作流暂时无法确认。 <DirectoryRetry read={read} />
                     </p>
                   )}
                 </>
