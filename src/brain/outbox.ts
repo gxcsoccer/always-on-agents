@@ -80,6 +80,8 @@ const NOTICES = {
   confirmUnknown: { en: "I need you to confirm this before I go on. I cannot tell whether the card I sent you in a direct message arrived; please look there first.", zh: "需要你先确认，我才会继续。我无法确认确认卡片是否送达，请先看看和我的私聊。" },
   externalChat: { en: "This chat includes people from outside the organisation, so I do not answer about documents here. Message me directly with the link.", zh: "这是外部群，文档内容不在这里回复，请私聊我发链接。" },
   chatUnknown: { en: "I cannot confirm right now whether document contents may be answered in this chat. Please try again later, or message me directly.", zh: "现在无法确认这个群能不能回复文档内容，请稍后再试，或私聊我。" },
+  timerStoppedByWebAdmin: { en: "An administrator stopped this timer from the console.", zh: "这项定时任务已由管理员从控制台停止。" },
+  timerStoppedByWebSetter: { en: "The person who set this timer stopped it from the console.", zh: "这项定时任务已由设置者从控制台停止。" },
   controlStopped: { en: "Stopped the selected item.", zh: "已停止这项任务或追踪。" },
   controlClarify: { en: "Which timer, task or watch should I stop? Give its name or the repository.", zh: "你要停止哪个定时器、任务或订阅？请告诉我名称或仓库。" },
   controlUnavailable: { en: "That item is no longer available to stop here.", zh: "现在无法在这里停止这项任务或追踪。" },

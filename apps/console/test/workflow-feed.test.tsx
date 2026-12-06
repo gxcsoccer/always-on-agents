@@ -22,6 +22,7 @@ const timer: TimerDetail = {
   setter: null,
   lastRun: null,
   recentRuns: [],
+  can: { stop: false },
   etag: "c".repeat(64),
   read: {
     state: "all_paused",

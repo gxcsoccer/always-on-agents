@@ -11,7 +11,7 @@ import { githubAuthorizations } from "./connectors/github-authorizations";
 import { runPanelRoute } from "./run-panel-route";
 import { directoryPilot, worksMode } from "./channel-directory-config";
 import { directoryRoute } from "./channel-directory-route";
-import { workflowsApi } from "./workflow-api";
+import { stopTimerApi, workflowsApi } from "./workflow-api";
 import { githubReadiness } from "./connectors/github-readiness";
 import type { Env } from "./env";
 import { registry } from "./registry";
@@ -75,6 +75,13 @@ export default {
           return apiJson({error:"unavailable"},404);
         try {return await directoryRoute(request,env,path[directoryBase],path.length===directoryBase+2?"works":"badge");}
         catch {return apiJson({error:"temporarily_unavailable"},503);}
+      }
+      if (directoryBase === 3 && collection === "timers" && path.length === 7 && path[6] === "stop") {
+        try {
+          const viewer = await connectorViewer(request, env, path[3], false);
+          if (viewer instanceof Response) return viewer;
+          return await stopTimerApi(request, viewer, env, path[5]);
+        } catch { return apiError(503,"temporarily_unavailable","Timer information is temporarily unavailable."); }
       }
       // Both URL forms use the same handlers. Keep the original request for authentication.
       if (path[1] === "web" && path[2] === "agents" && ["connectors", "workflows", "runs"].includes(path[4]))

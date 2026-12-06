@@ -1,6 +1,7 @@
 import { placeOf } from "./reminders";
 import type { Outbox } from "./outbox";
 import {
+  adminAttribution,
   liveViewerAdmin,
   linkIsCurrent,
   workflowViewer,
@@ -14,7 +15,7 @@ import { readingIdentity, reminderGrant } from "../connectors/github-read";
 import type { ReminderGrant } from "../connectors/types";
 import type { Env } from "../env";
 import { sameEntry } from "../run-panel";
-import { ownedBy } from "../person-identity";
+import { actingFor, ownedBy } from "../person-identity";
 import type { TimerDetail, TimerNotice, TimerReadReason, TimerRepository } from "../workflow-types";
 import { directoryPilot } from "../channel-directory-config";
 import { registry } from "../registry";
@@ -30,6 +31,8 @@ import {
   queueNotice,
   pauseNotice,
   sameItem,
+  cancelTimerReceipt,
+  stillOwed,
   timerDelegationSummary,
 } from "./reminder-confirm";
 import type { BrainStore } from "./store";
@@ -406,15 +409,69 @@ export async function consoleTimer(
     repositories,
     attention,
   ]);
-  const exposed: TimerDetail = { ...item, recentRuns: runs.filter(row => row !== null), etag, read: { ...read, repositories } };
+  const web = detail && viewer.entry.issuer === "web" && viewer.entry.realm === scope.tenant;
+  let stopAs: "admin" | "setter" | null = null;
+  if (web && setterInPlace && viewer.linked && sameEntry(viewer.linked.entry, setter) && await linkIsCurrent(env, viewer))
+    stopAs = "setter";
+  else if (web && viewer.role === "agentAdmin" && await liveViewerAdmin(env, viewer))
+    stopAs = "admin";
+  const stoppable = row.status === "active" || row.status === "paused" ||
+    (row.status === "done" && stillOwed(s, id));
+  const exposed: TimerDetail = {
+    ...item, can: { stop: !!stopAs && stoppable }, recentRuns: runs.filter(row => row !== null),
+    etag, read: { ...read, repositories },
+  };
   return {
     item,
     detail: exposed,
+    stopAs,
     owner,
     snapshot: JSON.stringify(snap),
     origin: originKey(origin),
     proposals,
   };
+}
+
+type TimerStop = "missing" | "forbidden" | "unavailable" | "changed" |
+  { status: "stopped"; receipt: ReturnType<typeof cancelTimerReceipt> };
+
+export async function stopConsoleTimer(
+  env: Env, s: BrainStore, outbox: Pick<Outbox, "notify" | "notice">,
+  viewer: ConnectorViewer, id: string, etag: string, retry = true,
+): Promise<TimerStop> {
+  if (viewer.entry?.issuer !== "web" || viewer.tenant !== s.scope().tenant) return "missing";
+  const view = await consoleTimer(env, s, viewer, id, true);
+  if (view === "unavailable") return view;
+  if (!view) return "missing";
+  const { stopAs } = view;
+  if (!stopAs) return "forbidden";
+  if (!(await registry(env).hasWebMember(viewer.tenant, viewer.entry.subject))) return "missing";
+  if (viewer.linked && !(await linkIsCurrent(env, viewer))) return "missing";
+  if (stopAs === "admin" && !(await liveViewerAdmin(env, viewer))) return "forbidden";
+  const attribution = stopAs === "admin" ? adminAttribution(viewer, viewer.entry) : actingFor(viewer, viewer.linked!.entry);
+  const outcome = s.transaction(() => {
+    const snapshot = timerSnapshot(s, id);
+    if (!snapshot || JSON.stringify(snapshot) !== view.snapshot) return "raced" as const;
+    if (!view.detail.can.stop) return { status: "stopped" as const, receipt: { ok: true as const, cancelled: false } };
+    if (view.detail.etag !== etag) return "changed" as const;
+    const receipt = cancelTimerReceipt(s, id);
+    if (receipt.cancelled) {
+      s.audit("(console)", "timer.stopped", { timer: id, via: "web", role: stopAs, ...attribution });
+      if (snapshot.target) {
+        const session = snapshot.row.session_id ?? crypto.randomUUID();
+        if (!snapshot.row.session_id) s.sql.exec(
+          "INSERT INTO sessions(id,session_key,target,created_at,updated_at) VALUES(?,?,?,?,?)",
+          session, snapshot.row.session_key, snapshot.target, Date.now(), Date.now(),
+        );
+        const notice = stopAs === "admin" ? "timerStoppedByWebAdmin" : "timerStoppedByWebSetter";
+        outbox.notify("console-timer-stop:" + id + ":" + snapshot.row.created_at, session, null,
+          outbox.notice(notice, session), undefined, { target: snapshot.target });
+      }
+    }
+    return { status: "stopped" as const, receipt };
+  });
+  if (outcome !== "raced") return outcome;
+  return retry ? stopConsoleTimer(env, s, outbox, viewer, id, etag, false) : "changed";
 }
 
 export type TimerResumeInput = { id: string; itemRef: string; version: string; key: string };

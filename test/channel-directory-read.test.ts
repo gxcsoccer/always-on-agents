@@ -1,5 +1,5 @@
 import { consoleTimer } from "../src/brain/console-timer";
-import {delivered, noticeIdem, pendings, CONFIRM_FOR_MS} from "../src/brain/reminder-confirm";
+import {cancelTimer, delivered, noticeIdem, pendings, CONFIRM_FOR_MS} from "../src/brain/reminder-confirm";
 import { env, exports } from "cloudflare:workers";
 import { createExecutionContext, runInDurableObject, waitOnExecutionContext } from "cloudflare:test";
 import worker from "../src/index";
@@ -2265,6 +2265,73 @@ it("shows only this timer's recent recorded firings, once per native turn, withi
     expect(await consoleTimer(env, store, { ...view, tenant:"another-tenant" }, "repeat", true)).toBeUndefined();
   });
 });
+
+it.each(["setter", "peer", "admin", "suspended", "removed"] as const)(
+  "stops a visible timer through the web session under current %s standing", async role => {
+    const chat = "oc_web_stop_"+role, scope = group(chat), id = "timer-"+role;
+    const url = "https://agent.test/v1/web/agents/"+tenant;
+    const target = JSON.stringify({connector:"feishu", address:{app_id:app, chat_id:chat}});
+    const brain = env.BRAIN.getByName(scope);
+    const cookie = await directoryWebSession(role !== "admin");
+    const setter = role === "peer" ? "ou_other" : member.subject;
+    const d = {connector:"feishu",origin:{app_id:app,tenant_key:org},person:setter,place:target,
+      repos:[], grants:[], made_from:[], created_at:1};
+    await runInDurableObject(brain,(_i,state)=>{
+      const s = new BrainStore(state);
+      s.sql.exec("INSERT INTO sessions(id,session_key,target,created_at,updated_at) VALUES('home','chat',?,1,1)",target);
+      for (const timer of [id, "chat-control"]) {
+        s.sql.exec("INSERT INTO timers(id,due_at,every_s,note,status,created_at,session_key,delegation) VALUES(?,9999999999999,3600,'提醒','active',1,'chat',?)",timer,JSON.stringify(d));
+        s.sql.exec("INSERT INTO timer_where(timer_id,target) VALUES(?,?)",timer,target);
+      }
+    });
+    await reg.indexConsoleTimers(scope,[id],true);
+    const [row] = await reg.consoleTimerCandidates(tenant,"");
+    provider(()=>members(1));
+    await reg.setConnectorAdmins(tenant,role === "admin" ? [web] : []);
+    const detail = () => get("workflows/"+row.ref,cookie,true);
+    const first = await detail();
+    expect(first.status).toBe(200);
+    const current = await first.json<{etag:string;can:{stop:boolean}}>();
+    expect(current.can.stop).toBe(role !== "peer");
+    const stop = (etag:string,ref=row.ref,csrf=true) => exports.default.fetch(new Request(url+"/timers/"+ref+"/stop",{
+      method:"POST",headers:{...cookie,Origin:"https://agent.test","Content-Type":"application/json",...(csrf && {"X-AOA-Web":"1"})},
+      body:JSON.stringify({etag}),
+    }));
+    expect((await stop(current.etag,row.ref,false)).status).toBe(403);
+    if (role === "suspended") provider(()=>members(1),[],undefined,()=>yes({
+      user:{open_id:member.subject, tenant_key:org, name:"测试成员", status:{is_activated:false,is_resigned:true}},
+    }));
+    if (role === "removed") provider(()=>members(0));
+    if (role === "peer" || role === "removed" || role === "suspended") {
+      expect((await stop(current.etag)).status).toBe(role === "peer" ? 403 : 404);
+      return;
+    }
+    // An index entry in another tenant cannot be resolved under this session.
+    const other = tenant+"-foreign:chat:elsewhere";
+    await reg.indexConsoleTimers(other,[id],true);
+    const [foreign] = await reg.consoleTimerCandidates(tenant+"-foreign","");
+    const hidden = await stop(current.etag,foreign.ref), unknown = await stop(current.etag,"0".repeat(64));
+    expect(hidden.status).toBe(404);
+    expect(unknown.status).toBe(404);
+    expect(await hidden.json()).toEqual(await unknown.json());
+    expect((await stop("0".repeat(64))).status).toBe(409);
+    const control = await runInDurableObject(brain, (_i,state) => {
+      const store = new BrainStore(state);
+      return [cancelTimer(store,"chat-control"),cancelTimer(store,"chat-control")];
+    });
+    for (const cancelled of control) {
+      const response = await stop(current.etag);
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({status:"stopped",receipt:{ok:true,cancelled}});
+    }
+    expect(await (await detail()).json()).toMatchObject({status:"stopped",can:{stop:false}});
+    await runInDurableObject(brain, (_i,state)=>{
+      const s = new BrainStore(state);
+      expect(s.rows<{detail:string}>("SELECT detail FROM audit WHERE action='timer.stopped'").map(r=>JSON.parse(r.detail))).toEqual([
+        expect.objectContaining({timer:id,via:"web",role,actor:web})]);
+      expect(s.rows<{target:string}>("SELECT target FROM outbox WHERE idem LIKE 'console-timer-stop:%'")).toEqual([{target}]);
+    });
+  },15000);
 
 it("lists existing timers, verifies the original place, and resumes just the setter's chosen repository", async () => {
   const chat="oc_fixture_timer_read", owner=group(chat), brain=env.BRAIN.getByName(owner);

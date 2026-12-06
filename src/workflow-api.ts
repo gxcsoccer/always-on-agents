@@ -53,6 +53,22 @@ function encodeCursor(p: Position) {
     .replaceAll("/", "_")
     .replace(/=+$/, "");
 }
+export async function stopTimerApi(request: Request, viewer: ConnectorViewer, env: Env, ref: string) {
+  if (!/^[a-f0-9]{64}$/.test(ref) || viewer.entry?.issuer !== "web") return invisible();
+  if (request.method !== "POST") return apiError(405,"method_not_allowed","Use POST.");
+  const body = await request.json().catch(() => null);
+  if (!body || typeof body !== "object" || !("etag" in body) || typeof body.etag !== "string" || !/^[a-f0-9]{64}$/.test(body.etag) || Object.keys(body).length !== 1)
+    return apiError(400,"invalid_request","Supply the timer's etag.");
+  const [candidate] = await registry(env).consoleTimerCandidates(viewer.tenant,ref,true);
+  if (!candidate) return invisible();
+  const outcome = await env.BRAIN.getByName(candidate.scope).consoleStopTimer(viewer, candidate.timer, body.etag);
+  if (outcome === "missing") return invisible();
+  if (outcome === "forbidden") return apiError(403,"forbidden","Only the setter or an agent admin can stop this timer.");
+  if (outcome === "unavailable") return apiError(503,"temporarily_unavailable","Group membership could not be verified.");
+  if (outcome === "changed") return apiError(409,"version_mismatch","The timer changed. Read it again.");
+  return apiJson(outcome);
+}
+
 export async function workflowsApi(
   request: Request,
   url: URL,
