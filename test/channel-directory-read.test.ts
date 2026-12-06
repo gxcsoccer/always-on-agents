@@ -783,6 +783,39 @@ function namedGroups(calls: string[] = []) {
   );
 }
 
+it.each(["recent", "search"])(
+  "distinguishes a provider refusal from the viewer's own quota in %s",
+  async (view) => {
+    await seen("oc_throttled");
+    const calls: string[] = [],
+      path = "places?view=" + view;
+    provider(() => new Response(null, { status: 429 }), calls);
+    const proof = await get(path);
+    expect(calls.some((p) => p.endsWith("/members"))).toBe(true);
+    expect([proof.status, await proof.json(), proof.headers.get("Retry-After")]).toEqual([
+      429,
+      { error: "directory_proof_limited" },
+      "10",
+    ]);
+
+    await runInDurableObject(reg, (_i, s) => {
+      const now = Date.now(),
+        quota = new DirectoryQuota(s.storage.sql);
+      s.storage.sql.exec("DELETE FROM directory_quota WHERE tenant=? AND kind='start'", tenant);
+      for (let i = 0; i < 6; i++)
+        expect(quota.start(tenant, entryKey(member), now - 8000 + i * 1000)).toBe(true);
+    });
+    calls.length = 0;
+    const admission = await get(path);
+    expect(calls).toEqual([]);
+    expect([admission.status, await admission.json(), admission.headers.get("Retry-After")]).toEqual([
+      429,
+      { error: "directory_viewer_quota" },
+      "10",
+    ]);
+  },
+);
+
 it("returns five recent channel buckets in one read and rechecks only the newest eligible groups", async () => {
   await dm();
   await seen("oc_old", member, 50);
@@ -891,7 +924,7 @@ it("rechecks a formerly oversized group after its ten-minute exclusion expires",
   expect(calls.some((path) => path.includes("oc_large"))).toBe(false);
   await runInDurableObject(reg, (_i, s) => {
     s.storage.sql.exec(
-      "UPDATE directory_excluded SET expires=? WHERE place IN (SELECT place FROM directory_places WHERE owner=?)",
+      "UPDATE directory_view_denials SET expires=? WHERE place IN (SELECT place FROM directory_places WHERE owner=?)",
       Date.now() - 1,
       group("oc_large"),
     );
@@ -900,6 +933,187 @@ it("rechecks a formerly oversized group after its ten-minute exclusion expires",
   expect(await (await get(path)).text()).toBe(first);
   expect(calls.some((path) => path.includes("oc_large"))).toBe(true);
 }, 15000);
+
+it.each(["large", "absent"] as const)(
+  "isolates %s exclusions from another reader, a third party's membership event and their first message",
+  async (reason) => {
+    await reg.setConnectorAdmins(tenant, []);
+    await seen("oc_hidden", member, 300);
+    const cookie = await directoryWebSession(true);
+    const calls: string[] = [];
+    provider(
+      (url) => members(reason === "large" && url.pathname.includes("oc_hidden/") ? 101 : 2),
+      calls,
+      (url) =>
+        url.pathname.endsWith("/is_in_chat")
+          ? yes({ is_in_chat: reason !== "absent" || !url.pathname.includes("oc_hidden/") })
+          : yes({ external: false, tenant_key: org, name: "群-" + url.pathname.split("/").at(-1) }),
+    );
+    // The other primary viewer's legacy read writes its group-wide exclusion.
+    const other = await get("places", cookie, true);
+    expect(other.status).toBe(200);
+    expect((await other.json<Page<Place>>()).items).toEqual([]);
+    await seen("oc_a", member, 200);
+    await seen("oc_b", member, 100);
+    calls.length = 0;
+    const path = "places?view=recent";
+    const cold = await (await get(path)).json<RecentPlaces>();
+    expect(cold.channels[0].items.map((row) => row.name)).toEqual(["群-oc_a"]);
+    expect(calls.some((p) => p.includes("oc_hidden"))).toBe(true);
+    calls.length = 0;
+    const stable = await (await get(path)).text();
+    expect((JSON.parse(stable) as RecentPlaces).channels[0].items.map((row) => row.name)).toEqual([
+      "群-oc_a",
+      "群-oc_b",
+    ]);
+    await reg.directoryMembership(group("oc_hidden"), realm, "joined", ["ou_joiner"], Date.now());
+    expect(await (await get(path)).text()).toBe(stable);
+    await seen("oc_hidden", { ...member, subject: "ou_writer" }, Date.now());
+    expect(await (await get(path)).text()).toBe(stable);
+    expect(calls.some((p) => p.includes("oc_hidden"))).toBe(false);
+  },
+  15000,
+);
+
+it.each(["recent", "search"])(
+  "discards the entire %s view when the linked identity is unlinked during group proof",
+  async (view) => {
+    await reg.setConnectorAdmins(tenant, []);
+    const cookie = await directoryWebSession(true);
+    await dm(web);
+    await seen("oc_unlinked");
+    const outcomes: number[] = [];
+    provider(async () => {
+      const result = await env.REGISTRY.getByName("global").personLinkWeb(tenant, token, {
+        kind: "unlink", generation: 1,
+      });
+      outcomes.push(result.status);
+      return members(2);
+    });
+    const result = await get("places?view=" + view, cookie, true);
+    expect(outcomes).toEqual([200]);
+    expect([result.status, await result.text()]).toEqual([404, '{"error":"unavailable"}']);
+  },
+);
+
+it("returns verified neighbors while retrying an unknown group twice, then continues beyond it", async () => {
+  for (const id of ["oc_one", "oc_two", "oc_three"]) await seen(id);
+  const [unknown, middle, last] = await runInDurableObject(reg, (_i, s) =>
+    s.storage.sql
+      .exec<{ owner: string }>("SELECT owner FROM directory_places WHERE tenant=? ORDER BY place", tenant)
+      .toArray()
+      .map((row) => row.owner.split(":").at(-1)!),
+  );
+  const calls: string[] = [];
+  provider(
+    () => members(2),
+    calls,
+    (url) =>
+      url.pathname.includes(unknown)
+        ? new Response(null, { status: 503 })
+        : url.pathname.endsWith("/is_in_chat")
+          ? yes({ is_in_chat: true })
+          : yes({ external: false, tenant_key: org, name: "群-" + url.pathname.split("/").at(-1) }),
+  );
+  const path = "places?view=search&channel=feishu_group";
+  for (const step of ["", "&continue=1"]) {
+    calls.length = 0;
+    const page = await (await get(path + step)).json<PlaceSearch>();
+    expect(page.incomplete).toBe(true);
+    expect(page.items.map((row) => row.name)).toEqual(["群-" + middle]);
+    expect(calls.some((p) => p.includes(unknown))).toBe(true);
+  }
+  calls.length = 0;
+  const advanced = await (await get(path + "&continue=1")).json<PlaceSearch>();
+  expect(advanced.incomplete).toBeUndefined();
+  expect(advanced.items.map((row) => row.name)).toEqual(["群-" + last]);
+  expect(calls.every((p) => p.includes(last))).toBe(true);
+  await seen(unknown, member, Date.now());
+  const recent = await (await get("places?view=recent")).json<RecentPlaces>();
+  expect(recent.incomplete).toBe(true);
+  expect(recent.channels[0].items.every((row) => row.name !== "群-" + unknown)).toBe(true);
+}, 15000);
+
+function recentProvider(calls: string[], unavailable: boolean) {
+  provider(
+    () => members(2),
+    calls,
+    (url) =>
+      unavailable && url.pathname.endsWith("/oc_unconfirmed")
+        ? new Response(null, { status: 503 })
+        : url.pathname.endsWith("/is_in_chat")
+          ? yes({ is_in_chat: true })
+          : yes({ external: false, tenant_key: org, name: "群-" + url.pathname.split("/").at(-1) }),
+  );
+}
+it("frees a linked viewer's only recent slot on the third read and isolates the cooldown from other readers and events", async () => {
+  await reg.setConnectorAdmins(tenant, []);
+  await seen("oc_unconfirmed", member, 200);
+  await seen("oc_visible", member, 100);
+  const cookie = await directoryWebSession(true),
+    calls: string[] = [];
+  const recent = () => get("places?view=recent", cookie, true);
+  recentProvider(calls, true);
+  for (let i = 0; i < 2; i++) {
+    calls.length = 0;
+    const page = await (await recent()).json<RecentPlaces>();
+    expect(page.incomplete).toBe(true);
+    expect(page.channels[0].items).toEqual([]);
+    expect(calls.some((path) => path.includes("oc_unconfirmed"))).toBe(true);
+  }
+  calls.length = 0;
+  const stable = await (await recent()).text();
+  const page = JSON.parse(stable) as RecentPlaces;
+  expect(page.incomplete).toBe(true);
+  expect(page.channels[0].items.map((row) => row.name)).toEqual(["群-oc_visible"]);
+  expect(calls.some((path) => path.includes("oc_unconfirmed"))).toBe(false);
+  calls.length = 0;
+  // This Bearer reader has a different primary identity, even though it shares a seat.
+  recentProvider(calls, false);
+  const independent = await (await get("places?view=recent")).json<RecentPlaces>();
+  expect(independent.incomplete).toBeUndefined();
+  expect(independent.channels[0].items.map((row) => row.name)).toContain("群-oc_unconfirmed");
+  expect(calls.some((path) => path.includes("oc_unconfirmed"))).toBe(true);
+  calls.length = 0;
+  await reg.directoryMembership(group("oc_unconfirmed"), realm, "joined", ["ou_joiner"], Date.now());
+  expect(await (await recent()).text()).toBe(stable);
+  await seen("oc_unconfirmed", { ...member, subject: "ou_writer" }, Date.now());
+  expect(await (await recent()).text()).toBe(stable);
+  expect(calls.some((path) => path.includes("oc_unconfirmed"))).toBe(false);
+}, 20000);
+
+it.each(["search", "presence", "expiry"])(
+  "rechecks a cooled recent place after %s",
+  async (recovery) => {
+    await seen("oc_unconfirmed", member, 200);
+    const calls: string[] = [];
+    recentProvider(calls, true);
+    for (let i = 0; i < 2; i++)
+      expect((await (await get("places?view=recent")).json<RecentPlaces>()).incomplete).toBe(true);
+    calls.length = 0;
+    recentProvider(calls, false);
+    if (recovery === "search") {
+      const search = await (await get("places?view=search&channel=feishu_group")).json<PlaceSearch>();
+      expect(search.items.map((row) => row.name)).toEqual(["群-oc_unconfirmed"]);
+    } else if (recovery === "presence") {
+      await seen("oc_unconfirmed", member, Date.now());
+    } else {
+      await runInDurableObject(reg, (_i, s) => {
+        s.storage.sql.exec(
+          "UPDATE directory_recent_unknowns SET expires=? WHERE tenant=?",
+          Date.now() - 1,
+          tenant,
+        );
+      });
+    }
+    calls.length = 0;
+    const fresh = await (await get("places?view=recent")).json<RecentPlaces>();
+    expect(fresh.channels[0].items.map((row) => row.name)).toEqual(["群-oc_unconfirmed"]);
+    expect(fresh.incomplete).toBeUndefined();
+    expect(calls.some((path) => path.includes("oc_unconfirmed"))).toBe(true);
+  },
+  15000,
+);
 
 it("orders recent groups by this viewer's activity even before a denial exists", async () => {
   await seen("oc_a", member, 100);

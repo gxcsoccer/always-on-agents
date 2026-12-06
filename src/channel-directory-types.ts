@@ -38,6 +38,7 @@ export const placeChannels = [
   "web",
 ] as const satisfies readonly Place["channel"][];
 export type RecentPlaces = {
+  incomplete?: true;
   channels: { channel: Place["channel"]; items: Place[]; total: number | null }[];
   notices: ["large_groups_omitted"];
 };

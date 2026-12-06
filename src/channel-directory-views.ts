@@ -10,7 +10,7 @@ import type {
 } from "./channel-directory-pages";
 import { placeChannels, type Place, type RecentPlaces, type PlaceSearch } from "./channel-directory-types";
 
-type Proof = { visibility: boolean | "unknown"; name: string; exclude?: "large" | "absent" };
+type Proof = { visibility: boolean | "unknown"; name: string };
 type Result = { status: 200; body: RecentPlaces | PlaceSearch } | { status: 404; body: { error: string } };
 type Row = { audience: Audience; child: string; channel: Place["channel"]; name: string; at: number | null };
 type Request = {
@@ -104,27 +104,36 @@ export async function directoryView({
       rows.push(row);
   };
   let next = end;
+  let firstRetry: Position | undefined;
+  const unknowns: Record<string, number> = {};
+  let incomplete = false;
   for (const a of window) {
     const proof = proofs.get(a.place)!;
     const live = audiences("", 1, undefined, a.place)[0];
     const visible = live?.revision === a.revision && proof.visibility === true;
-    if (live?.revision === a.revision && proof.exclude) index.exclude(a.place, a.revision, proof.exclude);
+    if (a.channel === "feishu_group" && live?.revision === a.revision && live.activity === a.activity) {
+      if (proof.visibility !== "unknown") index.clearRecentUnknown(tenant, person, gen, a.place);
+      else if (recent) index.recordRecentUnknown(tenant, person, viewer.linked?.entry, gen, a.place);
+    }
     if (!visible) {
       if (
         live?.revision === a.revision &&
         a.channel === "feishu_group" &&
         proof.visibility === false &&
-        live.activity === a.activity &&
-        !proof.exclude
+        live.activity === a.activity
       )
         index.denyForViewer(tenant, person, viewer.linked?.entry, gen, a.place);
       if (live?.revision !== a.revision || proof.visibility === false) pages.revoke(tenant, person, a.place);
       if (replay) return miss();
       if (a.channel === "feishu_group" && proof.visibility === "unknown") {
+        incomplete = true;
         if (recent) continue;
-        // Retry this group on explicit continuation. A temporary failure cannot skip it.
-        if (next.finished) next = p;
-        break;
+        // Keep the earliest retry position, but still return later groups proven in this window.
+        const attempts = (p.unknowns?.[a.place] ?? 0) + 1;
+        if (attempts < 2) {
+          unknowns[a.place] = attempts;
+          firstRetry ??= next.finished ? p : next;
+        }
       }
       if (a.channel === "feishu_group") next = { parent: a.place, inside: false, key: null };
       continue;
@@ -186,11 +195,12 @@ export async function directoryView({
           };
         }),
         notices: notices(),
+        ...((incomplete || index.hasRecentCooldown(tenant, person, gen)) && { incomplete: true }),
       },
     };
   }
   if (replay && rows.length !== replay.length) return miss();
-  if (!replay) pages.refresh(tenant, person, gen, q, next);
+  if (!replay) pages.refresh(tenant, person, gen, q, firstRetry ? { ...firstRetry, unknowns } : next);
   const extra = rows.slice(q.limit);
   let nextCursor: string | undefined;
   if (extra.length) {
@@ -207,6 +217,7 @@ export async function directoryView({
       items: rows.slice(0, q.limit).map(place),
       ...(nextCursor && { nextCursor }),
       canContinue: external(q.channel),
+      ...(incomplete && { incomplete: true }),
       notices: notices(),
     },
   };

@@ -14,7 +14,13 @@ export type DirectoryQuery = {
   term?: string;
   advance?: boolean;
 };
-export type Position = { parent: string; key: string | null; inside: boolean; finished?: boolean };
+export type Position = {
+  parent: string;
+  key: string | null;
+  inside: boolean;
+  finished?: boolean;
+  unknowns?: Record<string, number>;
+};
 export type DirectorySnapshot = {
   places: number;
   bindings: number;

@@ -32,7 +32,7 @@ const limited = (error: "directory_viewer_quota" | "directory_proof_limited"): P
 const unavailable = (): PageReply => ({ status: 503, body: { error: "temporarily_unavailable" } });
 type Candidate = { key: string; source?: { version: string; repo: string }; binding?: OwnerSummary };
 type Segment = { a: Audience; candidates: Candidate[]; more: boolean };
-type Proof = { visibility: PlaceVisibility; name: string; exclude?: "large" | "absent" };
+type Proof = { visibility: PlaceVisibility; name: string; unverified?: true; exclude?: "large" | "absent" };
 const ok = (
   items: (Place | BindingSummary)[],
   nextCursor: string | null,
@@ -183,6 +183,7 @@ export class DirectoryReads {
       const unknown = !state || state === "unknown";
       return {
         visibility: requireInternal && unknown && !absent ? "unknown" : state !== "external" && !absent,
+        ...(unknown && !absent && { unverified: true as const }),
         ...(absent && { exclude: "absent" as const }),
         name: state === "internal" ? named.name || "飞书群" : "飞书群",
       };
@@ -305,6 +306,8 @@ export class DirectoryReads {
           revision: number;
         }>("SELECT revision FROM directory_places WHERE place=? AND active=1", a.place)
         .toArray()[0];
+      if (live?.revision === a.revision && a.channel === "feishu_group" && proof.visibility !== "unknown" && !proof.unverified)
+        this.index.clearRecentUnknown(tenant, person, gen, a.place);
       if (live?.revision === a.revision && proof.exclude)
         this.index.exclude(a.place,a.revision,proof.exclude);
       const allowed = live?.revision === a.revision && proof.visibility === true;
