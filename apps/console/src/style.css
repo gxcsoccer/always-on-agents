@@ -60,19 +60,16 @@ small,
   position: relative;
   margin-top: -5vh;
 }
-.brand-mark,
-.single img {
+.brand-mark {
   width: 44px;
   height: 44px;
   object-fit: contain;
   margin-bottom: 20px;
 }
-.signin h1,
-.single h1 {
+.signin h1 {
   margin-bottom: 12px;
 }
-.signin p,
-.single p {
+.signin p {
   color: var(--aoa-secondary);
   font: var(--aoa-type-prose);
 }
@@ -1519,3 +1516,6 @@ blockquote {
 .place-loading i { display: block; height: var(--aoa-space-3); width: min(30%, var(--aoa-layout-time-col)); background: var(--aoa-hover); border-radius: var(--aoa-radius-row); }
 
 .place-loading i + i { width: min(85%, var(--aoa-layout-input-max)); height: var(--aoa-space-10); }
+
+.aoa .missing-return { color: var(--aoa-secondary); font: var(--aoa-type-body); text-decoration: none; }
+.aoa .missing-return:hover { color: var(--aoa-ink); text-decoration: underline; }

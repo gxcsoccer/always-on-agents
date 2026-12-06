@@ -49,7 +49,7 @@ const server = createServer(async (req, res) => {
 await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
 
 async function walk(origin, captures, baseline) {
-  const task = await taskSpace(baseline ? "旧版控件对照" : "工作台控件验收"), page = task.page("p1");
+  const task = await taskSpace((baseline ? "旧版控件对照 " : "工作台控件验收 ") + origin.split(":").at(-1)), page = task.page("p1");
   const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
   const assert = (ok, label) => { if (!baseline && !ok) throw Error(label); };
   const snapshot = async (name, w, theme) => {
@@ -70,7 +70,16 @@ async function walk(origin, captures, baseline) {
       await page.goto(root+"/"+path);
       await title(name);
     }
+    await page.goto(root+"?place=removed");
+    await page.waitForSelector('main h1:text-is("找不到这个页面")');
+    const missing = await page.evaluate(() => {
+      const link = document.querySelector("main .missing-return"), page = link.closest(".template-page");
+      return !!document.querySelector("main .workspace-toolbar") && parseFloat(getComputedStyle(page).paddingLeft) >= 16 &&
+        getComputedStyle(link).textDecorationLine === "none" && link.pathname === "/a/acme";
+    });
+    assert(missing, "A stale conversation link keeps workspace navigation and padded recovery content");
     await page.goto(root+"/settings/github?tab=members");
+    await page.waitForSelector('main p:text-is("查看 Acme 在仓库里可以做哪些事。")');
     await page.waitForSelector('text=release-reviewer');
     const grants = await page.evaluate(() => document.querySelector("main").innerText);
     assert(grants.includes("群成员") && !grants.includes("ou_fixture"), "Member subjects must not appear in authorization rows");

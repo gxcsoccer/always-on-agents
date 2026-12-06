@@ -1,6 +1,7 @@
+import { zhText } from "./zh-text";
 import { Action } from "./ui/controls";
 import { navigationScope, returnToWork, settingsOrigin } from "./settings-navigation";
-import { MissingPage } from "./MissingPage";
+import { MissingPage, MissingReturn, missingTitle, missingSummary } from "./MissingPage";
 import { workspacePageAgent, matchConsoleRoute } from "../../../src/web/console-routes";
 import { useWorkBadge } from "./use-work-badge";
 import type { PlaceSearch, PlacesPage, RecentPlaces } from "../../../src/channel-directory-types";
@@ -314,7 +315,7 @@ function Conversation({
             askedHere={messages.some(message => message.author === "person" && sameRun(message.run, target))}
             context={(() => {
               const message = messages.filter(m => m.author === "agent" && sameRun(m.run, target)).at(-1);
-              return message ? agent.name + "的回复 · " + new Date(message.at).toLocaleTimeString("zh-CN", {hour:"2-digit",minute:"2-digit",hour12:false}) : undefined;
+              return message ? zhText(agent.name, "的回复 · ") + new Date(message.at).toLocaleTimeString("zh-CN", {hour:"2-digit",minute:"2-digit",hour12:false}) : undefined;
             })()}
             openRepository={(repository) => openRepository(target, repository)}
             onRead={updateRun}
@@ -666,8 +667,10 @@ export function App() {
               {error}
             </p>
           )}
-          {missingAgent && agent ? (
-            <section className="page"><MissingPage workspace={agent.id} /></section>
+          {agent && (missingAgent || (scopedList && group.lost)) ? (
+            <ListPage headline={missingTitle} summary={missingSummary} toolbar={scopedList ? { navigation } : undefined}>
+              <MissingReturn workspace={agent.id} />
+            </ListPage>
           ) : agent && scopedList ? (
             <ListPage headline={group.ready ? (worksPage ? "工作" : "工作流") : null}
               toolbar={{
@@ -678,7 +681,7 @@ export function App() {
               detail={groupRun?.run && <RunDetails agent={agent.id} target={groupRun.run} works={[]} context={groupRun.title}
                   close={() => navigate(group.path("works", undefined, group.cursor))}
                   onExpired={refreshIdentity} now={Date.now()} />}>
-              {group.lost ? <MissingPage workspace={agent.id} /> : group.failure ? (
+              {group.failure ? (
                 <p role="alert">暂时无法读取群内记录。 <DirectoryRetry read={group.failure} /></p>
               ) : !group.ready ? <PlaceLoading /> : <>
                 <GroupListRows list={group} section={worksPage ? "works" : "workflows"} navigate={navigate} />

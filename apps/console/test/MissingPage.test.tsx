@@ -42,8 +42,8 @@ it.each(["member", "other", "anonymous"])("resolves missing pages after retry fo
     await act(async () => complete(viewer === "anonymous" ? Response.json({}, {status:401}) :
       Response.json({email:"sample@example.invalid",agents:viewer === "member" ?
         [{id:"acme",name:"Acme",role:"member",chat_channels:[]}] : []})));
-    expect(host.querySelector(".single h1")?.textContent).toBe("找不到这个页面");
-    expect(host.querySelector("main .single a")?.getAttribute("href")).toBe(viewer === "member" ? "/a/acme" : "/");
+    expect(host.querySelector(".template-head h1")?.textContent).toBe("找不到这个页面");
+    expect(host.querySelector("main .missing-return")?.getAttribute("href")).toBe(viewer === "member" ? "/a/acme" : "/");
     if (viewer !== "member") expect(http.mock.calls.every(([url]) => url.endsWith("/session"))).toBe(true);
   } finally {
     await act(async () => root.unmount());

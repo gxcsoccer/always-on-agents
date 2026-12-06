@@ -1,3 +1,4 @@
+import { zhText } from "./zh-text";
 import { Action, TextLink, Input } from "./ui/controls";
 import type { WebIdentityResponse } from "../../../src/person-identity";
 import { useEffect, useRef, useState } from "react";
@@ -81,7 +82,7 @@ export function MyAuthorizations({
       />
     );
   return (
-    <FormPage aria-labelledby="workspace-title" summary={name + "以你的名义使用 GitHub 时，会用到这里的授权。"} contentClassName="access-page">
+    <FormPage aria-labelledby="workspace-title" summary={zhText(name, "以你的名义使用 GitHub 时，会用到这里的授权。")} contentClassName="access-page">
       {identity.status === 503 ||
       (list.status === 503 &&
         (list.error === "chat_verification_unavailable" || identity.data?.link?.state === "linked")) ? (
@@ -128,7 +129,7 @@ export function MyAuthorizations({
           ) : identity.data?.link?.state === "linked" ? (
             <PanelRow
               title="你现在没有 GitHub 授权"
-              description={"需要时，" + name + "会在" + channel + "里给你一张授权卡片。"}
+              description={zhText("需要时，", name, "会在", channel, "里给你一张授权卡片。")}
             />
           ) : !identity.error &&
             identity.data?.linking === "available" &&
@@ -233,7 +234,7 @@ function AuthorizationDetail({ name, agent, id, onExpired, navigate }: Props & {
             title={receipt.pending ? "正在通知受影响的工作" : "撤销已完成"}
             description={
               <>
-                {receipt.pending ? "部分工作尚未确认暂停。" : name + "已停止使用这项授权。"}
+                {receipt.pending ? "部分工作尚未确认暂停。" : zhText(name, "已停止使用这项授权。")}
                 {receipt.affects.hasHiddenDependents && <><br />{hiddenImpactNote}</>}
               </>
             }
@@ -296,7 +297,7 @@ function AuthorizationDetail({ name, agent, id, onExpired, navigate }: Props & {
             <AlertDialog.Content className="aoa-dialog access-confirm">
               <AlertDialog.Title>撤销这项 GitHub 授权？</AlertDialog.Title>
               <AlertDialog.Description>
-                {name}将停止使用
+                {zhText(name, "将停止使用")}
                 {attempt?.record.authorization.providerLogin
                   ? " " + attempt.record.authorization.providerLogin + " "
                   : "你的 GitHub 账号"}
@@ -371,7 +372,7 @@ export function GitHubSettings({
   const canView = first.data?.can?.viewMembers === true;
   return (
     <FormPage aria-labelledby="workspace-title"
-      summary={"查看" + name + "在仓库里可以做哪些事。"}
+      summary={zhText("查看", name, "在仓库里可以做哪些事。")}
       contentClassName="access-page"
       beforeHead={params.has("turn") && params.has("scope") && (
         <Action

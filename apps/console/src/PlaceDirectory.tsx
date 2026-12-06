@@ -254,7 +254,7 @@ export function PlaceView({
   const place = data?.place;
   if (renderGroup && !cursor) {
     if (!placeId || read.status === 403 || read.status === 404 || (data && !place))
-      return <MissingPage workspace={agent} />;
+      return <MissingPage workspace={agent} navigation={navigation} />;
     if (!data && !read.status) return <PlaceLoading />;
   }
   if (place?.channel === "feishu_group" && renderGroup) return renderGroup(place);

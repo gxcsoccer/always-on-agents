@@ -1,3 +1,4 @@
+import { zhText } from "./zh-text";
 import "./ChatIdentityPanel.css";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
@@ -274,11 +275,11 @@ export function ChatIdentityPanel({
         )}
         {view.state === "waiting" && (
           <div className="identity-step">
-            <h3 ref={codeHeading} tabIndex={-1}>{view.code ? "把关联码发给" + name : waiting}</h3>
+            <h3 ref={codeHeading} tabIndex={-1}>{view.code ? zhText("把关联码发给", name) : waiting}</h3>
             <p>
               {view.code
-                ? "在" + channel + "里打开和" + name + "的一对一聊天，发送下面的关联码，再按提示回复「确认」。"
-                : "如果已发送关联码，请在和" + name + "的私聊中确认。获取新码后，旧码会失效。"}
+                ? zhText("在", channel, "里打开和", name, "的一对一聊天，发送下面的关联码，再按提示回复「确认」。")
+                : zhText("如果已发送关联码，请在和", name, "的私聊中确认。获取新码后，旧码会失效。")}
             </p>
             {view.code && view.expires > now && (
               <>
@@ -292,7 +293,7 @@ export function ChatIdentityPanel({
                   </Button>
                 </div>
                 {copyResult === "select" && <p role="status">请选中关联码并复制。</p>}
-                <p>只发给{name}，不要发给其他人或群。</p>
+                <p>{zhText("只发给", name, "，不要发给其他人或群。")}</p>
               </>
             )}
             <div className="identity-actions">
