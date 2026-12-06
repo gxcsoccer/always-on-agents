@@ -1,5 +1,5 @@
 import type { RunOutcome, RunReference } from "./run-panel";
-import type { WorkflowItem } from "./workflow-types";
+import type { TimerListItem, WorkflowItem } from "./workflow-types";
 
 export type Place = {
   id: string;
@@ -13,6 +13,10 @@ export type BindingSummary = Readonly<{
   name: string;
   place: Place;
   setter: DirectoryPerson | null;
+  detailRef?: string;
+  schedule?: TimerListItem["schedule"];
+  isSetter?: boolean;
+  read?: TimerListItem["read"];
   standing: "active" | "paused" | "stopped";
   pauseReason?: WorkflowItem["pauseReason"];
   budget?: { dailyTokens: number; usedToday: number };

@@ -28,7 +28,7 @@ import { observeReminder } from "../connectors/github-reminder-authority";
 import { personalProof, readDiscussion, readingIdentity, reminderGrant } from "../connectors/github-read";
 import { standsInChat } from "../connectors/feishu-docs";
 import { firingItemOf, noteFiringItem } from "./basis";
-import { answered, openHere, queueNotice, cancelTimer, confirm as confirmItem, pause as pauseItem, noticeIdem as confirmIdem, openFor as openConfirm, pendingKey, sameItem } from "./reminder-confirm";
+import { answered, pauseNotice, queuePausedStatus, openHere, queueNotice, cancelTimer, confirm as confirmItem, pause as pauseItem, noticeIdem as confirmIdem, openFor as openConfirm, pendingKey, sameItem } from "./reminder-confirm";
 import { type PlatformStanding, UNVERIFIABLE_REQUEST, basisHolds, basisOf, freeze, pinBasis, pinsAt, pinsOf, resolveBasis } from "./basis";
 import { AS_HEARD, type Delegation, type Mark, delegationOf, delegationStands, firingOf, firingStands, markNow, markNowOf, markOf, noteMarks, sayLapsed, sayOnScope, tellOnce, toSync, usedWell, writesStand, keptAnchorsHold } from "./delegation";
 import { standingOfMark } from "./revisions";
@@ -41,6 +41,7 @@ import { pinnedReview, type Worker } from "../workers/types";
 import { chainLevels, scopeName, type Target } from "../events";
 import { type History, readsHistory } from "./history";
 import type { Outbox } from "./outbox";
+import { inputAuthority } from "./turn-runs";
 import { placeOf, type Reminders } from "./reminders";
 import { MAX_LOADED_INDEX, MAX_LOADED_INSTRUCTIONS } from "./prompt";
 import { ItemPaused, NotKnownYet } from "./tasks";
@@ -62,6 +63,7 @@ export const READ_OUTSIDE = "this run has read text from outside through a tool.
 
 /** What a run's tools need from the Brain they are part of. */
 export interface RunToolsHost {
+  timerIndexChanged?(): void;
   readonly env: Env;
   workflow?(event: InboxRow, call: string, words: WorkflowWords): Promise<unknown>;
   /** Tells the registry where this conversation stands on the messages it holds something of, as far as it can now (see syncHolders). */
@@ -321,16 +323,24 @@ export class RunTools {
     if (!d) return;
     // Kept paused (a definite difference): whatever is or is not asked now, it is not read again until confirmed.
     pauseItem(this.#s, timer, paused.repo, paused.why, paused.source);
-    if (openConfirm(this.#s, timer, paused.repo)) return;
+    const already = () => {
+      const n = pauseNotice(this.#s,timer,paused.repo);
+      return !!openConfirm(this.#s,timer,paused.repo) || !!n && (n.delivered || n.status==="sent" || n.neutral && n.status==="pending");
+    };
+    if (already()) return;
     const identity = await readingIdentity(this.#b.env, this.#s.scope(), paused.repo);
     const item = await reminderGrant(this.#b.env, this.#s.scope(), d.origin, d.person, d.place, paused.repo, identity);
-    if (typeof item !== "object") return;
     const firing = this.#b.requests.basis(run.id)[0]?.source_id;
     if (!firing) return;
     this.#s.transaction(() => {
       // (As it stands after those waits: the reminder not called off nor set again, and what it was set with standing.)
-      if (openConfirm(this.#s, timer, paused.repo)) return;
+      if (already()) return;
       if (this.#s.rows<{ status: string }>("SELECT status FROM timers WHERE id = ?", timer)[0]?.status === "cancelled" || delegationOf(this.#s, timer)?.created_at !== d.created_at || delegationStands(this.#s, timer, d.created_at) !== "live") return;
+      if (!d.place) return;
+      if (typeof item !== "object") {
+        queuePausedStatus(this.#s,this.#b.outbox,timer,paused.repo,run.session_id,d.place);
+        return;
+      }
       queueNotice(this.#s, this.#b.outbox, { timer, made: d.created_at, setter: d.person, session_id: run.session_id, place: d.place, item, firing }, paused.why);
     });
   }
@@ -339,6 +349,9 @@ export class RunTools {
     await this.#pauseItem(run, timer, paused).catch(() => undefined);
     const pending = openConfirm(this.#s, timer, paused.repo);
     const status = pending && this.#s.rows<{ status: string }>("SELECT status FROM outbox WHERE idem = ?", confirmIdem(pending.id))[0]?.status;
+    const previous=pauseNotice(this.#s,timer,paused.repo);
+    if (!pending && previous && (previous.delivered || previous.status==="sent" || previous.status==="pending"))
+      return "A fixed status notice is queued or has already reached the original place. Do not send another status or confirmation request. Continue any unaffected items.";
     if (!pending || (!pending.delivered && status !== "pending" && status !== "sent")) {
       return "No notice is queued or known to have been delivered. Give one neutral status line about what could be read. If nothing was read, say the scheduled check could not run. Omit repository and account details and do not ask for confirmation.";
     }
@@ -864,6 +877,10 @@ export class RunTools {
           const asked = this.#b.reminders.asked(run.id);
           const kept = asked ? JSON.stringify({ ...asked, ...(stopAfterReminding && repeat !== null ? { stop_after_reminding: true } : {}) }) : null;
           sql.exec("INSERT INTO timers (id, due_at, every_s, session_key, note, data, created_at, delegation) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", id, Date.now() + delaySeconds * 1_000, repeat, session.session_key, note, kept, Date.now(), made ? JSON.stringify(made) : null);
+          if (this.#s.scope().kind === "user" || this.#s.scope().kind === "chat") {
+            this.#s.setMeta("timer_index_pending:" + id, id);
+            this.#s.setMeta("timer_index_retry", "1");
+          }
           if (probe) sql.exec("INSERT INTO timer_probes(timer,resource) VALUES (?,?)", id, JSON.stringify(probe));
           // (Where word of those messages being taken back is to reach this conversation: told to the registry, owed until it has it.)
           if (made) toSync(this.#s, [...made.made_from, ...(made.writes ?? []).flatMap((each) => each.marks)].map((each) => each.subject));
@@ -871,6 +888,21 @@ export class RunTools {
           // Where it was set: where it speaks when it fires, wherever the conversation has gone by then.
           // (Of a run with no place of its own kept, where its messages go; of one that has none at all, none: it is not thereby one from before.)
           sql.exec("INSERT OR IGNORE INTO timer_where (timer_id, target) SELECT ?1, COALESCE((SELECT target FROM run_place WHERE run_id = ?2), CASE WHEN NOT EXISTS (SELECT 1 FROM run_place WHERE run_id = ?2) THEN (SELECT target FROM sessions WHERE id = ?3) END)", id, run.id, run.session_id);
+          if (!made) {
+            const target=this.#s.rows<{target:string|null}>("SELECT target FROM timer_where WHERE timer_id=?",id)[0]?.target;
+            const place=placeOf(target);
+            const inputs=this.#b.requests.basis(run.id);
+            const creators=inputs.map(e=>place && placeOf(e.reply_to)===place ? inputAuthority({
+              ...e,principal:JSON.parse(e.principal),data:JSON.parse(e.data ?? "{}"),text:e.text ?? undefined,
+              reply_to:e.reply_to ? JSON.parse(e.reply_to) : undefined,
+            },this.#s.scope()).entry : null);
+            if (creators[0] && creators.every(e=>JSON.stringify(e)===JSON.stringify(creators[0])))
+              this.#s.setMeta("timer_creator:"+id,JSON.stringify(creators[0]));
+          }
+          // This exact, system-composed line accompanies the setup confirmation in its original place.
+          const noteLine = this.#b.outbox.notice("timerSetupNote",run.session_id).replace("{note}",()=>note);
+          sql.exec("INSERT INTO setup_disclosures(idem,run_id,target,text) SELECT ?,?,target,? FROM timer_where WHERE timer_id=?",
+            "timer-note:"+id,run.id,noteLine,id);
           // Keep the fallback with the timer so an interrupted tool call returns the same disclosure.
           if (made) {
             const facts: string[] = [];
@@ -888,6 +920,7 @@ export class RunTools {
           }
         });
       }
+      if (this.#s.meta("timer_index_pending:" + id)) this.#b.timerIndexChanged?.();
       // A replayed call set nothing new: it is told when the timer it set fires next, or, if
       // that timer has fired for the last time or been cancelled since, that it will not.
       const stored = this.#s.rows<{ due_at: number; status: string }>("SELECT due_at, status FROM timers WHERE id = ?", id)[0];

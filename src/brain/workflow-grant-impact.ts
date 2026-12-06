@@ -122,6 +122,7 @@ export function pauseGrantDependents(
   revoked: RevokedGrant,
   cleanup: (id: string) => void,
   onPause: (id: string, generation: number, def: Confirmed) => void,
+  onTimerPause: (id:string)=>void,
 ): Affects {
   if (tenant !== s.scope().tenant) throw Error("Grant belongs to a different tenant");
   return storage.transactionSync(() => {
@@ -206,9 +207,10 @@ export function pauseGrantDependents(
       );
       s.sql.exec(
         "UPDATE timers SET status='paused',data=json_set(coalesce(data,'{}'),'$.pauseReason',json(?)) WHERE id=? AND status='active'",
-        JSON.stringify(pauseReason),
+        JSON.stringify({...pauseReason,at:revoked.at}),
         id,
       );
+      onTimerPause(id);
     }
     s.setMeta(key, JSON.stringify(affected));
     return affected;
@@ -254,6 +256,7 @@ export function restoreAccountTimers(
         row.timer,
       );
       s.sql.exec("DELETE FROM timer_grant_pauses WHERE timer=?", row.timer);
+      s.sql.exec("DELETE FROM delegation_told WHERE timer_id=? AND kind='lapse'",row.timer);
     }
   });
 }

@@ -324,7 +324,9 @@ describe("timers and memory", () => {
     model.replies([call("set_timer", { delay_seconds: 600, note: "check the deploy", repeat_every_seconds: null })], [say("")]);
     await stub.ingest(message("check the deploy in 10 minutes"));
     await wake(stub);
-    expect((await stub.inspect()).outbox).toHaveLength(0);
+    const setup=await runInDurableObject(stub,(_i:unknown,state:DurableObjectState)=>
+      state.storage.sql.exec("SELECT text,status FROM outbox WHERE idem LIKE 'timer-note:%'").toArray());
+    expect(setup).toMatchObject([{status:"sent"}]); // Private sent text is cleared after delivery.
 
     await runInDurableObject(stub, (_instance: unknown, state: DurableObjectState) => {
       state.storage.sql.exec("UPDATE timers SET due_at = 1");
@@ -336,7 +338,7 @@ describe("timers and memory", () => {
     expect(turn.content).toContain("timer");
     expect(turn.content).toContain("check the deploy");
     const state = await stub.inspect();
-    expect(state.outbox).toMatchObject([{ text: "deploy is fine" }]);
+    expect(state.outbox.map((m:any)=>m.text)).toContain("deploy is fine");
     expect(state.timers[0].status).toBe("done");
   });
 

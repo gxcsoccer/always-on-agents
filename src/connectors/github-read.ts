@@ -23,7 +23,7 @@ import { chatLendCondition } from "./github-lend";
 import { discussionStands } from "./github";
 import { ciFacts } from "./github-ci";
 import { type Get, getWith, reviewerFacts } from "./github-reviewers";
-import { groupPublicBody, inlineReviewComments, publicContentPath, withoutIssueFields } from "./github-public";
+import { publicRepoId, groupPublicBody, inlineReviewComments, publicContentPath, withoutIssueFields } from "./github-public";
 import { searchOf } from "./github-search";
 import { publicReader } from "./github-read-identity";
 import { classifyRest, type Place } from "./github-policy";
@@ -284,7 +284,7 @@ function connectedRepository(env: Env, tenant: string, repo: string) {
   return repositoryOf(env, tenant, repo, env.GITHUB_APP_ID || env.GITHUB_APP_PRIVATE_KEY ? "read" : "write").catch(() => "unknown" as const);
 }
 
-export async function readingIdentity(env: Env, scope: Scope, repo: string, connected?: Awaited<ReturnType<typeof repositoryOf>>): Promise<ReadingIdentity> {
+export async function readingIdentity(env: Env, scope: Scope, repo: string, connected?: Awaited<ReturnType<typeof repositoryOf>>, verifyPublicName = false): Promise<ReadingIdentity> {
   const repository = connected ?? await connectedRepository(env, scope.tenant, repo);
   if (repository === "unknown") return { kind: "undetermined", step: "repository" };
   let probedId: number | undefined;
@@ -299,6 +299,7 @@ export async function readingIdentity(env: Env, scope: Scope, repo: string, conn
           if (answer.limited) return { retryAt: answer.retryAt };
           if (answer.status === 200) {
             const body = answer.body as { private?: unknown; id?: unknown } | null;
+            if (verifyPublicName) { probedId=publicRepoId(body,repo); return probedId!==undefined; }
             if (typeof body?.id === "number") probedId = body.id;
             return body?.private === false;
           }

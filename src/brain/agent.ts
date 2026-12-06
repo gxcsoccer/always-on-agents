@@ -1,3 +1,4 @@
+import { consoleTimer, resumeTimer, type TimerResumeInput } from "./console-timer";
 import { projectBindings, type BindingKey } from "./directory-bindings";
 import { BrainChannelDirectory } from "./channel-directory";
 import { directoryPilot } from "../channel-directory-config";
@@ -274,6 +275,7 @@ export class BrainAgent extends DurableObject<Env> {
       },
     });
     this.#tools = new RunTools(this.#store, {
+      timerIndexChanged: () => this.#listed(),
       workflow: (event, call, words) => this.#workflows.use(event, call, words),
       // Read each time: not the value at construction.
       get env() {
@@ -419,6 +421,14 @@ export class BrainAgent extends DurableObject<Env> {
   #listed(): void {
     // Whatever goes wrong in this, also in getting ready to ask, the waking it stands beside goes on as if this were not here.
     try {
+      const scope = this.ctx.id.name;
+      if (scope && this.#store.meta("timer_index_retry")) {
+        const pending = this.#store.rows<{key:string;value:string}>("SELECT key,value FROM meta WHERE key >= 'timer_index_pending:' AND key < 'timer_index_pending;' LIMIT 64");
+        if (!pending.length) this.#store.sql.exec("DELETE FROM meta WHERE key='timer_index_retry'");
+        else this.ctx.waitUntil(registry(this.env).indexConsoleTimers(scope, pending.map(row => row.value)).then(() => {
+          for (const row of pending) this.#store.sql.exec("DELETE FROM meta WHERE key=?", row.key);
+        }).catch(() => undefined));
+      }
       const now = Date.now();
       // (Woken without a name to say: nothing to tell.)
       const name = this.ctx.id.name;
@@ -1032,6 +1042,20 @@ export class BrainAgent extends DurableObject<Env> {
   async directoryPrepare() { return this.#directory ? {changes:this.#directory.prepare(),lag:this.#directory.lag()} : null; }
   async directoryAck(changes: DirectoryChange[]) { return this.#directory?.ack(changes) ?? false; }
 
+  async consoleTimerIds(after: string) {
+    return this.#store.rows<{id: string}>("SELECT id FROM timers WHERE id>? AND json_extract(data,'$.task_id') IS NULL ORDER BY id LIMIT 64", after).map(row => row.id);
+  }
+
+  async consoleTimerView(viewer: ConnectorViewer, id:string, detail:boolean) {
+    const result = await consoleTimer(this.env,this.#store,viewer,id,detail);
+    return result && (detail ? result.detail : result.item);
+  }
+  async consoleResumeTimer(viewer: ConnectorViewer, input:TimerResumeInput) {
+    const result = await resumeTimer(this.env,this.#store,viewer,input);
+    if (result === "resumed") await this.#wakeBy(Date.now());
+    return result;
+  }
+
   async legacyWorkflowIndex() {
     return legacyWorkflowIndex(this.#store);
   }
@@ -1057,8 +1081,11 @@ export class BrainAgent extends DurableObject<Env> {
   async pauseRevokedGrant(tenant: string, grant: GrantImpact, revoked: RevokedGrant) {
     if (!teamWorkflowsEnabled(this.env)) return {timers:[],workflows:[]};
     const affected = pauseGrantDependents(this.#store,this.ctx.storage,tenant,grant,revoked,
-      id => this.#workflows.runtime.remove(id),(id,generation,def) => this.#workflows.recovery.paused(id,generation,def));
-    if (affected.workflows.length) await this.#wakeBy(Date.now());
+      id => this.#workflows.runtime.remove(id),(id,generation,def) => this.#workflows.recovery.paused(id,generation,def), id=>{
+      const session=this.#store.rows<{id:string}>("SELECT s.id FROM timers t JOIN sessions s ON s.session_key=t.session_key WHERE t.id=?",id)[0];
+      if (session) sayLapsed(this.#store,this.#outbox,session.id,id);
+    });
+    if (affected.workflows.length || affected.timers.length) await this.#wakeBy(Date.now());
     return affected;
   }
   async authorizationImpact(tenant: string, grant: GrantImpact, visible = true) {

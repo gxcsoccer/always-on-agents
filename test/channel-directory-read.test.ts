@@ -566,7 +566,7 @@ it("keeps two concurrent pilot seats separate on initial load and refresh", asyn
   expect(calls).toHaveLength(10);
 }, 10000);
 
-it("pages native bindings, keeps group notes private, and drops unknown, foreign and expired handles", async () => {
+it("pages native bindings with one name per visible timer, and drops unknown, foreign and expired handles", async () => {
   const chat = "oc_timers",
     owner = group(chat),
     brain = env.BRAIN.getByName(owner);
@@ -601,10 +601,10 @@ it("pages native bindings, keeps group notes private, and drops unknown, foreign
   provider(() => members(3));
   const first = await (await get("bindings?kind=timer&limit=2")).json<any>();
   expect(first.items.map((b: any) => [b.id, b.standing, b.name, b.setter])).toEqual([
-    ["a", "active", "定时任务", null],
-    ["b", "paused", "定时任务", null],
+    ["a", "active", "Private note", null],
+    ["b", "paused", "Private note", null],
   ]);
-  expect(JSON.stringify(first)).not.toContain("Private note");
+  expect(first.items[0].detailRef).toMatch(/^[a-f0-9]{64}$/);
   const second = await (await get("bindings?kind=timer&limit=2&cursor=" + first.nextCursor)).json<any>();
   expect(second.items.map((b: any) => b.id)).toEqual(["c"]);
   expect(second).not.toHaveProperty("nextCursor");
@@ -656,7 +656,7 @@ it("projects the native pause reason through the grant owner's policy and includ
   const setter = { ...member, subject: "ou_setter" },
     id = "workflow-grant";
   const brain = env.BRAIN.getByName(owner);
-  await runInDurableObject(brain, (_i, state) => {
+  await runInDurableObject(brain, async (_i, state) => {
     const s = new BrainStore(state, "record"),
       def = {
         active: {
@@ -680,13 +680,13 @@ it("projects the native pause reason through the grant owner's policy and includ
       "deciding",
     );
     const view = { tenant, entry: member, role: "member" } as const;
-    const binding = projectBindings(
+    const binding = (await projectBindings(
       s,
       { ...env, TEAM_WORKFLOWS: "dispatch" },
       view,
       originKey({ channel: "feishu_group", realm }),
       [{ kind: "workflow", id }],
-    )[0];
+    ))[0];
     expect(binding.pauseReason).toEqual({ code: "grant_revoked" });
     expect(binding.lastRun).toEqual({ at: 100, outcome: "deciding", run: { scope: owner, turn_id: turn } });
     s.sql.exec(
@@ -695,13 +695,13 @@ it("projects the native pause reason through the grant owner's policy and includ
       turn,
     );
     expect(
-      projectBindings(
+      (await projectBindings(
         s,
         { ...env, TEAM_WORKFLOWS: "dispatch" },
         view,
         originKey({ channel: "feishu_group", realm }),
         [{ kind: "workflow", id }],
-      )[0].lastRun,
+      ))[0].lastRun,
     ).toBeNull();
   });
   const snap = await brain.directoryPrepare();
@@ -725,7 +725,7 @@ it("projects the native pause reason through the grant owner's policy and includ
 it("keeps an ordinary private timer's verified firing outcome when it has no native panel link", async () => {
   const who = { ...web, subject: "web/timer-outcome" },
     owner = tenant + ":user:" + who.subject;
-  await runInDurableObject(env.BRAIN.getByName(owner), (_i, state) => {
+  await runInDurableObject(env.BRAIN.getByName(owner), async (_i, state) => {
     const s = new BrainStore(state, "record"),
       session = privateSessionKey("web", {});
     s.sql.exec(
@@ -744,9 +744,9 @@ it("keeps an ordinary private timer's verified firing outcome when it has no nat
       principal: { kind: "timer", id: "once", explicit: false },
     });
     const view = { tenant, entry: who, role: "member" } as const;
-    const item = projectBindings(s, env, view, originKey({ channel: "web", entry: who }), [
+    const item = (await projectBindings(s, env, view, originKey({ channel: "web", entry: who }), [
       { kind: "timer", id: "once" },
-    ])[0];
+    ]))[0];
     expect(item.lastRun).toEqual({ at: expect.any(Number), outcome: "queued", run: null });
   });
 });
@@ -1356,3 +1356,54 @@ it("finds a repository beyond one parent's bounded source window and enforces in
     expect((await get("places?" + query)).status).toBe(400);
   }
 });
+
+it("lists existing timers, verifies the original place, and resumes just the setter's chosen repository", async () => {
+  const chat="oc_fixture_timer_read", owner=group(chat), brain=env.BRAIN.getByName(owner);
+  const id="tmr_fixture_read", target=JSON.stringify({connector:"feishu",address:{app_id:app,chat_id:chat}});
+  const other={...member,subject:"ou_other"};
+  const repo="fixture/public-timer", hidden="fixture/hidden-timer";
+  const delegation={connector:"feishu",origin:{app_id:app,tenant_key:org},person:member.subject,place:target,
+    repos:[repo,hidden],made_from:[],created_at:10,tools:["github_api"],actions:["read","say"]};
+  await runInDurableObject(brain,(_i,state)=>{
+    const s=new BrainStore(state);
+    s.sql.exec("INSERT INTO timers(id,due_at,every_s,note,status,created_at,session_key,delegation) VALUES(?, ?,3600,'共同看到的任务','active',10,'chat',?)",id,Date.now()+86400000,JSON.stringify(delegation));
+    s.sql.exec("INSERT INTO timer_where(timer_id,target) VALUES(?,?)",id,target);
+    s.setMeta("reminder_pause:"+id+":"+repo,JSON.stringify({why:"set before its items were kept",source:"repository",at:100}));
+  });
+  await reg.noteScope(owner);
+  let present=true, repoId=79;
+  provider(()=>yes({items:present ? [member,other].map(m=>({member_id:m.subject})) : [],has_more:false}));
+  const chatFetch=globalThis.fetch;
+  vi.stubGlobal("fetch",async (input:RequestInfo|URL, init?:RequestInit)=>{
+    const u=new URL(input instanceof Request ? input.url : input.toString());
+    if (u.host==="api.github.com") return u.pathname==="/repos/"+repo ? Response.json({id:repoId,full_name:repo,private:false,visibility:"public"}) : new Response("",{status:404});
+    return chatFetch(input,init);
+  });
+  const listing=await (await get("workflows?kind=timer")).json<any>();
+  const listed=listing.items.find((r:any)=>r.id===id);
+  expect(listed).toMatchObject({kind:"timer",name:"共同看到的任务",isSetter:true,read:{totalCount:2,pausedCount:2}});
+  const path="workflows/"+listed.detailRef;
+  const read=async(who=member)=>await (await get(path,backend(who))).json<any>();
+  const initial=await read(), peer=await read(other);
+  expect(initial.read).toMatchObject({hiddenCount:1,repositories:[{repo,resume:{basis:"public",repoId:79}}]});
+  expect(peer).toMatchObject({name:initial.name,isSetter:false,read:{hiddenCount:1,repositories:[{repo,resume:null}]}});
+  expect(JSON.stringify([initial,peer,listed])).not.toContain(hidden);
+  const post=(actor=member, tag=initial.etag,key="recover-1")=>exports.default.fetch(new Request("https://agent.test/v1/agents/"+tenant+"/"+path+
+    "/timer-reads/"+initial.read.repositories[0].resume.itemRef+"/resume",{method:"POST",headers:{...backend(actor),"If-Match":'"'+tag+'"',"Idempotency-Key":key},body:"{}"}));
+  expect((await post(other)).status).toBe(403);
+  repoId=80;
+  expect((await post()).status).toBe(412);
+  repoId=79;
+  present=false;
+  expect((await post()).status).toBe(404);
+  expect((await get(path)).status).toBe(404);
+  present=true;
+  expect((await post(member,"0".repeat(64))).status).toBe(412);
+  expect(await (await post()).json()).toEqual({state:"resumed"});
+  expect(await (await post()).json()).toEqual({state:"resumed"});
+  expect((await post(member,"0".repeat(64))).status).toBe(409);
+  expect((await read()).read).toMatchObject({state:"partly_paused",pausedCount:1,hiddenCount:1});
+  const grants=await runInDurableObject(brain,(_i,state)=>JSON.parse(state.storage.sql.exec<{delegation:string}>("SELECT delegation FROM timers WHERE id=?",id).one().delegation));
+  expect(grants.grants.map((g:any)=>g.repo)).toEqual([repo]);
+  expect(grants.legacy).toBe(true);
+},20000);

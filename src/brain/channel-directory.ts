@@ -53,8 +53,8 @@ export function timerRoom(
   store: BrainStore,
   id: string,
 ): DirectoryOrigin | null {
-  const row = store.rows<{ session_key: string; target: string | null }>(
-    `SELECT t.session_key,w.target FROM timers t
+  const row = store.rows<{ session_key: string; target: string | null; delegation: string | null }>(
+    `SELECT t.session_key,w.target,t.delegation FROM timers t
     JOIN timer_where w ON w.timer_id=t.id WHERE t.id=? AND w.before=0
     AND json_extract(t.data,'$.task_id') IS NULL`,
     id,
@@ -75,11 +75,25 @@ export function timerRoom(
   )
     return null;
   // A chat ID alone cannot distinguish two realms. Use the verified activity that established this destination.
-  const realms = store.rows<{ realm: string }>(
-    "SELECT realm FROM directory_destinations WHERE app=? AND chat=? LIMIT 2",
-    target.address.app_id,
-    target.address.chat_id,
-  );
+  const realms = store.rows("SELECT 1 FROM sqlite_master WHERE name='directory_destinations' AND type='table'").length
+    ? store.rows<{realm:string}>("SELECT realm FROM directory_destinations WHERE app=? AND chat=? LIMIT 2", target.address.app_id, target.address.chat_id) : [];
+  // A pre-directory timer may itself record the exact Feishu realm and original recipient.
+  const d = row.delegation && json<{connector:string;origin:Record<string,string>;place:string|null}>(row.delegation);
+  if (!realms.length && d && d.connector === "feishu" && d.place === row.target &&
+      d.origin?.app_id === target.address.app_id && d.origin.tenant_key) {
+    realms.push({ realm: JSON.stringify([d.origin.app_id, d.origin.tenant_key]) });
+  }
+  if (!realms.length) {
+    // Historical timers can predate both delegation and directory capture. Require evidence from
+    // the connector for the exact original message address or exact private session.
+    const found = store.rows<{realm:string}>(`SELECT DISTINCT json_array(json_extract(data,'$.origin.app_id'),
+      json_extract(data,'$.origin.tenant_key')) AS realm FROM inbox WHERE source='feishu' AND kind='message'
+      AND session_key=? AND reply_to=? AND json_extract(data,'$.origin.app_id')=?
+      AND json_type(data,'$.origin.tenant_key')='text' AND json_extract(principal,'$.kind')='human'
+      AND coalesce(json_extract(principal,'$.unlinked'),0)=0
+      AND (json_extract(data,'$.group')=1 OR json_extract(data,'$.direct')=1) LIMIT 2`,row.session_key,row.target,target.address.app_id);
+    realms.push(...found);
+  }
   if (
     realms.length !== 1 ||
     (scope.kind === "chat" && target.address.chat_id !== scope.id)

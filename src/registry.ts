@@ -1,3 +1,4 @@
+import { timerDetailRef } from "./timer-console-index";
 import { DirectoryReads } from "./channel-directory-read";
 import type { DirectoryQuery } from "./channel-directory-pages";
 import type { ConnectorViewer } from "./connector-viewer";
@@ -11,7 +12,7 @@ import type { Entry } from "./connectors/declarations";
  * "global". Everything tenant-wide that needs a single consistent answer lives here.
  */
 import { DurableObject } from "cloudflare:workers";
-import { scopeName } from "./events";
+import { parseScope, scopeName } from "./events";
 
 import type { MemberChange } from "./web/member-types";
 import { applyInvitations, manageMembers } from "./web/members";
@@ -249,6 +250,8 @@ export class Registry extends DurableObject<Env> {
       CREATE INDEX IF NOT EXISTS workflow_places ON workflow_locations(tenant,retired,scope,id);
       CREATE TABLE IF NOT EXISTS grant_places (tenant TEXT, owner TEXT, scope TEXT, PRIMARY KEY(tenant,owner,scope));
       CREATE TABLE IF NOT EXISTS workflow_scanned_places (scope TEXT PRIMARY KEY);
+      CREATE TABLE IF NOT EXISTS console_timer_refs(tenant TEXT, ref TEXT, scope TEXT, timer TEXT, PRIMARY KEY(tenant,ref));
+      CREATE TABLE IF NOT EXISTS console_timer_scanned(scope TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS workflow_stop_keys (tenant TEXT, actor TEXT, key TEXT, target TEXT NOT NULL, PRIMARY KEY(tenant,actor,key));
       CREATE TABLE IF NOT EXISTS api_keys (hash TEXT PRIMARY KEY, tenant TEXT NOT NULL, created_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS budget_waiters (tenant TEXT NOT NULL, scope TEXT NOT NULL, stamp TEXT NOT NULL, day TEXT NOT NULL, PRIMARY KEY(tenant,scope));
@@ -536,6 +539,12 @@ export class Registry extends DurableObject<Env> {
       await this.#seeTo(now + 1_000);
   }
 
+  async consoleTimerPlace(viewer:ConnectorViewer,scope:string,origin:string,name:string) {
+    const pilot=directoryPilot(this.env,viewer.tenant);
+    if (!pilot || pilot.mode!=="read" || !this.#directory || parseScope(scope).tenant!==viewer.tenant) return;
+    this.#directoryReads ??= new DirectoryReads(this.env,this.#directory);
+    return this.#directoryReads.timerPlace(viewer,scope,origin,name,pilot);
+  }
   async readDirectory(viewer:ConnectorViewer, web:boolean, query:DirectoryQuery) {
     const pilot=directoryPilot(this.env,viewer.tenant);
     if (!pilot || pilot.mode!=="read" || !this.#directory) return {status:404 as const,body:{error:"unavailable"}};
@@ -604,6 +613,28 @@ export class Registry extends DurableObject<Env> {
 
   // Candidate locations contain no display data. The Brain owns lifecycle and visibility.
   // Publishing candidates before confirmation prevents a crash between a local commit and discovery.
+  async indexConsoleTimers(scope: string, ids: string[], scanned = false) {
+    const { tenant, kind } = parseScope(scope);
+    if (kind !== "chat" && kind !== "user") return;
+    const refs = await Promise.all(ids.map(async id => [id, await timerDetailRef(scope, id)] as const));
+    this.ctx.storage.transactionSync(() => {
+      for (const [id, ref] of refs) this.ctx.storage.sql.exec("INSERT OR IGNORE INTO console_timer_refs VALUES(?,?,?,?)", tenant, ref, scope, id);
+      if (scanned) this.ctx.storage.sql.exec("INSERT OR IGNORE INTO console_timer_scanned VALUES(?)", scope);
+    });
+  }
+
+  async unindexedTimerScopes(tenant: string) {
+    return this.ctx.storage.sql.exec<{ name: string }>(
+      "SELECT name FROM scopes WHERE tenant=? AND kind IN ('user','chat') AND NOT EXISTS (SELECT 1 FROM console_timer_scanned WHERE scope=scopes.name) ORDER BY name LIMIT 12", tenant,
+    ).toArray().map(row => row.name);
+  }
+
+  async consoleTimerCandidates(tenant: string, after: string, exact = false) {
+    return this.ctx.storage.sql.exec<{ scope: string; ref: string; timer: string }>(
+      "SELECT scope,ref,timer FROM console_timer_refs WHERE tenant=? AND ref " + (exact ? "=" : ">") + " ? ORDER BY ref LIMIT 32", tenant, after,
+    ).toArray();
+  }
+
   async indexWorkflowPlace(scope: string, ids: string[], grants: string[], backfilled = false) {
     const tenant = scope.split(":")[0];
     const db = this.ctx.storage.sql;

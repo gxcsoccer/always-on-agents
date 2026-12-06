@@ -8905,7 +8905,11 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       }
       await rest(group.stub);
       await rest(group.stub);
-      expect(group.heard()).toEqual([delivery === "silent" ? expect.stringContaining(`设置人的 GitHub 授权读 ${PRIVATE}`) : confirmation]);
+      const [timer]=await rowsOf(group.stub,"SELECT note FROM timers");
+      const messages=group.heard();
+      expect(messages).toHaveLength(1);
+      expect(messages[0]).toContain(delivery==="silent" ? `设置人的 GitHub 授权读 ${PRIVATE}` : confirmation);
+      expect(messages[0]).toContain(timer.note);
       expect(await rowsOf(group.stub, "SELECT * FROM setup_disclosures")).toEqual([]);
     });
 
