@@ -9,7 +9,7 @@ import { grantName } from "../connectors/github-grant";
 import {
   interpretReply,
   postApprovalQuestion,
-  pristine,
+  commentIntegrity,
   pullComments,
   type CiComment,
 } from "../connectors/github-ci-approval";
@@ -105,7 +105,7 @@ export class GitHubOperations {
     });
     return accepted;
   }
-  private asking = new Map<string, Promise<"reask" | undefined>>();
+  private asking = new Map<string, Promise<"reask" | "waiting" | undefined>>();
 
   async askGithub(id: string) {
     const pending = this.asking.get(id);
@@ -116,7 +116,7 @@ export class GitHubOperations {
     finally { this.asking.delete(id); }
   }
 
-  private async postOrRecoverQuestion(id: string): Promise<"reask" | undefined> {
+  private async postOrRecoverQuestion(id: string): Promise<"reask" | "waiting" | undefined> {
     const row = this.row(id);
     if (!active(row) || row.github_question || row.question_started===2) return;
     const r = JSON.parse(row.proposal) as OperationRequest;
@@ -128,12 +128,12 @@ export class GitHubOperations {
       r.op.kind==="close" && r.op.object==="issue" ? "issue-close" : "review",
       r.installation,
       r.repoId,
-    );
-    if (token?.installation !== r.installation || !token) return;
+    ).catch(() => undefined);
+    if (token?.installation !== r.installation || !token) return "waiting";
     const body = operationQuestion(r, "github");
     const current = this.row(id);
     if (!active(current) || current.github_question) return;
-    if (!(await this.env.BRAIN.getByName(r.origin.brain).githubBasisStands(r))) return;
+    if (!(await this.env.BRAIN.getByName(r.origin.brain).githubBasisStands(r).catch(() => false))) return "waiting";
     const started =
       this.store.rows(
         "UPDATE github_operations SET question_started=1 WHERE id=? AND question_started=0 AND phase IN ('pending','approved') AND expires>? RETURNING id",
@@ -149,9 +149,14 @@ export class GitHubOperations {
       const matches = (await pullComments(token.token, r))?.filter(
         (c) => c.bot && c.appId === this.env.GITHUB_APP_ID && c.body === body,
       );
-      if (matches?.length === 1 && (await pristine(token.token, r, matches[0]))) q = matches[0];
+      if (!matches) return "waiting";
+      if (matches.length === 1) {
+        const intact = await commentIntegrity(token.token, r, matches[0]);
+        if (intact === null) return "waiting";
+        if (intact) q = matches[0];
+      }
       // A complete scan could not recover the original receipt. Never replace that question under an old approval.
-      if (matches && !q && this.row(id)?.phase === "approved") return "reask";
+      if (!q) return this.row(id)?.phase === "approved" ? "reask" : "waiting";
     }
     if (q?.appId && q.appId === this.env.GITHUB_APP_ID && q.bot)
       this.store.sql.exec(
