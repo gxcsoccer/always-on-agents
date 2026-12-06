@@ -779,7 +779,7 @@ it("releases a quarantined pairing and permits fresh consent to the newly verifi
 });
 
 it("releases quarantined credentials only for the installation reporting the conflict", async () => {
-  const f = await active("identity-quarantine-relink");
+  const f = await active("identity-conflict-scope");
   const unaffected = [
     { tenant: f.tenant, app: "cli_previous_install" },
     { tenant: "identity-other-tenant", app: f.app },
