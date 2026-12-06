@@ -48,28 +48,23 @@ export function runSummary(
   return { at: last.at, outcome: last.outcome, run: reachable ? last.run : null };
 }
 
-export function timerLastRun(
-  s: BrainStore,
-  viewer: ConnectorViewer,
-  origin: DirectoryOrigin,
-  id: string,
-  session: string,
+/** Each firing points to a native turn. Coalesced firings share one outcome and audience. */
+export function timerRuns(
+  s: BrainStore, viewer: ConnectorViewer, origin: DirectoryOrigin,
+  id: string, session: string, limit: number,
 ) {
-  const last =
-    s.turns &&
-    s.rows<{ at: number; outcome: RunOutcome; turn_id: string }>(
-      `SELECT r.decided AS at,r.outcome,r.id AS turn_id
-        FROM inbox i JOIN turn_runs r ON r.id=${canonicalTurnIdSql("inbound", "cast(i.id AS TEXT)")}
-        WHERE i.source='timer' AND i.kind='timer' AND i.session_key=? AND json_extract(i.principal,'$.id')=?
-        ORDER BY i.id DESC LIMIT 1`,
-      session,
-      id,
-    )[0];
-  return runSummary(
-    s,
-    viewer,
-    origin,
-    last && { ...last, run: { turn_id: last.turn_id, scope: s.scopeName() } },
-    { id, session },
+  if (!s.turns) return [];
+  const rows = s.rows<{ at: number; outcome: RunOutcome; turn_id: string }>(
+    `SELECT r.decided AS at,r.outcome,r.id AS turn_id
+     FROM inbox i JOIN turn_runs r ON r.id=${canonicalTurnIdSql("inbound", "cast(i.id AS TEXT)")}
+     WHERE i.source='timer' AND i.kind='timer' AND i.session_key=? AND json_extract(i.principal,'$.id')=?
+     ORDER BY i.id DESC LIMIT ?`, session, id, limit,
   );
+  const seen = new Set<string>();
+  return rows.flatMap(row => {
+    if (seen.has(row.turn_id)) return [];
+    seen.add(row.turn_id);
+    return [runSummary(s, viewer, origin,
+      { ...row, run: { turn_id: row.turn_id, scope: s.scopeName() } }, { id, session })];
+  });
 }

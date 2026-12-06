@@ -20,7 +20,7 @@ import { directoryPilot } from "../channel-directory-config";
 import { registry } from "../registry";
 import { timerDetailRef } from "../timer-console-index";
 import { originKey } from "../channel-directory-index";
-import { timerLastRun } from "./binding-runs";
+import { timerRuns } from "./binding-runs";
 import { timerRoom } from "./channel-directory";
 import { delegationOf, delegationStands } from "./delegation";
 import {
@@ -90,6 +90,69 @@ export function timerSnapshot(s: BrainStore, id: string) {
   return { row, origin, summary, lapse, lapseStatus, target };
 }
 
+/** A timer name and its public reference have the same audience as its detail. */
+async function timerAudience(
+  env: Env, viewer: ConnectorViewer, scope: ReturnType<BrainStore["scope"]>,
+  origin: NonNullable<ReturnType<typeof timerRoom>>, authority: Awaited<ReturnType<typeof workflowViewer>> | undefined,
+  named: { name?: string } = {}, requireMembership = false, cached = false,
+) {
+  if (viewer.linked && !(await linkIsCurrent(env, viewer))) return false;
+  if (origin.channel !== "feishu_group")
+    return (
+      (origin.channel === "web" || !!authority?.who) &&
+      ownedBy({ entry: viewer.entry }, origin.entry)
+    );
+  if (
+    !requireMembership &&
+    viewer.role === "agentAdmin" &&
+    (await liveViewerAdmin(env, viewer))
+  ) {
+    const [app, org] = JSON.parse(origin.realm) as [string, string];
+    if ((await registry(env).feishuApp(app))?.tenant !== scope.tenant) return false;
+    const facts = await chatFactsFor(env, app, scope.id, named).catch(() => null);
+    if (
+      facts?.member.code === 0 &&
+      facts.member.status === 200 &&
+      facts.member.is_in_chat === false
+    )
+      return false;
+    const state = facts && chatIs(facts, org);
+    return state === "unknown" || !state ? "unknown" : state === "internal";
+  }
+  const who = authority?.who;
+  if (!who || JSON.stringify([who.chat_app_id, who.tenant_key]) !== origin.realm) return false;
+  const result = await standsInChat(
+    env,
+    who.chat_app_id,
+    scope.id,
+    who.open_id,
+    who.tenant_key,
+    named,
+    undefined,
+    cached,
+  );
+  return result === "unknown" ? "unknown" : result === "yes";
+}
+
+/** Only return a link when the same native audience can open the referenced timer. */
+export async function timerDependants(
+  env: Env, s: BrainStore, viewer: ConnectorViewer, timers: { id: string; name: string }[],
+) {
+  const visible = [];
+  const authority = await workflowViewer(env, viewer);
+  const checked = new Map<string, boolean>();
+  for (const timer of timers) {
+    const origin = timerRoom(s, timer.id);
+    if (!origin) continue;
+    const key = originKey(origin);
+    if (!checked.has(key))
+      checked.set(key, (await timerAudience(env, viewer, s.scope(), origin, authority)) === true);
+    if (checked.get(key))
+      visible.push({ ...timer, detailRef: await timerDetailRef(s.scopeName(), timer.id) });
+  }
+  return visible;
+}
+
 export async function consoleTimer(
   env: Env,
   s: BrainStore,
@@ -107,45 +170,9 @@ export async function consoleTimer(
   const authority =
     !directory || summary?.repositories.length ? await workflowViewer(env, viewer) : undefined;
   const named: { name?: string } = {};
-  const member = async (requireMembership = action) => {
-    if (directory) return true; // The directory validates this exact audience after collecting every native row.
-    if (viewer.linked && !(await linkIsCurrent(env, viewer))) return false;
-    if (origin.channel !== "feishu_group")
-      return (
-        (origin.channel === "web" || !!authority?.who) &&
-        ownedBy({ entry: viewer.entry }, origin.entry)
-      );
-    if (
-      !requireMembership &&
-      viewer.role === "agentAdmin" &&
-      (await liveViewerAdmin(env, viewer))
-    ) {
-      const [app, org] = JSON.parse(origin.realm) as [string, string];
-      if ((await registry(env).feishuApp(app))?.tenant !== scope.tenant) return false;
-      const facts = await chatFactsFor(env, app, scope.id, named).catch(() => null);
-      if (
-        facts?.member.code === 0 &&
-        facts.member.status === 200 &&
-        facts.member.is_in_chat === false
-      )
-        return false;
-      const state = facts && chatIs(facts, org);
-      return state === "unknown" || !state ? "unknown" : state === "internal";
-    }
-    const who = authority?.who;
-    if (!who || JSON.stringify([who.chat_app_id, who.tenant_key]) !== origin.realm) return false;
-    const result = await standsInChat(
-      env,
-      who.chat_app_id,
-      scope.id,
-      who.open_id,
-      who.tenant_key,
-      named,
-      undefined,
-      !detail,
-    );
-    return result === "unknown" ? "unknown" : result === "yes";
-  };
+  const member = (requireMembership = action) => directory
+    ? true
+    : timerAudience(env, viewer, scope, origin, authority, named, requireMembership, !detail);
   if (detail) {
     const access = await member();
     if (access === "unknown") return "unavailable" as const;
@@ -344,6 +371,7 @@ export async function consoleTimer(
     notice,
   };
   const attention = !pausedCount ? null : owner ? ("viewer" as const) : ("other" as const);
+  const runs = timerRuns(s, viewer, origin, id, row.session_key, detail && !action ? 20 : 1);
   const item = {
     kind: "timer" as const,
     id,
@@ -363,7 +391,7 @@ export async function consoleTimer(
       nextDueAt: row.status === "active" ? row.due_at : null,
       repeatEverySeconds: row.every_s,
     },
-    lastRun: timerLastRun(s, viewer, origin, id, row.session_key),
+    lastRun: runs[0] ?? null,
     read,
   };
   const etag = await digest([
@@ -378,7 +406,7 @@ export async function consoleTimer(
     repositories,
     attention,
   ]);
-  const exposed: TimerDetail = { ...item, etag, read: { ...read, repositories } };
+  const exposed: TimerDetail = { ...item, recentRuns: runs.filter(row => row !== null), etag, read: { ...read, repositories } };
   return {
     item,
     detail: exposed,

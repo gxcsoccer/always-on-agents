@@ -79,13 +79,14 @@ export type TimerListItem = {
   schedule: { nextDueAt: number | null; repeatEverySeconds: number | null };
   read: TimerReadSummary;
 };
-export type TimerDetail = TimerListItem & { etag: string; read: TimerReadSummary & { repositories: TimerRepository[] } };
+export type TimerDetail = TimerListItem & { recentRuns: NonNullable<TimerListItem["lastRun"]>[]; etag: string; read: TimerReadSummary & { repositories: TimerRepository[] } };
 export type WorkflowFeedItem = TimerListItem | (WorkflowItem & { kind?: "workflow" });
 export type WorkflowFeedDetail = TimerDetail | (WorkflowDetailResponse & { kind?: "workflow" });
 
 export type Affects = {
+  incomplete?: true;
   hasHiddenDependents?: true;
-  timers: { id: string; name: string }[];
+  timers: { id: string; name: string; detailRef?: string }[];
   workflows: { id: string; name: string }[];
 };
 /** Both previews and revoke receipts report undisclosed dependencies as a single bit. */
