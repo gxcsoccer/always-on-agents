@@ -34,12 +34,13 @@ function PageContent({ children, headline, summary, actions, tabs, beforeHead, c
   );
 }
 
-export function ListPage(props: PageProps) {
-  return (
+export function ListPage({ detail, ...props }: PageProps & { detail?: ReactNode }) {
+  const page = (
     <section className="aoa template-page" data-template="list">
       <PageContent {...props} />
     </section>
   );
+  return detail ? <div className="run-layout" data-open>{page}{detail}</div> : page;
 }
 
 export function FormPage(props: PageProps) {
@@ -230,7 +231,7 @@ type RowProps = {
   time?: ReactNode;
   selected?: boolean;
 };
-type OpenRow = { href: string; onOpen?: () => void } | { href?: undefined; onOpen: () => void };
+type OpenRow = { href?: string; onOpen?: () => void };
 export function ListRow({
   title,
   note,
@@ -269,6 +270,7 @@ export function ListRow({
         {content}
       </TextLink>
     );
+  if (!onOpen) return <div className="template-list-row">{content}</div>;
   return (
     <Action
       type="button"

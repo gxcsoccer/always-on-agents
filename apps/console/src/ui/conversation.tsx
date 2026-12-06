@@ -1,3 +1,4 @@
+import { Glyph, IconUser } from "./icons";
 import { QuoteText } from "../Prose";
 import { Action, TextLink } from "./controls";
 import { StatusWord } from "./status";
@@ -71,7 +72,7 @@ export function Message({
     >
       {speaker !== "mine" && (
         <span aria-hidden="true" className={"aoa-avatar aoa-avatar--" + speaker}>
-          {avatar ? <img src={avatar} alt="" /> : name.slice(0, 1)}
+          {avatar ? <img src={avatar} alt="" /> : speaker === "member" ? <Glyph icon={IconUser} /> : name.slice(0, 1)}
         </span>
       )}
       <div className="aoa-msg__body">

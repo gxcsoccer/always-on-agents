@@ -1,0 +1,195 @@
+import { act } from "react";
+import { createRoot } from "react-dom/client";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { GroupRoom, GroupListRows, useGroupList } from "../src/GroupRoom";
+import { WorkspaceChannels } from "../src/workspace";
+import { PlaceView } from "../src/PlaceDirectory";
+import type { Place } from "../../../src/channel-directory-types";
+
+const place: Place = {
+  id: "group-a",
+  name: "发布协作",
+  channel: "feishu_group",
+};
+const fetcher = vi.fn<typeof fetch>();
+const navigate = vi.fn();
+const expired = vi.fn();
+let host: HTMLElement;
+let root: ReturnType<typeof createRoot>;
+function show(query = "", viewer = "member") {
+  const params = new URLSearchParams(query);
+  return act(async () =>
+    root.render(
+      <PlaceView
+        agent="acme"
+        placeId={place.id}
+        navigation={null}
+        viewer={viewer}
+        expired={expired}
+        unavailable={navigate}
+        renderGroup={(verified) => (
+          <GroupRoom
+            agent="acme"
+            place={verified}
+            name="安溥"
+            viewer={viewer}
+            params={params}
+            navigation={null}
+            navigate={navigate}
+            expired={expired}
+          />
+        )}
+      />,
+    ),
+  );
+}
+beforeEach(() => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("fetch", fetcher);
+  host = document.createElement("main");
+  document.body.append(host);
+  root = createRoot(host);
+});
+afterEach(async () => {
+  await act(async () => root.unmount());
+  host.remove();
+  vi.resetAllMocks();
+  vi.unstubAllGlobals();
+});
+it("keeps group names and dependent links hidden until the same viewer can read group history", async () => {
+  let finish!: (res: Response) => void;
+  fetcher.mockResolvedValueOnce(Response.json({ place, items: [] })).mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+  );
+  await show();
+  expect(host.textContent).not.toContain(place.name);
+  expect(host.querySelector('[aria-label="正在读取会话"]')).not.toBeNull();
+  await act(async () => finish(new Response(null, { status: 404 })));
+  expect(host.textContent).toContain("找不到这个页面");
+  expect(host.textContent).not.toContain(place.name);
+  expect(host.querySelector(".group-links")).toBeNull();
+  expect(fetcher.mock.calls.map(([url]) => url)).toEqual([
+    "/v1/web/agents/acme/bindings?place=group-a",
+    "/v1/web/agents/acme/places/group-a/messages",
+  ]);
+});
+it("exposes proved empty lists and pages by group, links only recorded turns, and drops a revoked viewer", async () => {
+  fetcher.mockImplementation(async (url) => {
+    const path = String(url);
+    if (path.includes("/bindings")) return Response.json({ place, items: [] });
+    if (path.includes("/messages?cursor=older")) return Response.json({ items: [] });
+    if (path.includes("/messages"))
+      return Response.json({
+        items: [
+          {
+            id: "1",
+            at: 1000,
+            kind: "message",
+            author: "person",
+            text: "构建好了吗",
+          },
+          {
+            id: "2",
+            at: 2000,
+            kind: "message",
+            author: "agent",
+            replyTo: "1",
+            text: null,
+          },
+          {
+            id: "3",
+            at: 3000,
+            kind: "delivery",
+            author: "agent",
+            state: "unconfirmed",
+          },
+        ],
+        nextCursor: "older",
+      });
+    if (path.includes("/workflows?place=group-a")) return Response.json({ items: [] });
+    return new Response(null, { status: 404 });
+  });
+  await show("scope=web&turn=unrelated&directoryPage=directory");
+  expect(host.querySelector("h1")?.textContent).toBe(place.name);
+  expect(host.querySelectorAll(".chat-round").length).toBe(2);
+  expect(host.textContent).toContain("原文不可用");
+  expect(host.textContent).toContain("送达未确认");
+  expect(host.querySelector("textarea")).toBeNull();
+  expect(host.querySelector('[data-template="detail"]')).toBeNull();
+  expect(fetcher.mock.calls.filter(([url]) => String(url).includes("/runs/"))).toHaveLength(0);
+  const links = [...host.querySelectorAll<HTMLButtonElement>(".group-links button")];
+  expect(links.map((el) => el.textContent)).toEqual(["工作流"]);
+  await act(async () => links[0].click());
+  expect(navigate).toHaveBeenCalledWith("/a/acme/workflows?place=group-a&directoryPage=directory");
+  await show("groupPage=older");
+  expect(host.textContent).toContain("回到最新消息");
+  fetcher.mockResolvedValue(new Response(null, { status: 404 }));
+  await show("", "visitor");
+  expect(host.textContent).not.toContain(place.name);
+  expect(host.textContent).not.toContain("构建好了吗");
+});
+
+it("uses the configured channel and workspace names only after a proved empty history", async () => {
+  fetcher.mockResolvedValue(Response.json({ items: [] }));
+  await act(async () =>
+    root.render(
+      <WorkspaceChannels.Provider value={[{ id: "feishu", display_name: "项目飞书" }]}>
+        <GroupRoom
+          place={place}
+          agent="acme"
+          name="测试助手"
+          viewer="member"
+          params={new URLSearchParams()}
+          navigation={null}
+          navigate={navigate}
+          expired={expired}
+        />
+      </WorkspaceChannels.Provider>,
+    ),
+  );
+  expect(host.textContent).toContain("这个群里还没有和 测试助手 有关的对话");
+  expect(host.textContent).toContain("有人在群里 @测试助手 之后，对话会出现在这里。");
+  expect(host.textContent).toContain("这里只读。要交办事情，请到项目飞书的这个群里 @测试助手。");
+  expect(host.textContent).toContain("项目飞书 · 只读");
+});
+
+it("keeps the group filter across list pages and renders receiptless work as a plain row", async () => {
+  function ScopedWorks() {
+    const list = useGroupList(
+      { agent: "acme", viewer: "member", params: new URLSearchParams(), expired },
+      place.id,
+      "works",
+    );
+    return <GroupListRows list={list} section="works" navigate={navigate} />;
+  }
+  fetcher.mockImplementation(async (input) => {
+    const url = String(input);
+    if (url.includes("/bindings?place=group-a")) return Response.json({ place, items: [] });
+    if (url.includes("/places/group-a/messages")) return Response.json({ items: [] });
+    if (url.endsWith("/works?view=all&place=group-a"))
+      return Response.json({
+        items: [
+          {
+            id: "job",
+            title: "发布测试",
+            updatedAt: 100000,
+            source: "feishu_group",
+            status: "waiting",
+            run: null,
+            outcome: null,
+          },
+        ],
+        nextCursor: "page-two",
+      });
+    return new Response(null, { status: 404 });
+  });
+  await act(async () => root.render(<ScopedWorks />));
+  const row = host.querySelector(".template-list-row");
+  expect(row?.tagName).toBe("DIV");
+  expect(row?.querySelector(".template-row-status")?.textContent).toBe("等待中");
+  await act(async () => host.querySelector<HTMLButtonElement>("button")!.click());
+  expect(navigate).toHaveBeenCalledWith("/a/acme/works?place=group-a&groupPage=page-two");
+});

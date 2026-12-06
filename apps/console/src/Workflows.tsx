@@ -141,6 +141,12 @@ function WorkflowView({ agent, id, params, navigate, onExpired, works }: Props &
   const baseline = params.get("cursor")
     ? new URLSearchParams({ cursor: params.get("cursor")! })
     : new URLSearchParams();
+  if (params.has("place")) {
+    for (const field of ["place", "groupPage", "directoryPage"]) {
+      const value = params.get(field);
+      if (value) baseline.set(field, value);
+    }
+  }
   const baseQuery = baseline.size ? "?" + baseline : "";
   const triggerRef = useRef<HTMLElement | null>(null);
   const wasOpen = useRef(false);
