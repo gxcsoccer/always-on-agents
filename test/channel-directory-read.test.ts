@@ -29,6 +29,13 @@ const tenant = "directory-read",
 const member = { issuer: "feishu", realm, subject: "ou_one" },
   web = { issuer: "web", realm: tenant, subject: "web/one" };
 const reg = env.REGISTRY.getByName("global");
+async function exhaustViewerStarts(agent: string, seat: string) {
+  await runInDurableObject(reg, (_i, state) => {
+    const quota = new DirectoryQuota(state.storage.sql), now = Date.now();
+    state.storage.sql.exec("DELETE FROM directory_quota WHERE tenant=? AND seat=? AND kind='start'", agent, seat);
+    for (let i = 0; i < 20; i++) expect(quota.start(agent, seat, now - 20_000 + i * 1000)).toBe(true);
+  });
+}
 let bearer: string;
 const token = "a".repeat(64);
 function backend(entry = member, viewerRole = "member") {
@@ -294,10 +301,7 @@ it("reads only addressed group events after the viewer's proven standing, includ
   expect(revokedTraffic.some(path => path.includes("/contact/"))).toBe(false);
   expect(revoked.status).toBe(404);
   expect(await revoked.json()).toEqual({ error: "unavailable" });
-  await runInDurableObject(reg, (_i, state) => {
-    const quota = new DirectoryQuota(state.storage.sql);
-    for (let n = 0; n < 6; n++) quota.start(agent, entryKey(person));
-  });
+  await exhaustViewerStarts(agent, entryKey(person));
   const throttled = await request(path);
   expect(throttled.status).toBe(429);
   expect(throttled.headers.get("Retry-After")).toBe("10");
@@ -1287,14 +1291,22 @@ it("counts physical token refresh on the last permitted call and keeps the old m
   });
 });
 
-it("paces a shared rolling second, limits six route starts per seat and reports Retry-After on provider throttling", async () => {
+it("allows twenty starts per rolling minute and six per second independently for each viewer", async () => {
+  await runInDurableObject(reg, (_i, s) => {
+    const quota = new DirectoryQuota(s.storage.sql);
+    for (let i = 0; i < 6; i++) expect(quota.start(tenant, "a", 0)).toBe(true);
+    expect(quota.start(tenant, "a", 999)).toBe(false);
+    expect(quota.start(tenant, "b", 999)).toBe(true);
+    for (let i = 0; i < 14; i++) expect(quota.start(tenant, "a", 1000 + i * 1000)).toBe(true);
+    expect(quota.start(tenant, "a", 59_999)).toBe(false);
+    expect(quota.start(tenant, "b", 59_999)).toBe(true);
+    expect(quota.start(tenant, "a", 60_000)).toBe(true);
+  });
+});
+
+it("paces a shared rolling second and reports Retry-After on provider throttling", async () => {
   await runInDurableObject(reg, (_i, s) => {
     const q = new DirectoryQuota(s.storage.sql);
-    for (let i = 0; i < 4; i++) expect(q.start("other", "a", 0)).toBe(true);
-    expect(q.start("other", "a", 0)).toBe(false);
-    expect(q.start("other", "a", 1000)).toBe(true);
-    expect(q.start("other", "a", 1000)).toBe(true);
-    expect(q.start("other", "a", 5000)).toBe(false);
     for (let i = 0; i < 5; i++) expect(q.physical("other", i % 2 ? "a" : "b", 1000)).toBe(0);
     expect(q.physical("other", "b", 1000)).toBe(1000);
     for (let i = 0; i < 48; i++) expect(q.physical("minute", "a", Math.floor(i / 5) * 1000)).toBe(0);
@@ -1308,7 +1320,7 @@ it("paces a shared rolling second, limits six route starts per seat and reports 
   expect(await r.json()).toEqual({ error: "directory_proof_limited" });
 });
 
-it("returns proof_limited when the linked identity proof throws after provider throttling", async () => {
+it("distinguishes a throttled linked identity proof from a start refused before that proof", async () => {
   await dm(web);
   const cookie = await directoryWebSession(true);
   const paths: string[] = [];
@@ -1321,6 +1333,13 @@ it("returns proof_limited when the linked identity proof throws after provider t
   expect(response.status).toBe(429);
   expect(await response.json()).toEqual({ error: "directory_proof_limited" });
   expect(response.headers.get("Retry-After")).toBe("10");
+  await exhaustViewerStarts(tenant, entryKey(member));
+  paths.length = 0;
+  const refused = await get("places", cookie, true);
+  expect([refused.status, await refused.json(), refused.headers.get("Retry-After")]).toEqual([
+    429, { error: "directory_viewer_quota" }, "10",
+  ]);
+  expect(paths).toEqual([]);
 });
 
 it("reveals no revoked place when the next request exhausts the page-start quota", async () => {
@@ -1329,13 +1348,7 @@ it("reveals no revoked place when the next request exhausts the page-start quota
   const admitted = await get("places");
   expect((await admitted.json<Page<Place>>()).items.map((item) => item.name)).toContain("试点群");
   await reg.directoryMembership(group("oc_quota"), realm, "left", [member.subject], Date.now());
-  await runInDurableObject(reg, (_i, s) => {
-    const quota = new DirectoryQuota(s.storage.sql), now = Date.now();
-    s.storage.sql.exec("DELETE FROM directory_quota WHERE tenant=? AND kind='start'", tenant);
-    for (let i = 0; i < 6; i++) {
-      expect(quota.start(tenant, entryKey(member), now - 8000 + i * 1000)).toBe(true);
-    }
-  });
+  await exhaustViewerStarts(tenant, entryKey(member));
   const calls: string[] = [];
   provider(() => members(10), calls);
   const r = await get("places");
@@ -1660,13 +1673,7 @@ it.each(["recent", "search"])(
       "10",
     ]);
 
-    await runInDurableObject(reg, (_i, s) => {
-      const now = Date.now(),
-        quota = new DirectoryQuota(s.storage.sql);
-      s.storage.sql.exec("DELETE FROM directory_quota WHERE tenant=? AND kind='start'", tenant);
-      for (let i = 0; i < 6; i++)
-        expect(quota.start(tenant, entryKey(member), now - 8000 + i * 1000)).toBe(true);
-    });
+    await exhaustViewerStarts(tenant, entryKey(member));
     calls.length = 0;
     const admission = await get(path);
     expect(calls).toEqual([]);

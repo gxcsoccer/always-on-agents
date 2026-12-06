@@ -111,7 +111,7 @@ GitHub 授权详情的 `recentUses` 含使用时间 `at` 和运行引用 `run: {
 
 定时器详情 `workflows/{detailRef}` 的 `recentRuns` 按触发时间从新到旧排列，范围是该定时器在原会话中最近 20 次有记录的触发。多次触发合并到同一轮时只显示一次。每项含 `at`、`outcome` 和 `run`。有权打开运行面板时，`run` 含 `scope`、`turn_id`。普通提醒可以只有结果，`run` 为 `null`。和其他受众共享的运行会省略，没有留存记录时返回空数组。列表仍只展示 `lastRun`。
 
-GitHub 授权详情通过 `affects.workflows[]` 返回可见工作流的 `id` 和 `name`。可见的 `affects.timers[]` 还含 `detailRef`，用于打开 `workflows/{detailRef}?kind=timer`。无权查看的依赖统一用 `hasHiddenDependents: true` 表示。旧数据仍在建立索引时，`affects.incomplete: true` 表示之后再读可能看到更多条目。
+GitHub 授权详情通过 `affects.workflows[]` 返回可见工作流的 `id` 和 `name`。可见的 `affects.timers[]` 还含 `detailRef`，用于打开 `workflows/{detailRef}`。无权查看的依赖统一用 `hasHiddenDependents: true` 表示。旧数据仍在建立索引时，`affects.incomplete: true` 表示之后再读可能看到更多条目。
 
 定时任务列表先校验查看者能否访问原会话，再查询仓库可见性。暂停的仓库若改用其他读取方式或账号，设置者须在原会话中重新确认。
 

@@ -111,7 +111,7 @@ GitHub authorization detail includes `recentUses: [{at, run: {scope, turn_id}}]`
 
 A timer detail at `workflows/{detailRef}` includes `recentRuns`, newest firing first. It considers the last 20 recorded firings for that timer in its original session. Firings that shared a turn appear once. Each row contains `at`, `outcome` and either a native `run: {scope, turn_id}` or `run: null`. An ordinary firing can have an outcome without a panel link. A turn shared with another audience is omitted. With no retained records the array is empty. List rows still carry only `lastRun`.
 
-On a GitHub authorization detail, `affects.workflows[]` carries `id` and `name`. Each visible `affects.timers[]` also carries `detailRef` for `workflows/{detailRef}?kind=timer`. If there are dependencies the viewer cannot inspect, `hasHiddenDependents: true` is the only indication. While legacy scopes are being indexed, `affects.incomplete: true` means the list can grow on a later read.
+On a GitHub authorization detail, `affects.workflows[]` carries `id` and `name`. Each visible `affects.timers[]` also carries `detailRef` for `workflows/{detailRef}`. If there are dependencies the viewer cannot inspect, `hasHiddenDependents: true` is the only indication. While legacy scopes are being indexed, `affects.incomplete: true` means the list can grow on a later read.
 
 The timer list verifies the original conversation audience before probing repository visibility. If a paused repository would now be read on a different basis or under a different account, the setter confirms it in that conversation.
 

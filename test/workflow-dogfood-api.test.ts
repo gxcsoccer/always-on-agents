@@ -3,7 +3,7 @@ import { LinkLookupUnavailable } from "../src/person-links/lookup";
 import { browser, identityPath, setup as setupLink } from "./person-link-fixture";
 import { request as webRequest } from "./web-session";
 import type { OperationRequest } from "../src/connectors/github-operation";
-import type { OperationalWorkflowDetail, TimerDetail, TimerListItem, WorkflowDetail, WorkflowFeedItem, WorkflowItem } from "../src/workflow-types";
+import type { OperationalWorkflowDetail, TimerDetail, WorkflowDetail, WorkflowFeedItem } from "../src/workflow-types";
 import { env, exports } from "cloudflare:workers";
 import { runInDurableObject, runDurableObjectAlarm } from "cloudflare:test";
 import { BrainStore } from "../src/brain/store";
@@ -80,19 +80,39 @@ async function visibleWorkflow({key,member,group}:Awaited<ReturnType<typeof auth
 async function listWorkflows(read: (path: string) => Promise<Response>) {
   return (await workflowListing(read)).items;
 }
+async function listTimers(read: (path: string) => Promise<Response>) {
+  const { items } = await readFeedPages(read, "timer");
+  return items.filter(item => item.kind === "timer");
+}
+
+it("reads later timer pages even when the first page has no visible timers", async () => {
+  const next = "timer." + "1".repeat(64);
+  const later = { kind: "timer", name: "later timer" };
+  const read = vi.fn(async (path: string) => {
+    if (path === "workflows?kind=timer") return Response.json({ items: [], nextCursor: next });
+    expect(path).toBe("workflows?kind=timer&cursor=" + next);
+    return Response.json({ items: [later] });
+  });
+  expect(await listTimers(read)).toEqual([later]);
+  expect(read).toHaveBeenCalledTimes(2);
+});
 async function workflowListing(read: (path: string) => Promise<Response>, kind: "workflow" | "all" = "workflow") {
-  const items: WorkflowItem[] = [];
+  const { items, incomplete } = await readFeedPages(read, kind);
+  return { items: items.filter(item => item.kind !== "timer"), incomplete };
+}
+async function readFeedPages(read: (path: string) => Promise<Response>, kind: "workflow" | "timer" | "all") {
+  const items: WorkflowFeedItem[] = [];
   let incomplete: true | undefined;
   let cursor: string | undefined;
   do {
     const query = new URLSearchParams();
-    if (kind === "workflow") query.set("kind", kind);
+    if (kind !== "all") query.set("kind", kind);
     if (cursor) query.set("cursor", cursor);
     const response = await read(query.size ? "workflows?" + query : "workflows");
     expect(response.status).toBe(200);
     const page = await response.json<{ items: WorkflowFeedItem[]; nextCursor?: string; incomplete?:true }>();
     incomplete ||= page.incomplete;
-    items.push(...page.items.filter(item => item.kind !== "timer"));
+    items.push(...page.items);
     cursor = page.nextCursor;
   } while (cursor);
   return {items,incomplete};
@@ -1213,11 +1233,7 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
       [say("")],
     );
     const sourceMessage = await chat.saysViaFeishu("每十分钟查看 " + repository + " 的 issue，在这里汇报。");
-    const timers = async () => {
-      const response = await browser("workflows?kind=timer");
-      expect(response.status).toBe(200);
-      return (await response.json<{ items: TimerListItem[] }>()).items.filter((row) => row.name === title);
-    };
+    const timers = async () => (await listTimers(browser)).filter((row) => row.name === title);
     expect(await timers()).toEqual([]);
     expect((await browser("connectors/github/authorizations/" + f.row.id)).status).toBe(404);
     await connectSetter(f.member, browser);
