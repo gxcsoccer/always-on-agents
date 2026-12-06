@@ -44,6 +44,7 @@ it.each([[false, false], [true, false], [false, true], [true, true]])(
     }));
     const host = document.createElement("div");
     document.body.append(host);
+    host.getBoundingClientRect = () => new DOMRect(0, 0, docked ? 1400 : 620, 800);
     const root = createRoot(host);
     function Sample() {
       const [open, setOpen] = useState(false);
@@ -51,6 +52,7 @@ it.each([[false, false], [true, false], [false, true], [true, true]])(
         <>
           <main className="workspace">
             <h1>工作记录</h1>
+            <input aria-label="搜索" />
             {(!remove || !open) && <button onClick={() => setOpen(true)}>打开记录</button>}
           </main>
           {open && (
@@ -71,6 +73,13 @@ it.each([[false, false], [true, false], [false, true], [true, true]])(
       const name = panel.getAttribute("aria-labelledby")!.split(" ").map(id => document.getElementById(id)?.textContent).join(" ");
       expect(name).toBe(docked ? "详情 这次运行" : "详情 · 这次运行");
       await vi.waitFor(() => expect(panel.contains(document.activeElement)).toBe(true));
+      if (docked) {
+        const search = host.querySelector("input")!;
+        search.focus();
+        await act(async () => search.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+        expect(document.querySelector('[data-template="detail"]')).toBe(panel);
+        panel.querySelector<HTMLElement>(".template-detail-body")!.focus();
+      }
       await act(async () =>
         document.activeElement!.dispatchEvent(
           new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),

@@ -1,79 +1,41 @@
-import { Action, TextLink } from "./ui/controls";
-import { useEffect, useRef, useState } from "react";
+import { useContext, useEffect, useRef, useState } from "react";
 import type { AttemptReceipt, Stage } from "../../../src/run-panel";
 import { api, ApiError } from "./api";
 import { useWorkFeed } from "./WorkFeed";
-import { Button, Dialog, Disclosure, Facts, Steps, type Step } from "./ui";
-import { WorkbenchIcon } from "./components/WorkbenchIcon";
-import {
-  dateTime,
-  displayName,
-  duration,
-  elapsed,
-  runStatus,
-  verdict,
-  type RunPanel,
-  type RunTarget,
-} from "./run-status";
-import type { WorkSummary } from "./work";
+import { Action, Button, DetailPanel, Dialog, Disclosure, RecordRow, StatusWord } from "./ui";
+import { TraceView } from "./components/TraceView";
+import { dateTime, displayName, duration, elapsed, runStatus, verdict, type RunPanel, type RunTarget } from "./run-status";
+import { WorkspaceChannels } from "./workspace";
+import { attentionFor } from "./work";
+import type { WorkDetail, WorkSummary } from "./work";
 
-const origins = { chat: "对话", workflow: "工作流", timer: "定时任务", event: "渠道事件" };
 const stages: Record<Stage, string> = {
   inbound: "接收请求",
   assistant: "处理请求",
   executor: "执行任务",
   receipt: "发送回复",
 };
-const operations: Record<string, string> = {
-  receive: "收到请求",
-  "process work": "处理交办的工作",
-  send: "发出回复",
-};
-const channels: Record<string, string> = {
-  web: "网页",
-  feishu: "飞书",
-  github: "GitHub",
-  webhook: "Webhook",
+const builtInChannels: Record<string, string> = { web: "网页", github: "GitHub", webhook: "Webhook" };
+type FocusProps = {
+  returnTarget?: () => HTMLElement | null;
+  escapeScope?: () => HTMLElement | null;
 };
 const receiptWords = { accepted: "渠道已接收", refused: "渠道拒绝接收", unconfirmed: "送达未确认" };
 
-function receiptText(receipt: AttemptReceipt | null) {
+function receiptText(receipt: AttemptReceipt | null, channels: Record<string, string>) {
   if (!receipt) return "尚无回执";
   const channel =
-    receipt.channel === "unknown" ? null : (channels[receipt.channel] ?? receipt.channel);
+    receipt.channel === "unknown" ? null : channels[receipt.channel];
   return [channel, receiptWords[receipt.state], dateTime(receipt.at)].filter(Boolean).join(" · ");
 }
-function panelSteps(panel: RunPanel): Step[] {
-  const items: Step[] = panel.steps.map((step) => ({
-    id: step.trace_id + "/" + step.span_id,
-    title: operations[step.title] ?? step.title,
-    time: step.duration_ms === null ? undefined : duration(step.duration_ms),
-    state: step.state === "active" ? "now" : "done",
-    level: step.state === "problem" ? "fail" : undefined,
-    reason: step.detail_hidden ? undefined : (step.summary ?? undefined),
-    evidence: step.detail_hidden
-      ? undefined
-      : step.evidence.map((e) => ({
-          label:
-            e.kind === "count"
-              ? e.label + " " + e.value + (e.total === undefined ? "" : " / " + e.total)
-              : e.label,
-        })),
-  }));
-  if (panel.not_reached.length)
-    items.push({
-      id: "not-reached",
-      state: "off",
-      title: "尚未到达 · " + panel.not_reached.map((s) => stages[s]).join("、"),
-    });
-  return items;
-}
-
 export function RunDetails({
   agent,
   target,
   works,
-  openTechnical,
+  context,
+  askedHere,
+  returnTarget,
+  escapeScope,
   openWork,
   openRepository,
   openMerged,
@@ -82,7 +44,8 @@ export function RunDetails({
   onRead,
   now,
 }: {
-  openTechnical: (id: string) => void;
+  context?: string;
+  askedHere?: boolean;
   openWork?: (id: string) => void;
   openRepository: (repository: string) => void;
   agent: string;
@@ -93,43 +56,16 @@ export function RunDetails({
   onExpired: () => void;
   onRead: (scope: string, panel: RunPanel) => void;
   now: number;
-}) {
+} & FocusProps) {
+  const configured = useContext(WorkspaceChannels);
+  const channels = { ...builtInChannels, ...Object.fromEntries(configured.map(c => [c.id, c.display_name])) };
   const url = "agents/" + encodeURIComponent(agent) + "/runs/" + encodeURIComponent(target.turn_id);
   const scope = "?scope=" + encodeURIComponent(target.scope);
   const { data: panel, error, refresh } = useWorkFeed<RunPanel>(url + scope, onExpired);
+  const [technical, setTechnical] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [submitted, setSubmitted] = useState<RunPanel>();
   const [notice, setNotice] = useState("");
-  const closeButton = useRef<HTMLButtonElement>(null);
-  const frame = useRef<HTMLElement>(null);
-  const [available, setAvailable] = useState(1200);
-  const storageKey = "aoa.details-width." + agent;
-  const [preferred, setPreferred] = useState(() => Number(localStorage.getItem(storageKey)) || 560);
-  const max = Math.max(400, Math.min(820, available - 380));
-  const width = Math.max(400, Math.min(max, preferred));
-  const resize = (next: number) => {
-    const value = Math.max(400, Math.min(max, Math.round(next)));
-    setPreferred(value);
-    localStorage.setItem(storageKey, String(value));
-  };
-  useEffect(() => {
-    closeButton.current?.focus({ preventScroll: true });
-    const parent = frame.current?.parentElement;
-    if (!parent) return;
-    const observer = new ResizeObserver(([entry]) => setAvailable(entry.contentRect.width));
-    observer.observe(parent);
-    return () => observer.disconnect();
-  }, []);
-  useEffect(() => {
-    function escape(e: KeyboardEvent) {
-      if (e.key === "Escape" && !e.defaultPrevented) {
-        e.preventDefault();
-        close();
-      }
-    }
-    document.addEventListener("keydown", escape);
-    return () => document.removeEventListener("keydown", escape);
-  }, [close]);
   useEffect(() => {
     if (panel) onRead(target.scope, panel);
   }, [panel, target.scope, onRead]);
@@ -170,177 +106,116 @@ export function RunDetails({
       }
     }
   }
-  const items = panel ? panelSteps(panel) : [];
+  const visible = error ? undefined : panel;
+  const conclusion = visible && verdict(visible);
+  const wait = visible?.wait?.on ?? visible?.subject;
+  const who = displayName(wait ?? null);
+  const waiting = visible?.outcome === "waiting_confirmation" || visible?.outcome === "waiting_grant";
+  const title = waiting && who ? "等" + who + (visible?.outcome === "waiting_grant" ? "授权" : "确认") : conclusion?.label;
+  const attention = waiting ? (wait?.ref === "self" ? "wait" : undefined) :
+    visible?.outcome === "partial" || visible?.outcome === "incomplete" ? "unsure" : conclusion?.level;
+  const steps = visible?.steps.filter(step => !["receive", "send", "process work"].includes(step.title) || (!step.detail_hidden && step.summary));
+  const actor = displayName(visible?.requested_by ?? null);
+  const origin = visible?.origin?.kind;
+  const requester = actor ?? (askedHere && origin === "chat" ? "你" : undefined);
+  const first = requester ? requester + "发起请求" : origin === "workflow" ? "工作流触发" : origin === "timer" ? "定时任务触发" : undefined;
+  const refused = visible?.deliveries.find(delivery => delivery.receipt?.state === "refused")?.receipt;
+  const failedSend = visible?.outcome === "send_failed" && !steps?.some(step => step.state === "problem");
+  const failedChannel = refused && channels[refused.channel];
   return (
-    <aside className="aoa run-panel" ref={frame} aria-label="回复详情" style={{ width }}>
-      <div
-        role="separator"
-        className="run-resize"
-        aria-orientation="vertical"
-        aria-label="调整详情宽度"
-        tabIndex={0}
-        aria-valuemin={400}
-        aria-valuemax={max}
-        aria-valuenow={width}
-        onDoubleClick={() => resize(560)}
-        onPointerDown={(e) => {
-          if (e.button === 0) {
-            e.preventDefault();
-            e.currentTarget.focus();
-            e.currentTarget.setPointerCapture(e.pointerId);
-          }
-        }}
-        onPointerMove={(e) => {
-          if (e.currentTarget.hasPointerCapture(e.pointerId) && frame.current)
-            resize(frame.current.getBoundingClientRect().right - e.clientX);
-        }}
-        onKeyDown={(e) => {
-          const values: Record<string, number> = {
-            ArrowLeft: width + 24,
-            ArrowRight: width - 24,
-            Home: 400,
-            End: max,
-          };
-          if (e.key in values) {
-            e.preventDefault();
-            resize(values[e.key]);
-          }
-        }}
-      />
-      <header className="run-panel-bar">
-        <b>详情</b>
-        <Action ref={closeButton} type="button" aria-label="关闭详情" onClick={close}>
-          <WorkbenchIcon name="close" />
-        </Action>
-      </header>
-      <div className="run-panel-body">
-        {error && (
-          <p role="alert">
-            暂时无法读取这次处理的详情。 <Button onClick={refresh}>重试</Button>
-          </p>
-        )}
-        {!error && !panel && <p role="status">正在读取详情…</p>}
-        {!!notice && <p role="status">{notice}</p>}
-        {panel && (
-          <>
-            {panel.title && <p className="run-subject">{panel.title}</p>}
-            <Steps
-              items={[]}
-              conclusion={{
-                ...verdict(panel),
-                actions: (
-                  <>
-                    {openWork &&
-                      works
-                        .filter((work) => work.needsMe)
-                        .map((work) => (
-                          <Button key={work.id} onClick={() => openWork(work.id)}>
-                            {works.length > 1 ? work.title + " · " : ""}去确认
-                          </Button>
-                        ))}
-                    {panel.can.stop && (
-                      <Dialog
-                        title="停止这次处理？"
-                        description="已完成的步骤和投递回执会保留。"
-                        confirm="确认停止"
-                        irreversible
-                        onConfirm={stop}
-                        trigger={
-                          <Button
-                            disabled={stopping || submitted === panel}
-                            onClick={() => {
-                              confirmedRevision.current = panel.revision;
-                            }}
-                          >
-                            {stopping ? "正在停止…" : "停止"}
-                          </Button>
-                        }
-                      />
-                    )}
-                    {panel.repository &&
-                      ["waiting_grant", "paused", "ineligible"].includes(panel.outcome) && (
-                        <Button onClick={() => openRepository(panel.repository!)}>
-                          查看仓库能用什么
-                        </Button>
-                      )}
-                    {panel.outcome === "merged" && panel.merged_into && (
-                      <Button
-                        onClick={() =>
-                          openMerged({ turn_id: panel.merged_into!, scope: target.scope })
-                        }
-                      >
-                        查看合并后的处理
-                      </Button>
-                    )}
-                  </>
-                ),
-              }}
-            />
-            <Facts
-              values={{
-                来源: panel.origin.label || origins[panel.origin.kind],
-                发起人: displayName(panel.requested_by),
-                仓库: panel.repository,
-                开始: dateTime(panel.started_at),
-                全程用时: elapsed(panel, now),
-              }}
-            />
-            {!!items.length && (
-              <section>
-                <h3>步骤</h3>
-                <Steps items={items} />
-              </section>
-            )}
-            {!!panel.deliveries.length && (
-              <section>
-                <h3>送达回执</h3>
-                {panel.deliveries.map((delivery, i) => (
-                  <div className="run-delivery" key={delivery.outbound_ref}>
-                    <div>
-                      <b>{panel.deliveries.length > 1 ? "回复 " + (i + 1) : "回复"}</b>
-                      <span>{receiptText(delivery.receipt)}</span>
-                    </div>
-                    {delivery.attempts.length > 1 && (
-                      <Disclosure label={delivery.attempts.length + " 次投递"}>
-                        {delivery.attempts.map((a, j) => (
-                          <p key={a.attempt_ref}>
-                            第 {j + 1} 次 · {receiptText(a.receipt)}
-                          </p>
-                        ))}
-                      </Disclosure>
-                    )}
-                  </div>
-                ))}
-              </section>
-            )}
-          </>
-        )}
-      </div>
-      {panel && works.length > 0 && (
-        <footer>
-          {works.map((work) => (
-            <TextLink standalone
-              key={work.id}
-              onClick={(e) => {
-                if (e.button === 0 && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey) {
-                  e.preventDefault();
-                  openTechnical(work.id);
-                }
-              }}
-              href={
-                "/a/" +
-                encodeURIComponent(agent) +
-                "/works/" +
-                encodeURIComponent(work.id) +
-                "?view=trace"
-              }
-            >
-              {works.length > 1 ? work.title + " · " : ""}技术细节{" "}
-              <WorkbenchIcon name="next" size={14} />
-            </TextLink>
-          ))}
-        </footer>
-      )}
-    </aside>
+    <DetailPanel onClose={close} context={context} returnTarget={returnTarget} escapeScope={escapeScope}
+      headline={error ? "暂时无法读取详情" : visible ? <StatusWord level={attention}>{title}</StatusWord> : "正在读取详情…"}
+      summary={failedSend && visible?.reason_code === "channel_refused" ? "这一轮结束时，回复仍未送达。" : visible && conclusion?.outcome}
+    >
+      {error && <Button onClick={refresh}>重试</Button>}
+      {notice && <p role="status">{notice}</p>}
+      {visible && <>
+        {conclusion?.advice && <p className="detail-note">{conclusion.advice}</p>}
+        <div className="detail-actions">
+          {openWork && works.filter(work => work.needsMe).map(work =>
+            <Button key={work.id} onClick={() => openWork(work.id)}>
+              {works.length > 1 ? work.title + " · " : ""}去确认
+            </Button>)}
+          {visible.can.stop && <Dialog title="停止这次处理？" description="已完成的步骤和投递回执会保留。"
+            confirm="确认停止" irreversible onConfirm={stop} trigger={
+              <Button disabled={stopping || submitted === visible} onClick={() => { confirmedRevision.current = visible.revision; }}>
+                {stopping ? "正在停止…" : "停止"}
+              </Button>} />}
+          {visible.repository && ["waiting_grant","paused","ineligible"].includes(visible.outcome) &&
+            <Button onClick={() => openRepository(visible.repository!)}>查看仓库能用什么</Button>}
+          {visible.outcome === "merged" && visible.merged_into &&
+            <Button onClick={() => openMerged({turn_id:visible.merged_into!, scope:target.scope})}>查看合并后的处理</Button>}
+        </div>
+        <div className="detail-records">
+          {first && <RecordRow time={dateTime(visible.started_at)}>{first}</RecordRow>}
+          {steps?.map(step => <RecordRow key={step.trace_id + "/" + step.span_id}
+            level={step.state === "problem" ? "fail" : step.state === "active" && waiting && wait?.ref === "self" ? "wait" : undefined}
+            time={step.duration_ms !== null && step.duration_ms > 0 ? duration(step.duration_ms) : undefined}>
+            {step.title}
+            {!step.detail_hidden && step.summary && step.summary !== step.title && <small className="detail-reason">{step.summary}</small>}
+            {!step.detail_hidden && step.evidence.map((e, index) =>
+              <small key={index} className="detail-evidence">{e.kind === "repository" ? <code>{e.label}</code> : e.label}{e.kind === "count" && " " + e.value + (e.total === undefined ? "" : "/" + e.total)}</small>)}
+          </RecordRow>)}
+          {failedSend && <RecordRow level="fail">{failedChannel ? "向" + failedChannel + "发送回复" : "发送本轮回复"}
+            {visible.reason_code === "channel_refused" && <small className="detail-reason">渠道拒绝接收</small>}
+          </RecordRow>}
+          {!!visible.not_reached.length && <p className="detail-note">还没到：{visible.not_reached.map(s => stages[s]).join("、")}</p>}
+        </div>
+        <div className="detail-bottom">
+          <Action aria-expanded={technical} onClick={() => setTechnical(value => !value)}>技术细节</Action>
+        </div>
+        {technical && <section className="detail-technical" aria-label="技术细节">
+          <RecordRow time={visible.ended_at === visible.started_at ? undefined : elapsed(visible, now)}>处理记录</RecordRow>
+          {visible.repository && <RecordRow><code>{visible.repository}</code></RecordRow>}
+          {visible.root_trace_id && <RecordRow>Trace ID · <code>{visible.root_trace_id}</code></RecordRow>}
+          {visible.steps.map(step => <RecordRow key={step.trace_id + "/" + step.span_id}
+            time={step.duration_ms !== null && step.duration_ms > 0 ? duration(step.duration_ms) : undefined}>
+            {step.title} · <code>{step.span_id}</code>
+          </RecordRow>)}
+          {visible.deliveries.map((d, i) => <div key={d.outbound_ref}>
+            <RecordRow>{visible.deliveries.length > 1 && "回复 " + (i + 1) + " · "}{receiptText(d.receipt, channels)}</RecordRow>
+            {d.attempts.length > 1 && <Disclosure label={d.attempts.length + " 次投递"}>
+              {d.attempts.map((a, j) => <p key={a.attempt_ref}>第 {j + 1} 次 · {receiptText(a.receipt, channels)}</p>)}
+            </Disclosure>}
+          </div>)}
+          {works.map(work => <WorkTrace key={work.id} agent={agent} work={work} onExpired={onExpired} />)}
+        </section>}
+      </>}
+    </DetailPanel>
   );
+}
+
+function WorkTrace({ agent, work, onExpired }: { agent: string; work: WorkSummary; onExpired: () => void }) {
+  const {data, error, refresh} = useWorkFeed<WorkDetail>(workPath(agent, work.id), onExpired);
+  return <section aria-label={work.title}>
+    <h3>{work.title}</h3>
+    {error ? <Button onClick={refresh}>重新读取链路</Button> :
+      data ? <TraceView spans={data.trace ?? []} /> : <p role="status">正在读取链路…</p>}
+  </section>;
+}
+
+const workPath = (agent: string, id: string) => "agents/" + encodeURIComponent(agent) + "/works/" + encodeURIComponent(id);
+
+export function WorkReceipt({ agent, id, close, openWork, onExpired, returnTarget, escapeScope }: {
+  agent: string; id: string; close: () => void; openWork: (id:string) => void; onExpired: () => void;
+} & FocusProps) {
+  const [technical, setTechnical] = useState(false);
+  const {data, error, refresh} = useWorkFeed<WorkDetail>(workPath(agent, id), onExpired);
+  const work = error ? undefined : data;
+  return <DetailPanel returnTarget={returnTarget} escapeScope={escapeScope} context={work?.title} onClose={close}
+    headline={error ? "暂时无法读取详情" : work ? <StatusWord level={attentionFor(work)}>{work.state}</StatusWord> : "正在读取详情…"}
+    summary={work?.decision?.question}>
+    {error && <Button onClick={refresh}>重试</Button>}
+    {work && <>
+      {work.needsMe && <Button onClick={() => openWork(id)}>去确认</Button>}
+      <div className="detail-records">
+        {work.request && <RecordRow time={work.createdAt === undefined ? undefined : dateTime(work.createdAt)}>
+          {work.author && work.author + " · "}{work.request}
+        </RecordRow>}
+        {work.steps.map(step => <RecordRow key={step.id} time={dateTime(step.at)}>{step.summary || step.text || step.label}</RecordRow>)}
+      </div>
+      <div className="detail-bottom"><Action aria-expanded={technical} onClick={() => setTechnical(!technical)}>技术细节</Action></div>
+      {technical && <section className="detail-technical" aria-label="技术细节"><TraceView spans={work.trace ?? []} /></section>}
+    </>}
+  </DetailPanel>;
 }

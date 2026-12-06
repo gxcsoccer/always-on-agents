@@ -1,8 +1,8 @@
 import { Action, TextLink, IconButton } from "./controls";
-import { useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { WorkbenchIcon } from "../components/WorkbenchIcon";
 import { Dialog } from "radix-ui";
-import { StatusWord } from "./status";
+import { StatusMark, StatusWord } from "./status";
 import { type Attention } from "./controls";
 import { OverlaySurface } from "./Surface";
 import "./templates.css";
@@ -57,8 +57,11 @@ export function ConversationPage({ children, hidden }: { children: ReactNode; hi
 
 type DetailProps = PageProps & {
   onClose: () => void;
+  context?: ReactNode;
   footer?: ReactNode;
   accountability?: ReactNode;
+  returnTarget?: () => HTMLElement | null;
+  escapeScope?: () => HTMLElement | null;
 };
 function dockMedia() {
   const width = getComputedStyle(document.documentElement).getPropertyValue("--aoa-bp-dock").trim();
@@ -78,7 +81,10 @@ export function DetailPanel({
   children,
   footer,
   accountability,
+  context,
   onClose,
+  returnTarget,
+  escapeScope,
 }: DetailProps) {
   const id = useId();
   const [opener] = useState(() =>
@@ -87,11 +93,33 @@ export function DetailPanel({
       : null,
   );
   const docked = useSyncExternalStore(subscribeDock, isDocked, neverDock);
+  const anchor = useRef<HTMLSpanElement>(null);
+  const [fitsSheet, setFitsSheet] = useState<boolean>();
+  useLayoutEffect(() => {
+    const host = anchor.current?.parentElement;
+    if (!host) return;
+    // A sheet needs at least 360px while the adjacent page keeps 480px.
+    const measure = () => setFitsSheet(host.getBoundingClientRect().width >= 840);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(host);
+    return () => observer.disconnect();
+  }, []);
+  const sideSheet = fitsSheet ?? false;
   const panelBody = useRef<HTMLDivElement>(null);
+  const lastTarget = useRef<HTMLElement | null>(null);
   useEffect(() => {
-    if (docked) panelBody.current?.focus({ preventScroll: true });
-  }, [docked]);
+    lastTarget.current = returnTarget?.() ?? lastTarget.current;
+  });
+  useEffect(() => {
+    if (sideSheet) panelBody.current?.focus({ preventScroll: true });
+  }, [sideSheet]);
   const restoreFocus = () => {
+    const target = returnTarget?.() ?? lastTarget.current;
+    if (target?.isConnected) {
+      target.focus({ preventScroll: true });
+      if (document.activeElement === target) return;
+    }
     if (opener?.isConnected && opener !== document.body && !opener.closest("[hidden], [inert]")) {
       opener.focus({ preventScroll: true });
       if (document.activeElement === opener) return;
@@ -107,13 +135,26 @@ export function DetailPanel({
     }
   };
   const close = () => {
+    lastTarget.current = returnTarget?.() ?? lastTarget.current;
     onClose();
-    if (docked) requestAnimationFrame(restoreFocus);
+    if (sideSheet) requestAnimationFrame(restoreFocus);
   };
+  useEffect(() => {
+    if (!sideSheet) return;
+    function onKey(event: KeyboardEvent) {
+      if (event.key !== "Escape" || event.defaultPrevented || !(event.target instanceof Element)) return;
+      if (event.target.closest('[role="alertdialog"],[role="dialog"],[role="menu"],input,textarea,[contenteditable="true"]')) return;
+      if (!panelBody.current?.parentElement?.contains(event.target) && !escapeScope?.()?.contains(event.target)) return;
+      event.preventDefault();
+      close();
+    }
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  });
   const content = (
     <>
       <div className="template-detail-bar">
-        <span id={id + "-label"}>详情</span>
+        <span id={id + "-label"}>详情{context && <small className="detail-context">{context}</small>}</span>
         <IconButton onClick={close} label="关闭详情">
           <WorkbenchIcon name="close" />
         </IconButton>
@@ -132,20 +173,21 @@ export function DetailPanel({
       {footer && <footer className="template-detail-footer">{footer}</footer>}
     </>
   );
-  if (docked)
-    return (
+  const marker = <span hidden ref={anchor} />;
+  if (fitsSheet === undefined) return marker;
+  if (sideSheet)
+    return (<>
+      {marker}
       <aside
-        className="aoa template-detail"
+        className={docked ? "aoa template-detail" : "aoa template-detail template-detail-sheet"}
         data-template="detail"
         aria-labelledby={headline ? id + "-label " + id : id + "-label"}
-        onKeyDown={(event) => {
-          if (event.key === "Escape" && !event.defaultPrevented) close();
-        }}
       >
         {content}
       </aside>
-    );
-  return (
+    </>);
+  return (<>
+    {marker}
     <Dialog.Root
       open
       onOpenChange={(open) => {
@@ -168,13 +210,13 @@ export function DetailPanel({
               restoreFocus();
             }}
           >
-            <Dialog.Title className="sr-only">{headline ? <>详情 · {headline}</> : "详情"}</Dialog.Title>
+            <Dialog.Title asChild><span className="sr-only">{headline ? <>详情 · {headline}</> : "详情"}</span></Dialog.Title>
             {content}
           </Dialog.Content>
         </OverlaySurface>
       </Dialog.Portal>
     </Dialog.Root>
-  );
+  </>);
 }
 
 type RowProps = {
@@ -238,10 +280,12 @@ export function ListRow({
 export function RecordRow({
   children,
   time,
+  level,
   href,
 }: {
   children: ReactNode;
   time?: ReactNode;
+  level?: Attention;
   href?: string;
 }) {
   const content = (
@@ -255,7 +299,7 @@ export function RecordRow({
       {content}
     </TextLink>
   ) : (
-    <div className="template-record">{content}</div>
+    <div className="template-record" data-attention={level}>{level && <StatusMark level={level} />}{content}</div>
   );
 }
 export function AccountabilityLine({

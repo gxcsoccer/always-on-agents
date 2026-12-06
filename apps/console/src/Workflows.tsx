@@ -326,10 +326,12 @@ function WorkflowView({ agent, id, params, navigate, onExpired, works }: Props &
           key={JSON.stringify(run)}
           agent={agent}
           target={run}
+          returnTarget={() => triggerRef.current}
+          escapeScope={() => triggerRef.current}
           works={works.filter((w) => linked.has(w.id))}
           openMerged={(r) => openRun(r, true)}
           close={() => navigate(base + "/" + id + baseQuery, true)}
-          openTechnical={(work) => navigate("/a/" + agent + "/works/" + work + "?view=trace")}
+          context={item.name}
           openRepository={(repository) =>
             navigate(
               "/a/" +
