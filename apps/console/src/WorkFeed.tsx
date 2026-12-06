@@ -1,4 +1,5 @@
 import { Action } from "./ui/controls";
+import { MissingPage } from "./MissingPage";
 import { useCallback, useEffect, useState } from "react";
 import type { ReactNode } from "react";
 import { WorkbenchIcon } from "./components/WorkbenchIcon";
@@ -92,7 +93,7 @@ export function WorkView({
   onExpired: () => void;
 }) {
   const url = "agents/" + encodeURIComponent(agent) + "/works/" + encodeURIComponent(id);
-  const { data, error, refresh } = useWorkFeed<WorkDetail>(url, onExpired);
+  const { data, error, status, refresh } = useWorkFeed<WorkDetail>(url, onExpired);
   return (
     <>
       <WorkspaceToolbar
@@ -117,7 +118,9 @@ export function WorkView({
           </Action>
         }
       />
-      {!data ? (
+      {status === 404 ? (
+        <section className="page"><MissingPage workspace={agent} work /></section>
+      ) : !data ? (
         <div className="loading" role="status">
           {error || "正在读取工作…"} {error && <Action onClick={refresh}>重试</Action>}
         </div>

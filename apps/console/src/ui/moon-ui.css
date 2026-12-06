@@ -431,6 +431,8 @@
 }
 .aoa .aoa-row {
   min-height: var(--aoa-space-row-list);
+  color: var(--aoa-ink);
+  text-decoration: none;
   padding-block: var(--aoa-space-1);
   align-items: center;
   position: relative;

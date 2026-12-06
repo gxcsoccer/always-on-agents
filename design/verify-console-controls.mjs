@@ -14,14 +14,17 @@ const url = "https://example.invalid/" + "release-evidence-".repeat(13);
 const work = { id:"00000000-0000-4000-8000-000000000009", title:"核对构建记录", state:"进行中",
   updatedAt:start, author:"你", worker:"网页", place:"网页", needsMe:false, canAdd:true, message:null, askMessage:null, replies:[],
   steps:[{id:"step",label:"结果",actor:"样本",at:start,text:"收到样本结果",changes:[{path:"one.txt",diff:"+one"},{path:"two.txt",diff:"+two"}]}] };
+const works = [work, ...["待确认", "失败", "失去联系"].map((state, i) => ({
+  ...work, id: work.id.slice(0, -1) + i, title: state + "的工作", state, needsMe: state === "待确认",
+}))];
 const sample = {
-  [work.id]: work,
+  ...Object.fromEntries(works.map(item => [item.id, item])),
   session: { email: "review@example.invalid", agents: [{ id: "acme", name: "Acme", role: "member", chat_channels: [] }] },
   messages: { more: false, messages: [
     { id: "p:1", seq: 1, at: start, author: "person", text: "请把回归报告发给我。" },
     { id: "a:2", seq: 2, at: start + 1000, author: "agent", text: "报告见 [" + url + "](" + url + ")。" },
   ] },
-  works: { works: [work] }, places: { items: [], notices: [] },
+  works: { works }, places: { items: [], notices: [] },
 };
 const mime = { ".js": "text/javascript", ".css": "text/css", ".woff2": "font/woff2", ".html": "text/html", ".png": "image/png", ".svg": "image/svg+xml" };
 const server = createServer(async (req, res) => {
@@ -66,6 +69,29 @@ async function walk(origin, captures, baseline) {
       height:r.height, width:r.width, icon:e.querySelector("svg")?.getBoundingClientRect().width,
       hit:parseFloat(getComputedStyle(e,"::after").height), disabled:e.disabled };
   }, s);
+  async function checkMainColors() {
+    const defaultBlue = await page.evaluate(() => {
+      const probe = document.createElement("a");
+      probe.href = "#unused-control-color-probe";
+      probe.style.color = "revert";
+      document.body.append(probe);
+      const defaults = new Set(["rgb(0, 0, 238)", getComputedStyle(probe).color]);
+      probe.remove();
+      return [...document.querySelectorAll("main, main *")]
+        .filter(el => el.getClientRects().length && defaults.has(getComputedStyle(el).color))
+        .slice(0, 5).map(el => el.tagName + "." + el.getAttribute("class"));
+    });
+    assert(!defaultBlue.length, "Browser default link colour in main: " + defaultBlue.join(", "));
+  }
+  async function checkWorkRows(count) {
+    await page.waitForFunction(n => document.querySelectorAll("main a.aoa-row").length === n, count);
+    await checkMainColors();
+    const inkRows = await page.evaluate(() => [...document.querySelectorAll("main a.aoa-row")].every(el => {
+      const style = getComputedStyle(el);
+      return style.color === getComputedStyle(el.closest("main")).color && style.textDecorationLine === "none";
+    }));
+    assert(inkRows, "Work row links must use body ink without an underline");
+  }
   const contrastOf = async (paint) => page.evaluate(({fg,bg}) => {
     const ctx=document.createElement("canvas").getContext("2d");
     const lum = color => {
@@ -75,11 +101,15 @@ async function walk(origin, captures, baseline) {
     const a=lum(fg),b=lum(bg);return (Math.max(a,b)+.05)/(Math.min(a,b)+.05);
   },paint);
   async function checkEdges(selector) {
-    const result = await page.evaluate(s => [...document.querySelectorAll(s)].filter(el=>el.getBoundingClientRect().width>0).map(el => {
-      el.scrollIntoView({block:"nearest"});const r=el.getBoundingClientRect(),x=r.left+r.width/2,y=r.top+r.height/2;
-      return r.height>=44 && r.width>=44 && [[x,r.bottom-1],[x,r.top+1],[r.left+1,y],[r.right-1,y]].every(([px,py])=>el.contains(document.elementFromPoint(px,py)));
-    }),selector);
-    assert(result.length>0 && result.every(Boolean),"overlap or short coarse pointer control: "+selector+" "+JSON.stringify(result));
+    await page.waitForFunction(s => {
+      const controls = [...document.querySelectorAll(s)].filter(el => el.getBoundingClientRect().width > 0);
+      return controls.length > 0 && controls.every(el => {
+        el.scrollIntoView({block:"nearest"});
+        const r = el.getBoundingClientRect(), x = r.left + r.width / 2, y = r.top + r.height / 2;
+        return r.height >= 44 && r.width >= 44 && [[x,r.bottom-1],[x,r.top+1],[r.left+1,y],[r.right-1,y]]
+          .every(([px,py]) => el.contains(document.elementFromPoint(px,py)));
+      });
+    }, selector);
   }
   try {
     for (const width of [1440,390]) for (const theme of ["light","dark"]) {
@@ -89,6 +119,7 @@ async function walk(origin, captures, baseline) {
       await page.cdp("Emulation.setEmulatedMedia",{features:[{name:"prefers-color-scheme",value:theme}]});
       await page.goto(origin + "/a/acme");
       await page.waitForSelector(".report-prose a");
+      if (!baseline) await checkMainColors();
       const send = 'button[aria-label="发送"]';
       await page.fill("textarea","");
       await page.waitForFunction(s=>document.querySelector(s)?.disabled,send);
@@ -167,17 +198,40 @@ async function walk(origin, captures, baseline) {
       if (!baseline) {
         await page.goto(origin+"/a/acme/works");
         await page.waitForSelector('.aoa-seg [role="radio"]');
+        await checkWorkRows(4);
+        if (!phone) {
+          await page.waitForSelector('.aoa-sidebar .aoa-badge--needs');
+          const caption = await page.evaluate(() => document.querySelector(".aoa-sidebar .aoa-badge--needs").textContent);
+          assert(caption === "1 待确认", "Work badge must identify pending confirmations");
+          const row = "main a.aoa-row:first-of-type";
+          const rest = await style(row);
+          await pointer(row);
+          assert((await style(row)).bg !== rest.bg, "Work row must highlight on hover");
+          await page.focus(row); await page.keyboard.press("Shift+Tab"); await page.keyboard.press("Tab");
+          const insetFocus = await page.evaluate(s => {
+            const el = document.querySelector(s), paint = getComputedStyle(el);
+            return el.matches(":focus-visible") && paint.outlineStyle !== "none" && parseFloat(paint.outlineOffset) < 0;
+          }, row);
+          assert(insetFocus, "Work row must have an inset keyboard focus ring");
+        }
+        await page.click('[role="radio"]:has-text("需排查")');
+        await checkWorkRows(2);
         if(phone) { await checkEdges('.aoa-seg [role="radio"]'); await snapshot('coarse-scope',width,theme); }
         if(!phone) {
           await page.goto(origin+"/a/acme/works/00000000-0000-4000-8000-000000000009");
           const row='.bench .scrubber button[aria-pressed="true"]';
           await page.waitForSelector(row);const selected=await style(row);
+          await checkMainColors();
           await pointer(row);assert((await style(row)).bg===selected.bg,"pressed Action must not lighten on hover");
           await pointer(row,"mousePressed");assert((await style(row)).bg===selected.bg,"pressed Action must keep its fill while held");
           await pointer(row,"mouseReleased");
           await snapshot("pressed-action",width,theme);
           const icon=await style('.scrubber .aoa-iconbtn:disabled');assert(icon.bg==="rgba(0, 0, 0, 0)","disabled icon should remain unfilled");
         }
+        await page.goto(origin+"/a/acme/works/00000000-0000-4000-8000-000000000099");
+        await page.waitForSelector('main h1:has-text("找不到这件工作")');
+        await checkMainColors();
+        assert(await page.evaluate(() => ![...document.querySelectorAll("main button")].some(b => b.textContent === "重试")), "Missing work must not offer retry");
       }
       console.log(width,theme,{contrast,linkWraps:wraps,icon:enabled.icon,hit:enabled.hit});
     }

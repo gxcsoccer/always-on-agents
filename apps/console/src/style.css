@@ -1439,7 +1439,6 @@ blockquote {
 .detail-records .template-record:not([data-attention])::after { content:""; position:absolute; inset:15px auto auto 0; width:7px; height:7px; border-radius:var(--aoa-radius-pill); background:var(--aoa-control); }
 .detail-technical summary { cursor:pointer; color:var(--aoa-secondary); font:var(--aoa-type-note); }
 .detail-technical { overflow-wrap:anywhere; }
-.detail-bottom { display:flex; gap:var(--aoa-space-3); align-items:baseline; justify-content:flex-end; }
 .fact-disclosure > summary { display:flex; align-items:center; gap:var(--aoa-space-1); width:fit-content; cursor:pointer; list-style:none; font:var(--aoa-type-caption); }
 .fact-disclosure > summary::-webkit-details-marker { display:none; }
 .fact-disclosure[open] > summary svg { transform:rotate(90deg); }

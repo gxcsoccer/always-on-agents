@@ -144,7 +144,7 @@ export function Chat({
   }, [active, selectedKey]);
   return (
     <section className="aoa chat">
-      <TextLink className="composer-skip" href={"#" + inputId} onClick={event => {
+      <TextLink standalone className="composer-skip" href={"#" + inputId} onClick={event => {
         event.preventDefault();
         document.getElementById(inputId)?.focus();
       }}>跳到输入框</TextLink>
