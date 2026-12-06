@@ -97,6 +97,43 @@ export function itemState(store: BrainStore, timer: string, repo: string): "gran
   return openFor(store, timer, repo) ? "pending-confirm" : "paused";
 }
 
+/** Read-only operator projection of one named timer. Each notice belongs to one creation of that timer. */
+export function timerDelegationSummary(store: BrainStore, timer: string, status: string) {
+  const d = delegationOf(store, timer);
+  if (!d) return null;
+  const notices = store.rows<{ repo: string; state: PendingConfirm["state"]; delivered_at: number | null; outbox: string | null }>(
+    `SELECT json_extract(m.value,'$.item.repo') AS repo, json_extract(m.value,'$.state') AS state,
+            json_extract(m.value,'$.delivered.at') AS delivered_at, o.status AS outbox
+     FROM meta m LEFT JOIN outbox o ON o.idem = m.key
+     WHERE m.key >= ? AND m.key < ? AND json_extract(m.value,'$.timer') = ? AND json_extract(m.value,'$.made') = ?
+     ORDER BY json_extract(m.value,'$.at') DESC, m.rowid DESC`,
+    KEY, KEY + "￿", timer, d.created_at,
+  );
+  const grants = new Map(d.grants?.map(item => [item.repo, item]));
+  return {
+    grants_recorded: d.grants !== undefined,
+    legacy: d.grants === undefined || d.legacy === true,
+    repositories: [...new Set([...d.repos, ...grants.keys()])].map(repo => {
+      const grant = grants.get(repo);
+      const value = store.meta(pauseKey(timer, repo));
+      const pause = value ? JSON.parse(value) : null;
+      const latest = notices.find(notice => notice.repo === repo);
+      const withdrawn = !!grant && (grant.withdrawn || (!!grant.confirmed_by && standingOfMark(store, grant.confirmed_by) !== "stands"));
+      let state: string = itemState(store, timer, repo);
+      if (state === "granted" && status !== "cancelled") {
+        if (withdrawn) state = "withdrawn";
+        else if (grant?.paused) state = "paused";
+        else if (!grant) state = "unconfirmed";
+      }
+      return {
+        repo, state, basis: grant?.basis.kind ?? null,
+        pause: pause ? { why: reasons.has(pause.why) ? pause.why : "other", source: pause.source ?? null, at: pause.at } : null,
+        confirmation: latest ? { state: latest.state, delivered_at: latest.delivered_at, outbox_status: latest.outbox } : null,
+      };
+    }),
+  };
+}
+
 /** Notes a notice to be asked (its outbox row is written by the caller, under the returned name, in the same step). */
 export function ask(store: BrainStore, pending: Omit<PendingConfirm, "id" | "state" | "at">): PendingConfirm {
   // (One shown before for the same item and not answered: no longer answerable; this one is the one.)

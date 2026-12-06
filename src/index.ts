@@ -227,7 +227,9 @@ async function admin(request: Request, env: Env, path: string[], url: URL): Prom
       const ids = (url.searchParams.get("ids") ?? "").split(",").filter((each) => each !== "");
       // (A name that cannot be one is a mistake, and nothing is told for the rest: taking stock by a part would pass for the whole.)
       if (ids.length === 0 || ids.length > 200 || ids.some((each) => each.length > 300)) return json({ error: "name the timers: ids=<id>,<id>" }, 400);
-      return json({ timers: await brain.timersNamed(ids) });
+      const mode = url.searchParams.get("delegation");
+      if (mode !== null && mode !== "summary") return json({ error: "unknown timer delegation view" }, 400);
+      return json({ timers: await brain.timersNamed(ids, mode === "summary") });
     }
     // What waits there and will never be worth doing, let go of by name: see BrainAgent.drop.
     if (path[2] === "drop" && path.length === 3 && method === "POST") {

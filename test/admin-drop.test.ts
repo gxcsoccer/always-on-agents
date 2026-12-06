@@ -132,3 +132,37 @@ describe("letting go of what waits in a scope", () => {
     expect(modelCalls).toHaveLength(0);
   });
 });
+
+it("shows only the selected timer's delegation summary, first pause and latest confirmation delivery", async () => {
+  const { name, stub } = brain("repo");
+  await runInDurableObject(stub, (_i: unknown, ctx: DurableObjectState) => {
+    const sql = ctx.storage.sql;
+    const delegation = { repos: ["acme/one", "acme/two", "acme/three"], created_at: 10, person: "private person" };
+    for (const id of ["daily", "another"])
+      sql.exec("INSERT INTO timers (id,due_at,session_key,note,created_at,delegation) VALUES (?,100,'private session','private note',10,?)", id, JSON.stringify(delegation));
+    sql.exec("INSERT INTO meta VALUES (?,?)", "reminder_pause:daily:acme/one", JSON.stringify({ why: "set before its items were kept", source: "repository", at: 12 }));
+    for (const [key, repo, delivered] of [["first", "acme/one", 0], ["latest", "acme/one", 23], ["queued", "acme/two", 0]] as const) {
+      sql.exec("INSERT INTO meta VALUES (?,?)", "reminder_confirm:" + key, JSON.stringify({
+        timer: "daily", made: 10, at: Date.now() - (key === "first" ? 20 : 10), item: { repo },
+        state: "asked", why: "waiting to be confirmed", ...(delivered && { delivered: { at: delivered, subject: "private receipt" } }),
+      }));
+    }
+  });
+  const path = `scopes/${encodeURIComponent(name)}/timers`;
+  const read = async () => (await admin("GET", path + "?ids=daily&delegation=summary")).json() as Promise<any>;
+  const result = await read();
+  expect(result.timers).toHaveLength(1);
+  const [timer] = result.timers;
+  expect(Object.keys(timer).sort()).toEqual(["delegation", "id", "status"]);
+  expect(timer.delegation).toMatchObject({
+    legacy: true, grants_recorded: false,
+    repositories: [
+      { repo: "acme/one", pause: { why: "set before its items were kept", source: "repository", at: 12 }, confirmation: { state: "asked", delivered_at: 23, outbox_status: null } },
+      { repo: "acme/two", basis: null, pause: null, confirmation: { state: "asked", delivered_at: null, outbox_status: null } },
+      { repo: "acme/three", state: "unconfirmed", pause: null, confirmation: null },
+    ],
+  });
+  expect(JSON.stringify(result)).not.toContain("private");
+  expect(await read()).toEqual(result);
+  expect((await admin("GET", path + "?delegation=summary")).status).toBe(400);
+});
