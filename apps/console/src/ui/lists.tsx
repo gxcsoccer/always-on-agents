@@ -132,7 +132,7 @@ export function TabList({
   disabled,
 }: {
   label: string;
-  items: { value: string; label?: string; unavailable?: string }[];
+  items: { value: string; label?: string; count?: number | string; unavailable?: string }[];
   disabled?: boolean;
 }) {
   return (
@@ -144,7 +144,7 @@ export function TabList({
           disabled={disabled || !!item.unavailable}
           aria-description={item.unavailable}
         >
-          {item.label ?? item.value}
+          {item.label ?? item.value}{item.count !== undefined && <small>{item.count}</small>}
         </RadixTabs.Trigger>
       ))}
     </RadixTabs.List>

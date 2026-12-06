@@ -1,4 +1,7 @@
-import type { ReactNode } from "react";
+import { createContext, type ReactNode } from "react";
+
+// A docked detail shares the workspace, while its list keeps the navigation trigger.
+export const WorkspaceNavigation = createContext<ReactNode>(null);
 
 export function WorkspaceToolbar({
   list,

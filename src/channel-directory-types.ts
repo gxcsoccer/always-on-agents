@@ -7,6 +7,14 @@ export type Place = {
   name: string;
   groupMessages?: true;
 };
+export const issueRunOutcomes: ReadonlySet<RunOutcome> = new Set([
+  "unknown",
+  "execution_error",
+  "send_failed",
+  "incomplete",
+  "delivery_unconfirmed",
+]);
+
 export type WorkSummary = {
   id: string;
   source: Place["channel"] | "timer";

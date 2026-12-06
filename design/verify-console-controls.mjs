@@ -1,6 +1,7 @@
 // Build with pnpm console:build, then run node design/verify-console-controls.mjs.
 // Optional arguments: a console dist directory, screenshot directory and "baseline".
 import { fidelitySample } from "./console-fidelity-sample.mjs";
+import { workListSample } from "./console-work-list-sample.mjs";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { mkdir, readFile } from "node:fs/promises";
@@ -36,7 +37,7 @@ const server = createServer(async (req, res) => {
       await new Promise(resolve => setTimeout(resolve, 2200));
       res.writeHead(409, { "Content-Type": "application/json" }).end('{"error":"sample"}');
     } else {
-      const data = fidelitySample(request) ?? sample[path.split("/").at(-1)];
+      const data = workListSample(request) ?? fidelitySample(request) ?? sample[path.split("/").at(-1)];
       res.writeHead(data ? 200 : 404, { "Content-Type": "application/json" }).end(JSON.stringify(data ?? {error:"unavailable"}));
     }
     return;
@@ -57,18 +58,22 @@ async function walk(origin, captures, baseline) {
   };
   async function checkFidelity(phone) {
     const root = origin + "/a/acme";
-    const title = async (name) => {
-      await page.waitForSelector("main #workspace-title");
+    const title = async (name, headline = name) => {
+      await page.waitForSelector('main h1:text-is("' + headline + '")');
       const headings = await page.evaluate(() => ({
         bar: document.querySelector("main #workspace-title").textContent,
         names: [...document.querySelectorAll("main h1")].map(el=>el.textContent),
       }));
       assert(headings.bar.includes(name) && headings.names.length === 1 &&
-        headings.names[0] === headings.bar, "The toolbar owns the page title: " + name);
+        headings.names[0] === headline, "The toolbar location and page heading are correct: " + name);
     };
-    for (const [path,name] of [["works","全部工作"],["workflows","工作流"],["settings","设置"]]) {
+    for (const [path, name, headline] of [
+      ["works", "全部工作", "查看最近的工作"],
+      ["workflows", "工作流", "1 个定时在等你确认"],
+      ["settings", "设置", "设置"],
+    ]) {
       await page.goto(root+"/"+path);
-      await title(name);
+      await title(name, headline);
     }
     await page.goto(root+"?place=removed");
     await page.waitForSelector('main h1:text-is("找不到这个页面")');
@@ -150,10 +155,17 @@ async function walk(origin, captures, baseline) {
     });
     assert(!defaultBlue.length, "Browser default link colour in main: " + defaultBlue.join(", "));
   }
+  async function directoryRequests() {
+    return page.evaluate(() => performance.getEntriesByType("resource")
+      .map(entry => new URL(entry.name))
+      .filter(url => url.pathname.startsWith("/v1/web/agents/acme/") &&
+        (url.searchParams.has("view") || url.pathname.endsWith("/works/badge")))
+      .map(url => url.pathname.split("/").at(-1) + url.search));
+  }
   async function checkWorkRows(count) {
-    await page.waitForFunction(n => document.querySelectorAll("main a.aoa-row").length === n, count);
+    await page.waitForFunction(n => document.querySelectorAll("main a.template-list-row").length === n, count);
     await checkMainColors();
-    const inkRows = await page.evaluate(() => [...document.querySelectorAll("main a.aoa-row")].every(el => {
+    const inkRows = await page.evaluate(() => [...document.querySelectorAll("main a.template-list-row")].every(el => {
       const style = getComputedStyle(el);
       return style.color === getComputedStyle(el.closest("main")).color && style.textDecorationLine === "none";
     }));
@@ -263,9 +275,34 @@ async function walk(origin, captures, baseline) {
       await page.waitForSelector('[role="alert"]');
       await page.click('button:has-text("返回工作台")');
       if (!baseline) {
-        await page.goto(origin+"/a/acme/works");
-        await page.waitForSelector('.aoa-seg [role="radio"]');
-        await checkWorkRows(4);
+        await page.goto(origin+"/a/acme/works?status=open");
+        await checkWorkRows(2);
+        await page.waitForSelector('main h1:text-is("正在进行的工作")');
+        assert(await page.evaluate(() => [...document.querySelectorAll(".works-results .template-row-status")].every(el => !el.textContent)),
+          "Calm open work rows omit state words");
+        assert(await page.evaluate(() => [...document.querySelectorAll(".works-results time")].every(el => el.title === el.textContent && !el.title.includes("/"))),
+          "Work timestamp labels match the visible calendar date");
+        const cold = await directoryRequests();
+        assert(cold.length === 3 && cold.includes("places?view=recent&limit=2") && cold.includes("badge") &&
+          cold.includes("works?view=all&status=open"), "Cold work route reads the sidebar twice and the selected list once: " + cold);
+        const privateReads = () => page.evaluate(() => performance.getEntriesByType("resource")
+          .filter(entry => new URL(entry.name).pathname.endsWith("/works") && !new URL(entry.name).search).length);
+        const privateBeforeFocus = await privateReads();
+        await page.evaluate(() => {
+          for (let i = 0; i < 12; i++) {
+            window.dispatchEvent(new Event("focus"));
+            document.dispatchEvent(new Event("visibilitychange"));
+          }
+        });
+        await wait(80);
+        assert((await directoryRequests()).length === cold.length && (await privateReads()) === privateBeforeFocus,
+          "Repeated window focus and visibility changes reuse the current work list, recent places and badge");
+        await page.click('[aria-label="工作筛选"] [role="tab"]:text-is("全部")');
+        await checkWorkRows(5);
+        const afterAll = await directoryRequests();
+        assert(afterAll.length === cold.length + 1 && afterAll.at(-1) === "works?view=all", "The all tab needs one fresh list read");
+        await page.waitForSelector('main h1:text-is("查看最近的工作")');
+        assert(await page.evaluate(() => !document.querySelector("main .aoa-rows__head") && !document.querySelector("main").textContent.includes("当前网页私聊 ·")), "Work scope must follow the data");
         if (!phone) {
           await page.waitForSelector('.aoa-sidebar .nav-count');
           const badge = await page.evaluate(() => {
@@ -273,7 +310,7 @@ async function walk(origin, captures, baseline) {
             return { text: el.textContent, neutral: getComputedStyle(el).backgroundColor === "rgba(0, 0, 0, 0)" };
           });
           assert(badge.text === "3" && badge.neutral, "Use the viewer's verified neutral decision count");
-          const row = "main a.aoa-row:first-of-type";
+          const row = "main a.template-list-row:first-of-type";
           const rest = await style(row);
           await pointer(row);
           assert((await style(row)).bg !== rest.bg, "Work row must highlight on hover");
@@ -284,9 +321,31 @@ async function walk(origin, captures, baseline) {
           }, row);
           assert(insetFocus, "Work row must have an inset keyboard focus ring");
         }
-        await page.click('[role="radio"]:has-text("需排查")');
-        await checkWorkRows(2);
-        if(phone) { await checkEdges('.aoa-seg [role="radio"]'); await snapshot('coarse-scope',width,theme); }
+        await page.click('[role="tab"]:has-text("出问题的")');
+        await checkWorkRows(3);
+        await page.waitForSelector('main h1:text-is("3 件事出了问题")');
+        const afterIssues = await directoryRequests();
+        assert(afterIssues.length === afterAll.length + 1 && afterIssues.at(-1) === "works?view=all&status=issues", "The issues tab needs one fresh list read");
+        assert(await page.evaluate(() => [...document.querySelectorAll("main .works-results .status-word")].every(el => el.querySelector(".status-mark") && getComputedStyle(el).color === getComputedStyle(el.closest("main")).color)), "Only the work status mark carries attention colour");
+        await page.click("main .works-results a:first-of-type");
+        await page.waitForSelector('[data-template="detail"]');
+        assert(await page.evaluate(() => {
+          const panel = document.querySelector('[data-template="detail"]');
+          const box = panel.getBoundingClientRect();
+          return box.top === 0 && Math.abs(box.bottom - innerHeight) <= 1 && getComputedStyle(panel).boxShadow === "none";
+        }), "The work panel occupies the full height without a shadow");
+        await page.click('button:text-is("技术细节")');
+        await page.waitForSelector(".detail-technical");
+        if (!phone) {
+          await page.click("main .works-results a:nth-of-type(2)");
+          await page.waitForSelector('a.template-list-row[aria-current="true"]:has-text("跑一下")');
+          await page.waitForSelector('button:text-is("技术细节")');
+          assert(!await page.evaluate(() => !!document.querySelector(".detail-technical")), "A different run has its own technical disclosure");
+        }
+        await page.keyboard.press("Escape");
+        await page.waitForFunction(title => document.activeElement?.matches("a.template-list-row") &&
+          document.activeElement.textContent.includes(title), phone ? "把结果" : "跑一下");
+        if(phone) { await checkEdges('[aria-label="工作筛选"] [role="tab"]'); await snapshot('coarse-scope',width,theme); }
         if(!phone) {
           await page.goto(origin+"/a/acme/works/00000000-0000-4000-8000-000000000009");
           const row='.bench .scrubber button[aria-pressed="true"]';

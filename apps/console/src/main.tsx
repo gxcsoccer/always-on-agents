@@ -45,10 +45,10 @@ import { api, ApiError } from "./api";
 
 import { WorkspaceSidebar } from "./components/WorkspaceSidebar";
 import { useSidebarMenuFocus } from "./components/useSidebarMenuFocus";
-import { WorkspaceToolbar } from "./components/WorkspaceToolbar";
+import { WorkspaceNavigation, WorkspaceToolbar } from "./components/WorkspaceToolbar";
 import { SidebarToggle } from "./components/SidebarToggle";
 import { IconButton } from "./components/IconButton";
-import { WorkList } from "./WorkPage";
+import { useWorkList } from "./WorksList";
 import { WorkView, useWorkFeed } from "./WorkFeed";
 import { type WorkSummary } from "./work";
 
@@ -445,8 +445,8 @@ export function App() {
   );
   const recent = useDirectoryPage<RecentPlaces>(
     viewer?.email,
-    agent && !inSettings ? "agents/" + agent.id + "/places?view=recent&limit=2" : null,
-    refreshIdentity,
+    agent ? "agents/" + encodeURIComponent(agent.id) + "/places?view=recent&limit=2" : null,
+    refreshIdentity, { active: !inSettings, minInterval: 60_000 },
   );
   const recentChannels = recent.data?.channels ?? [];
   const recentRooms = workspaceRooms(agent, recentChannels.flatMap(ch => ch.items), id => placePath(base, undefined, id));
@@ -459,9 +459,8 @@ export function App() {
     room.channel === (directoryChannel === "feishu_group" ? "feishu" : directoryChannel));
   const openDirectory = (cursor?: string, selectedChannel = directoryChannel) =>
     navigate(placePath(base, cursor, undefined, selectedChannel));
-  const workBadge = useWorkBadge(!inSettings ? agent?.id : undefined, viewer?.email, refreshIdentity);
+  const workBadge = useWorkBadge(agent?.id, viewer?.email, refreshIdentity, !inSettings);
   const privateChat = !!agent && !missingAgent && !inSettings && !worksPage && !workflowsPage && !directoryRoute;
-  const issuesOnly = params.get("status") === "issues";
   const workId = worksPage ? route.id : undefined;
   const feed = useWorkFeed<{ works: WorkSummary[] }>(
     agent
@@ -472,16 +471,15 @@ export function App() {
       : null,
     refreshIdentity,
   );
+  const workList = useWorkList({ agent: worksPage && !scopedList && !workId ? agent?.id : undefined,
+    capability: !workBadge ? "pending" : workBadge.unavailable ? "missing" : "available",
+    viewer: viewer?.email, channels: agent?.chat_channels ?? [], params, page: listPage, legacy: feed, navigate, expired: refreshIdentity });
   const works = feed.data?.works ?? [];
   const badge = workBadge?.data;
   const waitingCount = badge && "count" in badge ? badge.count : badge && "atLeast" in badge ? "100+"
     : workBadge?.unavailable && !listPage && !feed.error ? works.filter(work => work.needsMe).length : 0;
   const openWork = (id: string) => navigate("/a/" + agent!.id + "/works/" + encodeURIComponent(id));
   const allWorks = () => navigate("/a/" + agent!.id + "/works");
-  const setListPage = (page: number) =>
-    navigate(
-      base + "/works" + (issuesOnly ? "?status=issues&page=" + page : page ? "?page=" + page : ""),
-    );
   const canManage = canManageAgent(agent);
   useEffect(() => {
     if (viewer && !invite && path === "/" && viewer.agents.length) {
@@ -598,15 +596,13 @@ export function App() {
     />
   );
   const navigation = (
-    <>
-      <Dialog.Trigger asChild>
-        <IconButton className="sidebar-toggle mobile-toggle" label="打开导航">
-          <WorkbenchIcon name="sidebar" />
-        </IconButton>
-      </Dialog.Trigger>
-    </>
+    <Dialog.Trigger asChild>
+      <IconButton className="sidebar-toggle mobile-toggle" label="打开导航">
+        <WorkbenchIcon name="sidebar" />
+      </IconButton>
+    </Dialog.Trigger>
   );
-  const pageHasHeading = Boolean(route?.id && (worksPage || workflowsPage || authorizations));
+  const pageHasHeading = Boolean(workflowsPage || (worksPage && (workId || workList.headline)) || (route?.id && authorizations));
   const pageTitle = directoryRoute
     ? "会话目录"
     : workflowsPage
@@ -630,9 +626,11 @@ export function App() {
             : path.startsWith("/a/")
               ? "无法打开此 agent"
               : "我的 agent";
+  const globalWorkList = !!agent && !missingAgent && worksPage && !workId && !scopedList;
   return (
     <Dialog.Root open={drawer} onOpenChange={openDrawer}>
       <div className={"shell" + (collapsed ? " collapsed" : "")}>
+        <WorkspaceNavigation.Provider value={navigation}>
         <WorkspaceChannels.Provider value={agent?.chat_channels ?? []}>
         <aside
           id="workspace-sidebar"
@@ -654,7 +652,7 @@ export function App() {
               {side(false, true)}
             </Dialog.Content>
           </Dialog.Portal>
-          {!(agent && workId) && placeId === null && (
+          {!(agent && workId) && !globalWorkList && !(agent && workflowsPage && !scopedList) && placeId === null && (
             <WorkspaceToolbar
               navigation={navigation}
               title={missingAgent ? agent?.name ?? "工作台" : pageTitle}
@@ -866,30 +864,12 @@ export function App() {
                   chat={() => navigate("/a/" + agent.id)}
                   onExpired={refreshIdentity}
                 />
-              ) : feed.data ? (
-                <>
-                  {feed.error && (
-                    <p className="notice" role="alert">
-                      {feed.error} <Action onClick={feed.refresh}>重试</Action>
-                    </p>
-                  )}
-                  <WorkList
-                    chat={() => navigate("/a/" + agent.id)}
-                    rows={works}
-                    issuesOnly={issuesOnly}
-                    filter={(issues) =>
-                      navigate(base + "/works" + (issues ? "?status=issues" : ""))
-                    }
-                    page={listPage}
-                    changePage={setListPage}
-                    open={openWork}
-                  />
-                </>
               ) : (
-                <div className="loading" role="status">
-                  {feed.error || "正在读取工作…"}{" "}
-                  {feed.error && <Action onClick={feed.refresh}>重试</Action>}
-                </div>
+                <ListPage aria-labelledby="workspace-title" headline={workList.headline} summary={workList.summary}
+                  workspaceToolbar={<WorkspaceToolbar navigation={navigation} title={pageTitle} locationOnly={pageHasHeading} />}
+                  detail={workList.detail}>
+                  {workList.content}
+                </ListPage>
               )
             ) : null
           ) : (
@@ -943,6 +923,7 @@ export function App() {
           )}
         </main>
         </WorkspaceChannels.Provider>
+        </WorkspaceNavigation.Provider>
       </div>
     </Dialog.Root>
   );
