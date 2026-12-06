@@ -1,6 +1,6 @@
-import { IconButton, Tooltip } from "../ui/controls";
+import { Tooltip } from "../ui/controls";
 import { type ReactNode, useState } from "react";
-import { CommandPalette } from "../ui/CommandPalette";
+import { WorkspaceSearch } from "./WorkspaceSearch";
 import { DropdownMenu } from "radix-ui";
 import {
   IconChevronDown,
@@ -8,7 +8,6 @@ import {
   IconFolder,
   IconMessageCircle,
   IconWebhook,
-  IconSearch,
   IconGitBranch,
   IconArrowLeft,
   IconBrandGithub,
@@ -16,7 +15,6 @@ import {
   IconUsers,
   IconUser,
   IconMessages,
-  IconWorld,
 } from "../ui/icons";
 import { Glyph, Sidebar, SidebarRow } from "../ui";
 import { WorkbenchIcon } from "./WorkbenchIcon";
@@ -34,6 +32,8 @@ import {
 import type { RecentPlaces } from "../../../../src/channel-directory-types";
 import type { WorkSummary } from "../work";
 import { DirectoryNotice, DirectoryScope, type DirectoryRead } from "../PlaceDirectory";
+
+const ignoreExpiry = () => {};
 
 export function WorkspaceSidebar({
   viewer,
@@ -57,6 +57,7 @@ export function WorkspaceSidebar({
   searchOpen,
   onSearchOpenChange,
   searchReadStatus,
+  expired = ignoreExpiry,
   expand,
   navigate,
 }: {
@@ -80,6 +81,7 @@ export function WorkspaceSidebar({
   toggle?: ReactNode;
   searchOpen?: boolean;
   searchReadStatus?: string;
+  expired?: () => void;
   onSearchOpenChange?: (open: boolean) => void;
   expand: () => void;
   navigate: (path: string) => void;
@@ -159,17 +161,8 @@ export function WorkspaceSidebar({
   const header = (
     <>
       {picker}
-      {agent && <CommandPalette label="搜索会话和工作" open={searchOpen} onOpenChange={onSearchOpenChange} readStatus={searchReadStatus}
-        trigger={<IconButton label="搜索会话和工作" icon={IconSearch} aria-keyshortcuts="Meta+K Control+K" side={compact ? "right" : "bottom"} shortcut={/Mac|iPhone|iPad/.test(navigator.platform) ? "⌘K" : "Ctrl+K"} />}
-        groups={[
-          { label: "会话", recentLabel: "最近会话", items: rooms.map(room => ({
-            id: room.path, title: room.name, detail: room.channelName,
-            icon: room.channel === "github" ? IconBrandGithub : room.channel === "webhook" ? IconWebhook : room.channel === "web" ? IconWorld : IconMessages,
-          })) },
-          { label: "工作", recentLabel: "最近工作", items: works.map(work => ({
-            id: base + "/works/" + encodeURIComponent(work.id), title: work.title, detail: work.place, icon: IconFolder,
-          })) },
-        ]} empty="暂无最近会话或工作。" noMatch="没有匹配的会话或工作。" onSelect={navigate} />}
+      {agent && <WorkspaceSearch agent={agent} viewer={viewer.email} rooms={rooms} works={works} compact={compact}
+        open={searchOpen} change={onSearchOpenChange} readStatus={searchReadStatus} expired={expired} navigate={navigate} />}
       {toggle}
     </>
   );

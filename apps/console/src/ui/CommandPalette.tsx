@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type ReactElement } from "react";
+import { useEffect, useId, useRef, useState, type ReactElement, type ReactNode } from "react";
 import { Dialog } from "radix-ui";
 import { Action, IconButton, Input } from "./controls";
 import { Glyph, IconSearch, WorkbenchIcon, type TablerIcon } from "./icons";
@@ -17,6 +17,8 @@ interface PaletteProps {
   empty: string;
   noMatch: string;
   readStatus?: string;
+  onQueryChange?: (query: string) => void;
+  footer?: (query: string) => ReactNode;
   open?: boolean;
   onOpenChange?: (value: boolean) => void;
   onSelect: (id: string) => void;
@@ -41,15 +43,15 @@ export function CommandPalette({ trigger, open, onOpenChange, ...props }: Palett
   );
 }
 
-function PaletteContents({ label, groups, empty, noMatch, readStatus, onSelect }: Omit<PaletteProps, "trigger" | "open" | "onOpenChange">) {
+function PaletteContents({ label, groups, empty, noMatch, readStatus, onQueryChange, footer, onSelect }: Omit<PaletteProps, "trigger" | "open" | "onOpenChange">) {
   const listId = useId();
   const input = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState("");
   const [activeId, setActiveId] = useState<string | null>(null);
-  const term = query.trim().toLocaleLowerCase();
+  const term = query.trim().normalize("NFC").toLocaleLowerCase();
   const matches = groups.map(group => ({
     ...group,
-    items: group.items.filter(item => (item.title + " " + item.detail).toLocaleLowerCase().includes(term)),
+    items: group.items.filter(item => (item.title + " " + item.detail).normalize("NFC").toLocaleLowerCase().includes(term)),
   })).filter(group => group.items.length);
   const items = matches.flatMap(group => group.items);
   const index = Math.max(0, items.findIndex(item => item.id === activeId));
@@ -66,9 +68,9 @@ function PaletteContents({ label, groups, empty, noMatch, readStatus, onSelect }
       <div className="aoa-command-field">
         <Glyph icon={IconSearch} />
         <Input ref={input} insideLabel role="combobox" aria-label={label} placeholder={label}
-          autoComplete="off" aria-autocomplete="list" aria-expanded="true" aria-controls={listId}
+          maxLength={100} autoComplete="off" aria-autocomplete="list" aria-expanded="true" aria-controls={listId}
           aria-activedescendant={active ? optionId(active) : undefined}
-          value={query} onChange={event => { setQuery(event.target.value); setActiveId(null); }}
+          value={query} onChange={event => { setQuery(event.target.value); onQueryChange?.(event.target.value); setActiveId(null); }}
           onKeyDown={event => {
             if (event.nativeEvent.isComposing || !items.length) return;
             if (event.key === "ArrowDown" || event.key === "ArrowUp") {
@@ -96,6 +98,7 @@ function PaletteContents({ label, groups, empty, noMatch, readStatus, onSelect }
         ))}
       </div>
       {!items.length && <p className="aoa-command-empty" role="status">{readStatus ?? (term ? noMatch : empty)}</p>}
+      {footer && <footer>{footer(query)}</footer>}
     </Dialog.Content>
   );
 }

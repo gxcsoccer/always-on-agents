@@ -467,9 +467,11 @@ export function App() {
   const channel = params.get("channel");
   const directoryChannel = ["feishu_group", "github", "webhook", "web"].includes(channel ?? "") ? channel : null;
   const indexQuery = new URLSearchParams();
-  if (directoryChannel) {
+  const searchTerm = params.get("q")?.trim() ?? "";
+  if (directoryChannel || searchTerm) {
     indexQuery.set("view", "search");
-    indexQuery.set("channel", directoryChannel);
+    if (directoryChannel) indexQuery.set("channel", directoryChannel);
+    if (searchTerm) indexQuery.set("q", searchTerm);
     if (!directoryCursor && params.has("continue")) indexQuery.set("continue", "1");
   }
   if (directoryCursor) indexQuery.set("cursor", directoryCursor);
@@ -493,7 +495,7 @@ export function App() {
   const rooms = workspaceRooms(agent, places, roomPath).filter(room => !directoryChannel ||
     room.channel === (directoryChannel === "feishu_group" ? "feishu" : directoryChannel));
   const openDirectory = (cursor?: string, selectedChannel = directoryChannel) =>
-    navigate(placePath(base, cursor, undefined, selectedChannel));
+    navigate(placePath(base, cursor, undefined, selectedChannel) + (searchTerm ? "&" + new URLSearchParams({ q: searchTerm }) : ""));
   const workBadge = useWorkBadge(agent?.id, viewer?.email, refreshIdentity, !inSettings);
   const privateChat = !!agent && !missingAgent && !inSettings && !worksPage && !workflowsPage && !directoryRoute;
   const workId = worksPage ? route.id : undefined;
@@ -626,6 +628,7 @@ export function App() {
       localBadge={workBadge?.unavailable}
       showDirectoryNotices={!directoryIndex}
       openDirectory={id => openDirectory(undefined, id === "feishu" ? "feishu_group" : id)}
+      expired={refreshIdentity}
       searchReadStatus={recent.status || feed.error ? "部分记录暂时无法加载。" :
         !recent.data || !feed.data ? "正在读取最近记录…" : undefined}
       searchOpen={searchSurface === (mobile ? "drawer" : "desktop")}
@@ -756,7 +759,8 @@ export function App() {
               </ConversationPage>
             ) : (
               <ListPage aria-labelledby="workspace-title">
-                <Panel title="会话">
+                <Panel title={searchTerm ? "查找会话 · " + searchTerm : "会话"}>
+                  {searchTerm && directory.data && !rooms.length && <p>本页没有匹配的会话。</p>}
                   {rooms.map((room) => (
                     <PanelRow
                       key={room.path}
@@ -769,7 +773,7 @@ export function App() {
                 </Panel>
                 {directory.data?.canContinue && !directory.data.nextCursor && (
                   <Action onClick={() => params.has("continue") && !directoryCursor ? directory.retry()
-                    : navigate(placePath(base, undefined, undefined, directoryChannel) + "&continue=1")}>继续查找</Action>
+                    : navigate(placePath(base, undefined, undefined, directoryChannel) + "&continue=1" + (searchTerm ? "&" + new URLSearchParams({q:searchTerm}) : ""))}>继续查找</Action>
                 )}
                 <DirectoryScope read={directory} />
                 <DirectoryNotice

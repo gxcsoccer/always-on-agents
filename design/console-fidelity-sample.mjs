@@ -20,7 +20,7 @@ export function fidelitySample(url) {
         channel, items: places.filter(p => p.channel === channel).slice(0, Number(url.searchParams.get("limit") || 2)), total: ["github", "feishu_group"].includes(channel) ? null : places.filter(p => p.channel === channel).length,
       })), notices: ["large_groups_omitted"],
     };
-    if (url.searchParams.get("view") === "search") return { items: places.filter(p => p.channel === url.searchParams.get("channel")), canContinue: false };
+    if (url.searchParams.get("view") === "search") return { items: places.filter(p => (!url.searchParams.has("channel") || p.channel === url.searchParams.get("channel")) && p.name.includes(url.searchParams.get("q") || "")), canContinue: false };
     return { items: places, nextCursor: "sample-page-2", notices: ["large_groups_omitted"] };
   }
   if (path === "works/badge") return { count: 3 };

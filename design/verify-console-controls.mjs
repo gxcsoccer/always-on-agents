@@ -83,7 +83,29 @@ async function walk(origin, captures, baseline) {
       const input = '.aoa-command input[role="combobox"]';
       await page.waitForFunction(s => document.activeElement?.matches(s), input);
       await page.waitForSelector('.aoa-command [role="option"]:has-text("发布协作")');
+      await page.fill(input, "回归讨论");
+      await page.waitForSelector('.aoa-command [role=option]:has-text("回归讨论")');
+      await page.fill(input, "检查 PR");
+      await page.waitForSelector('.aoa-command [aria-label="工作"] [role=option]:has-text("检查 PR 的测试影响")');
+      await page.keyboard.press("Enter");
+      await page.waitForFunction(() => new URLSearchParams(location.search).get("scope") === "repo" && !document.querySelector(".aoa-command"));
+      await page.goto(root + "/settings");
+      await title("设置");
+      await page.keyboard.press("Control+k");
+      await page.fill(input, "回归讨论");
+      await page.click('.aoa-command a:has-text("在全部会话中查找")');
+      await page.waitForSelector('main .aoa-panel__row:has-text("回归讨论")');
+      assert(new URLSearchParams(new URL(await page.url()).search).get("q") === "回归讨论", "Full session search preserves the query");
+      await page.keyboard.press("Control+k");
+      await page.fill(input, "周报");
+      await page.click('.aoa-command a:has-text("在全部工作中查找")');
+      await page.waitForSelector('main a.template-list-row:has-text("周报草稿")');
+      assert(new URLSearchParams(new URL(await page.url()).search).get("q") === "周报", "Full work search preserves the query");
+      await page.goto(root + "/settings");
+      await title("设置");
+      await page.keyboard.press("Control+k");
       await page.fill(input, "发布协作");
+      await page.waitForSelector('.aoa-command [aria-label="会话"] [role=option]:has-text("发布协作")');
       await page.keyboard.press("Enter");
       await page.waitForFunction(() => location.search.includes("place=release") && !document.querySelector(".aoa-command,.drawer"));
       assert((await page.url()).includes("/a/acme?place=release"), "Search selection from Settings opens the conversation");
@@ -277,7 +299,10 @@ async function walk(origin, captures, baseline) {
         });
         assert(phone ? bounds[0] === 0 && bounds[1] === 0 && bounds[2] === bounds[3] :
           bounds[2] === 560 && Math.abs(bounds[1] - bounds[4] / 5) < 1, "Palette geometry " + bounds);
-        await page.keyboard.press("Tab");
+        for (const label of ["关闭搜索", "在全部会话中查找", "在全部工作中查找"]) {
+          await page.keyboard.press("Tab");
+          assert(await page.evaluate(target => (document.activeElement.ariaLabel || document.activeElement.textContent) === target, label), "Tab reaches " + label);
+        }
         await page.keyboard.press("Tab");
         await page.waitForFunction(s => document.activeElement?.matches(s), input);
         const active = () => page.evaluate(s => document.querySelector(s).getAttribute("aria-activedescendant"), input);
