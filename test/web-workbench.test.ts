@@ -167,6 +167,9 @@ it("claims only the invited tenant and keeps both sides of a quoted conversation
     });
     expect((await read(second)).slice(2).map(message => message.run)).toEqual([null, null]);
   }
+  const personQuote = await request(url, { id: crypto.randomUUID(), text: "Original request?", replyTo: rows[0].id }, owner);
+  expect(personQuote.status).toBe(202);
+  expect((await read()).at(-1)).toMatchObject({ quote: rows[0].text, quote_author: "person" });
   await runInDurableObject(reg(), (_instance, state) => {
     state.storage.sql.exec("DELETE FROM web_members WHERE tenant = ?", tenant);
   });

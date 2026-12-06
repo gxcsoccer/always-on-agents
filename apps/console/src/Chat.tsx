@@ -64,9 +64,7 @@ export function Chat({
   const hasMessages = messages.length + pending.length > 0;
   const pinned = useRef(true);
   const lastTop = useRef(0);
-  const touchY = useRef<number | undefined>(undefined);
   const anchor = useRef<{ height: number; top: number } | null>(null);
-  const suppressPin = useRef(false);
   useLayoutEffect(() => {
     const el = viewport.current;
     if (el && anchor.current) {
@@ -104,33 +102,11 @@ export function Chat({
       <div
         ref={viewport}
         className="chat-scroll"
-        onWheel={(e) => {
-          if (e.deltaY !== 0) {
-            suppressPin.current = e.deltaY < 0;
-            if (suppressPin.current) pinned.current = false;
-          }
-        }}
-        onTouchStart={(event) => { touchY.current = event.touches[0]?.clientY; }}
-        onTouchMove={(event) => {
-          const y = event.touches[0]?.clientY;
-          if (y !== undefined && touchY.current !== undefined && y !== touchY.current) {
-            suppressPin.current = y > touchY.current;
-            if (suppressPin.current) pinned.current = false;
-          }
-          touchY.current = y;
-        }}
-        onPointerDown={() => { suppressPin.current = false; }}
-        onKeyDown={(e) => {
-          if (["ArrowUp", "PageUp", "Home"].includes(e.key)) {
-            pinned.current = false;
-            suppressPin.current = true;
-          } else if (["ArrowDown", "PageDown", "End"].includes(e.key)) suppressPin.current = false;
-        }}
         onScroll={(e) => {
           const el = e.currentTarget;
           const bottom = el.scrollHeight - el.clientHeight;
-          if (el.scrollTop < Math.min(lastTop.current, bottom)) pinned.current = false;
-          else if (!suppressPin.current && bottom - el.scrollTop <= 1) pinned.current = true;
+          if (bottom - el.scrollTop < 1) pinned.current = true;
+          else if (el.scrollTop < lastTop.current) pinned.current = false;
           lastTop.current = el.scrollTop;
         }}
       >
@@ -255,7 +231,6 @@ export function Chat({
         clearQuote={() => setQuote(undefined)}
         send={async (text, id) => {
           pinned.current = true;
-          suppressPin.current = false;
           await send(text, id, quote?.id);
           prefill(undefined);
         }}

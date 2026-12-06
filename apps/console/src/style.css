@@ -1110,7 +1110,7 @@ blockquote {
   padding: 10px 12px;
   border-radius: var(--aoa-radius-control);
 }
-.code-scroll-hint {
+.code-scroll-hint:not([hidden]) {
   display: block;
   color: var(--aoa-secondary);
   font: var(--aoa-type-caption);

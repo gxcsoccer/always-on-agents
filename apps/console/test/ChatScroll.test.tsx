@@ -19,7 +19,7 @@ it("follows a growing composer until the reader moves up, and preserves the visi
     quote: seq % 2 ? "__init__ <details>" : "**检查完成**",
     quote_author: seq % 2 ? "person" : "agent",
   });
-  let height = 500;
+  let height = 900;
   let top = 0;
   const messages = [message(3), message(4)];
   let capture: (() => void) | undefined;
@@ -36,6 +36,10 @@ it("follows a growing composer until the reader moves up, and preserves the visi
       scrollTop: { get: () => top, set: (value: number) => { top = Math.max(0, Math.min(scroller.scrollHeight - scroller.clientHeight, value)); } },
     });
     await render(messages, true);
+    expect(top).toBe(0);
+    scroller.dispatchEvent(new WheelEvent("wheel", { deltaY: -1, bubbles: true }));
+    height = 500;
+    resized();
     expect(top).toBe(300);
     await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="引用回复"]')!.click());
     expect(top).toBe(340);
@@ -52,20 +56,19 @@ it("follows a growing composer until the reader moves up, and preserves the visi
     height = 390;
     resized();
     expect(top).toBe(379);
-    // A mouse drag to the bottom resumes following, including after an upward wheel.
-    scroller.dispatchEvent(new Event("pointerdown", {bubbles:true}));
+    document.body.dispatchEvent(new KeyboardEvent("keydown", { key: " ", bubbles: true }));
     scroller.scrollTop = 410;
     scroller.dispatchEvent(new Event("scroll"));
     height = 385;
     resized();
     expect(top).toBe(415);
-    scroller.scrollTop = 0;
+    scroller.scrollTop = 109;
     scroller.dispatchEvent(new Event("scroll"));
     await act(async () => host.querySelector<HTMLButtonElement>(".older")!.click());
     capture!();
     await render([message(1), message(2), ...messages], true);
     resized();
-    expect(top).toBe(800);
+    expect(top).toBe(909);
     expect(Array.from(host.querySelectorAll(".aoa-quote")).slice(-2).map(q => q.textContent))
       .toEqual(["__init__ <details>", "检查完成"]);
   } finally {

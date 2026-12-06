@@ -1,4 +1,4 @@
-import { memo, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { memo, useLayoutEffect, useRef, type ReactNode } from "react";
 import Markdown, { type Components } from "react-markdown";
 
 import { emphasised } from "../../../src/connectors/markdown";
@@ -9,11 +9,25 @@ export function QuoteText({ text }: { text: string }) {
 
 function CodeBlock({ children }: { children?: ReactNode }) {
   const pre = useRef<HTMLPreElement>(null);
-  const [overflow, setOverflow] = useState(false);
+  const hint = useRef<HTMLElement>(null);
   useLayoutEffect(() => {
     const el = pre.current;
-    if (!el) return;
-    const measure = () => setOverflow(el.scrollWidth > el.clientWidth + 1);
+    const cue = hint.current;
+    if (!el || !cue) return;
+    // Set the cue in this layout pass so the parent can anchor prepended history.
+    const measure = () => {
+      const overflow = el.scrollWidth > el.clientWidth + 1;
+      cue.hidden = !overflow;
+      if (overflow) {
+        el.tabIndex = 0;
+        el.setAttribute("role", "region");
+        el.setAttribute("aria-label", "代码块，可横向滚动");
+      } else {
+        el.removeAttribute("tabindex");
+        el.removeAttribute("role");
+        el.removeAttribute("aria-label");
+      }
+    };
     measure();
     const observer = new ResizeObserver(measure);
     observer.observe(el);
@@ -26,9 +40,8 @@ function CodeBlock({ children }: { children?: ReactNode }) {
   }, []);
   return (
     <>
-      <pre ref={pre} role={overflow ? "region" : undefined} tabIndex={overflow ? 0 : undefined}
-        aria-label={overflow ? "代码块，可横向滚动" : undefined}>{children}</pre>
-      {overflow && <small className="code-scroll-hint">横向滚动查看完整代码</small>}
+      <pre ref={pre}>{children}</pre>
+      <small ref={hint} className="code-scroll-hint" hidden>横向滚动查看完整代码</small>
     </>
   );
 }
