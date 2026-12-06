@@ -49,7 +49,7 @@ export function Workflows(props: Props) {
       {id && (feed.data?.kind === "timer" && !feed.error ? (
         <TimerPanel key={id} {...props} timer={feed.data} close={close} row={row} refresh={feed.refresh} invalidate={feed.invalidate} />
       ) : (
-        <DetailPanel focusClose headline="工作流" onClose={close} returnTarget={row} escapeScope={row}>
+        <DetailPanel focusTitle headline="工作流" onClose={close} returnTarget={row} escapeScope={row}>
           {feed.error ? <p role="alert">暂时无法查看这个工作流。 <Button onClick={feed.refresh}>再查一次</Button></p> : <p role="status">正在读取详情…</p>}
         </DetailPanel>
       ))}

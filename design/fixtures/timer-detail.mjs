@@ -29,8 +29,8 @@ const paused = {
   name: "每天 11 点检查 acme/click 所有未关闭的 Issue 和 PR",
   status: "active",
   attention: "viewer",
-  isSetter: false,
-  setter: null,
+  isSetter: true,
+  setter: { name: "你" },
   place: group,
   schedule: { nextDueAt: start + one, repeatEverySeconds: 86400 },
   read: {
@@ -49,6 +49,8 @@ const partial = {
   detailRef: demo("b"),
   name: "汇总 acme/click 和 acme/docs 过去 24 小时新开的 PR",
   attention: "other",
+  isSetter: false,
+  setter: { name: "小林" },
   place: group2,
   schedule: { ...paused.schedule, nextDueAt: start + one - 3600000 },
   read: {
@@ -143,6 +145,14 @@ const incomplete = {
   name: "检查当前可见的仓库",
   read: { ...partial.read, incomplete: true },
 };
+const stoppedTimer = {
+  ...normal,
+  detailRef: demo("8"),
+  id: "stopped-timer",
+  name: "已停止的定时巡检",
+  status: "stopped",
+  schedule: { repeatEverySeconds: 86400, nextDueAt: null },
+};
 const flows = [paused, partial, event, normal, stopped];
 let queued = false;
 const panel = {
@@ -204,7 +214,7 @@ createServer(async (q, r) => {
           }),
         });
       if (p.startsWith("workflows/")) {
-        let item = [incomplete, ...flows].find((t) => (t.detailRef ?? t.id) === p.split("/")[1]);
+        let item = [incomplete, stoppedTimer, ...flows].find((t) => (t.detailRef ?? t.id) === p.split("/")[1]);
         if (!item) return payload(r, {}, 404);
         if (q.method === "POST") {
           if (

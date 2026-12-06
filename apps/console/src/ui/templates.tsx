@@ -71,7 +71,7 @@ export function ConversationPage({ children, hidden }: { children: ReactNode; hi
 type DetailProps = PageProps & {
   onClose: () => void;
   context?: ReactNode;
-  focusClose?: boolean;
+  focusTitle?: boolean;
   footer?: ReactNode;
   accountability?: ReactNode;
   returnTarget?: () => HTMLElement | null;
@@ -96,7 +96,7 @@ export function DetailPanel({
   footer,
   accountability,
   context,
-  focusClose,
+  focusTitle,
   onClose,
   returnTarget,
   escapeScope,
@@ -122,8 +122,8 @@ export function DetailPanel({
   }, []);
   const sideSheet = fitsSheet ?? false;
   const panelBody = useRef<HTMLDivElement>(null);
-  const closeButton = useRef<HTMLButtonElement>(null);
-  const initialFocus = focusClose ? closeButton : panelBody;
+  const titleElement = useRef<HTMLSpanElement>(null);
+  const initialFocus = focusTitle ? titleElement : panelBody;
   const lastTarget = useRef<HTMLElement | null>(null);
   useEffect(() => {
     lastTarget.current = returnTarget?.() ?? lastTarget.current;
@@ -171,8 +171,14 @@ export function DetailPanel({
   const content = (
     <>
       <div className="template-detail-bar">
-        <span id={id + "-label"}>详情{context && <small className="detail-context">{context}</small>}</span>
-        <IconButton ref={closeButton} onClick={close} label="关闭详情">
+        <span id={id + "-label"} ref={titleElement} tabIndex={focusTitle ? -1 : undefined}>详情{context && <small className="detail-context">{context}</small>}</span>
+        <IconButton onClick={close} label="关闭详情" onKeyDownCapture={(event) => {
+          if (focusTitle && event.key === "Escape") {
+            event.preventDefault();
+            event.stopPropagation();
+            close();
+          }
+        }}>
           <WorkbenchIcon name="close" />
         </IconButton>
       </div>

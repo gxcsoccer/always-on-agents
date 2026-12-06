@@ -220,7 +220,7 @@ export function TimerPanel(props: Props) {
     );
   return (
     <DetailPanel
-      focusClose
+      focusTitle
       onClose={close}
       returnTarget={row}
       escapeScope={row}
@@ -249,7 +249,7 @@ export function TimerPanel(props: Props) {
       footer={
         source && (
           <div className="access-pager">
-            <TextLink href={source}>回到原会话</TextLink>
+            <TextLink standalone href={source}>回到原会话</TextLink>
             {timer.status !== "stopped" && (
               <span className="detail-note">可在原会话中请求停止这个定时。</span>
             )}

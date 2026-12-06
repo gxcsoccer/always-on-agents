@@ -56,6 +56,9 @@ export function timerState(timer: TimerListItem) {
 }
 
 export function timerHeadline(timer: TimerDetail) {
+  if (timer.status === "active" && timer.read.incomplete && timer.read.state === "all_paused") {
+    return "可见仓库暂停检查";
+  }
   if (
     timer.status === "active" &&
     timer.read.state === "all_paused" &&
@@ -76,7 +79,7 @@ export function timerExplanation(timer: TimerDetail, place?: string) {
   const paused = repositories.filter((repo) => repo.state !== "normal");
   const normal = repositories.filter((repo) => repo.state === "normal");
   const sole = paused.length === 1 ? paused[0] : undefined;
-  const since = sole?.firstPausedAt == null ? "" : "从 " + day(sole.firstPausedAt) + " 起";
+  const since = sole?.firstPausedAt == null ? "" : "从 " + day(sole.firstPausedAt) + "起";
   const scope = sole
     ? sole.repo + " " + since + "暂停读取，无法检查这个仓库。"
     : (incomplete ? "当前列出的仓库" : "需要检查的仓库") + "均已暂停读取。";
@@ -146,11 +149,18 @@ export function timerSchedule(timer: TimerListItem, place?: string) {
           : period % 60 === 0
             ? "每 " + period / 60 + " 分钟"
             : "每 " + period + " 秒";
+  const tomorrow = new Date();
+  tomorrow.setDate(tomorrow.getDate() + 1);
+  const dueDay =
+    nextDueAt !== null && tomorrow.toDateString() === new Date(nextDueAt).toDateString()
+      ? "明天"
+      : nextDueAt !== null
+        ? calendarDay(nextDueAt)
+        : "";
   return [
     "定时",
     period === 86400 ? "每天" + (nextDueAt !== null ? " " + timeOf(nextDueAt) : "") : repeat,
-    nextDueAt !== null &&
-      "下次 " + (period === 86400 ? calendarDay(nextDueAt) : runDate(nextDueAt)),
+    nextDueAt !== null && "下次 " + (period === 86400 ? dueDay : runDate(nextDueAt)),
     place,
   ]
     .filter(Boolean)
