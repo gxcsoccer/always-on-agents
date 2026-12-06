@@ -157,7 +157,19 @@ export async function chatFactsFor(env: Env, appId: string, chatId: string, name
  * "unknown" where that could not be found out (Feishu did not answer whole, or the list is longer
  * than is looked through): never taken for either answer.
  */
-export async function personInChat(env: Env, appId: string, chatId: string, openId: string, again = true, budget?: MembershipBudget, firstPageOnly = !!budget): Promise<boolean | "unknown"> {
+export function personInChat(env: Env, appId: string, chatId: string, openId: string, again = true, budget?: MembershipBudget, firstPageOnly = !!budget): Promise<boolean | "unknown"> {
+  return checkMemberPages(env, appId, chatId, items => items.some(each => each.member_id === openId), again, budget, firstPageOnly);
+}
+
+/** An admin directory read needs proof the entire group fits on one page, regardless of who is in it. */
+export function groupFitsDirectoryPage(env: Env, appId: string, chatId: string, budget: MembershipBudget) {
+  return checkMemberPages(env, appId, chatId, () => true, true, budget, true);
+}
+
+async function checkMemberPages(
+  env: Env, appId: string, chatId: string, matches: (items: { member_id?: unknown }[]) => boolean,
+  again: boolean, budget: MembershipBudget | undefined, firstPageOnly: boolean,
+): Promise<boolean | "unknown"> {
   const LAPSED = 99991663;
   try {
     const token = await tenantAccessToken(env, appId, undefined, budget);
@@ -168,14 +180,14 @@ export async function personInChat(env: Env, appId: string, chatId: string, open
       const body = (await response.json().catch(() => null)) as { code?: unknown; data?: { items?: { member_id?: unknown }[]; has_more?: unknown; page_token?: unknown } } | null;
       if (response.status === 429) budget?.throttled();
       // A token Feishu says has lapsed before its time: forgotten, and asked once more with a fresh one.
-      if (body?.code === LAPSED && again) return (await forgetTenantAccessToken(env, appId, token), personInChat(env, appId, chatId, openId, false, budget, firstPageOnly));
+      if (body?.code === LAPSED && again) return (await forgetTenantAccessToken(env, appId, token), checkMemberPages(env, appId, chatId, matches, false, budget, firstPageOnly));
       if (!response.ok || body?.code !== 0 || !Array.isArray(body.data?.items)) return "unknown";
       if (firstPageOnly && (body.data.has_more === true || body.data.items.length > 100)) {
         budget?.largeGroup();
         return "unknown";
       }
       if (firstPageOnly && body.data.has_more !== false) return "unknown";
-      if (body.data.items.some((each) => each.member_id === openId)) return true;
+      if (matches(body.data.items)) return true;
       // (Only a list said to be whole is whole: one that does not say is not known.)
       if (body.data.has_more === false) return false;
       if (body.data.has_more !== true) return "unknown";

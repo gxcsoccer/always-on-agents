@@ -1,7 +1,7 @@
 import type { Entry } from "./connectors/declarations";
 import { liveViewerAdmin, viewerChatEntry, webEntryViewer, workflowViewer, type ConnectorViewer } from "./connector-viewer";
 import { githubEntry, type PlaceVisibility } from "./connectors/github-viewer";
-import { chatFactsFor } from "./connectors/feishu-api";
+import { chatFactsFor, groupFitsDirectoryPage } from "./connectors/feishu-api";
 import { chatIs, standsInChat } from "./connectors/feishu-docs";
 import { isOn } from "./connectors/off";
 import { parseScope } from "./events";
@@ -190,7 +190,7 @@ export class DirectoryReads {
     viewer: ConnectorViewer,
     admin: boolean,
     budget: PageCallBudget,
-    requireInternal = false,
+    directoryView = false,
   ): Promise<Proof> {
     if (a.channel !== "feishu_group") {
       const actual = viewer.entry!,
@@ -212,8 +212,14 @@ export class DirectoryReads {
       const absent =
         facts?.member.status === 200 && facts.member.code === 0 && facts.member.is_in_chat === false;
       const unknown = !state || state === "unknown";
+      if (directoryView) {
+        if (absent || state === "external") return { visibility: false, name: "" };
+        if (state !== "internal") return { visibility: "unknown", name: "" };
+        const fits = await groupFitsDirectoryPage(this.env, app, id, calls);
+        return { visibility: calls.cutoff ? false : fits, name: named.name || "飞书群" };
+      }
       return {
-        visibility: requireInternal && unknown && !absent ? "unknown" : state !== "external" && !absent,
+        visibility: state !== "external" && !absent,
         ...(unknown && !absent && { unverified: true as const }),
         timerVisible: state === "internal" && !absent,
         ...(absent && { exclude: "absent" as const }),

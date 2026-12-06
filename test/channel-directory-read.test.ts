@@ -2263,38 +2263,47 @@ it.each([false, true])(
   15000,
 );
 
-it("keeps an unlinked web admin's workspace directory separate from personal recents and the work badge", async () => {
+it.each([true, false])("lists verified workspace groups and repositories for an unlinked web viewer only with admin standing (admin=%s)", async admin => {
   const cookie = await directoryWebSession(false);
-  await reg.setConnectorAdmins(tenant, [web]);
+  await reg.setConnectorAdmins(tenant, admin ? [web] : []);
   try {
     await dm(web);
     await repositories("oc_workspace_directory", 1);
     await seen("oc_second_room", { ...member, subject: "ou_other" });
     const calls: string[] = [];
     namedGroups(calls);
+    const expected = admin ? ["群-oc_second_room", "群-oc_workspace_directory"] : [];
+    const repos = admin ? ["org/repo-00"] : [];
     const recent = await get("places?view=recent&limit=2", cookie, true);
     expect(recent.status).toBe(200);
     const page = await recent.json<RecentPlaces>();
-    expect(page.channels.filter(ch => ch.channel === "github" || ch.channel === "feishu_group")
-      .map(ch => [ch.items, ch.total])).toEqual([[[], null], [[], null]]);
+    expect(page.channels.find(ch => ch.channel === "feishu_group")?.items.map(p => p.name)).toEqual(expected);
+    expect(page.channels.find(ch => ch.channel === "github")?.items.map(p => p.name)).toEqual(repos);
     expect(page.channels.find(ch => ch.channel === "web")?.items).toHaveLength(1);
     expect(page.incomplete).toBeUndefined();
-    expect(calls).toEqual([]);
-
+    for (const [channel, names] of [["feishu_group", expected], ["github", repos]] as const) {
+      const search = await get("places?view=search&channel=" + channel, cookie, true);
+      expect(search.status).toBe(200);
+      expect((await search.json<PlaceSearch>()).items.map(p => p.name).sort()).toEqual(names);
+    }
     const full = await get("places", cookie, true);
     expect(full.status).toBe(200);
-    expect((await full.json<Page<Place>>()).items).toEqual(expect.arrayContaining([
-      expect.objectContaining({channel: "feishu_group", name: "群-oc_workspace_directory"}),
-      expect.objectContaining({channel: "feishu_group", name: "群-oc_second_room"}),
-      expect.objectContaining({channel: "github", name: "org/repo-00"}),
-    ]));
+    const items = (await full.json<Page<Place>>()).items;
+    expect(items.filter(p => p.channel === "feishu_group").map(p => p.name).sort()).toEqual(expected);
+    expect(items.filter(p => p.channel === "github").map(p => p.name)).toEqual(repos);
+    if (!admin) expect(calls).toEqual([]);
+    const groupEdges = await runInDurableObject(reg, (_i, state) => state.storage.sql.exec(
+      "SELECT 1 FROM directory_people d JOIN directory_places p ON p.place=d.place WHERE d.tenant=? AND d.person=? AND p.channel='feishu_group'",
+      tenant, entryKey(web),
+    ).toArray());
+    expect(groupEdges).toEqual([]);
     const badge = await get("works/badge", cookie, true);
     expect(badge.status).toBe(404);
     expect(await badge.json()).toEqual({error: "unavailable"});
   } finally {
     await reg.setConnectorAdmins(tenant, []);
   }
-});
+}, 15000);
 
 it("serves the enabled work badge to an unlinked web admin with no group participation", async () => {
   await pilotRequest();
@@ -2311,20 +2320,55 @@ it("serves the enabled work badge to an unlinked web admin with no group partici
   }
 });
 
-it("keeps admin discovery without viewer participation out of both new views while preserving legacy discovery", async () => {
-  await seen("oc_unrelated", { ...member, subject: "ou_another" });
-  const calls: string[] = [],
-    headers = backend(member, "agentAdmin");
-  namedGroups(calls);
+it("orders admin recent groups by personal activity when present and group activity otherwise", async () => {
+  const other = { ...member, subject: "ou_another" };
+  await seen("oc_own", member, 50);
+  await seen("oc_own", other, 200);
+  await seen("oc_new", other, 100);
+  await seen("oc_old", other, 10);
+  namedGroups();
   await reg.setConnectorAdmins(tenant, [member]);
   try {
-    const recent = await (await get("places?view=recent", headers)).json<RecentPlaces>();
-    expect(recent.channels[0].items).toEqual([]);
-    const search = await (await get("places?view=search", headers)).json<PlaceSearch>();
-    expect(search.items).toEqual([]);
-    expect(calls).toEqual([]);
-    const old = await (await get("places", headers)).json<Page<Place>>();
-    expect(old.items.map((row) => row.name)).toContain("群-oc_unrelated");
+    const response = await get("places?view=recent", backend(member, "agentAdmin"));
+    expect(response.status).toBe(200);
+    const page = await response.json<RecentPlaces>();
+    expect(page.channels[0].items.map(p => p.name)).toEqual(["群-oc_new", "群-oc_own"]);
+  } finally {
+    await reg.setConnectorAdmins(tenant, []);
+  }
+});
+
+it.each(["recent", "search"])("requires a verified group of at most 100 members for admin %s and its bound repositories", async view => {
+  await repositories("oc_size_boundary", 1);
+  await reg.setConnectorAdmins(tenant, [web]);
+  const cookie = await directoryWebSession(false);
+  try {
+    for (const size of [100, "unknown", 101] as const) {
+      provider(() => size === "unknown" ? yes({ items: [] }) : members(size));
+      const response = await get("places?view=" + view, cookie, true);
+      expect(response.status).toBe(200);
+      const page = await response.json<RecentPlaces | PlaceSearch>();
+      const rows = "channels" in page ? page.channels.flatMap(ch => ch.items) : page.items;
+      expect(rows.map(p => p.channel).sort()).toEqual(size === 100 ? ["feishu_group", "github"] : []);
+      expect(page.incomplete).toBe(size === "unknown" ? true : undefined);
+    }
+  } finally {
+    await reg.setConnectorAdmins(tenant, []);
+  }
+}, 15000);
+
+it("rechecks web admin standing after proving the group and before returning its repository", async () => {
+  await repositories("oc_role_changed", 1);
+  const cookie = await directoryWebSession(false);
+  await reg.setConnectorAdmins(tenant, [web]);
+  try {
+    provider(async () => {
+      await reg.setConnectorAdmins(tenant, []);
+      return members(2);
+    });
+    const response = await get("places?view=recent", cookie, true);
+    expect(response.status).toBe(404);
+    expect(await response.json()).toEqual({error: "unavailable"});
   } finally {
     await reg.setConnectorAdmins(tenant, []);
   }
