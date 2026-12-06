@@ -3,6 +3,7 @@ import { runInDurableObject } from "cloudflare:test";
 import { migrateMembership } from "../src/person-links/membership";
 import { Registry } from "../src/registry";
 import type { Env } from "../src/env";
+import { manageMembers } from "../src/web/members";
 import { PersonLinks } from "../src/person-links/store";
 import { afterEach, expect, it, vi } from "vitest";
 import { browser, dbRows, identityPath, oauthFixture } from "./person-link-fixture";
@@ -208,4 +209,46 @@ it.each(["lookup","conflict","owner"] as const)("erases a historical orphan on %
   expect(await dbRows("SELECT actor_kind,actor_ref,action FROM person_link_audit WHERE tenant=? AND action IN ('membership_removed','orphaned_membership')",tenant))
     .toEqual([{actor_kind:"system",actor_ref:path==="owner"?"owner_claim":path,action:path==="owner"?"membership_removed":"orphaned_membership"}]);
   expect(await dbRows("SELECT 1 FROM person_link_notices WHERE tenant=? AND text LIKE '%管理员已解除%'",tenant)).toEqual([]);
+});
+
+
+it("returns 404 on admin list and erase after a removed connector admin rejoins as a plain member",async()=>{
+  const tenant="identity-spill", owner=await browser(tenant), path=identityPath(tenant);
+  const who={app:"cli_admin_rejoin",org:"fixture",subject:"ou_owner"};
+  await reg().setFeishuApp(tenant,{app_id:who.app,app_secret:"fixture",transport:"long_connection"});
+  await oauthFixture(tenant,owner.cookie,who);
+  const email="former-admin@gmail.com",sub="former-admin";
+  const join=async()=>{
+    await reg().adminWebMembers(tenant,{action:"invite",email,role:"member"});
+    return member(sub,email);
+  };
+  const cookie=await join(),viewer=(await reg().webViewer(cookie.split("=")[1]))!;
+  await reg().setConnectorAdmins(tenant,[{issuer:"web",realm:tenant,subject:viewer.person}]);
+  const before=await request(path+"/admin",undefined,cookie);
+  expect(before.status).toBe(200);
+  const {links:[{link,generation}]}=await before.json<{links:{link:string;generation:number}[]}>();
+  const [grant]=await dbRows<{id:string}>("SELECT grant_id AS id FROM web_members WHERE tenant=? AND sub=?",tenant,sub);
+  await reg().adminWebMembers(tenant,{action:"remove",id:grant.id});
+  const returned=await join();
+  expect((await request(path+"/admin",undefined,returned)).status).toBe(404);
+  expect((await request(path+"/admin/remove",{link,generation},returned)).status).toBe(404);
+  expect(await reg().lookupViewerLink(tenant,owner.entry)).not.toBeNull();
+});
+
+it("queues no notice of any kind when the system removes a linked member",async()=>{
+  const tenant="identity-ambiguity";
+  await browser(tenant);
+  const sub="system-removal",email=sub+"@gmail.com";
+  await reg().adminWebMembers(tenant,{action:"invite",email,role:"member"});
+  const cookie=await member(sub,email),who={app:"cli_quiet_removal",org:"fixture",subject:"ou_quiet"};
+  await reg().setFeishuApp(tenant,{app_id:who.app,app_secret:"fixture",transport:"long_connection"});
+  await oauthFixture(tenant,cookie,who);
+  await runInDurableObject(reg(),(_,ctx)=>{
+    const sql=ctx.storage.sql;
+    const id=sql.exec<{id:string}>("SELECT grant_id AS id FROM web_members WHERE tenant=? AND sub=?",tenant,sub).one().id;
+    sql.exec("DELETE FROM person_link_notices WHERE tenant=?",tenant);
+    expect(manageMembers(ctx.storage,{kind:"platform"},tenant,{action:"remove",id})).toHaveProperty("directory");
+    expect(sql.exec("SELECT id FROM person_link_notices WHERE tenant=?",tenant).toArray()).toEqual([]);
+    expect(sql.exec("SELECT actor_kind,actor_ref FROM person_link_audit WHERE tenant=? AND action='membership_removed'",tenant).toArray()).toEqual([{actor_kind:"system",actor_ref:"platform"}]);
+  });
 });
