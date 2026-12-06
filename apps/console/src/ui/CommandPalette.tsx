@@ -24,6 +24,11 @@ interface PaletteProps {
   onSelect: (id: string) => void;
 }
 
+function isImeKey(event: KeyboardEvent) {
+  // Safari can end composition just before the candidate-confirming keydown.
+  return event.isComposing || event.keyCode === 229;
+}
+
 export function CommandPalette({ trigger, open, onOpenChange, ...props }: PaletteProps) {
   const [localOpen, setLocalOpen] = useState(false);
   const change = (value: boolean) => {
@@ -62,7 +67,7 @@ function PaletteContents({ label, groups, empty, noMatch, readStatus, onQueryCha
   }, [active, listId]);
   return (
     <Dialog.Content className="aoa-command" aria-describedby={undefined}
-      onEscapeKeyDown={event => { if (event.isComposing) event.preventDefault(); }}
+      onEscapeKeyDown={event => { if (isImeKey(event)) event.preventDefault(); }}
       onOpenAutoFocus={event => { event.preventDefault(); input.current?.focus(); }}>
       <Dialog.Title className="sr-only">{label}</Dialog.Title>
       <div className="aoa-command-field">
@@ -72,7 +77,7 @@ function PaletteContents({ label, groups, empty, noMatch, readStatus, onQueryCha
           aria-activedescendant={active ? optionId(active) : undefined}
           value={query} onChange={event => { setQuery(event.target.value); onQueryChange?.(event.target.value); setActiveId(null); }}
           onKeyDown={event => {
-            if (event.nativeEvent.isComposing || !items.length) return;
+            if (isImeKey(event.nativeEvent) || !items.length) return;
             if (event.key === "ArrowDown" || event.key === "ArrowUp") {
               event.preventDefault();
               const offset = event.key === "ArrowDown" ? 1 : -1;
