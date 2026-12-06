@@ -57,6 +57,10 @@ export function githubOperationJournal(store: BrainStore): OperationJournal<Stor
 /** Only the nonce that owns the outstanding claim can release it. A later attempt must win a fresh claim. */
 export function releaseUnsentClaim(store: BrainStore, id: string, nonce: string, result: string | null, due: number) {
   store.transaction(() => {
+    if (!result && store.rows("SELECT 1 FROM github_operation_inputs WHERE request=? AND state='after_claim' LIMIT 1", id).length) {
+      result = JSON.stringify({state: "refused", why: "new caller input arrived before the retry"});
+      due = Date.now();
+    }
     const released = store.rows(
       `UPDATE github_operation_jobs SET result=?, due=?, nonce=NULL, ticket=NULL
        WHERE id=? AND nonce=? AND result IS NULL AND EXISTS(

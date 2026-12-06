@@ -216,7 +216,7 @@ export class OperationRunner {
             credential: person ? "personal" : "installation",
             account,
             started,
-            until: started + 30000,
+            until: Math.min(started + 30000, j.expires),
             dispatchStarted: false,
           },
         };

@@ -759,6 +759,34 @@ describe("recovering the target lock of a GitHub operation", () => {
       });
     } finally {now.mockRestore(); place.mockRestore();}
   });
+  it.each(["veto card", "new words"])("does not reuse an approval after a late %s during a throttled send", async mode => {
+    const r = {...await fixture(), repo: mode === "veto card" ? "acme/veto-card" : "acme/late-words"};
+    const at = Date.now(), expires = at + 8_000;
+    await runInDurableObject(env.BRAIN.getByName("op:repo:" + r.repo), async (_, state) => {
+      const db = new BrainStore(state);
+      const send = vi.fn(async (_brain:string, id:string, nonce:string) => {
+        expect(runner.held(id, nonce)?.ticket.until).toBeLessThanOrEqual(expires);
+        const late = {...actor, id, event:"second-interaction"};
+        expect(mode === "veto card" ? await ops.chat({...late, button:"deny"})
+          : ops.fileWords({...late,words:"wait"})).toBe("late");
+        return {state:"not_sent", why:"rate limited", retryAt:at+4_000};
+      });
+      const e = {...env,BRAIN:{getByName:()=>({githubBasisStands:async()=>true})},
+        GITHUB_GRANTS:{getByName:()=>({sees:async()=>({...r.personal,push:true}),operationStands:async()=>true,sendClaimedOperation:send})}} as any;
+      const ops = new GitHubOperations(db,e), runner = new OperationRunner(db,e,ops);
+      const stands = vi.spyOn(places, "operationPlaceStands").mockResolvedValue(true);
+      try {
+        expect(await ops.open(r)).toBe(true);
+        db.sql.exec("UPDATE github_operations SET expires=? WHERE id=?",expires,r.id);
+        runner.track(r);
+        await ops.chat({...actor,id:r.id,event:"first-card",button:"approve"});
+        await runner.settle(Date.now());
+        expect(send).toHaveBeenCalledTimes(1);
+        expect(ops.row(r.id).phase).toBe("withdrawn");
+        expect(db.rows("SELECT target FROM github_operation_locks WHERE request=?",r.id)).toEqual([]);
+      } finally { stands.mockRestore(); }
+    });
+  });
   it.each(["unstarted", "legacy", "dispatched"])("recovers an expired %s send ticket without guessing", async mode => {
     const r = {...await fixture(), repo: "acme/recovery-" + mode}, start = Date.now(), due = start - 1000;
     const ticket: WriteTicket = {credential:"personal",account:10,started:due-30_000,until:due,

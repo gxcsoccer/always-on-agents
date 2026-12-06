@@ -183,6 +183,19 @@ export class GitHubOperations {
     );
   }
 
+  private inactiveAnswer(row: StoredOperation | undefined, input: OperationAnswer) {
+    if (row?.phase !== "claimed") return "closed" as const;
+    // A new decision cannot undo a dispatched write. If that attempt proves unsent,
+    // however, an old approval cannot authorize a second attempt over this person's input.
+    if (input.button !== "approve" && this.eligible(JSON.parse(row.proposal), input))
+      this.store.sql.exec(
+        `INSERT OR IGNORE INTO github_operation_inputs(request,event,state)
+         SELECT ?,?,'after_claim' WHERE EXISTS(SELECT 1 FROM github_operation_jobs WHERE id=? AND result IS NULL)`,
+        input.id, "feishu:" + input.event, input.id,
+      );
+    return "late" as const;
+  }
+
   /** The verified Feishu receive path ends at this transaction. It stores no button queue. */
   fileWords(input: OperationAnswer): string {
     const row = this.row(input.id);
@@ -201,12 +214,12 @@ export class GitHubOperations {
         event,
       )[0];
       if (existing)
-        return existing.state === "checking"
+        return existing.state === "after_claim" ? "late" : existing.state === "checking"
           ? "filed"
           : existing.state === "uncertain" || existing.state === "clarify"
             ? "uncertain"
             : row.phase;
-      if (!active(row)) return row.phase === "claimed" ? "late" : "closed";
+      if (!active(row)) return this.inactiveAnswer(row, input);
       this.store.sql.exec(
         "INSERT OR IGNORE INTO github_operation_inputs(request,event,state,evidence) VALUES (?,?,'checking',?)",
         input.id,
@@ -296,13 +309,13 @@ export class GitHubOperations {
   async chat(input: OperationAnswer) {
     if (githubWriteMode(this.env) === "off") return this.verifyChat(input);
     const row = this.row(input.id);
-    if (!active(row)) return row?.phase === "claimed" ? "late" : "closed";
+    if (!active(row)) return this.inactiveAnswer(row, input);
     const verify = await callerVerifier(this.env, JSON.parse(row.proposal), !!input.button);
     return verify ? verify(this, input) : "ineligible";
   }
   async verifyChat(input: OperationAnswer) {
     const row = this.row(input.id);
-    if (!active(row)) return row?.phase === "claimed" ? "late" : "closed";
+    if (!active(row)) return this.inactiveAnswer(row, input);
     const r = JSON.parse(row.proposal) as OperationRequest;
     if (!r.personal || !this.eligible(r, input)) return "ineligible";
     const event = "feishu:" + input.event;
