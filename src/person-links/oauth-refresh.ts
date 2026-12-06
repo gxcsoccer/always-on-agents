@@ -77,12 +77,12 @@ export class IdentityRenewal {
     if (latest?.status !== "refreshing") return false;
     const now = Date.now();
     if (latest.expires <= now) return this.suspend(latest);
-    // After three retries retain the pairing, with borrowing disabled, until actual expiry.
-    const due = Math.min(latest.expires, keyUnavailable ? now + 300_000 :
-      latest.tries >= 3 ? latest.expires : now + 30_000 * 2 ** latest.tries);
+    // Three quick retries, then one probe per hour. Nothing extends the provider's expiry.
+    const interval = keyUnavailable ? 300_000 : latest.tries >= 3 ? 3_600_000 : 30_000 * 2 ** latest.tries;
+    const due = Math.min(latest.expires, now + interval);
     this.sql.exec(
       "UPDATE person_oauth_credentials SET status=?,due=?,tries=? WHERE generation=? AND status='refreshing'",
-      keyUnavailable ? "key_unavailable" : "retry", due, latest.tries + (keyUnavailable ? 0 : 1), r.generation,
+      keyUnavailable ? "key_unavailable" : "retry", due, keyUnavailable ? latest.tries : Math.min(3, latest.tries + 1), r.generation,
     );
     await this.wake(due);
     return false;
@@ -131,7 +131,7 @@ export class IdentityRenewal {
     let keys: IdentityTokenKeys, secret: string;
     try {
       keys = await IdentityTokenKeys.load(this.env);
-      if (!keys.has(r.kid)) return this.suspend(r);
+      if (!keys.has(r.kid)) return this.delay(r, true);
       secret = await keys.decrypt({ kid: r.kid, value: r.sealed }, binding);
     } catch {
       return this.delay(r, true);
@@ -146,7 +146,7 @@ export class IdentityRenewal {
         if (!this.eligible(r) || !stillRefreshing()) throw new ProviderFailure("invalid");
         // The old token was consumed. Save its replacement even if the subsequent user-info call fails.
         this.sql.exec(
-          "UPDATE person_oauth_credentials SET kid=?,sealed=?,issued=?,expires=? WHERE generation=? AND status='refreshing'",
+          "UPDATE person_oauth_credentials SET kid=?,sealed=?,issued=?,expires=coalesce(?,expires) WHERE generation=? AND status='refreshing'",
           box.kid, box.value, rotation.issued, rotation.expires, r.generation,
         );
       });
