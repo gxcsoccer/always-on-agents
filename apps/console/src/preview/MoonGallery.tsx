@@ -7,6 +7,7 @@ import {
   IconDots,
   IconMessages,
   IconWebhook,
+  IconSearch,
 } from "../ui/icons";
 import agentAvatar from "../../../../brand/avatars-blob/png/manbo.png";
 import {
@@ -15,6 +16,7 @@ import {
   Banner,
   Button,
   Composer,
+  CommandPalette,
   Dialog,
   EmptyState,
   Filters,
@@ -562,7 +564,10 @@ function ControlsSample() {
       <Input disabled aria-label="不可编辑的搜索" placeholder="暂不可用" />
       <Segment data-control-case="controls" label="工作范围" value={scope} onChange={setScope}
         options={[{ value: "mine", label: "与我有关" }, { value: "all", label: "全部" }]} />
-      <IconButton data-control-case="controls" label="会话" shortcut="⌘K" icon={IconMessages} />
+      <CommandPalette data-control-case="controls" label="搜索会话和工作"
+        trigger={<IconButton data-control-case="controls" label="搜索会话和工作" icon={IconSearch} />}
+        groups={[{ label: "工作", recentLabel: "最近工作", items: [{ id: "all", title: "汇总发布结果", detail: "发布协作", icon: IconFileText }] }]}
+        empty="暂无最近工作。" noMatch="没有匹配的工作。" onSelect={setScope} />
       <IconButton label="发送" className="aoa-send" icon={IconMessages} />
       <IconButton disabled label="不可用的上一项" icon={IconMessages} />
       <Action data-control-case="controls" type="button" onClick={() => setScope("mine")}>重置筛选</Action>

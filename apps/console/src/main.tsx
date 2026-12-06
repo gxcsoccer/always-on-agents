@@ -18,6 +18,7 @@ import { OAuthChannelSettings, OAuthIdentity, type ChannelConfig } from "./OAuth
 import { ChatIdentityPanel } from "./ChatIdentityPanel";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Dialog } from "radix-ui";
+import { flushSync } from "react-dom";
 import { ConversationPage, FormPage, ListPage } from "./ui/templates";
 import { WorkbenchIcon } from "./components/WorkbenchIcon";
 import avatar from "../../../brand/avatars-blob/png/manbo.png";
@@ -353,6 +354,7 @@ export function App() {
   const listPage = Number.isSafeInteger(requestedPage) && requestedPage > 0 ? requestedPage : 0;
   const [collapsed, collapse] = useState(false);
   const [drawer, openDrawer] = useState(false);
+  const [searchSurface, setSearchSurface] = useState<"desktop" | "drawer" | null>(null);
   const [webPlaceId, setWebPlaceId] = useState<string | null>(null);
   const [workflowReadsWorks, setWorkflowReadsWorks] = useState(false);
   const navigate = (to: string, replace = false, state: object | null = null) => {
@@ -362,11 +364,13 @@ export function App() {
       if (replace) history.replaceState(entry, "", to);
       else history.pushState(entry, "", to);
     }
+    setSearchSurface(null);
     setAddress(to);
     openDrawer(false);
   };
   useEffect(() => {
     const back = () => {
+      setSearchSurface(null);
       setAddress(location.pathname + location.search);
       openDrawer(false);
     };
@@ -374,14 +378,14 @@ export function App() {
     return () => window.removeEventListener("popstate", back);
   }, []);
   useEffect(() => {
-    if (!drawer) return;
     const narrow = matchMedia("(max-width: 900px)");
-    const closeOnDesktop = () => {
+    const resized = () => {
+      setSearchSurface(null);
       if (!narrow.matches) openDrawer(false);
     };
-    narrow.addEventListener("change", closeOnDesktop);
-    return () => narrow.removeEventListener("change", closeOnDesktop);
-  }, [drawer]);
+    narrow.addEventListener("change", resized);
+    return () => narrow.removeEventListener("change", resized);
+  }, []);
   const load = useCallback(async () => {
     setError("");
     try {
@@ -408,6 +412,23 @@ export function App() {
   const route = matchConsoleRoute(path);
   const missingAgent = !route ? workspacePageAgent(path) : undefined;
   const agent = viewer?.agents.find((a) => a.id === (route?.agent ?? missingAgent));
+  useEffect(() => {
+    setSearchSurface(null);
+    if (!agent) return;
+    const shortcut = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.repeat || event.altKey || event.shiftKey ||
+        event.metaKey === event.ctrlKey || event.key.toLowerCase() !== "k") return;
+      if (document.querySelector('[role="alertdialog"], [role="menu"], [role="dialog"]:not(.drawer,.aoa-command)')) return;
+      event.preventDefault();
+      if (matchMedia("(max-width: 900px)").matches) {
+        // Mount the mobile trigger first so closing the nested dialog returns focus to it.
+        flushSync(() => openDrawer(true));
+        setSearchSurface("drawer");
+      } else setSearchSurface("desktop");
+    };
+    window.addEventListener("keydown", shortcut);
+    return () => window.removeEventListener("keydown", shortcut);
+  }, [agent?.id, viewer?.email]);
   const membersPage = route?.page === "members";
   const settingsHome = route?.page === "settings";
   const channelSettings = route?.page === "channel-settings";
@@ -460,7 +481,7 @@ export function App() {
   const recent = useDirectoryPage<RecentPlaces>(
     viewer?.email,
     agent ? "agents/" + encodeURIComponent(agent.id) + "/places?view=recent&limit=2" : null,
-    refreshIdentity, { active: !inSettings, minInterval: 60_000 },
+    refreshIdentity, { active: !inSettings || searchSurface !== null, minInterval: 60_000 },
   );
   const recentChannels = recent.data?.channels ?? [];
   const recentRooms = workspaceRooms(agent, recentChannels.flatMap(ch => ch.items), id => placePath(base, undefined, id));
@@ -605,8 +626,12 @@ export function App() {
       localBadge={workBadge?.unavailable}
       showDirectoryNotices={!directoryIndex}
       openDirectory={id => openDirectory(undefined, id === "feishu" ? "feishu_group" : id)}
+      searchReadStatus={recent.status || feed.error ? "部分记录暂时无法加载。" :
+        !recent.data || !feed.data ? "正在读取最近记录…" : undefined}
+      searchOpen={searchSurface === (mobile ? "drawer" : "desktop")}
+      onSearchOpenChange={value => setSearchSurface(value ? mobile ? "drawer" : "desktop" : null)}
       toggle={
-        !mobile && (
+        mobile ? <Dialog.Close asChild><IconButton label="关闭导航"><WorkbenchIcon name="sidebar" /></IconButton></Dialog.Close> : (
           <SidebarToggle
             controls="workspace-sidebar"
             expanded={!collapsed}
@@ -669,15 +694,9 @@ export function App() {
         </aside>
         <Dialog.Portal>
           <Dialog.Overlay className="overlay" />
-          <Dialog.Content className="aoa drawer" onEscapeKeyDown={event => {
-            // Let the search field return to its navigation row before dismissing the drawer.
-            if (event.target instanceof HTMLInputElement && event.target.matches(".directory-search")) event.preventDefault();
-          }}>
+          <Dialog.Content className="aoa drawer">
             <Dialog.Title className="sr-only">工作台导航</Dialog.Title>
             <Dialog.Description className="sr-only">切换 agent 或管理账号</Dialog.Description>
-            <Dialog.Close className="drawer-close" aria-label="关闭导航">
-              <WorkbenchIcon name="close" />
-            </Dialog.Close>
             {side(false, true)}
           </Dialog.Content>
         </Dialog.Portal>

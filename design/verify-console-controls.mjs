@@ -76,6 +76,17 @@ async function walk(origin, captures, baseline) {
       await title(name, headline);
     }
     if (!baseline) {
+      await page.goto(root + "/settings");
+      await title("设置");
+      assert(!(await directoryRequests()).some(url => url.includes("view=recent")), "Cold Settings keeps its idle request budget");
+      await page.keyboard.press(phone ? "Control+k" : "Meta+k");
+      const input = '.aoa-command input[role="combobox"]';
+      await page.waitForFunction(s => document.activeElement?.matches(s), input);
+      await page.waitForSelector('.aoa-command [role="option"]:has-text("发布协作")');
+      await page.fill(input, "发布协作");
+      await page.keyboard.press("Enter");
+      await page.waitForFunction(() => location.search.includes("place=release") && !document.querySelector(".aoa-command,.drawer"));
+      assert((await page.url()).includes("/a/acme?place=release"), "Search selection from Settings opens the conversation");
       await page.goto(root + "?place=web-regression");
       await page.waitForSelector('main #workspace-title:has-text("回归讨论")');
       if (phone) await page.click('main button[aria-label="打开导航"]');
@@ -239,35 +250,44 @@ async function walk(origin, captures, baseline) {
           await checkEdges('[role="dialog"] .aoa-nav');
         }
         const scope = phone ? '[role="dialog"]' : 'aside';
-        const slot = scope + ' .sidebar-search', trigger = slot + ' button', input = slot + ' input';
-        const metrics = () => page.evaluate(s => {
-          const slot = document.querySelector(s);
-          const box = slot.firstElementChild.getBoundingClientRect(), icon = slot.querySelector("svg").getBoundingClientRect();
-          return [box.left, box.top, box.width, box.height, icon.left, icon.top];
-        }, slot);
-        const idle = await metrics();
+        const trigger = scope + ' button[aria-label="搜索会话和工作"]';
+        const input = '.aoa-command input[role="combobox"]';
+        const geometry = await page.evaluate(s => {
+          const head = document.querySelector(s + " .aoa-sidebar__head");
+          return {
+            inlineFields: head.querySelectorAll("input").length,
+            buttons: [...head.querySelectorAll("button")].map(el => {
+              const r = el.getBoundingClientRect();
+              return { label: el.ariaLabel, mid: r.top + r.height / 2, x:r.x, end:r.right, width:r.width };
+            })
+          };
+        }, scope);
+        const [picker, search, toggle] = geometry.buttons;
+        assert(!geometry.inlineFields && geometry.buttons.length === 3 && search.label === "搜索会话和工作" &&
+          picker.mid === search.mid && toggle.mid === search.mid && picker.end <= search.x && search.end <= toggle.x,
+          "Workspace, search and sidebar controls share one nonoverlapping row: " + JSON.stringify(geometry));
+        assert(search.width === (phone ? 44 : 28), "Search button hit area matches its viewport");
         await page.click(trigger);
-        await page.waitForSelector(input);
-        assert(JSON.stringify(await metrics()) === JSON.stringify(idle), "search must open in the same row and keep its icon aligned");
-        assert(await page.evaluate(s => !document.querySelector(s), trigger), "editing must replace the trigger");
-        const field = await page.evaluate(s => {
-          const rect = document.querySelector(s).getBoundingClientRect();
-          return [rect.left, rect.width, rect.height];
-        }, input);
-        assert(field[0] === idle[0] && field[1] === idle[2], "input must fill the original search row");
-        if (phone) assert(field[2] === 32 && idle[3] >= 44, "search graphic must stay 32 inside a 44px target");
-        else assert(field[2] === idle[3], "desktop input and trigger heights must match");
-        await page.focus(scope + ' .workspace-picker');
-        await page.waitForSelector(trigger);
-        if (phone) {
-          await page.cdp("Input.dispatchTouchEvent", {type: "touchStart", touchPoints: [{x:idle[0]+12, y:idle[1]+1}]});
-          await page.cdp("Input.dispatchTouchEvent", {type: "touchEnd", touchPoints: []});
-        } else await page.click(trigger);
-        await page.waitForFunction(s => document.activeElement === document.querySelector(s), input);
-        await page.fill(input, "工作");
-        await page.focus(scope + ' .workspace-picker');
-        assert(await page.evaluate(s => document.querySelector(s)?.value === "工作", input), "a nonempty search must survive blur");
-        await page.focus(input);
+        await page.waitForFunction(s => document.activeElement?.matches(s), input);
+        await page.waitForSelector('.aoa-command [role="group"][aria-label="最近会话"]');
+        await page.waitForSelector('.aoa-command [role="group"][aria-label="最近工作"]');
+        const bounds = await page.evaluate(() => {
+          const r = document.querySelector(".aoa-command").getBoundingClientRect();
+          return [r.x, r.y, r.width, innerWidth, innerHeight];
+        });
+        assert(phone ? bounds[0] === 0 && bounds[1] === 0 && bounds[2] === bounds[3] :
+          bounds[2] === 560 && Math.abs(bounds[1] - bounds[4] / 5) < 1, "Palette geometry " + bounds);
+        await page.keyboard.press("Tab");
+        await page.keyboard.press("Tab");
+        await page.waitForFunction(s => document.activeElement?.matches(s), input);
+        const active = () => page.evaluate(s => document.querySelector(s).getAttribute("aria-activedescendant"), input);
+        const first = await active();
+        await page.keyboard.press("ArrowDown");
+        assert(await active() !== first, "Down selects the next option");
+        await page.keyboard.press("ArrowUp");
+        assert(await active() === first, "Up returns to the first option");
+        await page.fill(input, "no-such-room-539");
+        await page.waitForSelector('.aoa-command [role="status"]:text-is("没有匹配的会话或工作。")');
         await page.keyboard.press("Escape");
         await page.waitForFunction(s => document.activeElement?.matches(s), trigger);
         if (phone) await page.keyboard.press("Escape");

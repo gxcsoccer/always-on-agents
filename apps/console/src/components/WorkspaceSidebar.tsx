@@ -1,6 +1,6 @@
-import { Input, Tooltip } from "../ui/controls";
-import { type ReactNode, useRef, useState } from "react";
-import { flushSync } from "react-dom";
+import { IconButton, Tooltip } from "../ui/controls";
+import { type ReactNode, useState } from "react";
+import { CommandPalette } from "../ui/CommandPalette";
 import { DropdownMenu } from "radix-ui";
 import {
   IconChevronDown,
@@ -16,6 +16,7 @@ import {
   IconUsers,
   IconUser,
   IconMessages,
+  IconWorld,
 } from "../ui/icons";
 import { Glyph, Sidebar, SidebarRow } from "../ui";
 import { WorkbenchIcon } from "./WorkbenchIcon";
@@ -53,6 +54,9 @@ export function WorkspaceSidebar({
   showDirectoryNotices = true,
   openDirectory,
   toggle,
+  searchOpen,
+  onSearchOpenChange,
+  searchReadStatus,
   expand,
   navigate,
 }: {
@@ -74,32 +78,26 @@ export function WorkspaceSidebar({
   showDirectoryNotices?: boolean;
   openDirectory: (channel: string) => void;
   toggle?: ReactNode;
+  searchOpen?: boolean;
+  searchReadStatus?: string;
+  onSearchOpenChange?: (open: boolean) => void;
   expand: () => void;
   navigate: (path: string) => void;
 }) {
   const base = agent ? "/a/" + agent.id : "";
   const managing = area === "settings";
   const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({});
-  const [searching, search] = useState(false);
-  const searchSlot = useRef<HTMLDivElement>(null);
-  const [query, setQuery] = useState("");
   const badgeLabel = (localBadge ? "当前网页私聊有 " : "有 ") + waitingCount + " 件待你处理";
-  const term = searching && !compact ? query.trim().toLocaleLowerCase() : "";
-  const matches = (value: string) => value.toLocaleLowerCase().includes(term);
-  const filteredWorks = works.filter((work) => matches(work.title));
-  const roomMatches = (room: WorkspaceRoom) => matches(room.name) || matches(room.channelName);
   const webRooms = rooms.filter(room => room.channel === "web");
   const webTotal = recentChannels.find(group => group.channel === "web")?.total;
   const hasWebChildren = (webTotal ?? webRooms.length) > 1;
   const showAllWeb = hasWebChildren && (webTotal == null || webTotal > webRooms.length);
-  const chatMatches = matches("对话");
-  const showChat = chatMatches || webRooms.some(roomMatches);
-  const channels = groupRooms(rooms.filter(room => room.channel !== "web" && roomMatches(room)));
+  const channels = groupRooms(rooms.filter(room => room.channel !== "web"));
   for (const group of recentChannels) {
     if (group.channel === "web") continue;
     const id = group.channel.startsWith("feishu_") ? "feishu" : group.channel;
     const name = workspaceChannelName(agent, id);
-    if (group.total !== 0 && (!term || matches(name)) && !channels.some(ch => ch.id === id)) {
+    if (group.total !== 0 && !channels.some(ch => ch.id === id)) {
       channels.push({ id, name, rooms: [] });
     }
   }
@@ -161,39 +159,24 @@ export function WorkspaceSidebar({
   const header = (
     <>
       {picker}
-      {managing ? (
-        <SidebarRow label="回到工作" icon={IconArrowLeft} compact={compact} onClick={() => navigate(returnAddress)} />
-      ) : agent && (
-        <div className="sidebar-search" ref={searchSlot}>
-          {searching && !compact ? (
-            <label className="aoa-nav aoa-field-target">
-              <Input insideLabel className="directory-search" aria-label="搜索本页会话和工作"
-                placeholder="搜索会话和工作" autoFocus value={query}
-                onChange={event => setQuery(event.target.value)}
-                onBlur={() => { if (!query.trim()) search(false); }}
-                onKeyDown={event => {
-                  if (event.key !== "Escape" || event.nativeEvent.isComposing) return;
-                  event.preventDefault();
-                  flushSync(() => { setQuery(""); search(false); });
-                  searchSlot.current?.querySelector("button")?.focus();
-                }} />
-              <Glyph icon={IconSearch} />
-            </label>
-          ) : (
-            <SidebarRow label="搜索会话和工作" icon={IconSearch} compact={compact} onClick={() => {
-              if (compact) expand();
-              setQuery("");
-              search(true);
-            }} />
-          )}
-        </div>
-      )}
+      {agent && <CommandPalette label="搜索会话和工作" open={searchOpen} onOpenChange={onSearchOpenChange} readStatus={searchReadStatus}
+        trigger={<IconButton label="搜索会话和工作" icon={IconSearch} aria-keyshortcuts="Meta+K Control+K" side={compact ? "right" : "bottom"} shortcut={/Mac|iPhone|iPad/.test(navigator.platform) ? "⌘K" : "Ctrl+K"} />}
+        groups={[
+          { label: "会话", recentLabel: "最近会话", items: rooms.map(room => ({
+            id: room.path, title: room.name, detail: room.channelName,
+            icon: room.channel === "github" ? IconBrandGithub : room.channel === "webhook" ? IconWebhook : room.channel === "web" ? IconWorld : IconMessages,
+          })) },
+          { label: "工作", recentLabel: "最近工作", items: works.map(work => ({
+            id: base + "/works/" + encodeURIComponent(work.id), title: work.title, detail: work.place, icon: IconFolder,
+          })) },
+        ]} empty="暂无最近会话或工作。" noMatch="没有匹配的会话或工作。" onSelect={navigate} />}
       {toggle}
     </>
   );
   if (managing) {
     return (
       <Sidebar name="设置" compact={compact} header={header}>
+        <SidebarRow label="回到工作" icon={IconArrowLeft} compact={compact} onClick={() => navigate(returnAddress)} />
         {agent && (
           <>
             <div className="settings-channels">
@@ -244,7 +227,7 @@ export function WorkspaceSidebar({
       compact={compact}
       onSettings={() => navigate(base + "/settings")}
     >
-      {agent && showChat && (
+      {agent && (
         <div className="directory-group">
           <SidebarRow
             label="对话"
@@ -253,16 +236,16 @@ export function WorkspaceSidebar({
             current={path === base || webPlaceOpen}
             onClick={() => navigate(base)}
           />
-          {!compact && hasWebChildren && webRooms.filter(room => chatMatches || roomMatches(room)).map(room => (
+          {!compact && hasWebChildren && webRooms.map(room => (
             <SidebarRow sub key={room.path} label={room.name} onClick={() => navigate(room.path)} />
           ))}
-          {!compact && !term && showAllWeb && (
+          {!compact && showAllWeb && (
             <SidebarRow sub muted label={webTotal == null ? "全部会话 ›" : `全部 ${webTotal} 个会话 ›`}
               onClick={() => openDirectory("web")} />
           )}
         </div>
       )}
-      {agent && (!term || filteredWorks.length > 0) && (
+      {agent && (
         <div className="directory-group">
           <SidebarRow
             label="全部工作"
@@ -277,7 +260,7 @@ export function WorkspaceSidebar({
               )
             }
           />
-          {(term ? filteredWorks : filteredWorks.slice(0, 3)).map((work) => {
+          {works.slice(0, 3).map((work) => {
             const href = base + "/works/" + encodeURIComponent(work.id);
             return (
               <SidebarRow
@@ -295,7 +278,6 @@ export function WorkspaceSidebar({
       {channels.filter((c) => c.id === "feishu").map(renderChannel)}
       {!compact &&
         showDirectoryNotices &&
-        (!term || matches("飞书")) &&
         !channels.some((c) => c.id === "feishu") &&
         (directory.data?.notices?.includes("large_groups_omitted") ||
           directory.data?.incomplete) && (
@@ -309,7 +291,7 @@ export function WorkspaceSidebar({
         )}
       {channels.filter((c) => c.id === "github").map(renderChannel)}
       {channels.filter((c) => c.id === "webhook").map(renderChannel)}
-      {agent && (!term || matches("工作流")) && (
+      {agent && (
         <SidebarRow
           label="工作流"
           icon={IconGitBranch}
@@ -317,9 +299,6 @@ export function WorkspaceSidebar({
           current={path.startsWith(base + "/workflows")}
           onClick={() => navigate(base + "/workflows")}
         />
-      )}
-      {term && !showChat && !channels.length && !filteredWorks.length && !matches("工作流") && (
-        <p className="directory-notice">本页没有匹配项。</p>
       )}
       {!compact && showDirectoryNotices && directory.status && (
         <DirectoryNotice read={directory} />
@@ -329,7 +308,7 @@ export function WorkspaceSidebar({
 
   function renderChannel(channel: ReturnType<typeof groupRooms>[number]) {
     const active = channel.rooms.some((room) => room.path === path && path !== base);
-    const expanded = !!term || (openGroups[channel.id] ?? (channel.id === "feishu" || active));
+    const expanded = openGroups[channel.id] ?? (channel.id === "feishu" || active);
     const saved = recentChannels.filter(group =>
       (group.channel.startsWith("feishu_") ? "feishu" : group.channel) === channel.id);
     const exact = saved.length > 0 && saved.every(group => group.total !== null);
@@ -359,7 +338,7 @@ export function WorkspaceSidebar({
               onClick={() => navigate(room.path)}
             />
           ))}
-        {expanded && !compact && !term && saved.length > 0 && total !== 0 && (
+        {expanded && !compact && saved.length > 0 && total !== 0 && (
           <SidebarRow sub muted
             label={total === null ? "全部会话 ›" : `全部 ${total} 个会话 ›`}
             onClick={() => openDirectory(channel.id)}

@@ -380,17 +380,13 @@ svg[data-icon] {
     display: none;
   }
 }
+.drawer .aoa-sidebar__head .aoa-iconbtn { width: 44px; height: 44px; }
 @media (pointer: coarse) {
-
-  .drawer .side-top {
-    margin-right: 48px;
-  }
   .workspace-toolbar button,
-  .drawer :is(.nav, .menu-trigger, .side-work button, .drawer-close) {
+  .drawer :is(.nav, .menu-trigger, .side-work button) {
     min-height: 44px;
   }
-  .workspace-toolbar :is(.to-chat, .work-crumb),
-  .drawer-close {
+  .workspace-toolbar :is(.to-chat, .work-crumb) {
     min-width: 44px;
   }
 }

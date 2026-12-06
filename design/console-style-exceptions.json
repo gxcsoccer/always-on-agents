@@ -36,6 +36,10 @@
     ],
     "ui/moon-ui.css": [
       {
+        "component": "CommandPalette",
+        "gallery": "controls"
+      },
+      {
         "component": "Input",
         "gallery": "controls"
       },
@@ -75,11 +79,11 @@
   },
   "selectorCounts": {
     "ChatIdentityPanel.css": 16,
-    "components/components.css": 109,
+    "components/components.css": 107,
     "preview/gallery.css": 20,
     "preview/preview.css": 15,
-    "style.css": 488,
-    "ui/moon-ui.css": 256,
+    "style.css": 478,
+    "ui/moon-ui.css": 278,
     "ui/status.css": 11,
     "ui/templates.css": 51
   },

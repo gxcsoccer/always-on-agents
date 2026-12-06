@@ -87,3 +87,14 @@ it.each([
   await act(async () => row("对话")!.click());
   expect(navigate).toHaveBeenCalledWith(base);
 });
+
+it("opens an empty search from Settings without listing navigation entries as results", async () => {
+  await act(async () => root.render(<WorkspaceSidebar viewer={{ email: "review@example.invalid", agents: [agent] }}
+    agent={agent} compact area="settings" returnAddress="/a/acme" rooms={[]} path="/a/acme/settings"
+    waitingCount={0} works={[]} directory={{ retry: vi.fn() }} openDirectory={vi.fn()} expand={vi.fn()} navigate={vi.fn()} />));
+  await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="搜索会话和工作"]')!.click());
+  const dialog = document.querySelector('[role="dialog"]')!;
+  expect(dialog.querySelector('[role="status"]')?.textContent).toBe("暂无最近会话或工作。");
+  expect(dialog.querySelector('[role="option"]')).toBeNull();
+  expect(host.querySelector("nav input")).toBeNull();
+});
