@@ -1481,20 +1481,8 @@ blockquote {
   padding-inline: var(--aoa-space-3);
   border-radius: var(--aoa-radius-control);
 }
-.work-list-rows-open .template-list-row { grid-template-columns: minmax(0, 1fr) auto auto; column-gap: var(--aoa-space-4); }
-.workflow-index .template-time { display: block; white-space: nowrap; }
-@container (max-width: 760px) {
-  .workflow-index .template-list-row { grid-template-columns: minmax(0, 1fr) auto auto; }
-}
-@container (max-width: 480px) {
-  .workflow-index .template-list-row {
-    grid-template-columns: minmax(0, 1fr) auto;
-    gap: var(--aoa-space-1) var(--aoa-space-2);
-    padding-block: var(--aoa-space-2);
-  }
-  .workflow-index .template-row-main { grid-column: 1 / -1; }
-  .workflow-index .template-row-status { font: var(--aoa-type-caption); }
-}
+.work-list-rows-open { --list-columns: minmax(0, 1fr) auto auto; --list-gap: var(--aoa-space-4); }
+.workflow-index .template-time { white-space: nowrap; }
 .workflow-index .aoa-tabs small { margin-inline-start:var(--aoa-space-1); color:var(--aoa-secondary); font:var(--aoa-type-count); }
 @media (pointer: coarse) { .workflow-index .aoa-tabs button { min-width:44px; min-height:44px; } }
 .workflow-page small { display:block; margin-top:0; font:var(--aoa-type-caption); color:var(--aoa-secondary); }
@@ -1516,7 +1504,7 @@ blockquote {
 @media (pointer: coarse) {
   .aoa .aoa-tabs button { min-height: 44px; min-width: 44px; }
 }
-.works-results { --compact-list-columns: minmax(0, 1fr) auto auto; --compact-list-time: block; }
+.works-results, .workflow-index { --compact-list-time: block; }
 .directory-group .directory-notice {
   display: grid;
   align-items: center;

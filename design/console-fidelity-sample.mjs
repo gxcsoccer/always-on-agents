@@ -31,6 +31,17 @@ export function fidelitySample(url) {
     return { items: places, nextCursor: "sample-page-2", notices: ["large_groups_omitted"] };
   }
   if (path === "works/badge") return { count: 3 };
+  if (path === "workflows" && url.searchParams.get("cursor") === "layout") {
+    const timer = {
+      ...groupTimer, status: "active", isSetter: true,
+      schedule: { nextDueAt: started, repeatEverySeconds: 86400 },
+    };
+    return { items: [
+      timer,
+      { ...timer, id: "stopped", detailRef: "e".repeat(64), status: "stopped" },
+      { ...timer, id: "running", detailRef: "f".repeat(64), read: { ...timer.read, incomplete: false } },
+    ] };
+  }
   if (path === "workflows" && url.searchParams.get("place") === group.id && !url.searchParams.has("cursor")) {
     return {
       items: [{ kind: "workflow", id: "release-report", name: longTitle, status: "active",
@@ -49,6 +60,9 @@ export function fidelitySample(url) {
   }
   if (path === "bindings") {
     const place = places.find(p => p.id === url.searchParams.get("place"));
+    if (place?.id === github.id) return {
+      place, items: [{ ...groupTimer, id: "repo-timer", detailRef: "9".repeat(64), place }],
+    };
     return place ? { place, items: place.id === group.id ? [groupTimer] : [] } : undefined;
   }
   if (path === "places/release/messages") return { items: [] };

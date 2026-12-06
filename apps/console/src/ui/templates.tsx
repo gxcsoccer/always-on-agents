@@ -285,10 +285,12 @@ export function ListRow({
         </span>
         {note && <small>{note}</small>}
       </span>
-      <span className="template-row-status">
-        {status && <StatusWord level={attention}>{status}</StatusWord>}
+      <span data-row-meta="">
+        <span className="template-row-status">
+          {status && <StatusWord level={attention}>{status}</StatusWord>}
+        </span>
+        {time != null && <span className="template-time">{time}</span>}
       </span>
-      {time != null && <span className="template-time">{time}</span>}
     </>
   );
   if (href) {

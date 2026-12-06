@@ -264,6 +264,46 @@ async function walk(origin, captures, baseline) {
       height:r.height, width:r.width, icon:e.querySelector("svg")?.getBoundingClientRect().width,
       hit:parseFloat(getComputedStyle(e,"::after").height), disabled:e.disabled };
   }, s);
+  async function checkCompactListTracks(theme) {
+    const root = origin + "/a/acme";
+    for (const route of ["/workflows?cursor=layout", "/works", "?place=release", "?place=repo"]) {
+      await page.goto(root + route);
+      await page.waitForSelector("main .template-list-row");
+      const rows = await page.evaluate(() => [...document.querySelectorAll("main .template-list-row")].map(row => {
+        const rect = selector => row.querySelector(selector)?.getBoundingClientRect();
+        const main = rect(".template-row-main"), status = rect(".template-row-status"), time = rect(".template-time");
+        const style = getComputedStyle(row);
+        const columns = style.gridTemplateColumns.split(" ").map(parseFloat);
+        const widestLabel = Math.max(status?.width ?? 0, time?.width ?? 0);
+        const right = row.getBoundingClientRect().right - parseFloat(style.paddingRight);
+        return {
+          columns, main: main.width, status: status?.width ?? 0, time: time?.width ?? 0,
+          rightAligned: [status, time].filter(el => el?.width).every(el => Math.abs(el.right - right) <= 1),
+          fits: columns.length === 2 && Math.abs(columns[0] - main.width) <= 1 &&
+            Math.abs(columns[1] - widestLabel) <= 1 && main.width > row.clientWidth / 2 &&
+            row.scrollWidth <= row.clientWidth + 1,
+          statusText: row.querySelector(".template-row-status").textContent,
+        };
+      }));
+      assert(rows.every(row => row.fits && row.rightAligned), "Compact tracks on " + route + ": " + JSON.stringify(rows));
+      if (route.startsWith("/workflows")) {
+        assert(rows.length === 3 && rows.some(row => row.statusText === "部分状态待核实" && row.status > 0 && row.time > 0) &&
+          rows.some(row => row.statusText === "运行中" && row.status === 0 && row.time > 0) &&
+          rows.some(row => !row.statusText && row.status === 0 && row.time > 0), "Cover visible, screen-reader and absent workflow status");
+        await snapshot("workflow-compact-labels", 390, theme);
+      }
+    }
+    await page.goto(root + "?places=1&channel=github");
+    const repository = 'main .aoa-panel__row button:has-text("acme/click")';
+    await page.waitForSelector(repository);
+    assert(await page.evaluate(() => [...document.querySelectorAll("main .aoa-panel__row")].every(row => {
+      const box = row.getBoundingClientRect();
+      return box.left >= 0 && box.right <= innerWidth && row.scrollWidth <= row.clientWidth + 1;
+    })), "Conversation directory rows fit the phone");
+    await page.click(repository);
+    await page.waitForSelector('main .template-list-row:has-text("部分状态待核实")');
+    assert((await page.url()).includes("place=repo"), "Open the repository from the conversation directory");
+  }
   async function checkMainColors() {
     const defaultBlue = await page.evaluate(() => {
       const probe = document.createElement("a");
@@ -319,6 +359,7 @@ async function walk(origin, captures, baseline) {
       await page.cdp("Emulation.setDeviceMetricsOverride",{width,height:phone?844:900,deviceScaleFactor:1,mobile:false});
       await page.cdp("Emulation.setTouchEmulationEnabled",{enabled:phone});
       await page.cdp("Emulation.setEmulatedMedia",{features:[{name:"prefers-color-scheme",value:theme}]});
+      if (!baseline && phone) await checkCompactListTracks(theme);
       await page.goto(origin + "/a/acme");
       await page.waitForSelector(".report-prose a");
       if (!baseline) await checkMainColors();
