@@ -52,6 +52,9 @@
   --aoa-space-row: 30px;
   --aoa-space-row-two-line: 44px;
   --aoa-space-0-5: 2px;
+  --aoa-space-row-list: 52px;
+  --aoa-space-row-table: 44px;
+  --aoa-space-row-record: 36px;
   --aoa-layout-label-form: 96px;
   --aoa-layout-label-props: 72px;
   --aoa-layout-label-compact: 56px;
@@ -65,6 +68,13 @@
   --aoa-bp-medium: 900px;
   --aoa-bp-compact: 600px;
   --aoa-layout-trace-min: 320px;
+  --aoa-layout-container: 1176px;
+  --aoa-layout-input-max: 480px;
+  --aoa-layout-status-col: 152px;
+  --aoa-layout-time-col: 104px;
+  --aoa-layout-time-col-record: 72px;
+  --aoa-layout-detail: 560px;
+  --aoa-bp-dock: 1800px;
   --aoa-table-cell-x: 12px;
   --aoa-table-cell-y: 12px;
   --aoa-table-cell-y-compact: 8px;
@@ -98,6 +108,7 @@
   --aoa-type-body: 400 13px/20px var(--aoa-ui);
   --aoa-type-prose: 400 15px/24px var(--aoa-ui);
   --aoa-type-decision: 600 20px/28px var(--aoa-ui);
+  --aoa-type-row-title: 500 14px/22px var(--aoa-ui);
   --aoa-type-home: 600 28px/34px var(--aoa-ui);
   --aoa-type-setup: 500 40px/48px var(--aoa-ui);
   --aoa-type-label: 500 12px/16px var(--aoa-ui);
