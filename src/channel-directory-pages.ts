@@ -4,13 +4,14 @@ import type { ChannelDirectoryIndex } from "./channel-directory-index";
 
 export type Audience = ReturnType<ChannelDirectoryIndex["audiences"]>[number];
 export type DirectoryQuery = {
-  route: "places" | "bindings";
+  route: "places" | "bindings" | "messages" | "works" | "workflows" | "badge";
+  status?:string|null;
   kind: BindingKey["kind"] | null;
   place: string | null;
   cursor: string | null;
   limit: number;
   view?: "recent" | "search";
-  channel?: Place["channel"];
+  channel?: Place["channel"] | "timer";
   term?: string;
   advance?: boolean;
 };
@@ -28,6 +29,8 @@ export type DirectorySnapshot = {
   position: Position;
   guards: Record<string, number>;
   matches?: { parent: string; child: string }[];
+  messages?: { before: number; ceiling: number; since: number };
+  work?:import("./channel-directory-works").WorkMark;
 };
 export type PlaceHandle = { parent: string; child: string; rev: number };
 const lifetime = 15 * 60_000;
@@ -194,7 +197,8 @@ export class DirectoryPages {
 
   private filters(q: DirectoryQuery) {
     if (q.view) return JSON.stringify([q.route,q.view,q.channel ?? null,q.term ?? "",q.limit]);
-    return JSON.stringify([q.route, q.kind, q.place, q.limit]);
+    const base = [q.route,q.kind,q.place,q.limit];
+    return JSON.stringify(q.route==="works" ? [...base,q.channel??null,q.status??null] : base);
   }
 
   bindings(a: Audience, kind: BindingKey["kind"] | null, after: string, snapshot: number, limit: number) {

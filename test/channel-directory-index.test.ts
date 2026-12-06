@@ -262,6 +262,19 @@ it("backfills no more than twelve owners in one registry alarm, then finishes th
     oldestUnscannedAt: null,
   });
 });
+it("replays old work on resuming work capture without re-enabling it on a directory-only restart",async()=>{
+  await runInDurableObject(env.BRAIN.getByName(tenant+":user:replay-seat"),(_i,state)=>{
+    const s=new BrainStore(state);
+    new BrainChannelDirectory(s,true);
+    s.sql.exec("INSERT INTO directory_published VALUES('task','removed-during-rollback')");
+    BrainChannelDirectory.disable(s);
+    const directoryOnly=new BrainChannelDirectory(s,false);
+    expect(directoryOnly.prepare().some(c=>c.kind==="task" || c.kind==="turn")).toBe(false);
+    expect(s.rows("SELECT name FROM sqlite_master WHERE type='trigger' AND name GLOB 'work_directory_*'")).toHaveLength(0);
+    const resumed=new BrainChannelDirectory(s,true);
+    expect(resumed.prepare()).toContainEqual(expect.objectContaining({kind:"task",id:"removed-during-rollback",origin:null,fields:null}));
+  });
+});
 it("keeps workflow edits and deletion in the owner outbox, including deletion during rollback", async () => {
   await runInDurableObject(env.BRAIN.getByName(group), (_i, state) => {
     const s = new BrainStore(state),

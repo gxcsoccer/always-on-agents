@@ -2,19 +2,26 @@ import { apiError, apiJson, connectorViewer, invisible } from "./connector-viewe
 import { digest } from "./connectors/declarations/content";
 import type { Env } from "./env";
 import { parseScope, scopeName } from "./events";
+import { directoryPilot } from "./channel-directory-config";
+import { ownedBy } from "./person-identity";
 
-export async function runPanelRoute(request: Request, env: Env, agent: string, id: string, stop = false): Promise<Response> {
-  if (env.RUN_OUTCOMES !== "record") return invisible();
+export async function runPanelRoute(request: Request, env: Env, agent: string, id: string, stop = false, technical = false): Promise<Response> {
+  const missing=technical?()=>apiJson({error:"unavailable"},404):invisible;
+  if (env.RUN_OUTCOMES !== "record") return missing();
+  if (technical) {
+    const pilot=directoryPilot(env,agent);
+    if (pilot?.mode!=="read" || !pilot.groupMessages) return missing();
+  }
   const method = stop ? "POST" : "GET";
   if (request.method !== method) return apiError(405,"method_not_allowed",`Use ${method}.`);
   const viewer = await connectorViewer(request,env,agent,false);
   if (viewer instanceof Response) return viewer;
   const scope = new URL(request.url).searchParams.get("scope");
-  if (!scope || id.length > 256) return invisible();
+  if (!scope || id.length > 256) return missing();
   try {
     const address = parseScope(scope);
-    if (address.tenant !== agent || scopeName(address) !== scope) return invisible();
-  } catch { return invisible(); }
+    if (address.tenant !== agent || scopeName(address) !== scope) return missing();
+  } catch { return missing(); }
   const brain = env.BRAIN.getByName(scope);
   if (stop) {
     const body = await request.json<{expected_revision?: number}>().catch(() => null);
@@ -24,7 +31,19 @@ export async function runPanelRoute(request: Request, env: Env, agent: string, i
     if (!result) return invisible();
     return apiJson(result.panel,result.result === "stale" ? 409 : 200);
   }
-  const panel = await brain.readTurnPanel(id,viewer);
+  const pilot = directoryPilot(env,agent);
+  const detailOn = pilot?.mode === "read" && pilot.groupMessages && pilot.viewers.some(seat => ownedBy(viewer,seat));
+  if (technical && !detailOn) return missing();
+  const prefix = new URL(request.url).pathname.startsWith("/v1/web/") ? "/v1/web" : "/v1";
+  const ref = detailOn
+    ? prefix + "/agents/" + encodeURIComponent(agent) + "/runs/" + encodeURIComponent(id) + "/technical?scope=" + encodeURIComponent(scope)
+    : undefined;
+  const panel = await brain.readTurnPanel(id,viewer,ref);
+  if (technical) {
+    if (!panel?.technical_detail) return apiJson({error:"unavailable"},404);
+    return apiJson({turn_id:panel.turn_id,scope,outcome:panel.outcome,reason_code:panel.reason_code,
+      started_at:panel.started_at,ended_at:panel.ended_at,steps:panel.steps,deliveries:panel.deliveries});
+  }
   if (!panel) return invisible();
   // Reauthorize and hash the admitted representation. Membership and receipt detail can change at the same outcome revision.
   const etag = '"' + panel.revision + "-" + await digest(JSON.stringify(panel)) + '"';

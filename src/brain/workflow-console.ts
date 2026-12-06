@@ -13,9 +13,12 @@ import { registry } from "../registry";
 import type { BrainStore } from "./store";
 import { BindingControls } from "./synthetic-work";
 import { activity, parkedWorkflow } from "./workflow-activity";
+import { originKey } from "../channel-directory-index";
+import { workflowRoom } from "./channel-directory";
 import { definitions, has, workflowName, type Confirmed } from "./workflow-records";
 import { bindingAuthority, sameValue } from "./workflow-definition";
 
+export type ProvenWorkflowPlace = { origin: string; name: string };
 export type StopInput = { id: string; version: string; key: string };
 export type StopResult = { id: string; status: "stopped"; generation: number };
 
@@ -83,14 +86,16 @@ export async function workflowPage(
   id?: string,
   after = "",
   limit = 21,
+  place?: ProvenWorkflowPlace,
 ) {
   const scope = s.scope();
   const { viewer, who, admin, chat } = authority;
   if (scope.tenant !== viewer.tenant || !viewer.entry) return {rows:[], incomplete:false};
   let rows = definitions(s, id, after);
   if (!rows.length) return {rows:[], incomplete:false};
-  // The web session has no consent to open chat DMs in stage A.
-  const visible = await workflowPlaceVisible(env, scope, viewer, who, admin);
+  // The directory has checked live group membership. Private scopes still require the primary entry.
+  const provenGroup = place && !id && scope.kind === "chat";
+  const visible = provenGroup || (await workflowPlaceVisible(env, scope, viewer, who, admin));
   if (visible === "unknown") return {rows:[], incomplete:true};
   if (!visible) {
     if (!id || !admin || scope.kind !== "user") return {rows:[], incomplete:false};
@@ -105,7 +110,7 @@ export async function workflowPage(
   }
   const repos = new Map<string, { fullName: string } | undefined>();
   const items: (WorkflowItem & Partial<Pick<WorkflowDetail, "etag" | "recentTurns">>)[] = [];
-  let standing: Awaited<ReturnType<typeof standsInChat>> | undefined = viewer.linked && !admin ? "yes" : undefined;
+  let standing: Awaited<ReturnType<typeof standsInChat>> | undefined = provenGroup || (viewer.linked && !admin) ? "yes" : undefined;
   let incomplete = false;
   const names = new Map<string, string>();
   const named: { name?: string } = {};
@@ -113,6 +118,11 @@ export async function workflowPage(
     for (const row of rows) {
       const def = JSON.parse(row.value) as Confirmed;
       const { spec, generation } = def.active;
+      if (place) {
+        const origin = workflowRoom(s, def);
+        if (!origin || originKey(origin) !== place.origin) continue;
+        if (provenGroup) names.set(spec.setter.entry.realm, place.name);
+      }
       const by = creator(s, row.id, def);
       const owns = ownedBy(viewer, spec.setter.entry);
       if (!admin && !((who && owns) || (who && ownedBy(viewer, by)))) {

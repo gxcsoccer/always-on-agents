@@ -48,6 +48,7 @@ export type RunPanel = {
     attempt_ref: string; receipt: AttemptReceipt | null;
   }[] }[];
   steps: PanelStep[];
+  technical_detail?: { ref: string };
 };
 export type TurnAuthority = { kind: "chat" | "workflow" | "timer" | "event"; entry: Entry | null };
 export function sameEntry(a: Entry | null, b: Entry | null): boolean {

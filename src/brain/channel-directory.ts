@@ -8,6 +8,7 @@ import {
 import type { Entry } from "../connectors/declarations";
 import type { BrainStore, InboxRow } from "./store";
 import { definitions, type Confirmed } from "./workflow-records";
+import { workIndex } from "./directory-works";
 
 const webSession = privateSessionKey("web", {});
 const batch = 64;
@@ -21,7 +22,7 @@ function json<T>(value?: string | null): T | undefined {
 }
 
 /** The private channel and exact realm come from the native source, even in a shared user Brain. */
-function room(
+export function room(
   store: BrainStore,
   session: string,
   entry: Entry,
@@ -125,7 +126,7 @@ export function workflowRoom(
 
 type Pending = {
   rev: number;
-  kind: "timer" | "workflow" | "presence";
+  kind: DirectoryChange["kind"];
   id: string;
   payload: string | null;
 };
@@ -139,7 +140,7 @@ const watched = [
 /** The outbox revision is allocated in the same transaction as the owner's native write.
  * Replacing one key coalesces retries. A late acknowledgement only deletes the revision it sent. */
 export class BrainChannelDirectory {
-  constructor(private store: BrainStore) {
+  constructor(private store: BrainStore, readonly works = false) {
     const sql = store.sql;
     sql.exec(`CREATE TABLE IF NOT EXISTS directory_outbox(
       rev INTEGER PRIMARY KEY AUTOINCREMENT,kind TEXT NOT NULL,id TEXT NOT NULL,payload TEXT,at INTEGER NOT NULL DEFAULT (unixepoch()*1000),UNIQUE(kind,id));
@@ -157,15 +158,116 @@ export class BrainChannelDirectory {
         DELETE FROM directory_outbox WHERE kind='${kind}' AND id=${row}.${key};
         INSERT INTO directory_outbox(kind,id) VALUES('${kind}',${row}.${key}); END;`);
       }
+    if (works) this.captureWorks();
+    else BrainChannelDirectory.stopWorks(store);
     if (!store.meta("directory_capturing")) {
       sql.exec(
-        "INSERT OR IGNORE INTO directory_outbox(kind,id) SELECT kind,id FROM directory_published",
+        "INSERT OR IGNORE INTO directory_outbox(kind,id) SELECT kind,id FROM directory_published WHERE kind IN ('timer','workflow')",
       );
       store.setMeta("directory_capturing", "1");
     }
   }
 
+  private captureWorks() {
+    const s = this.store;
+    const watch = (table: string, changes: (row: string) => [string, string][]) => {
+      for (const action of ["INSERT", "DELETE", "UPDATE"]) {
+        const refs = action === "UPDATE" ? ["OLD", "NEW"] : [action === "DELETE" ? "OLD" : "NEW"];
+        const statements = refs
+          .flatMap((row) => changes(row))
+          .map(
+            ([kind, query]) =>
+              "DELETE FROM directory_outbox WHERE kind='" +
+              kind +
+              "' AND id IN (" +
+              query +
+              ");" +
+              "INSERT INTO directory_outbox(kind,id) SELECT DISTINCT '" +
+              kind +
+              "',id FROM (" +
+              query +
+              ") WHERE id IS NOT NULL;",
+          );
+        s.sql.exec(
+          "CREATE TRIGGER IF NOT EXISTS work_directory_" +
+            table +
+            "_" +
+            action +
+            " AFTER " +
+            action +
+            " ON " +
+            table +
+            " BEGIN " +
+            statements.join(" ") +
+            " END",
+        );
+      }
+    };
+    watch("tasks", (r) => [["task", "SELECT " + r + ".id AS id"]]);
+    for (const tab of ["task_where", "task_run", "unsettled"])
+      watch(tab, (r) => [["task", "SELECT " + r + ".task_id AS id"]]);
+    s.sql.exec(
+      "CREATE INDEX IF NOT EXISTS work_open_ask ON tasks(json_extract(pending,'$.ask')) WHERE pending IS NOT NULL",
+    );
+    watch("outbox", (r) => [
+      [
+        "task",
+        "SELECT id FROM tasks WHERE pending IS NOT NULL AND json_extract(pending,'$.ask')=" +
+          r +
+          ".idem",
+      ],
+    ]);
+    watch("inbox", (r) => [
+      [
+        "task",
+        "SELECT id FROM tasks WHERE " +
+          r +
+          ".source='web' AND pending IS NOT NULL AND json_extract(pending,'$.ask')=substr(" +
+          r +
+          ".source_id,10) AND " +
+          r +
+          ".source_id LIKE 'decision:%'",
+      ],
+    ]);
+    if (s.turns) {
+      watch("continuations", (r) => [
+        [
+          "turn",
+          "SELECT coalesce(m.merged_into,m.id) AS id FROM turn_origins o JOIN turn_runs m ON m.id=o.turn WHERE o.kind='request' AND o.source=" +
+            r +
+            ".id",
+        ],
+      ]);
+      watch("turn_runs", (r) => [
+        ["turn", "SELECT " + r + ".id AS id UNION SELECT " + r + ".merged_into"],
+      ]);
+      watch("turn_origins", (r) => [
+        ["task", "SELECT " + r + ".source AS id WHERE " + r + ".kind='task'"],
+        ["turn", "SELECT coalesce(merged_into,id) AS id FROM turn_runs WHERE id=" + r + ".turn"],
+      ]);
+    }
+    if (!s.meta("works_capturing")) {
+      s.sql.exec(
+        "INSERT OR IGNORE INTO directory_outbox(kind,id) SELECT kind,id FROM directory_published WHERE kind IN ('task','turn')",
+      );
+      s.setMeta("works_capturing", "1");
+    }
+  }
+
+  private static stopWorks(s: BrainStore) {
+    if (!s.meta("works_capturing")) return;
+    for (const { name } of s.rows<{ name: string }>(
+      "SELECT name FROM sqlite_master WHERE type='trigger' AND name GLOB 'work_directory_*'",
+    ))
+      s.sql.exec("DROP TRIGGER IF EXISTS " + name);
+    s.sql.exec("DELETE FROM directory_scan WHERE source IN ('task','turn')");
+    s.sql.exec("DELETE FROM directory_outbox WHERE kind IN ('task','turn')");
+    s.sql.exec("DROP INDEX IF EXISTS work_open_ask");
+    s.sql.exec("DELETE FROM meta WHERE key='works_capturing'");
+  }
+
   static disable(store: BrainStore) {
+    this.stopWorks(store);
     if (store.meta("directory_capturing") !== "1") return;
     store.transaction(() => {
       for (const [table] of watched)
@@ -280,7 +382,7 @@ export class BrainChannelDirectory {
       );
   }
 
-  private scan(source: "presence" | "timer" | "workflow") {
+  private scan(source: Pending["kind"]) {
     const cursor = this.store.rows<{ position: string | null }>(
       "SELECT position FROM directory_scan WHERE source=?",
       source,
@@ -298,7 +400,10 @@ export class BrainChannelDirectory {
       ids = rows.map((row) => String(row.id));
     } else {
       const rows =
-        source === "timer"
+        source==="task" || source==="turn"
+          ? source==="turn" && !this.store.turns ? [] : this.store.rows<{id:string}>(
+              "SELECT id FROM "+(source==="task"?"tasks":"turn_runs")+" WHERE id>? ORDER BY id LIMIT ?",position,batch)
+          : source === "timer"
           ? this.store.rows<{ id: string }>(
               "SELECT id FROM timers WHERE id>? ORDER BY id LIMIT ?",
               position,
@@ -329,6 +434,7 @@ export class BrainChannelDirectory {
     return this.store.transaction(() => {
       for (const source of ["presence", "timer", "workflow"] as const)
         this.scan(source);
+      if (this.works) { this.scan("task"); this.scan("turn"); }
       const pending = this.store.rows<Pending>(
         "SELECT * FROM directory_outbox ORDER BY rev LIMIT ?",
         batch,
@@ -344,6 +450,8 @@ export class BrainChannelDirectory {
               "origin" | "person" | "at"
             >),
           };
+        if (kind==="turn" || kind==="task")
+          return {kind,id,rev,...workIndex(this.store,{kind,id})};
         const def = kind === "workflow" && definitions(this.store, id)[0];
         const origin =
           kind === "timer"
@@ -428,7 +536,7 @@ export class BrainChannelDirectory {
       !!this.store.rows("SELECT 1 FROM directory_outbox LIMIT 1").length ||
       this.store.rows<{ n: number }>(
         "SELECT count(*) AS n FROM directory_scan WHERE position IS NULL",
-      )[0].n < 3
+      )[0].n < (this.works ? 5 : 3)
     );
   }
 }

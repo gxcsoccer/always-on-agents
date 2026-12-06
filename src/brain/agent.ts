@@ -1,7 +1,8 @@
 import { consoleTimer, timerDependants, requestTimerPrompt, resumeTimer, type TimerResumeInput } from "./console-timer";
 import { projectBindings, type BindingKey } from "./directory-bindings";
 import { BrainChannelDirectory } from "./channel-directory";
-import { directoryPilot } from "../channel-directory-config";
+import { directoryPilot, worksMode } from "../channel-directory-config";
+import { projectWorks, type WorkKey } from "./directory-works";
 import type { DirectoryChange } from "../channel-directory-index";
 import { appendImpact, type Affects } from "../workflow-types";
 import { adminAttribution, linkIsCurrent, liveViewerAdmin, viewerChatEntry, type ConnectorViewer, type WorkflowViewer } from "../connector-viewer";
@@ -41,6 +42,8 @@ import { webMessages, webQuote, webSessionKey, ensureWebTimeline } from "../web/
 import { workSpan } from "../work-trace";
 import { WORK_PAGE_SIZE, workOrder } from "../web/work-list";
 import { recordWorkSpan, listWorks, workTitle, workRow, workDetail, decisionFor } from "../web/works";
+import { groupConversation } from "./group-conversation";
+import type { GroupReportAccess } from "../group-report-access";
 import { teamWorkflowsEnabled, type Env } from "../env";
 import { type InboundEvent, type Principal, privateSessionKey, scopeName, isPrivateSession, type Target, type WorkerEventKind } from "../events";
 import { messageText, respond } from "../model/openai";
@@ -77,7 +80,7 @@ import { Watch } from "./watch";
 import type { Dest, Mentioned, Opened, SetterEvent, Update } from "../connectors/github-watch";
 import { type Continuation, HAND_OVER, Requests } from "./requests";
 import { currentRevisionFeishu, deliveredReplyText } from "../connectors/feishu";
-import { workflowPage, stopWorkflow, type StopInput } from "./workflow-console";
+import { workflowPage, stopWorkflow, type ProvenWorkflowPlace, type StopInput } from "./workflow-console";
 import { grantImpact, legacyWorkflowIndex, pauseGrantDependents, restoreAccountTimers } from "./workflow-grant-impact";
 import type { GrantImpact, RevokedGrant } from "../workflow-types";
 import { WorkflowChat } from "./workflow-chat";
@@ -395,7 +398,7 @@ export class BrainAgent extends DurableObject<Env> {
     migrate(ctx.storage);
     const scope = ctx.id.name?.split(":");
     if (scope && (scope[1] === "user" || scope[1] === "chat") && directoryPilot(env,scope[0]))
-      this.#directory = new BrainChannelDirectory(this.#store);
+      this.#directory = new BrainChannelDirectory(this.#store,worksMode(env,scope[0])!=="off");
     else BrainChannelDirectory.disable(this.#store);
     // If an invocation died between committing work and scheduling the wake-up for it, nothing else
     // would ever schedule it. Any activation of this object repairs that.
@@ -1036,12 +1039,32 @@ export class BrainAgent extends DurableObject<Env> {
     return { audience:member ? audience : {entry:viewer.entry}, detailed:member && owner, canControl:ownStop || (admin && inputs.length>0), ownStop, attribution, inputs };
   }
 
-  async readTurnPanel(id: string, viewer: ConnectorViewer) {
-    const access = await this.#turnAccess(id,viewer);
+  async readTurnPanel(id: string, viewer: ConnectorViewer, technicalRef?: string) {
+    const access = await this.#turnAccess(id, viewer);
     const turns = this.#store.turns;
     const record = turns?.get(id);
     if (!access || !turns || !record) return null;
-    return turns.panel(record,access.detailed,access.canControl,access.audience);
+    const panel = turns.panel(record, access.detailed, access.canControl, access.audience);
+    if (
+      technicalRef &&
+      access.detailed &&
+      access.inputs.every((input) => ownedBy(access.audience, input.entry)) &&
+      (panel.steps.length || panel.deliveries.length)
+    ) {
+      const hasWebWork =
+        this.#store.scope().kind === "user" &&
+        this.#store.rows(
+          `SELECT 1 FROM turn_origins a JOIN turn_runs r ON r.id=a.turn
+         JOIN tasks t ON t.id=a.source JOIN task_where w ON w.task_id=t.id
+         WHERE a.kind='task' AND coalesce(r.merged_into,r.id)=? AND t.session_key=?
+         AND json_extract(w.target,'$.connector')='web' AND json_extract(w.target,'$.address.session')=? LIMIT 1`,
+          id,
+          webSessionKey,
+          webSessionKey,
+        ).length > 0;
+      if (!hasWebWork) panel.technical_detail = { ref: technicalRef };
+    }
+    return panel;
   }
 
   async stopTurn(id: string, viewer: ConnectorViewer, revision: number) {
@@ -1055,6 +1078,32 @@ export class BrainAgent extends DurableObject<Env> {
     const record = this.#store.turns.get(id)!;
     if (result === "stopped") await this.#wakeBy(Date.now());
     return {result, panel:this.#store.turns.panel(record,access.detailed,false,access.audience)};
+  }
+
+  async groupConversation(
+    viewer: ConnectorViewer,
+    realm: string,
+    since: number,
+    mark: { before: number; ceiling: number } | undefined,
+    limit: number,
+    access: GroupReportAccess,
+  ) {
+    return groupConversation(this.#store, viewer, realm, since, mark, limit, access);
+  }
+
+  async directoryWorks(viewer: ConnectorViewer, origin: string, keys: WorkKey[], since: number) {
+    const rows = this.#directory?.works
+      ? projectWorks(this.#store, viewer, origin, keys, since)
+      : [];
+    const version = Number(
+      this.#store.rows<{ seq: number }>(
+        "SELECT seq FROM sqlite_sequence WHERE name='directory_outbox'",
+      )[0]?.seq ?? 0,
+    );
+    const pending =
+      this.#store.rows("SELECT 1 FROM directory_outbox WHERE kind IN ('task','turn') LIMIT 1")
+        .length > 0;
+    return { rows, version, pending };
   }
 
   async directoryBindings(viewer: ConnectorViewer, origin: string, keys: BindingKey[]) {
@@ -1086,8 +1135,8 @@ export class BrainAgent extends DurableObject<Env> {
   async legacyWorkflowIndex() {
     return legacyWorkflowIndex(this.#store);
   }
-  async consoleWorkflows(viewer: WorkflowViewer, id?: string, after?: string, limit?: number) {
-    return workflowPage(this.env,this.#store,viewer,id,after,limit);
+  async consoleWorkflows(viewer: WorkflowViewer, id?: string, after?: string, limit?: number, place?: ProvenWorkflowPlace) {
+    return workflowPage(this.env,this.#store,viewer,id,after,limit,place);
   }
   async consoleStop(viewer: WorkflowViewer, input: StopInput) {
     return stopWorkflow(this.env,this.#store,this.ctx.storage,viewer,input,id => this.#workflows.runtime.remove(id));

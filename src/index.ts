@@ -8,7 +8,7 @@ import { connector, connectors, isOn } from "./connectors";
 import { apiError, apiJson, connectorViewer, invisible, isViewerEntry } from "./connector-viewer";
 import { githubAuthorizations } from "./connectors/github-authorizations";
 import { runPanelRoute } from "./run-panel-route";
-import { directoryPilot } from "./channel-directory-config";
+import { directoryPilot, worksMode } from "./channel-directory-config";
 import { directoryRoute } from "./channel-directory-route";
 import { workflowsApi } from "./workflow-api";
 import { githubReadiness } from "./connectors/github-readiness";
@@ -54,6 +54,26 @@ export default {
         try { return await directoryRoute(request,env,path[directoryBase],collection); }
         catch { return apiJson({error:"temporarily_unavailable"},503); }
       }
+      if (directoryBase > 0 && collection === "places" && path.length === directoryBase + 4 &&
+          path[directoryBase + 3] === "messages") {
+        const pilot = directoryPilot(env,path[directoryBase]);
+        if (pilot?.mode === "read" && pilot.groupMessages) {
+          try { return await directoryRoute(request, env, path[directoryBase], "messages", path[directoryBase + 2]); }
+          catch { return apiJson({error:"temporarily_unavailable"},503); }
+        }
+      }
+      if (directoryBase > 0 && collection === "workflows" && path.length === directoryBase + 2 && url.searchParams.has("place")) {
+        if (directoryPilot(env, path[directoryBase])?.mode !== "read") return apiJson({ error: "unavailable" }, 404);
+        try { return await directoryRoute(request, env, path[directoryBase], "workflows"); }
+        catch { return apiJson({ error: "temporarily_unavailable" }, 503); }
+      }
+      if (directoryBase>0 && collection==="works" && ((path.length===directoryBase+2 && url.searchParams.get("view")==="all") ||
+          (path.length===directoryBase+3 && path[directoryBase+2]==="badge"))) {
+        if (directoryPilot(env,path[directoryBase])?.mode!=="read" || worksMode(env,path[directoryBase])!=="read")
+          return apiJson({error:"unavailable"},404);
+        try {return await directoryRoute(request,env,path[directoryBase],path.length===directoryBase+2?"works":"badge");}
+        catch {return apiJson({error:"temporarily_unavailable"},503);}
+      }
       // Both URL forms use the same handlers. Keep the original request for authentication.
       if (path[1] === "web" && path[2] === "agents" && ["connectors", "workflows", "runs"].includes(path[4]))
         path.splice(1, 1);
@@ -62,9 +82,9 @@ export default {
         // Awaited here, so that something going wrong in it is answered as that below, not left to the platform.
         return await admin(request, env, path.slice(2), url);
       }
-      if (path[1] === "agents" && path[3] === "runs" && (path.length === 5 || (path.length === 6 && path[5] === "stop"))) {
+      if (path[1] === "agents" && path[3] === "runs" && (path.length === 5 || (path.length === 6 && ["stop","technical"].includes(path[5])))) {
         try {
-          return await runPanelRoute(request,env,path[2],path[4],path[5] === "stop");
+          return await runPanelRoute(request,env,path[2],path[4],path[5] === "stop",path[5] === "technical");
         } catch {
           return apiError(503,"temporarily_unavailable","Run information is temporarily unavailable.");
         }

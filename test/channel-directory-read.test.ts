@@ -15,8 +15,12 @@ import { personInChat, chatFactsFor } from "../src/connectors/feishu-api";
 import { directoryFixtures } from "./fixtures/channel-directory";
 import { APP, setupGithubWorld, someone } from "./github-world";
 import { call, model, say } from "./helpers";
-import type { Page, Place, BindingSummary, PlaceSearch, RecentPlaces } from "../src/channel-directory-types";
+import type { Page, Place, BindingSummary, PlaceSearch, RecentPlaces, MessagesPage } from "../src/channel-directory-types";
+import { GroupSenderNames } from "../src/group-sender-names";
 import { digest } from "../src/web/accounts";
+import { TurnRuns } from "../src/brain/turn-runs";
+import type { WorkflowItem } from "../src/workflow-types";
+import type { WorkSummary, Badge } from "../src/channel-directory-types";
 
 const tenant = "directory-read",
   app = "cli_directory",
@@ -65,14 +69,14 @@ async function dm(person = member) {
 }
 type Reply = (url: URL) => Response | Promise<Response>;
 const yes = (data: object) => Response.json({ code: 0, data });
-function provider(memberList: Reply, log: string[] = [], other?: Reply) {
+function provider(memberList: Reply, log: string[] = [], other?: Reply, contact?: Reply) {
   vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
     const url = new URL(input instanceof Request ? input.url : input.toString());
     if (url.origin !== "https://open.feishu.cn") throw Error("Unexpected fixture host");
     log.push(url.pathname);
     if (url.pathname.endsWith("/members")) return memberList(url);
     if (url.pathname.includes("/contact/"))
-      return yes({
+      return contact ? contact(url) : yes({
         user: { open_id: member.subject, name: "测试成员", status: { is_activated: true }, tenant_key: org },
       });
     if (other) return other(url);
@@ -108,7 +112,7 @@ beforeEach(async () => {
       "web_members",
     ]) {
       if (db.exec("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", table).toArray().length)
-        db.exec("DELETE FROM " + table + " WHERE tenant=?", tenant);
+        db.exec("DELETE FROM " + table + " WHERE tenant IN (?,?)", tenant,"group-history");
     }
     db.exec("DELETE FROM directory_bindings WHERE owner LIKE ?", tenant + ":%");
   });
@@ -118,26 +122,875 @@ beforeEach(async () => {
 });
 afterEach(() => vi.unstubAllGlobals());
 
-async function directoryWebSession(linked: boolean) {
+async function directoryWebSession(linked: boolean, agent = tenant) {
   const hash = await digest(token);
   await runInDurableObject(reg, (_i, s) => {
     s.storage.sql.exec(
       "INSERT OR REPLACE INTO web_accounts VALUES('sub',?,'pilot@example.test')",
       web.subject,
     );
-    s.storage.sql.exec("INSERT INTO web_members(tenant,sub,role) VALUES(?,'sub','member')", tenant);
+    s.storage.sql.exec("INSERT INTO web_members(tenant,sub,role) VALUES(?,'sub','member')", agent);
     s.storage.sql.exec("INSERT OR REPLACE INTO web_sessions VALUES(?,'sub',?)", hash, Date.now() + 60_000);
     if (!linked) return;
     new PersonLinks(s.storage);
     s.storage.sql.exec(
       "INSERT INTO person_links(tenant,web,chat,generation,person_key,created) VALUES(?,?,?,1,'fixture-person',0)",
-      tenant,
+      agent,
       web.subject,
       JSON.stringify([app, org, member.subject]),
     );
   });
   return { Cookie: "__Host-aoa-session=" + token };
 }
+
+
+it("reads only addressed group events after the viewer's proven standing, including other members' questions", async () => {
+  const agent = "group-history",
+    application = "cli_history",
+    room = "pilot-room";
+  const person = { ...member, realm: JSON.stringify([application, org]) };
+  const scope = agent + ":chat:" + room,
+    brain = env.BRAIN.getByName(scope);
+  const { api_key } = await reg.createTenant(agent, "Pilot");
+  await reg.setFeishuApp(agent, {
+    app_id: application,
+    app_secret: "fixture",
+    transport: "long_connection",
+  });
+  await reg.saveFeishuToken(application, "token", Date.now() + 60_000);
+  const groupOrigin = {
+    channel: directoryFixtures.severalGroups.places.items[1].channel,
+    realm: person.realm,
+  } as Extract<DirectoryOrigin, { realm: string }>;
+  const asker = { ...person, subject: "another-member" };
+  await reg.publishDirectory(
+    scope,
+    [person, asker, { ...person, subject: "ou_hidden" }].map((entry) => ({
+      kind: "presence",
+      id: entryKey(entry),
+      rev: 1,
+      origin: groupOrigin,
+      person: entry,
+      at: Date.now(),
+    })),
+    0,
+  );
+  const request = (path: string) =>
+    exports.default.fetch(
+      new Request("https://agent.test/v1/agents/" + agent + "/" + path, {
+        headers: {
+          Authorization: "Bearer " + api_key,
+          "X-Aoa-Viewer": JSON.stringify({ entry: person, viewerRole: "member" }),
+        },
+      }),
+    );
+  const traffic: string[] = [];
+  provider(() => members(1), traffic, undefined, () =>
+    yes({user: {open_id: asker.subject, tenant_key: org, name: "林青"}}));
+  const places = await request("places");
+  expect(places.status).toBe(200);
+  const [place] = (await places.json<Page<Place>>()).items;
+  const path = "places/" + place.id + "/messages";
+  const when = Date.now();
+  await runInDurableObject(brain, (_i, state) => {
+    const db = state.storage.sql;
+    const dest = (id?: string) =>
+      JSON.stringify({
+        connector: person.issuer,
+        address: { app_id: application, chat_id: room, ...(id && { message_id: id }) },
+      });
+    const insert = (
+      id: string,
+      text: string,
+      written: number,
+      mentioned: boolean,
+      extra: Record<string, unknown> = {},
+    ) => {
+      db.exec(
+        "INSERT INTO inbox(source,source_id,kind,session_key,principal,text,data,reply_to,status,received_at) VALUES(?,?,'message','chat',?,?,?,?,'done',?)",
+        person.issuer,
+        id,
+        JSON.stringify({ kind: "human", explicit: true, id: mentioned || id === "followup" ? asker.subject : "ou_hidden" }),
+        text,
+        JSON.stringify({
+          group: true,
+          mentioned_agent: mentioned,
+          written_at: written,
+          chat_id: room,
+          origin: { app_id: application, tenant_key: org },
+          ...extra,
+        }),
+        dest(id),
+        written,
+      );
+    };
+    insert("old", "before joining", when - 60_000, true);
+    insert("ask", "check the build", when, true);
+    insert("side", "unrelated group message", when, false, { ambient: true });
+    db.exec(
+      "INSERT INTO sessions(id,session_key,target,created_at,updated_at) VALUES('session','chat',?,?,?)",
+      dest(),
+      when,
+      when,
+    );
+    const subject = person.issuer + ":message:";
+    const reply = db
+      .exec<{ id: number }>(
+        "INSERT INTO outbox(idem,run_id,target,text,status,next_at,created_at,sent_at,authored,receipt) VALUES('msg:answer','run',?,'build passed','sent',0,?,?,1,?) RETURNING id",
+        dest("ask"),
+        when,
+        when + 1,
+        JSON.stringify({ subject: subject + "answer" }),
+      )
+      .one().id;
+    db.exec(
+      "INSERT INTO said(outbox_id,run_id,session_id,text,sent_at,receipt_subject,restricted,target,in_reply_to) VALUES(?,'run','session','build passed',?,?,0,?,?)",
+      reply,
+      when + 1,
+      subject + "answer",
+      dest("ask"),
+      subject + "ask",
+    );
+    insert("followup", "and the tests?", when + 2, false, {
+      replied_directly: true,
+      replies_to: subject + "answer",
+    });
+  });
+  await runInDurableObject(reg, (_i, state) => {
+    state.storage.sql.exec("DELETE FROM directory_quota WHERE tenant=? AND kind='call'", agent);
+  });
+  traffic.length = 0;
+  const newest = await request(path + "?limit=2");
+  expect(newest.status).toBe(200);
+  const page = await newest.json<MessagesPage>();
+  expect(page.items.map((row) => row.kind === "message" && row.text)).toEqual([
+    "build passed",
+    "and the tests?",
+  ]);
+  expect(page.items[1]).toHaveProperty("senderName", "林青");
+  const contact = "/open-apis/contact/v3/users/" + asker.subject;
+  expect(traffic.indexOf(contact)).toBeGreaterThan(traffic.findIndex(path => path.endsWith("/members")));
+  expect(JSON.stringify(page)).not.toContain(asker.subject);
+  expect(page.items[1].replyTo).toBe(page.items[0].id);
+  expect(page.nextCursor).toEqual(expect.any(String));
+  const previous = await request(path + "?limit=2&cursor=" + page.nextCursor);
+  expect(previous.status, await previous.clone().text()).toBe(200);
+  const oldest = await previous.json<MessagesPage>();
+  expect(oldest.items).toEqual([
+    {
+      kind: "message",
+      author: "person",
+      id: page.items[0].replyTo,
+      at: when,
+      text: "check the build",
+      senderName: "林青",
+    },
+  ]);
+  expect(oldest.nextCursor).toBeUndefined();
+  expect(traffic.filter(path => path.includes("/contact/"))).toEqual([contact]);
+  const revokedTraffic: string[] = [];
+  provider(() => yes({ items: [], has_more: false }), revokedTraffic);
+  const revoked = await request(path);
+  expect(revokedTraffic.some(path => path.includes("/contact/"))).toBe(false);
+  expect(revoked.status).toBe(404);
+  expect(await revoked.json()).toEqual({ error: "unavailable" });
+  await runInDurableObject(reg, (_i, state) => {
+    const quota = new DirectoryQuota(state.storage.sql);
+    for (let n = 0; n < 6; n++) quota.start(agent, entryKey(person));
+  });
+  const throttled = await request(path);
+  expect(throttled.status).toBe(429);
+  expect(throttled.headers.get("Retry-After")).toBe("10");
+  expect(await throttled.json()).toEqual({ error: "directory_viewer_quota" });
+});
+
+it("caches only positive sender names for five minutes within the installation and organization", async () => {
+  const names = new GroupSenderNames(), id = "ou_author";
+  let answer = new Response(null, {status: 429});
+  const contact = vi.fn(async () => answer.clone());
+  vi.stubGlobal("fetch", contact);
+  const read = (r = realm, spare = true) => names.forPage(env, tenant, r, [id, id], {tryOptionalRead: () => spare});
+  expect((await read(realm, false)).size).toBe(0);
+  expect(contact).not.toHaveBeenCalled();
+  expect((await read()).size).toBe(0);
+  answer = yes({user: {open_id: id, tenant_key: org, name: "成员 (" + id + ")"}});
+  expect((await read()).size).toBe(0);
+  answer = yes({user: {open_id: "ou_other", tenant_key: org, name: "Wrong"}});
+  expect((await read()).size).toBe(0);
+  answer = yes({user: {open_id: id, name: "缺少组织证明"}});
+  expect((await read()).size).toBe(0);
+  answer = yes({user: {open_id: id, tenant_key: org, name: "林青"}});
+  const now = Date.now(), clock = vi.spyOn(Date, "now").mockReturnValue(now);
+  try {
+    expect((await read()).get(id)).toBe("林青");
+    expect((await read(JSON.stringify([app, "other-org"]))).size).toBe(0);
+    expect((await read(realm, false)).get(id)).toBe("林青");
+    expect(contact).toHaveBeenCalledTimes(6);
+    clock.mockReturnValue(now + 300_000);
+    expect((await read(realm, false)).size).toBe(0);
+  } finally { clock.mockRestore(); }
+});
+
+const pilotTenant = "group-history",
+  pilotApp = "cli_history";
+const pilotPerson = { ...member, realm: JSON.stringify([pilotApp, org]) };
+const webSeat = { ...web, realm: pilotTenant };
+async function pilotRequest() {
+  const { api_key } = await reg.createTenant(pilotTenant, "Pilot");
+  await reg.setFeishuApp(pilotTenant, {
+    app_id: pilotApp,
+    app_secret: "fixture",
+    transport: "long_connection",
+  });
+  await reg.saveFeishuToken(pilotApp, "token", Date.now() + 60_000);
+  return (path: string, entry = pilotPerson) =>
+    exports.default.fetch(
+      new Request("https://agent.test/v1/agents/" + pilotTenant + "/" + path, {
+        headers: {
+          Authorization: "Bearer " + api_key,
+          "X-Aoa-Viewer": JSON.stringify({ entry, viewerRole: "member" }),
+        },
+      }),
+    );
+}
+
+
+it.each(["workflows?place=", "works?view=all&place="])(
+  "%s returns an empty admitted group and the same neutral miss for foreign, invented and revoked handles",
+  async (route) => {
+    const request = await pilotRequest(), room = "filter-proof";
+    await reg.directoryMembership(pilotTenant + ":chat:" + room, pilotPerson.realm, "joined", [pilotPerson.subject], Date.now());
+    const calls: string[] = [];
+    provider(() => members(1), calls);
+    const [place] = (await (await request("places")).json<Page<Place>>()).items;
+    const allowed = await request(route + place.id);
+    expect(allowed.status).toBe(200);
+    expect(await allowed.json()).toEqual({ items: [] });
+
+    const cookie = await directoryWebSession(false, pilotTenant);
+    const webRead = (id: string) => exports.default.fetch(new Request(
+      "https://agent.test/v1/web/agents/" + pilotTenant + "/" + route + id, { headers: cookie },
+    ));
+    async function reply(res: Response) {
+      return { status: res.status, headers: [...res.headers], body: await res.text() };
+    }
+    calls.length = 0;
+    const hidden = await reply(await webRead(place.id));
+    const invented = await reply(await webRead(crypto.randomUUID()));
+    expect(hidden).toEqual(invented);
+    expect(hidden.status).toBe(404);
+    expect(hidden.body).toBe(JSON.stringify({ error: "unavailable" }));
+    expect(calls).toEqual([]);
+    provider(() => members(0));
+    expect(await reply(await request(route + place.id))).toEqual(hidden);
+  },
+);
+
+it("opens a linked web member's scoped workflow list and rejects the same handle after unlinking", async () => {
+  await seen("oc_linked_filter");
+  provider(() => members(1));
+  const cookie = await directoryWebSession(true);
+  const places = await get("places", cookie, true);
+  const group = (await places.json<Page<Place>>()).items.find((p) => p.channel === "feishu_group")!;
+  const path = "workflows?place=" + group.id;
+  const allowed = await get(path, cookie, true);
+  expect(allowed.status).toBe(200);
+  expect(await allowed.json()).toEqual({ items: [] });
+  await runInDurableObject(reg, (_i, state) =>
+    void state.storage.sql.exec("DELETE FROM person_links WHERE tenant=? AND web=?", tenant, web.subject));
+  const revoked = await get(path, cookie, true);
+  expect(revoked.status).toBe(404);
+  expect(await revoked.json()).toEqual({ error: "unavailable" });
+});
+
+it("filters native workflow rows and cursors to the member's verified place and origin", async () => {
+  const request = await pilotRequest(), room = "filter-workflows", other = "filter-other";
+  for (const id of [room, other]) {
+    const owner = pilotTenant + ":chat:" + id;
+    await reg.directoryMembership(owner, pilotPerson.realm, "joined", [pilotPerson.subject], Date.now());
+    await runInDurableObject(env.BRAIN.getByName(owner), (_brain, state) => {
+      for (const key of id === room ? ["a", "b", "c"] : ["d"]) {
+        const entry = key === "b" ? { ...pilotPerson, realm: JSON.stringify([pilotApp, "different-org"]) } : pilotPerson;
+        const spec = {
+          setter: { tenant: pilotTenant, entry, place: JSON.stringify([owner, "chat"]) },
+          revision: { playbook: "review", limits: { dailyTokens: 25, hops: 2, windowMs: 1000 } },
+          grants: [{ kind: "anonymous", basisRevision: "[]", resource: "public" }],
+        };
+        state.storage.sql.exec("INSERT INTO team_workflows VALUES(?,'definition',?,?)", pilotTenant, key.repeat(64),
+          JSON.stringify({ active: { state: "active", generation: 1, spec } }));
+      }
+    });
+  }
+  await reg.saveFeishuToken(pilotApp, "token", Date.now() + 3_600_000);
+  provider(() => members(1), [], (url) => url.pathname.endsWith("/is_in_chat")
+    ? yes({ is_in_chat: true }) : yes({ external: false, tenant_key: org, name: url.pathname.split("/").pop() }));
+  const directory = await request("places");
+  expect(directory.status, await directory.clone().text()).toBe(200);
+  const places = (await directory.json<Page<Place>>()).items;
+  const place = places.find((p) => p.name === room)!, otherPlace = places.find((p) => p.name === other)!;
+  const path = "workflows?limit=1&place=" + place.id;
+  const first = await request(path);
+  expect(first.status).toBe(200);
+  const page = await first.json<Page<WorkflowItem>>();
+  expect(page.items).toHaveLength(1);
+  expect(page.items[0]).toMatchObject({ id: "a".repeat(64), status: "active", scope: { id: room, name: room },
+    usageToday: { tokens: 0 }, trigger: { kind: "unknown" } });
+  expect(page.nextCursor).toEqual(expect.any(String));
+  const cursor = "&cursor=" + page.nextCursor;
+  expect((await request("workflows?limit=1&place=" + otherPlace.id + cursor)).status).toBe(404);
+  const second = await (await request(path + cursor)).json<Page<WorkflowItem>>();
+  expect(second.items.map((row) => row.id)).toEqual(["c".repeat(64)]);
+  expect(second.nextCursor).toBeUndefined();
+}, 15000);
+
+it("serves delivered bound reports only while the original audience and current source admit their text", async () => {
+  const request = await pilotRequest(),
+    roomId = "reports",
+    scope = pilotTenant + ":chat:" + roomId;
+  const brain = env.BRAIN.getByName(scope);
+  await reg.publishDirectory(
+    scope,
+    [
+      {
+        kind: "presence",
+        person: pilotPerson,
+        id: entryKey(pilotPerson),
+        rev: 1,
+        at: Date.now(),
+        origin: { channel: "feishu_group", realm: pilotPerson.realm },
+      },
+    ],
+    0,
+  );
+  provider(() => members(1));
+  const [place] = (await (await request("places")).json<Page<Place>>()).items;
+  const when = Date.now(),
+    address = { app_id: pilotApp, chat_id: roomId },
+    dest = JSON.stringify({ connector: pilotPerson.issuer, address });
+  await runInDurableObject(brain, (_i, s) => {
+    const db = s.storage.sql;
+    db.exec(
+      "INSERT INTO sessions(id,session_key,target,created_at,updated_at) VALUES('home','chat',?,?,?)",
+      dest,
+      when,
+      when,
+    );
+    db.exec(
+      "INSERT OR IGNORE INTO directory_destinations VALUES(?,?,?)",
+      pilotApp,
+      roomId,
+      pilotPerson.realm,
+    );
+    db.exec(
+      "INSERT INTO timers(id,session_key,note,due_at,status,created_at) VALUES('clock','chat','tick',?,'done',?)",
+      when,
+      when,
+    );
+    db.exec("INSERT INTO timer_where VALUES('clock',?,0)", dest);
+    db.exec(
+      "INSERT INTO inbox(source,source_id,kind,session_key,principal,run_id,status,received_at) VALUES('timer','tick','timer','chat',?,'firing','done',?)",
+      JSON.stringify({ kind: "timer", id: "clock" }),
+      when,
+    );
+    db.exec(
+      "CREATE TABLE IF NOT EXISTS workflow_output(key TEXT PRIMARY KEY,job TEXT,generation INTEGER)",
+    );
+    db.exec(
+      "CREATE TABLE IF NOT EXISTS workflow_jobs(id TEXT PRIMARY KEY,generation INTEGER,source TEXT,config TEXT,started INTEGER,cursor INTEGER DEFAULT 0,poll INTEGER,tick INTEGER,drain INTEGER)",
+    );
+    for (const [key, body] of [
+      ["tick", "timer report"],
+      ["flow", "event report"],
+      ["private", "restricted words"],
+      ["loose", "unrelated"],
+    ]) {
+      const subject = pilotPerson.issuer + ":message:" + key,
+        run = key === "tick" ? "firing" : null;
+      const id = db
+        .exec<{ id: number }>(
+          "INSERT INTO outbox(idem,run_id,target,text,status,next_at,created_at,sent_at,authored,receipt) VALUES(?,?,?,?,'sent',0,?,?,1,?) RETURNING id",
+          key,
+          run,
+          dest,
+          body,
+          when,
+          when,
+          JSON.stringify({ subject }),
+        )
+        .one().id;
+      if (key === "tick")
+        db.exec(
+          "INSERT INTO said(outbox_id,run_id,session_id,text,sent_at,receipt_subject,restricted,target) VALUES(?,'firing','home',?,?,?,0,?)",
+          id,
+          body,
+          when,
+          subject,
+          dest,
+        );
+      if (key !== "flow" && key !== "private") continue;
+      const actor = {
+        tenant: pilotTenant,
+        entry: pilotPerson,
+        place: JSON.stringify([scope, "chat"]),
+      };
+      const source = {
+        actor,
+        origin: { app_id: pilotApp, tenant_key: org },
+        scope: { tenant: pilotTenant, kind: "chat", id: roomId },
+        target: dest,
+        session: "chat",
+      };
+      const spec = {
+        setter: actor,
+        grants: [
+          {
+            kind: key === "flow" ? "anonymous" : "personalOAuth",
+            connector: "github",
+            entry: actor.entry,
+            resource: "42",
+            place: actor.place,
+          },
+        ],
+      };
+      db.exec(
+        "INSERT INTO team_workflows VALUES(?,'definition',?,?)",
+        pilotTenant,
+        key,
+        JSON.stringify({ active: { generation: 1, state: "active", spec } }),
+      );
+      db.exec(
+        "INSERT INTO workflow_jobs(id,generation,source,config,started) VALUES(?,1,?,'{}',?)",
+        key,
+        JSON.stringify(source),
+        when,
+      );
+      db.exec("INSERT INTO workflow_output VALUES(?,?,1)", key, key);
+    }
+  });
+  const batch = await brain.directoryPrepare();
+  await reg.publishDirectory(scope, batch!.changes, batch!.lag);
+  await runInDurableObject(brain, (_i, state) => {
+    state.storage.sql.exec("CREATE TABLE IF NOT EXISTS workflow_chat_names(id TEXT PRIMARY KEY,place TEXT NOT NULL,name TEXT NOT NULL, UNIQUE(place,name COLLATE NOCASE))");
+    state.storage.sql.exec("INSERT INTO workflow_chat_names VALUES('flow',?,'CI 失败通报')", JSON.stringify([scope, "chat"]));
+  });
+  const chatTransport = globalThis.fetch;
+  let publicSource = true,
+    lookups = 0;
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const u = new URL(input instanceof Request ? input.url : String(input));
+    if (u.pathname !== "/repositories/42") return chatTransport(input, init);
+    lookups++;
+    return Response.json({ id: 42, private: !publicSource });
+  });
+  const read = async () => {
+    const res = await request("places/" + place.id + "/messages");
+    expect(res.status, await res.clone().text()).toBe(200);
+    return (await res.json<MessagesPage>()).items;
+  };
+  const roots = await read();
+  expect(roots.map((r) => r.kind === "message" && r.text).sort()).toEqual([
+    "event report",
+    "timer report",
+  ]);
+  expect(roots.every((r) => r.author === "agent" && !r.replyTo)).toBe(true);
+  expect(roots).toContainEqual(expect.objectContaining({text: "timer report", triggerLabel: "定时任务触发"}));
+  expect(roots).toContainEqual(expect.objectContaining({text: "event report", triggerLabel: "工作流「CI 失败通报」触发"}));
+  expect(JSON.stringify(roots)).not.toContain("tick");
+  await runInDurableObject(reg, (_i, state) =>
+    void state.storage.sql.exec("UPDATE directory_bindings SET place=NULL WHERE owner=? AND kind='timer' AND id='clock'", scope));
+  await runInDurableObject(brain, (_i, state) =>
+    void state.storage.sql.exec("DELETE FROM workflow_chat_names WHERE id='flow'"));
+  const unnamed = await read();
+  expect(unnamed.find(r => r.kind === "message" && r.text === "timer report")).not.toHaveProperty("triggerLabel");
+  expect(unnamed).toContainEqual(expect.objectContaining({text: "event report", triggerLabel: "工作流触发"}));
+  publicSource = false;
+  expect((await read()).map((r) => r.kind === "message" && r.text)).toEqual(["timer report"]);
+  expect(lookups).toBe(3);
+  provider(() => members(101));
+  const oversized = await request("places/" + place.id + "/messages");
+  expect(oversized.status).toBe(404);
+  expect(await oversized.json()).toEqual({ error: "unavailable" });
+});
+
+it.runIf(env.RUN_OUTCOMES === "record")(
+  "serves a checked technical target and preserves the web work path",
+  async () => {
+    const request = await pilotRequest(),
+      scope = pilotTenant + ":user:" + webSeat.subject,
+      brain = env.BRAIN.getByName(scope);
+    await runInDurableObject(reg, (_i, s) => {
+      s.storage.sql.exec(
+        "INSERT OR REPLACE INTO web_accounts VALUES('pilot',?,'pilot')",
+        webSeat.subject,
+      );
+      s.storage.sql.exec(
+        "INSERT INTO web_members(tenant,sub,role) VALUES(?,'pilot','member')",
+        pilotTenant,
+      );
+    });
+    const id = await runInDurableObject(brain, (_i, s) => {
+      const turns = new TurnRuns(s.storage.sql),
+        now = Date.now();
+      const id = turns.admit(
+        "test",
+        crypto.randomUUID(),
+        { kind: "chat", entry: webSeat },
+        now,
+        "deciding",
+      );
+      turns.start(id, "accepted", "inbound", "receive", now);
+      turns.end(id, "accepted", now);
+      return id;
+    });
+    const path = "runs/" + id + "?scope=" + encodeURIComponent(scope);
+    const summary = await request(path, webSeat);
+    expect(summary.status, await summary.clone().text()).toBe(200);
+    const panel = await summary.json<{ technical_detail: { ref: string } }>();
+    const ref = panel.technical_detail.ref.split("/agents/" + pilotTenant + "/")[1];
+    const detail = await request(ref, webSeat);
+    expect(detail.status).toBe(200);
+    expect(await detail.json()).toMatchObject({
+      turn_id: id,
+      steps: [expect.objectContaining({ stage: "inbound" })],
+    });
+    expect((await request(ref, pilotPerson)).status).toBe(404);
+    await runInDurableObject(brain, (_i, s) => {
+      const db = s.storage.sql,
+        sess = privateSessionKey("web", {}),
+        now = Date.now(),
+        task = crypto.randomUUID();
+      db.exec(
+        "INSERT INTO tasks(id,op_id,worker,title,brief,session_key,requested_by,status,created_at,updated_at) VALUES(?,?,'sandbox','work','',?,?,'running',?,?)",
+        task,
+        task,
+        sess,
+        webSeat.subject,
+        now,
+        now,
+      );
+      db.exec(
+        "INSERT INTO task_where VALUES(?,?)",
+        task,
+        JSON.stringify({ connector: "web", address: { session: sess } }),
+      );
+      new TurnRuns(db).link("task", task, id);
+    });
+    expect(await (await request(path, webSeat)).json()).not.toHaveProperty("technical_detail");
+    expect((await request(ref, webSeat)).status).toBe(404);
+  },
+);
+
+it("reads two authorized places, pages by logical work and counts only decisions still addressed to me", async () => {
+  const request = await pilotRequest(),
+    room = "work-room",
+    groupScope = pilotTenant + ":chat:" + room,
+    dmScope = pilotTenant + ":user:" + pilotPerson.subject;
+  const groupOwner = env.BRAIN.getByName(groupScope),
+    dmOwner = env.BRAIN.getByName(dmScope),
+    other = { ...pilotPerson, subject: "other-member" };
+  const direct = privateSessionKey(pilotPerson.issuer, { app_id: pilotApp, tenant_key: org });
+  async function publish(owner: string) {
+    const brain = env.BRAIN.getByName(owner),
+      batch = await brain.directoryPrepare();
+    if (batch) {
+      await reg.publishDirectory(owner, batch.changes, batch.lag);
+      await brain.directoryAck(batch.changes);
+    }
+  }
+  await reg.publishDirectory(
+    groupScope,
+    [pilotPerson, other].map((person) => ({
+      kind: "presence" as const,
+      id: entryKey(person),
+      person,
+      rev: 1,
+      at: Date.now(),
+      origin: { channel: "feishu_group" as const, realm: person.realm },
+    })),
+    0,
+  );
+  provider(() => members(2));
+  const [groupPlace] = (await (await request("places")).json<Page<Place>>()).items;
+  const now = Date.now();
+  for (const [owner, group] of [
+    [groupOwner, true],
+    [dmOwner, false],
+  ] as const)
+    await runInDurableObject(owner, (_i, state) => {
+      const db = state.storage.sql,
+        session = group ? "chat" : direct,
+        chatId = group ? room : "dm-fixture";
+      const target = JSON.stringify({
+        connector: pilotPerson.issuer,
+        address: { chat_id: chatId, app_id: pilotApp },
+      });
+      for (const i of group ? [1, 2, 3, 4, 5] : [6]) {
+        const task = "work-" + i,
+          ask = "ask:" + task + ":1",
+          subject = i === 2 ? other.subject : pilotPerson.subject;
+        const principal = { kind: "human", id: subject, explicit: true },
+          data = {
+            group,
+            direct: !group,
+            mentioned_agent: group,
+            origin: { app_id: pilotApp, tenant_key: org },
+            written_at: now,
+            chat_id: chatId,
+          };
+        const inbound = db
+          .exec<{ id: number }>(
+            "INSERT INTO inbox(source,source_id,kind,session_key,principal,text,data,reply_to,status,run_id,received_at) VALUES(?,?,'message',?,?,'work request',?,?,'done',?,?) RETURNING id",
+            pilotPerson.issuer,
+            task,
+            session,
+            JSON.stringify(principal),
+            JSON.stringify(data),
+            target,
+            task,
+            now,
+          )
+          .one().id;
+        db.exec(
+          "INSERT INTO tasks(id,op_id,worker,title,brief,session_key,requested_by,status,pending,created_at,updated_at) VALUES(?,?,'sandbox','private title','',?,?,?,?,?,?)",
+          task,
+          task,
+          session,
+          subject,
+          i < 3 ? "needs_input" : "running",
+          i < 3 ? JSON.stringify({ ask }) : null,
+          now,
+          now + i,
+        );
+        db.exec("INSERT INTO task_where VALUES(?,?)", task, target);
+        db.exec("INSERT INTO task_run VALUES(?,?)", task, task);
+        if (env.RUN_OUTCOMES === "record") {
+          const turns = new TurnRuns(db);
+          const id = turns.admit(
+            "inbound",
+            String(inbound),
+            { kind: "chat", entry: { ...pilotPerson, subject } },
+            now,
+          );
+          db.exec("UPDATE turn_runs SET input_ref=? WHERE id=?", inbound, id);
+          turns.link("task", task, id);
+        }
+        if (i < 3)
+          db.exec(
+            "INSERT INTO outbox(idem,target,text,status,next_at,created_at,sent_at,ask) VALUES(?,?,'approval','sent',0,?,?,?)",
+            ask,
+            target,
+            now,
+            now,
+            JSON.stringify({ id: ask, can_approve: true }),
+          );
+      }
+    });
+  await publish(groupScope);
+  await publish(dmScope);
+  const first = await request("works?view=all");
+  expect(first.status, await first.clone().text()).toBe(200);
+  const list = await first.json<Page<WorkSummary>>();
+  expect(list.items.map((w) => w.id)).toEqual(["work-1", "work-6", "work-5", "work-4", "work-3"]);
+  expect(list.items.filter((w) => w.needsMe).map((w) => w.id)).toEqual(["work-1"]);
+  expect(new Set(list.items.map((w) => w.place.channel)).size).toBe(2);
+  expect(list.nextCursor).toEqual(expect.any(String));
+  const scoped = await request("works?view=all&place=" + groupPlace.id);
+  expect(scoped.status).toBe(200);
+  const scopedWorks = await scoped.json<Page<WorkSummary>>();
+  expect(scopedWorks.items.map((row) => row.id)).toEqual(["work-1", "work-5", "work-4", "work-3"]);
+  expect(scopedWorks.items.every((row) => row.place.id === groupPlace.id)).toBe(true);
+  const badge = await request("works/badge");
+  expect(await badge.json<Badge>()).toEqual({ count: 1 });
+  await runInDurableObject(groupOwner, (_i, s) =>
+    s.storage.sql.exec("UPDATE outbox SET closed='{}' WHERE idem='ask:work-1:1'").toArray(),
+  );
+  await publish(groupScope);
+  const later = await request("works?view=all&cursor=" + list.nextCursor);
+  expect(later.status, await later.clone().text()).toBe(200);
+  expect(await later.json()).toMatchObject({ items: [{ id: "work-2", needsMe: false }] });
+  expect(await (await request("works/badge")).json()).toEqual({ count: 0 });
+});
+
+it.runIf(env.RUN_OUTCOMES === "record")(
+  "keeps an uncertain group reply in place, finds the failed run and rechecks its technical link",
+  async () => {
+    const request = await pilotRequest(),
+      room = "delivery-room",
+      scope = pilotTenant + ":chat:" + room,
+      brain = env.BRAIN.getByName(scope);
+    await reg.publishDirectory(
+      scope,
+      [
+        {
+          kind: "presence",
+          id: entryKey(pilotPerson),
+          person: pilotPerson,
+          rev: 1,
+          at: Date.now(),
+          origin: { channel: "feishu_group", realm: pilotPerson.realm },
+        },
+      ],
+      0,
+    );
+    provider(() => members(1));
+    const [place] = (await (await request("places")).json<Page<Place>>()).items;
+    const now = Date.now(),
+      target = JSON.stringify({
+        connector: pilotPerson.issuer,
+        address: { app_id: pilotApp, chat_id: room, message_id: "hello" },
+      });
+    const id = await runInDurableObject(brain, (_i, s) => {
+      const db = s.storage.sql,
+        turns = new TurnRuns(db);
+      const input = db
+        .exec<{ id: number }>(
+          "INSERT INTO inbox(source,source_id,kind,session_key,principal,text,data,reply_to,status,received_at) VALUES(?,'hello','message','chat',?,'status?',?,?,'done',?) RETURNING id",
+          pilotPerson.issuer,
+          JSON.stringify({ kind: "human", explicit: true, id: pilotPerson.subject }),
+          JSON.stringify({
+            origin: { app_id: pilotApp, tenant_key: org },
+            group: true,
+            mentioned_agent: true,
+            written_at: now,
+            chat_id: room,
+          }),
+          target,
+          now,
+        )
+        .one().id;
+      const id = turns.admit(
+        "inbound",
+        String(input),
+        { kind: "chat", entry: pilotPerson },
+        now,
+        "deciding",
+      );
+      db.exec("UPDATE turn_runs SET input_ref=? WHERE id=?", input, id);
+      turns.start(id, "receive", "inbound", "receive", now);
+      turns.end(id, "receive", now);
+      turns.decide(id, "delivery_unconfirmed", "receipt_missing");
+      db.exec(
+        "INSERT INTO sessions(id,session_key,target,created_at,updated_at) VALUES('group','chat',?,?,?)",
+        target,
+        now,
+        now,
+      );
+      db.exec(
+        "INSERT INTO outbox(idem,run_id,target,text,status,next_at,created_at,authored) VALUES('msg:maybe','reply',?,'unconfirmed draft','unverified',0,?,1)",
+        target,
+        now + 1,
+      );
+      turns.link("outbox", "msg:maybe", id);
+      return id;
+    });
+    const batch = await brain.directoryPrepare();
+    await reg.publishDirectory(scope, batch!.changes, 0);
+    await brain.directoryAck(batch!.changes);
+    const path = "places/" + place.id + "/messages";
+    const uncertain = await (await request(path)).json<MessagesPage>();
+    expect(uncertain.items[1]).toMatchObject({
+      author: "agent",
+      kind: "delivery",
+      state: "unconfirmed",
+      run: { turn_id: id },
+    });
+    expect(uncertain.items[1]).not.toHaveProperty("text");
+    const issues = await (await request("works?view=all&status=issues")).json<Page<WorkSummary>>();
+    expect(issues.items).toMatchObject([{ outcome: "delivery_unconfirmed", run: { turn_id: id } }]);
+    await runInDurableObject(brain, (_i, s) => {
+      const subject = pilotPerson.issuer + ":message:recovered";
+      const row = s.storage.sql
+        .exec<{ id: number }>(
+          "UPDATE outbox SET status='sent',text='delivered report',sent_at=?,receipt=? WHERE idem='msg:maybe' RETURNING id",
+          now + 2,
+          JSON.stringify({ subject }),
+        )
+        .one();
+      s.storage.sql.exec(
+        "INSERT INTO said(outbox_id,run_id,session_id,text,sent_at,receipt_subject,restricted,target,in_reply_to) VALUES(?,'reply','group','delivered report',?,?,0,?,?)",
+        row.id,
+        now + 2,
+        subject,
+        target,
+        pilotPerson.issuer + ":message:hello",
+      );
+    });
+    const confirmed = await (await request(path)).json<MessagesPage>();
+    expect(confirmed.items[1]).toMatchObject({
+      id: uncertain.items[1].id,
+      kind: "message",
+      text: "delivered report",
+    });
+    const panel = await (
+      await request("runs/" + id + "?scope=" + encodeURIComponent(scope))
+    ).json<{ technical_detail: { ref: string } }>();
+    const ref = panel.technical_detail.ref.split("/agents/" + pilotTenant + "/")[1];
+    const tech = await request(ref);
+    expect(tech.status).toBe(200);
+    expect(await tech.json()).toMatchObject({
+      turn_id: id,
+      steps: [expect.objectContaining({ stage: "inbound" })],
+    });
+    provider(() => members(0));
+    expect((await request(ref)).status).toBe(404);
+  },
+);
+
+it("replays indexed decisions idempotently and verifies 100 across bounded badge reads", async () => {
+  const request = await pilotRequest(),
+    scope = pilotTenant + ":user:" + webSeat.subject,
+    owner = env.BRAIN.getByName(scope);
+  const session = privateSessionKey("web", {}),
+    target = JSON.stringify({ connector: "web", address: { session } }),
+    now = Date.now();
+  await runInDurableObject(owner, (_i, s) => {
+    for (let i = 0; i < 101; i++) {
+      const id = "batch-" + i,
+        ask = "ask:" + id + ":1";
+      s.storage.sql.exec(
+        "INSERT INTO tasks(id,op_id,worker,title,brief,session_key,requested_by,status,pending,created_at,updated_at) VALUES(?,?,'sandbox','task','',?,?,'needs_input',?,?,?)",
+        id,
+        id,
+        session,
+        webSeat.subject,
+        JSON.stringify({ ask }),
+        now,
+        now + i,
+      );
+      s.storage.sql.exec("INSERT INTO task_where VALUES(?,?)", id, target);
+      s.storage.sql.exec(
+        "INSERT INTO outbox(idem,target,text,status,next_at,created_at,sent_at,ask) VALUES(?,?,'decide','sent',0,?,?,?)",
+        ask,
+        target,
+        now,
+        now,
+        JSON.stringify({ id: ask, can_approve: true }),
+      );
+    }
+  });
+  const first = await owner.directoryPrepare();
+  expect(first?.changes.some((c) => c.kind === "task")).toBe(true);
+  for (let i = 0; i < 12; i++) {
+    const b = await owner.directoryPrepare();
+    if (!b) throw Error("Missing pilot owner");
+    await reg.publishDirectory(scope, b.changes, b.lag);
+    if (await owner.directoryAck(b.changes)) break;
+  }
+  await reg.publishDirectory(scope, first!.changes, 0);
+  expect(await (await request("works/badge", webSeat)).json()).toEqual({ pending: true });
+  expect(await (await request("works/badge", webSeat)).json()).toEqual({ atLeast: 100 });
+  await runInDurableObject(owner, (_i, s) => {
+    s.storage.sql.exec("UPDATE outbox SET closed='{}' WHERE idem GLOB 'ask:batch-*:1'");
+  });
+  for (let i = 0; i < 12; i++) {
+    const b = await owner.directoryPrepare();
+    if (!b) throw Error("Missing pilot owner");
+    await reg.publishDirectory(scope, b.changes, 0);
+    if (await owner.directoryAck(b.changes)) break;
+  }
+  await reg.publishDirectory(scope, first!.changes, 0);
+  expect(await (await request("works/badge", webSeat)).json()).toEqual({ count: 0 });
+});
 
 // #407 1.1. Real signed-in console reads and Worker storage; simulated chat transport and model.
 it.runIf(env.RUN_OUTCOMES === "record")("1.1 lists the pilot group and its chat-created timer for the enrolled console admin", async () => {
@@ -632,6 +1485,10 @@ it("a verified admin discovers group-owned sources but cannot discover another p
   await reg.setConnectorAdmins(tenant, [member]);
   const admin = await (await get("places", backend(member, "agentAdmin"))).json<any>();
   expect(admin.items.map((p: any) => p.channel).sort()).toEqual(["feishu_dm", "feishu_group"]);
+  const discovered = admin.items.find((p: Place) => p.channel === "feishu_group");
+  const scoped = await get("workflows?place=" + discovered.id, backend(member, "agentAdmin"));
+  expect(scoped.status).toBe(404);
+  expect(await scoped.json()).toEqual({ error: "unavailable" });
   expect((await get("bindings?place=" + previous.items[0].id, backend(member, "agentAdmin"))).status).toBe(
     404,
   );
