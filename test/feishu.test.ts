@@ -156,6 +156,16 @@ describe("turning a Feishu message into an event", () => {
     expect(await verifySignature("k", '{"a":2}', written, "nonce1", signature, at)).toBe(false);
   });
 
+  it.each([
+    ["chat", "回复时请 @ 我。"],
+    ["user", "也可以直接回复这张卡片，说同意或拒绝。"],
+  ] as const)("shows the reply instruction for a GitHub card sent to a %s", (to, instruction) => {
+    const card = approvalCard({ id: Q, code: "K7PW", title: "GitHub 操作", kind: "github", detail: "issue 1", can_approve: true }, to);
+    expect(card).toMatchObject({ elements: expect.arrayContaining([
+      { tag: "note", elements: [{ tag: "plain_text", content: instruction }] },
+    ]) });
+  });
+
   it("shows an approval question as a card whose task-supplied text is never formatting", () => {
     const card = approvalCard({ id: Q, code: "K7PW", title: "**tidy**", kind: "command", detail: "rm -r [x](http://evil)", can_approve: true }, "chat") as any;
     const texts = JSON.stringify(card.elements.filter((e: any) => e.tag === "div" || e.tag === "note"));
