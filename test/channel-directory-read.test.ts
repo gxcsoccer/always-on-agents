@@ -262,7 +262,7 @@ it("issues scoped opaque handles, admits 100 and silently omits a group of 101 a
   expect(calls).toHaveLength(6);
   expect(calls.filter((x) => x.endsWith("/members"))).toHaveLength(2);
   const github = page.items.find((p: any) => p.channel === "github");
-  expect(await (await get("bindings?place=" + github.id)).json()).toEqual({ items: [] });
+  expect(await (await get("bindings?place=" + github.id)).json()).toEqual({ items: [], place: github });
   expect(
     Object.values(directoryFixtures).every(
       (f) => JSON.stringify(f.places.notices) === JSON.stringify(["large_groups_omitted"]),

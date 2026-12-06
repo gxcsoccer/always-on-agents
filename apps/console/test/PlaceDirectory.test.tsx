@@ -106,16 +106,16 @@ it("discards a late page from the previous viewer", async () => {
 it("requests bindings only for the visible handle and leaves group history read-only", async () => {
   const sample = directoryFixtures.severalGroups;
   const place = sample.bindings.items[0].place;
-  http.mockResolvedValueOnce(ok(sample.bindings));
+  http.mockResolvedValueOnce(ok({ ...sample.bindings, place }));
   await act(async () =>
     root.render(
       <PlaceView
         agent="test"
         viewer="member"
-        place={place}
+        placeId={place.id}
+        navigation={null}
         expired={expired}
         unavailable={first}
-        loading={false}
       />,
     ),
   );
@@ -125,7 +125,45 @@ it("requests bindings only for the visible handle and leaves group history read-
   expect(http.mock.calls.map(([url]) => url)).toEqual([
     "/v1/web/agents/test/bindings?place=" + place.id,
   ]);
+  expect(host.querySelector("h1")?.textContent).toBe(place.name);
   expect(host.textContent).toContain("每周汇总");
   expect(host.textContent).toContain("这里暂未展示这个会话的历史消息。");
   expect(host.querySelector("textarea")).toBeNull();
+});
+
+it("opens a valid place with no bindings using its handle alone and drops its name on a later denial", async () => {
+  const place = directoryFixtures.severalGroups.bindings.items[0].place;
+  http.mockResolvedValueOnce(ok({ items: [], place }));
+  await act(async () =>
+    root.render(
+      <PlaceView
+        placeId={place.id}
+        navigation={null}
+        agent="test"
+        viewer="member"
+        expired={expired}
+        unavailable={first}
+      />,
+    ),
+  );
+  expect(http.mock.calls.map(([url]) => url)).toEqual([
+    "/v1/web/agents/test/bindings?place=" + place.id,
+  ]);
+  expect(host.querySelector("h1")?.textContent).toBe(place.name);
+  expect(host.textContent).toContain("这里还没有可见的工作流");
+  http.mockResolvedValueOnce(new Response(null, { status: 404 }));
+  const hidden = vi.spyOn(document, "hidden", "get");
+  try {
+    await act(async () => {
+      hidden.mockReturnValue(true);
+      document.dispatchEvent(new Event("visibilitychange"));
+      await vi.advanceTimersByTimeAsync(5 * 60_000);
+      hidden.mockReturnValue(false);
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+  } finally {
+    hidden.mockRestore();
+  }
+  expect(host.textContent).toContain("此会话暂时不可用");
+  expect(host.textContent).not.toContain(place.name);
 });
