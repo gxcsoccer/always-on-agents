@@ -2,7 +2,7 @@ import { LinkLookupUnavailable } from "../src/person-links/lookup";
 import { browser, identityPath, setup as setupLink } from "./person-link-fixture";
 import { request as webRequest } from "./web-session";
 import type { OperationRequest } from "../src/connectors/github-operation";
-import type { OperationalWorkflowDetail, TimerDetail, TimerListItem, WorkflowDetail, WorkflowItem } from "../src/workflow-types";
+import type { OperationalWorkflowDetail, TimerDetail, TimerListItem, WorkflowDetail, WorkflowFeedItem, WorkflowItem } from "../src/workflow-types";
 import { env, exports } from "cloudflare:workers";
 import { runInDurableObject, runDurableObjectAlarm } from "cloudflare:test";
 import { BrainStore } from "../src/brain/store";
@@ -86,9 +86,9 @@ async function workflowListing(read: (path: string) => Promise<Response>) {
   do {
     const response = await read("workflows?kind=workflow" + (cursor ? "&cursor="+encodeURIComponent(cursor) : ""));
     expect(response.status).toBe(200);
-    const page = await response.json<{ items: WorkflowItem[]; nextCursor?: string; incomplete?:true }>();
+    const page = await response.json<{ items: WorkflowFeedItem[]; nextCursor?: string; incomplete?:true }>();
     incomplete ||= page.incomplete;
-    items.push(...page.items);
+    items.push(...page.items.filter(item => item.kind !== "timer"));
     cursor = page.nextCursor;
   } while (cursor);
   return {items,incomplete};
