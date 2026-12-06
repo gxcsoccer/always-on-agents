@@ -117,6 +117,8 @@ POST 和 DELETE 都要发送 `X-AOA-Web: 1` 和 `Content-Type: application/json`
 
 ### 租户和登记
 
+在系统能够用登记的仓库数字 ID 核验传入事件之前，禁止为使用单仓库 webhook 密钥的仓库启用订阅（#450）。
+
 | 请求 | 请求体 | 作用 |
 |---|---|---|
 | `POST /v1/admin/tenants` | `{"id","name"}` | 创建租户并返回一个 API key，只显示一次。对同一个租户再次调用会再签发一个 key，之前的 key 仍然有效。服务端只保存 key 的哈希 |
