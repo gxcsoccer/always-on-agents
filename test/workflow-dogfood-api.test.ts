@@ -1059,7 +1059,12 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
     await db.setConnectorAdmins(TENANT, [webEntry]);
     const visible = await browser(auth);
     expect(visible.status).toBe(200);
-    const grants = await visible.json<{ authorizations: Row[] }>();
+    let grants = await visible.json<{ authorizations: Row[]; nextPage:number|null }>();
+    while (!grants.authorizations.some(item => item.id === row.id) && grants.nextPage !== null) {
+      const page = await browser(auth + "?page=" + grants.nextPage);
+      expect(page.status).toBe(200);
+      grants = await page.json<typeof grants>();
+    }
     expect(grants.authorizations).toContainEqual(expect.objectContaining({ id: row.id }));
     const detail = await browser(auth + "/" + row.id);
     expect(detail.status).toBe(200);

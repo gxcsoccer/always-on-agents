@@ -86,6 +86,78 @@ describe("repository discovery", () => {
     expect(await githubApi.run(ctx, { ...args, path: args.path + "+is:public" })).toMatchObject({ candidates: ["other/thing"], complete: true });
   });
 
+  it("lists only accessible tenant repositories for the signed-in requester and named owner",async()=>{
+    const actor=someone();
+    await authorised(actor);
+    const owned=world.repos.get(PRIVATE)!, publicRepo=world.repos.get(PUBLIC)!;
+    owned.members.push(actor.account);
+    const owner=PRIVATE.split("/")[0], other="unrelated/fixture";
+    const otherRow={...owned,id:842,full_name:other};
+    const outside=owner+"/outside-installation", outsideRow={...owned,id:843,full_name:outside,installation:"989",members:[actor.account]};
+    world.repos.set(outside,outsideRow);
+    const personal=await actor.grant();
+    expect(await personal.sees(outside,outsideRow.id)).toMatchObject({account:actor.account});
+    const ctx={env,scope:{tenant:TENANT,kind:"user",id:actor.openId},person:actor.openId,origin:{app_id:CHAT_APP,tenant_key:ORG},
+      unsteered:async()=>true,protectRead:vi.fn()} as unknown as ToolContext;
+    const reads:string[]=[];
+    const original=globalThis.fetch;
+    const spy=vi.spyOn(globalThis,"fetch").mockImplementation(async(input,init)=>{
+      const url=new URL(input instanceof Request ? input.url : String(input));
+      if (![`/orgs/${owner}/repos`,`/users/${owner}/repos`,"/user/repos"].includes(url.pathname)) return original(input,init);
+      expect(new Headers(init?.headers).get("authorization")).toMatch(/^Bearer /);
+      reads.push(url.pathname);
+      if (url.pathname.startsWith("/users/")) {expect(url.searchParams.get("type")).toBe("owner"); return Response.json([]);}
+      return Response.json([owned,otherRow,publicRepo,outsideRow]);
+    });
+    try {
+      const get=(path:string)=>githubApi.run(ctx,{repo:"",method:"GET",path,body:null});
+      for (const path of ["/user/repos",`/orgs/${owner}/repos`,`/users/${owner}/repos`]) {
+        const response=await get(path);
+        expect(response).toMatchObject({scope:"requester-visible tenant installations",complete:true,candidates:expect.arrayContaining([PRIVATE])});
+        expect(JSON.stringify(response)).not.toContain(other);
+        expect(JSON.stringify(response)).not.toContain(outside);
+      }
+      expect(reads).toEqual(["/user/repos",`/orgs/${owner}/repos`,`/users/${owner}/repos`,"/user/repos"]);
+      expect(ctx.protectRead).toHaveBeenCalled();
+      world.hiddenFrom.add(PRIVATE+":"+actor.account);
+      expect(JSON.stringify(await get("/user/repos"))).not.toContain(PRIVATE);
+    } finally {spy.mockRestore();}
+  });
+
+  it("uses only public owner rows and an anonymous credential in an external group",async()=>{
+    const actor=someone(), chat="fixture-external-owner";
+    world.external.add(chat);
+    const ctx={env,scope:{tenant:TENANT,kind:"chat",id:chat},person:actor.openId,origin:{app_id:CHAT_APP,tenant_key:ORG},
+      unsteered:async()=>true,protectRead:vi.fn()} as unknown as ToolContext;
+    const original=globalThis.fetch;
+    const paths:string[]=[];
+    const spy=vi.spyOn(globalThis,"fetch").mockImplementation(async(input,init)=>{
+      const url=new URL(input instanceof Request ? input.url : String(input));
+      if (url.host!=="api.github.com") return original(input,init);
+      paths.push(url.pathname);
+      expect(new Headers(init?.headers).has("authorization")).toBe(false);
+      expect(url.searchParams.get("type")).toBe(url.pathname.startsWith("/users/") ? "owner":"public");
+      return Response.json([{id:50,full_name:"owner/visible",private:false},{id:51,full_name:"owner/hidden",private:true},{id:52,full_name:"another/visible",private:false}]);
+    });
+    try{
+      const get=(path:string)=>githubApi.run(ctx,{repo:"",method:"GET",path,body:null});
+      expect(await get("/orgs/owner/repos")).toMatchObject({scope:"public",candidates:["owner/visible"],complete:true});
+      expect(await get("/users/owner/repos?type=public")).toMatchObject({scope:"public",candidates:["owner/visible"],complete:true});
+      expect(await get("/user/repos")).toHaveProperty("error");
+      expect(ctx.protectRead).not.toHaveBeenCalled();
+      expect(paths).toEqual(["/orgs/owner/repos","/users/owner/repos"]);
+    }finally{spy.mockRestore();}
+  });
+
+  it("bounds owner pagination and rejects extra filters and invalid owner paths",async()=>{
+    const ask=discoveryAsked("","/users/acme/repos")!;
+    const read=vi.fn().mockResolvedValue({status:200,body:[{id:8,full_name:"acme/example",private:false}],pagination:{more:true}});
+    expect(await repositoryCandidates(ask,[],read)).toMatchObject({complete:false,limited:false});
+    expect(read).toHaveBeenCalledTimes(3);
+    for(const path of ["/users/../repos","/orgs/a%2Fb/repos","/user/repos?visibility=all","/orgs/acme/repos?since=1","/users/a/repos/extra"])
+      expect(discoveryAsked("",path)).toBeUndefined();
+  });
+
   it("reports partial, paginated and rate-limited searches without returning private public-search rows", async () => {
     const ask = discoveryAsked("", "/search/repositories?q=core+is%3Apublic")!;
     const get = vi.fn().mockResolvedValueOnce({ status: 200, body: { items: [

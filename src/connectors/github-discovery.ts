@@ -8,12 +8,17 @@ import { grantHolds, grantName, readAnswer, readCondition, type ReadAnswer } fro
 import { publicRepoId } from "./github-public";
 import type { ToolContext } from "./types";
 
-export type RepositoryDiscovery = { kind: "search"; name: string; publicOnly: boolean } | { kind: "installed" };
+type NamedDiscovery = {kind:"search"; name:string; publicOnly:boolean} |
+  {kind:"owner"; collection:"users"|"orgs"; owner:string; publicOnly:boolean};
+export type RepositoryDiscovery = NamedDiscovery | {kind:"installed"} | {kind:"requester"};
 const shortName = /^[A-Za-z0-9_.-]{1,100}$/;
 const fullName = /^[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9_.-]{1,100}$/;
 export function discoveryAsked(repo: unknown, path: unknown): RepositoryDiscovery | undefined {
   if ((repo != null && repo !== "") || typeof path !== "string") return;
   if (path === "/installation/repositories") return { kind: "installed" };
+  if (path === "/user/repos") return {kind:"requester"};
+  const owner=/^\/(users|orgs)\/([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?)\/repos(\?type=public)?$/.exec(path);
+  if (owner) return {kind:"owner",collection:owner[1]==="orgs" ? "orgs" : "users",owner:owner[2],publicOnly:!!owner[3]};
   const match = /^\/search\/repositories\?q=([^&#]+)$/.exec(path);
   if (!match) return;
   const query = new URLSearchParams(path.split("?")[1]).get("q")?.trim();
@@ -29,9 +34,23 @@ type Listing = { candidates: Candidate[]; complete: boolean; limited: boolean };
 const perPage = 8;
 export async function repositoryCandidates(ask: RepositoryDiscovery, installations: string[], get: (path: string) => Promise<ReadAnswer>): Promise<Listing> {
   const result: Listing = { candidates: [], complete: true, limited: false };
-  const paths = ask.kind === "search"
-    ? ["/search/repositories?" + new URLSearchParams({ q: ask.name + " in:name" + (ask.publicOnly ? " is:public" : "") })]
-    : installations.filter(id => /^\d+$/.test(id)).map(id => "/user/installations/" + id + "/repositories?");
+  let paths: string[];
+  switch (ask.kind) {
+    case "search":
+      paths=["/search/repositories?" + new URLSearchParams({q:ask.name+" in:name"+(ask.publicOnly ? " is:public":"")})];
+      break;
+    case "installed":
+      paths=installations.filter(id=>/^\d+$/.test(id)).map(id=>"/user/installations/"+id+"/repositories?");
+      break;
+    case "requester":
+      paths=["/user/repos?"];
+      break;
+    case "owner":
+      paths=ask.collection==="users" ? [`/users/${ask.owner}/repos?type=owner`] : [`/orgs/${ask.owner}/repos?type=${ask.publicOnly ? "public" : "all"}`];
+      // The named-user endpoint only lists public repositories. Private collaborations live in the asker's own list.
+      if (ask.collection==="users" && !ask.publicOnly) paths.push("/user/repos?visibility=private");
+      break;
+  }
   let pages = 0;
   for (const path of paths) {
     let count = 0;
@@ -43,7 +62,8 @@ export async function repositoryCandidates(ask: RepositoryDiscovery, installatio
       if (answer.status === 404 && ask.kind === "installed") break;
       if (answer.status !== 200 || answer.limited) return { ...result, complete: false, limited: !!answer.limited };
       const body = answer.body as { items?: unknown[]; repositories?: unknown[]; incomplete_results?: boolean; total_count?: number } | null;
-      const rows = ask.kind === "search" ? body?.items : body?.repositories;
+      const arrayResponse=ask.kind==="owner" || ask.kind==="requester";
+      const rows = arrayResponse ? answer.body : ask.kind === "search" ? body?.items : body?.repositories;
       if (!Array.isArray(rows)) return { ...result, complete: false };
       count += rows.length;
       for (const value of rows.slice(0, perPage)) {
@@ -53,13 +73,14 @@ export async function repositoryCandidates(ask: RepositoryDiscovery, installatio
           continue;
         }
         if (ask.kind === "search" && row.full_name.split("/")[1].toLowerCase() !== ask.name.toLowerCase()) continue;
+        if (ask.kind==="owner" && row.full_name.split("/")[0].toLowerCase()!==ask.owner.toLowerCase()) continue;
         const isPublic = publicRepoId(row, row.full_name) === row.id;
-        if (ask.kind === "search" && ask.publicOnly && !isPublic) continue;
+        if ("publicOnly" in ask && ask.publicOnly && !isPublic) continue;
         result.candidates.push({ repo: row.full_name, id: row.id, public: isPublic });
       }
       if (rows.length > perPage || body?.incomplete_results) result.complete = false;
       if (!answer.pagination?.more) {
-        if (typeof body?.total_count !== "number" || body.total_count > count) result.complete = false;
+        if (!arrayResponse && (typeof body?.total_count !== "number" || body.total_count > count)) result.complete = false;
         break;
       }
     }
@@ -76,20 +97,21 @@ export async function discoverRepositories(context: ToolContext, ask: Repository
   if (!app || app.tenant !== scope.tenant || !origin.tenant_key) return stopped;
   const membership = scope.kind === "chat" ? await standsInChat(env, app.app_id, scope.id, person, origin.tenant_key) : "yes";
   if (membership === "unknown" || membership === "gone") return stopped;
-  const publicSearch = async (query: Extract<RepositoryDiscovery, { kind: "search" }>) => {
+  const publicSearch = async (query: NamedDiscovery) => {
     const result = await repositoryCandidates({ ...query, publicOnly: true }, [], async path => readAnswer(await githubFetch("https://api.github.com" + path, {
       redirect: "manual", headers: { accept: "application/vnd.github+json", "user-agent": "always-on-agent" }, signal: AbortSignal.timeout(20_000),
     }, { entry: "brain", credential: "anonymous" })));
+    if (await context.unsteered?.() !== true) return stopped;
     return { scope: "public", candidates: [...new Set(result.candidates.map(row => row.repo))], complete: result.complete, rate_limited: result.limited };
   };
-  if (ask.kind === "search" && (ask.publicOnly || membership === "outside")) return publicSearch(ask);
+  if ("publicOnly" in ask && (ask.publicOnly || membership === "outside")) return publicSearch(ask);
   if (membership === "outside" || !context.protectRead) return stopped;
   const name = await grantName({ tenant: scope.tenant, chat_app_id: app.app_id, tenant_key: origin.tenant_key, open_id: person });
   const grant = env.GITHUB_GRANTS.getByName(name);
   const standing = await grant.standing();
   if (standing.authorised === false) {
-    if (ask.kind === "search") return { ...await publicSearch(ask), complete: false, note: "Only public repositories were searched. Connect GitHub to include your visible installation repositories." };
-    return { error: "Connect your GitHub account to list the installed repositories you can read." };
+    if ("publicOnly" in ask) return { ...await publicSearch(ask), complete: false, note: "Only public repositories were searched. Connect GitHub to include your visible installation repositories." };
+    return { error: "Connect your GitHub account to list the repositories you can read." };
   }
   if (standing.authorised !== true || await context.unsteered?.() !== true) return stopped;
   const found = await grant.discoverRepositories(ask, scope.tenant, standing.generation);
@@ -102,7 +124,7 @@ export async function discoverRepositories(context: ToolContext, ask: Repository
     const sees = await grant.sees(row.repo, row.id);
     if (sees === "later" || sees === "unreachable") { complete = false; continue; }
     if (typeof sees !== "object" || sees.account !== found.account || sees.generation !== standing.generation) {
-      if (ask.kind === "search" && row.public) publicSearchNeeded = true;
+      if ("publicOnly" in ask && row.public) publicSearchNeeded = true;
       continue;
     }
     const read = readCondition(name, row.repo, row.id, sees.account, sees.mark);
@@ -112,7 +134,7 @@ export async function discoverRepositories(context: ToolContext, ask: Repository
     if (holds.state !== "holds" || !await permitsGithubRead(env, "github_api", entry, String(row.id), {
       kind: "personalOAuth", account: String(sees.account), grant: grant.id.toString(), generation: JSON.stringify([sees.generation, sees.mark]),
     }) || !await discloseGithubRead(env, entry, String(row.id), condition, sees.generation, true)) {
-      if (ask.kind === "search" && row.public) publicSearchNeeded = true;
+      if ("publicOnly" in ask && row.public) publicSearchNeeded = true;
       continue;
     }
     context.protectRead({ condition, generation: sees.generation });
@@ -120,5 +142,5 @@ export async function discoverRepositories(context: ToolContext, ask: Repository
   }
   if (await context.unsteered?.() !== true) return stopped;
   return { scope: "requester-visible tenant installations", candidates: [...new Set(candidates)], complete: complete && !publicSearchNeeded, rate_limited: found.limited,
-    ...(publicSearchNeeded && { note: "Repeat the name search with is:public to check public matches outside your visible installations." }) };
+    ...(publicSearchNeeded && { note: ask.kind==="owner" ? "Repeat the owner listing with ?type=public to include public repositories outside your visible installations." : "Repeat the name search with is:public to check public matches outside your visible installations." }) };
 }
