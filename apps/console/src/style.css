@@ -36,18 +36,6 @@ h1 {
 p {
   line-height: 1.6;
 }
-.primary {
-  background: var(--aoa-ink);
-  color: var(--aoa-on-ink);
-}
-.primary:hover {
-  background: var(--aoa-ink);
-  background: color-mix(in srgb, var(--aoa-ink) 90%, var(--aoa-panel));
-}
-.secondary {
-  border: 1px solid var(--aoa-control);
-  background: var(--aoa-panel);
-}
 small,
 .hint {
   font: var(--aoa-type-caption);
@@ -1067,7 +1055,8 @@ blockquote {
 }
 .report-prose a {
   overflow-wrap: anywhere;
-  color: var(--aoa-accent);
+  color: var(--aoa-ink);
+  text-decoration: underline;
   text-underline-offset: 3px;
 }
 .report-prose :not(pre) > code {

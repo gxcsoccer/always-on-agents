@@ -7,7 +7,6 @@
     "components/components.css | .trace-entry[data-state=\"error\"] .trace-state | color: var(--aoa-diff-del) | reserved paint",
     "style.css | .side-work svg.attention | color: var(--aoa-accent) | reserved paint",
     "style.css | .attention | color: var(--aoa-accent) | reserved paint",
-    "style.css | .report-prose a | color: var(--aoa-accent) | reserved paint",
     "style.css | .slider:focus-within | outline: 2px solid var(--aoa-accent) | reserved paint",
     "style.css | .decision button[aria-pressed=\"true\"] | border-color: var(--aoa-accent) | reserved paint",
     "style.css | .decision button[aria-pressed=\"true\"] | background: var(--aoa-accent-soft) | reserved paint",
@@ -73,8 +72,8 @@
     "components/components.css": 109,
     "preview/gallery.css": 20,
     "preview/preview.css": 15,
-    "style.css": 510,
-    "ui/moon-ui.css": 252,
+    "style.css": 507,
+    "ui/moon-ui.css": 256,
     "ui/status.css": 11,
     "ui/templates.css": 49
   },

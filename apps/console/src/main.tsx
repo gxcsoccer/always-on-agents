@@ -466,14 +466,14 @@ export function App() {
     });
   if (viewer === undefined)
     return (
-      <main className="center">
+      <FormPage headline="工作台">
         <p role="status">{error || "正在打开工作台…"}</p>
         {error && (
-          <Action className="secondary" onClick={load}>
+          <Button onClick={load}>
             重试
-          </Action>
+          </Button>
         )}
-      </main>
+      </FormPage>
     );
   if (missingAgent && !agent) return <main className="center"><MissingPage /></main>;
   if (viewer === null) return <Login signedIn={load} />;
@@ -760,12 +760,12 @@ export function App() {
                   onExpired={refreshIdentity}
                 />
               ) : (
-                <section className="page">
+                <FormPage headline="成员">
                   <p>只有所有者和管理员可以打开成员管理页。</p>
-                  <Action className="secondary" onClick={() => navigate("/a/" + agent.id)}>
+                  <Button onClick={() => navigate("/a/" + agent.id)}>
                     返回对话
-                  </Action>
-                </section>
+                  </Button>
+                </FormPage>
               )
             ) : worksPage ? (
               workId ? (

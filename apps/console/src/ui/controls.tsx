@@ -19,7 +19,9 @@ export function Button({
 }
 // Native form behavior and event forwarding also apply to controls with a bespoke layout.
 export function Action({ className = "", ...props }: ComponentPropsWithRef<"button">) {
-  return <button {...props} className={("aoa-action " + className).trim()} />;
+  const selected = [props["aria-current"], props["aria-pressed"], props["aria-selected"]]
+    .some(value => value != null && value !== false && value !== "false" && value !== "mixed");
+  return <button {...props} data-selected={selected || undefined} className={("aoa-action " + className).trim()} />;
 }
 export function TextLink({ className = "", standalone = false, ...props }: ComponentPropsWithRef<"a"> & {standalone?: boolean}) {
   return <a {...props} className={["aoa-link", standalone && "aoa-link--standalone", className].filter(Boolean).join(" ")} />;

@@ -42,3 +42,24 @@ it("keeps native disabled, selection and accessible naming on shared controls", 
     host.remove();
   }
 });
+
+it.each([
+  [{}, false],
+  [{"aria-current":"page"} as const,true],
+  [{"aria-current":"false"} as const,false],
+  [{"aria-selected":true} as const,true],
+  [{"aria-pressed":true} as const,true],
+  [{"aria-pressed":"mixed"} as const,false],
+])("represents the selection contract on a native action",async (attributes,selected) => {
+  const host=document.createElement("div"); document.body.append(host);
+  const root=createRoot(host);
+  try {
+    await act(async()=>root.render(<Action {...attributes}>查看</Action>));
+    const button=host.querySelector("button")!;
+    expect(button.hasAttribute("data-selected")).toBe(selected);
+    button.focus(); expect(document.activeElement).toBe(button);
+    const activate=vi.fn();
+    await act(async()=>root.render(<Action {...attributes} disabled onClick={activate}>查看</Action>));
+    button.click(); expect(activate).not.toHaveBeenCalled();
+  } finally {await act(async()=>root.unmount());host.remove();}
+});
