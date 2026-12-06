@@ -14,8 +14,9 @@ export const placeKinds: Record<Place["channel"], string> = {
   webhook: "Webhook 来源",
   web: "网页私聊",
 };
-export function placePath(base: string, cursor?: string, place?: string) {
+export function placePath(base: string, cursor?: string, place?: string, channel?: string | null) {
   const query = new URLSearchParams(place ? { place } : { places: "1" });
+  if (channel) query.set("channel", channel);
   if (cursor) query.set("directoryPage", cursor);
   return base + "?" + query;
 }
@@ -189,8 +190,8 @@ export function DirectoryNotice({
 }: {
   read: DirectoryRead;
   cursor?: string;
-  first: () => void;
-  next: (cursor: string) => void;
+  first?: () => void;
+  next?: (cursor: string) => void;
 }) {
   const page = read.data;
   if (!cursor && !page?.nextCursor && (!read.status || read.status === 404)) return null;
@@ -201,12 +202,12 @@ export function DirectoryNotice({
       )}
       {cursor && read.status === 404 && <p>此页已不可用。</p>}
       <div>
-        {cursor && (
+        {first && cursor && (
           <Action type="button" onClick={first}>
             返回会话首页
           </Action>
         )}
-        {page?.nextCursor && (
+        {next && page?.nextCursor && (
           <Action type="button" onClick={() => next(page.nextCursor!)}>
             下一页会话 ›
           </Action>
@@ -257,6 +258,7 @@ export function PlaceView({
     if (!data && !read.status) return <PlaceLoading />;
   }
   if (place?.channel === "feishu_group" && renderGroup) return renderGroup(place);
+  const empty = data && !read.status && !data.items.length && !data.incomplete && !data.nextCursor;
   return (
     <>
       <WorkspaceToolbar
@@ -273,7 +275,11 @@ export function PlaceView({
         ) : (
           <>
             <p className="place-history">这里暂未展示这个会话的历史消息。</p>
-            <Panel title="此处的工作流">
+            {empty ? <section aria-label="此处的工作流">
+              <div className="aoa-section"><h2>此处的工作流</h2></div>
+              <p className="place-history">{cursor ? "本页没有可见的工作流。" : "这里还没有可见的工作流。"}</p>
+              {cursor && <Action onClick={() => setCursor("")}>返回第一页</Action>}
+            </section> : <Panel title="此处的工作流">
               {read.status ? (
                 <p>
                   <span role="alert">{read.status === 404 ? "此页已不可用。" : "暂时无法读取工作流。"}</span>
@@ -294,9 +300,6 @@ export function PlaceView({
                       }
                     />
                   ))}
-                  {!data.items.length && !data.incomplete && !data.nextCursor && (
-                    <p>{cursor ? "本页没有可见的工作流。" : "这里还没有可见的工作流。"}</p>
-                  )}
                   {data.incomplete && (
                     <p>
                       部分工作流暂时无法确认。 <DirectoryRetry read={read} />
@@ -308,7 +311,7 @@ export function PlaceView({
               {data?.nextCursor && (
                 <Action onClick={() => setCursor(data.nextCursor!)}>下一页工作流 ›</Action>
               )}
-            </Panel>
+            </Panel>}
           </>
         )}
       </section>

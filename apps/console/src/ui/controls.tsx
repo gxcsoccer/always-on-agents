@@ -78,7 +78,7 @@ export function Badge({
   suffix,
   needsAttention = false,
 }: {
-  count?: number;
+  count?: number | "100+";
   label: string;
   suffix?: string;
   needsAttention?: boolean;

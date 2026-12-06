@@ -81,7 +81,7 @@ export function MyAuthorizations({
       />
     );
   return (
-    <FormPage headline="我的授权" summary={name + "以你的名义使用 GitHub 时，会用到这里的授权。"} contentClassName="access-page">
+    <FormPage aria-labelledby="workspace-title" summary={name + "以你的名义使用 GitHub 时，会用到这里的授权。"} contentClassName="access-page">
       {identity.status === 503 ||
       (list.status === 503 &&
         (list.error === "chat_verification_unavailable" || identity.data?.link?.state === "linked")) ? (
@@ -370,8 +370,7 @@ export function GitHubSettings({
   );
   const canView = first.data?.can?.viewMembers === true;
   return (
-    <FormPage
-      headline="GitHub"
+    <FormPage aria-labelledby="workspace-title"
       summary={"查看" + name + "在仓库里可以做哪些事。"}
       contentClassName="access-page"
       beforeHead={params.has("turn") && params.has("scope") && (
@@ -426,7 +425,7 @@ export function GitHubSettings({
                         key={row.id}
                         title={row.authorization.providerLogin ?? "GitHub 账号"}
                         description={[
-                          row.authorization.member?.subject,
+                          row.authorization.member ? "群成员" : null,
                           grantState(row.authorization.state),
                           row.authorization.lastUsedAt === null
                             ? null
@@ -482,6 +481,7 @@ function Readiness({ agent, onExpired, navigate, params }: Props & { params: URL
   const rows = feed.data?.actions ?? [];
   return (
     <div className="access-ready">
+      <div className="aoa-panel access-query">
       <form
         onSubmit={(e) => {
           e.preventDefault();
@@ -512,11 +512,10 @@ function Readiness({ agent, onExpired, navigate, params }: Props & { params: URL
       ) : !selected ? (
         <p>输入仓库名，查看这里可用的操作和触发条件。</p>
       ) : (
-        <>
-          <p>
-            {rows.filter((row) => row.state === "ready").length} 项已就绪，共 {rows.length} 项。
-          </p>
-          {readinessGroups.map((title) => {
+        <p>{rows.filter((row) => row.state === "ready").length} 项已就绪，共 {rows.length} 项。</p>
+      )}
+      </div>
+      {selected && feed.data && !feed.error && readinessGroups.map((title) => {
             const group = rows.filter((row) => groupFor(row) === title);
             if (!group.length) return null;
             return (
@@ -556,9 +555,7 @@ function Readiness({ agent, onExpired, navigate, params }: Props & { params: URL
               </Panel>
             );
           })}
-          {!rows.length && <p>这个仓库暂无可用操作记录。</p>}
-        </>
-      )}
+          {selected && feed.data && !feed.error && !rows.length && <p>这个仓库暂无可用操作记录。</p>}
     </div>
   );
 }

@@ -1440,6 +1440,7 @@ blockquote {
 .access-page .access-back { width:fit-content; color:var(--aoa-secondary); font:var(--aoa-type-note); }
 .access-page .aoa-panel__row { flex-wrap:wrap; row-gap:var(--aoa-space-2); }
 .access-page .aoa-panel__main { min-width:0; overflow-wrap:anywhere; }
+.access-query { padding: var(--aoa-space-4); }
 .access-page .access-ready { display:grid; gap:var(--aoa-space-4); }
 .access-ready form,.access-ready form label,.access-pager { display:flex; align-items:center; gap:var(--aoa-space-2); flex-wrap:wrap; }
 .access-ready input { max-width:100%; border:1px solid var(--aoa-line); }
@@ -1489,9 +1490,9 @@ blockquote {
 .directory-search { width: 100%; margin-bottom: var(--aoa-space-2); }
 .directory-notice { margin: var(--aoa-space-3) var(--aoa-space-2); font: var(--aoa-type-caption); color: var(--aoa-secondary); }
 .directory-notice p { margin-block: var(--aoa-space-1); }
-.directory-notice button, .place-page p button { text-decoration: underline; }
-.directory-notice button + button { margin-inline-start: var(--aoa-space-2); }
-.place-page { margin-inline: auto; width: min(100%, 760px); overflow: auto; padding: var(--aoa-space-8) var(--aoa-space-5); }
+.directory-notice button { text-decoration: underline; }
+.aoa-nav[data-muted] .aoa-nav__label { color: var(--aoa-secondary); font: var(--aoa-type-caption); }
+.place-page { align-self: stretch; width: 100%; min-width: 0; overflow: auto; padding: var(--aoa-space-6); }
 .place-page .place-history { color: var(--aoa-secondary); margin-bottom: var(--aoa-space-6); }
 .work-list-filters { display: flex; align-items: center; flex-wrap: wrap; gap: var(--aoa-space-3); margin-bottom: var(--aoa-space-4); }
 .work-list-filters > span { font: var(--aoa-type-caption); color: var(--aoa-secondary); }
