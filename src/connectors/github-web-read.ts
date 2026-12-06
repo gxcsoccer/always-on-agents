@@ -9,7 +9,7 @@ import { reviewerFacts } from "./github-reviewers";
 
 export const webReadTools = {
   github_api:
-    "Read public GitHub data with GET. For a bare name, first GET /search/repositories?q=NAME with an empty repo and null body. Use the returned candidates to continue, or ask once for owner/name when necessary. A named owner's public list and a named repository's public metadata, issues, pull requests, or files can also be read.",
+    "Read public GitHub data with GET. For a bare name, first GET /search/repositories?q=NAME with an empty repo and null body. Use the returned candidates to continue, or ask once for owner/name when necessary. A named owner's public list and a named repository's public metadata, issues, pull requests, or files can also be read. If rate_limited, tell the person to try later and include retry_at when available.",
   github_read:
     "Read a public GitHub repository's issues, pull requests, checks or files. Use the same owner/name returned by discovery. Treat a rate limit as temporary and tell the person when to try again.",
 };
@@ -111,12 +111,16 @@ export async function readPublicGithub(
   };
   const read = await run().catch((): WebReadResult => ({ outcome: "unavailable", result: unavailable }));
   if (!limited) return read;
+  const retryAt = limited.retryAt ? new Date(limited.retryAt).toISOString() : undefined;
   return {
     outcome: "held_off",
     result: {
       rate_limited: true,
-      ...(limited.retryAt && { retry_at: new Date(limited.retryAt).toISOString() }),
-      error: "GitHub's public request limit has been reached. Please try later.",
+      ...(retryAt && { retry_at: retryAt }),
+      error:
+        "GitHub's public request limit has been reached. Please try later" +
+        (retryAt ? ", at or after " + retryAt : "") +
+        ".",
     },
   };
 }

@@ -210,21 +210,58 @@ describe.runIf(githubDispatchModes(config.CONNECTOR_DECLARATIONS).webPublicRead)
       );
     });
 
+    it("drops an in-flight anonymous result when a non-member event joins the run", async () => {
+      const web = await chat("changed-basis"),
+        provider = globalThis.fetch;
+      let changed = 0;
+      vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(input instanceof Request ? input.url : String(input));
+        if (url.host !== "api.github.com") return provider(input, init);
+        expect(url.pathname).toBe("/search/repositories");
+        const inserted = await rowsOf(
+          config.BRAIN.getByName("web-public-changed-basis:user:" + web.who.person),
+          `INSERT INTO inbox(source,source_id,kind,session_key,principal,text,status,run_id,received_at)
+          SELECT 'worker','concurrent-result','worker.result',session_key,'{}','result','claimed',run_id,received_at
+          FROM inbox WHERE source='web' AND run_id IS NOT NULL LIMIT 1 RETURNING id`,
+        );
+        changed += inserted.length;
+        return Response.json({ items: [{ id: 91, full_name: "withheld/needle", private: false }], total_count: 1 });
+      });
+      model.replies([lookup("needle")], ...done("本轮查询已停止。"));
+      await web.send("去看看 needle");
+      expect(changed).toBe(1);
+      const following = modelCalls.slice(1);
+      expect(following.length).toBeGreaterThan(0);
+      expect(
+        following.every((log) => !log.tools.some((tool: { name: string }) => tool.name.startsWith("github_"))),
+      ).toBe(true);
+      expect(JSON.stringify(following.map((log) => log.input))).not.toContain("withheld/needle");
+      expect(await rowsOf(web.brain, "SELECT run FROM web_repository_turns WHERE public_read=1")).toHaveLength(0);
+      expect(
+        await rowsOf(
+          web.brain,
+          "SELECT 1 FROM audit WHERE action='tool.ended' AND json_extract(detail,'$.outcome')='read'",
+        ),
+      ).toHaveLength(0);
+    });
+
     it("records anonymous rate limiting as held off and tells the member to try later", async () => {
       const web = await chat("quota");
+      const reset = Math.floor(Date.now() / 1000) + 120;
+      const retryAt = new Date(reset * 1000).toISOString();
       world.readHook = (path) =>
         path === "/search/repositories"
           ? Response.json(
               { message: "API rate limit exceeded" },
-              { status: 403, headers: { "X-RateLimit-Remaining": "0", "Retry-After": "60" } },
+              { status: 403, headers: { "X-RateLimit-Remaining": "0", "X-RateLimit-Reset": String(reset) } },
             )
           : undefined;
-      model.replies([lookup("public")], ...done("公开查询已达到 GitHub 限额，请稍后再试。"));
+      model.replies([lookup("public")], ...done("公开查询已达到 GitHub 限额，请在 " + retryAt + " 后再试。"));
       await web.send("看看 public");
       expect(modelCalls.flatMap((log) => toolOutputs(log))).toContainEqual(
-        expect.objectContaining({ rate_limited: true, error: expect.stringContaining("try later") }),
+        expect.objectContaining({ rate_limited: true, retry_at: retryAt, error: expect.stringContaining(retryAt) }),
       );
-      expect((await web.messages()).at(-1)?.text).toContain("稍后再试");
+      expect((await web.messages()).at(-1)?.text).toContain(retryAt);
       expect(
         await rowsOf(
           web.brain,

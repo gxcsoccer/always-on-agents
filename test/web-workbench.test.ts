@@ -6,6 +6,7 @@ import type { Env } from "../src/env";
 import { webSessionKey, type ChatMessage } from "../src/web/history";
 import worker from "../src/index";
 import { origin, reg, request, member, invite } from "./web-session";
+import { BrainStore } from "../src/brain/store";
 import { TurnRuns } from "../src/brain/turn-runs";
 import { call, installFakeModel, model, modelCalls, say, wake } from "./helpers";
 
@@ -799,14 +800,14 @@ it.runIf(env.RUN_OUTCOMES === "record")("opens a delivered message's run with it
 it("preserves the accepted receipt when ingest does not retain a web input", async () => {
   const stub = env.BRAIN.getByName("no-inbox-row:user:member");
   await runInDurableObject(stub, async (brain, state) => {
-    const ingest = vi.spyOn(brain, "ingest").mockResolvedValue({ accepted: true, duplicate: false });
+    const insert = vi.spyOn(BrainStore.prototype, "insertEvent").mockReturnValue(false);
     try {
       const receipt = await brain.webPost(crypto.randomUUID(), "Check the receipt.");
       expect(receipt).toEqual(env.RUN_OUTCOMES === "record" ? { accepted: true, run: null } : { accepted: true });
-      expect(ingest).toHaveBeenCalledOnce();
+      expect(insert).toHaveBeenCalledOnce();
       expect(state.storage.sql.exec("SELECT id FROM inbox").toArray()).toEqual([]);
     } finally {
-      ingest.mockRestore();
+      insert.mockRestore();
     }
   });
 });
