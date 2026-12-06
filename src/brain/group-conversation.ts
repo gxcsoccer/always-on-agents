@@ -20,8 +20,9 @@ type Stored = {
   delivery: "unconfirmed" | "failed" | null;
   run: string | null;
   outbox: number | null;
+  sender: string | null;
 };
-type PageRow = { message: GroupMessage; timerId?: string };
+type PageRow = { message: GroupMessage; timerId?: string; sender?: string };
 type PageResult = { items: PageRow[]; ceiling: number; before: number | null };
 const empty: PageResult = { items: [], ceiling: 0, before: null };
 
@@ -102,7 +103,7 @@ export async function groupConversation(
   const selected = s.rows<Stored>(
     `WITH RECURSIVE
     people AS (
-      SELECT k.seq,k.token,k.at,'person' AS who,i.text,NULL AS delivery,NULL AS run,
+      SELECT k.seq,k.token,k.at,'person' AS who,i.text,NULL AS delivery,NULL AS run,json_extract(i.principal,'$.id') AS sender,
         i.source||':message:'||i.source_id AS subject,
         CASE WHEN json_extract(i.data,'$.replied_directly')=1 THEN json_extract(i.data,'$.replies_to') END AS parent,
         coalesce(json_extract(i.data,'$.mentioned_agent'),0)=1 AS root
@@ -125,7 +126,7 @@ export async function groupConversation(
         CASE WHEN o.status='sent' THEN o.text END AS text,
         CASE WHEN o.status='unverified' THEN 'unconfirmed' WHEN o.status='dead' AND ${refused}='refused' THEN 'failed'
              WHEN o.status='dead' AND ${refused}='unconfirmed' THEN 'unconfirmed' END AS delivery,
-        o.idem AS run, a.receipt_subject AS subject,
+        o.idem AS run,NULL AS sender, a.receipt_subject AS subject,
         coalesce(a.in_reply_to, ?2||':message:'||json_extract(o.target,'$.address.message_id')) AS parent,0 AS root
       FROM group_message_order k JOIN outbox o ON k.side='out' AND o.id=k.source
       LEFT JOIN group_answers a ON a.outbox_id=o.id
@@ -136,7 +137,7 @@ export async function groupConversation(
         AND o.text!='' AND NOT EXISTS(SELECT 1 FROM revisions r WHERE r.subject=a.receipt_subject AND r.deleted=1))
         OR o.status='unverified' OR (o.status='dead' AND ${refused} IN ('refused','unconfirmed')))
     ), reports AS (
-      SELECT k.seq,k.token,k.at,'agent' AS who,o.text,NULL AS delivery,o.idem AS run,
+      SELECT k.seq,k.token,k.at,'agent' AS who,o.text,NULL AS delivery,o.idem AS run,NULL AS sender,
         json_extract(o.receipt,'$.subject') AS subject,NULL AS parent,1 AS root
       FROM json_each(?9) accepted JOIN outbox o ON o.id=accepted.value
       JOIN group_message_order k ON k.side='out' AND k.source=o.id
@@ -149,7 +150,7 @@ export async function groupConversation(
       UNION SELECT child.seq FROM admitted JOIN events parent ON parent.seq=admitted.seq
         JOIN events child ON child.parent=parent.subject AND child.who<>parent.who AND child.seq>parent.seq
     )
-    SELECT e.seq,e.token,e.at,e.who,e.text,e.delivery,e.run,
+    SELECT e.seq,e.token,e.at,e.who,e.text,e.delivery,e.run,e.sender,
       (SELECT source FROM group_message_order WHERE seq=e.seq AND side='out') AS outbox,
       (SELECT p.token FROM events p JOIN admitted ap ON ap.seq=p.seq WHERE p.subject=e.parent AND p.who<>e.who AND p.seq<e.seq LIMIT 1) AS parent
     FROM events e JOIN admitted a ON a.seq=e.seq WHERE e.seq<?7 ORDER BY e.seq DESC LIMIT ?8`,
@@ -174,7 +175,7 @@ export async function groupConversation(
         ...(item.parent && { replyTo: await rowId(item.parent) }),
       };
       if (item.who === "person")
-        return { message: { ...coords, kind: "message", author: "person", text: item.text } };
+        return { message: { ...coords, kind: "message", author: "person", senderName: "群成员", text: item.text }, ...(item.sender && { sender: item.sender }) };
       const run = s.turns ? { run: reference(s, item.run, realm) } : {};
       if (item.delivery)
         return { message: { ...coords, kind: "delivery", author: "agent", state: item.delivery, ...run } };

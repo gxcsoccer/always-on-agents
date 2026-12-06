@@ -14,6 +14,7 @@ import { directoryFixtures } from "./fixtures/channel-directory";
 import { APP, setupGithubWorld, someone } from "./github-world";
 import { call, model, say } from "./helpers";
 import type { Page, Place, BindingSummary, PlaceSearch, RecentPlaces, MessagesPage } from "../src/channel-directory-types";
+import { GroupSenderNames } from "../src/group-sender-names";
 import { digest } from "../src/web/accounts";
 import { TurnRuns } from "../src/brain/turn-runs";
 import type { WorkflowItem } from "../src/workflow-types";
@@ -66,14 +67,14 @@ async function dm(person = member) {
 }
 type Reply = (url: URL) => Response | Promise<Response>;
 const yes = (data: object) => Response.json({ code: 0, data });
-function provider(memberList: Reply, log: string[] = [], other?: Reply) {
+function provider(memberList: Reply, log: string[] = [], other?: Reply, contact?: Reply) {
   vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
     const url = new URL(input instanceof Request ? input.url : input.toString());
     if (url.origin !== "https://open.feishu.cn") throw Error("Unexpected fixture host");
     log.push(url.pathname);
     if (url.pathname.endsWith("/members")) return memberList(url);
     if (url.pathname.includes("/contact/"))
-      return yes({
+      return contact ? contact(url) : yes({
         user: { open_id: member.subject, name: "测试成员", status: { is_activated: true }, tenant_key: org },
       });
     if (other) return other(url);
@@ -161,7 +162,7 @@ it("reads only addressed group events after the viewer's proven standing, includ
   const asker = { ...person, subject: "another-member" };
   await reg.publishDirectory(
     scope,
-    [person, asker].map((entry) => ({
+    [person, asker, { ...person, subject: "ou_hidden" }].map((entry) => ({
       kind: "presence",
       id: entryKey(entry),
       rev: 1,
@@ -180,7 +181,9 @@ it("reads only addressed group events after the viewer's proven standing, includ
         },
       }),
     );
-  provider(() => members(1));
+  const traffic: string[] = [];
+  provider(() => members(1), traffic, undefined, () =>
+    yes({user: {open_id: asker.subject, tenant_key: org, name: "林青"}}));
   const places = await request("places");
   expect(places.status).toBe(200);
   const [place] = (await places.json<Page<Place>>()).items;
@@ -204,7 +207,7 @@ it("reads only addressed group events after the viewer's proven standing, includ
         "INSERT INTO inbox(source,source_id,kind,session_key,principal,text,data,reply_to,status,received_at) VALUES(?,?,'message','chat',?,?,?,?,'done',?)",
         person.issuer,
         id,
-        JSON.stringify({ kind: "human", explicit: true, id: "another-member" }),
+        JSON.stringify({ kind: "human", explicit: true, id: mentioned || id === "followup" ? asker.subject : "ou_hidden" }),
         text,
         JSON.stringify({
           group: true,
@@ -250,6 +253,10 @@ it("reads only addressed group events after the viewer's proven standing, includ
       replies_to: subject + "answer",
     });
   });
+  await runInDurableObject(reg, (_i, state) => {
+    state.storage.sql.exec("DELETE FROM directory_quota WHERE tenant=? AND kind='call'", agent);
+  });
+  traffic.length = 0;
   const newest = await request(path + "?limit=2");
   expect(newest.status).toBe(200);
   const page = await newest.json<MessagesPage>();
@@ -257,6 +264,10 @@ it("reads only addressed group events after the viewer's proven standing, includ
     "build passed",
     "and the tests?",
   ]);
+  expect(page.items[1]).toHaveProperty("senderName", "林青");
+  const contact = "/open-apis/contact/v3/users/" + asker.subject;
+  expect(traffic.indexOf(contact)).toBeGreaterThan(traffic.findIndex(path => path.endsWith("/members")));
+  expect(JSON.stringify(page)).not.toContain(asker.subject);
   expect(page.items[1].replyTo).toBe(page.items[0].id);
   expect(page.nextCursor).toEqual(expect.any(String));
   const previous = await request(path + "?limit=2&cursor=" + page.nextCursor);
@@ -269,11 +280,15 @@ it("reads only addressed group events after the viewer's proven standing, includ
       id: page.items[0].replyTo,
       at: when,
       text: "check the build",
+      senderName: "林青",
     },
   ]);
   expect(oldest.nextCursor).toBeUndefined();
-  provider(() => yes({ items: [], has_more: false }));
+  expect(traffic.filter(path => path.includes("/contact/"))).toEqual([contact]);
+  const revokedTraffic: string[] = [];
+  provider(() => yes({ items: [], has_more: false }), revokedTraffic);
   const revoked = await request(path);
+  expect(revokedTraffic.some(path => path.includes("/contact/"))).toBe(false);
   expect(revoked.status).toBe(404);
   expect(await revoked.json()).toEqual({ error: "unavailable" });
   await runInDurableObject(reg, (_i, state) => {
@@ -283,7 +298,32 @@ it("reads only addressed group events after the viewer's proven standing, includ
   const throttled = await request(path);
   expect(throttled.status).toBe(429);
   expect(throttled.headers.get("Retry-After")).toBe("10");
-  expect(await throttled.json()).toEqual({ error: "temporarily_unavailable" });
+  expect(await throttled.json()).toEqual({ error: "directory_viewer_quota" });
+});
+
+it("caches only positive sender names for five minutes within the installation and organization", async () => {
+  const names = new GroupSenderNames(), id = "ou_author";
+  let answer = new Response(null, {status: 429});
+  const contact = vi.fn(async () => answer.clone());
+  vi.stubGlobal("fetch", contact);
+  const read = (r = realm, spare = true) => names.forPage(env, tenant, r, [id, id], {tryOptionalRead: () => spare});
+  expect((await read(realm, false)).size).toBe(0);
+  expect(contact).not.toHaveBeenCalled();
+  expect((await read()).size).toBe(0);
+  answer = yes({user: {open_id: id, name: "成员 (" + id + ")"}});
+  expect((await read()).size).toBe(0);
+  answer = yes({user: {open_id: "ou_other", name: "Wrong"}});
+  expect((await read()).size).toBe(0);
+  answer = yes({user: {open_id: id, tenant_key: org, name: "林青"}});
+  const now = Date.now(), clock = vi.spyOn(Date, "now").mockReturnValue(now);
+  try {
+    expect((await read()).get(id)).toBe("林青");
+    expect((await read(JSON.stringify([app, "other-org"]))).size).toBe(0);
+    expect((await read(realm, false)).get(id)).toBe("林青");
+    expect(contact).toHaveBeenCalledTimes(5);
+    clock.mockReturnValue(now + 300_000);
+    expect((await read(realm, false)).size).toBe(0);
+  } finally { clock.mockRestore(); }
 });
 
 const pilotTenant = "group-history",

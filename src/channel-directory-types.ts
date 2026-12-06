@@ -43,7 +43,7 @@ export type GroupMessage = {
   at: number;
   replyTo?: string;
 } & (
-  | { author: "person"; kind: "message"; text: string | null }
+  | { author: "person"; senderName: string; kind: "message"; text: string | null }
   | { author: "agent"; kind: "message"; text: string | null; run?: WebRunReference | null; triggerLabel?: string }
   | { author: "agent"; kind: "delivery"; state: "unconfirmed" | "failed"; run?: WebRunReference | null }
 );

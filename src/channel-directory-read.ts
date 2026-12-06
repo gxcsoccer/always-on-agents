@@ -19,6 +19,7 @@ import {
 } from "./channel-directory-pages";
 import { directoryView } from "./channel-directory-views";
 import { DirectoryQuota, PageCallBudget } from "./channel-directory-budget";
+import { GroupSenderNames } from "./group-sender-names";
 import { GroupReportAccess } from "./group-report-access";
 import type { Place, BindingSummary, Page, PlacesPage, BindingsPage, RecentPlaces, PlaceSearch, MessagesPage } from "./channel-directory-types";
 import type { OwnerSummary } from "./brain/directory-bindings";
@@ -56,6 +57,7 @@ const ok = (
 });
 
 export class DirectoryReads {
+  private senderNames = new GroupSenderNames();
   private pages: DirectoryPages;
   private quota: DirectoryQuota;
   private running = new Map<string, Promise<PageReply>>();
@@ -134,20 +136,21 @@ export class DirectoryReads {
             before?.counterpart.generation === stored()?.counterpart.generation
           );
         };
+        const directoryAdmin = admin && !pilot.groupMessages;
         const answer = q.view
           ? await directoryView({
               index: this.index,
               pages: this.pages,
               viewer,
-              admin,
+              admin: directoryAdmin,
               q,
               snapshot,
               person,
               gen,
-              prove: (a) => this.proof(a, viewer, admin && !pilot.groupMessages, budget, true),
+              prove: (a) => this.proof(a, viewer, directoryAdmin, budget, true),
               current: async () => !budget.exhausted && (await stillCurrent()),
             })
-          : await this.collect(viewer, admin && !pilot.groupMessages && q.route !== "workflows", q, snapshot, handle, budget, stillCurrent, person, gen, pilot.groupMessages === true || (!admin && worksMode(this.env,tenant)==="read"));
+          : await this.collect(viewer, directoryAdmin && q.route !== "workflows", q, snapshot, handle, budget, stillCurrent, person, gen, pilot.groupMessages === true || (!admin && worksMode(this.env,tenant)==="read"));
         return budget.exhausted ? q.route === "badge" ? {status:200,body:{pending:true}} : limited("directory_proof_limited") : answer;
       } catch {
         return budget.exhausted ? limited("directory_proof_limited") : unavailable();
@@ -219,7 +222,7 @@ export class DirectoryReads {
     const badge = q.route === "badge",
       owners = badge ? 4 : 8,
       groupCap = badge ? 2 : 4;
-    const pending = (): PageReply => (badge ? { status: 200, body: { pending: true } } : limited());
+    const pending = (): PageReply => (badge ? { status: 200, body: { pending: true } } : limited("directory_proof_limited"));
     const tenant = viewer.tenant,
       chat = viewerChatEntry(viewer),
       index = this.index.works();
@@ -486,8 +489,14 @@ export class DirectoryReads {
         }
         return miss();
       }
-      if (!(await stillCurrent()) || history.since(a.place, key) !== since ||
-          !this.pages.resolve(tenant, person, gen, q.place!)) return miss();
+      const currentPage = async () => (await stillCurrent()) && history.since(a.place, key) === since &&
+        this.pages.resolve(tenant, person, gen, q.place!) && eligible("", 1, a.place)[0]?.revision === a.revision;
+      if (!(await currentPage())) return miss();
+      const senders = data.items.flatMap(row => row.sender ? [row.sender] : []);
+      const names = senders.length
+        ? await this.senderNames.forPage(this.env, tenant, a.realm, senders, budget)
+        : new Map<string, string>();
+      if (senders.length && !(await currentPage())) return miss();
       const admitted = history.start(a.place, key, Date.now());
       snapshot.guards[a.place] = a.revision;
       let nextCursor: string | undefined;
@@ -495,8 +504,9 @@ export class DirectoryReads {
         snapshot.messages = { since: admitted, before: data.before, ceiling: data.ceiling };
         nextCursor = this.pages.save(tenant, person, gen, q, snapshot);
       }
-      const items = data.items.map(({ message, timerId }) => {
-        if (timerId && this.index.sql.exec(
+      const items = data.items.map(({ message, timerId, sender }) => {
+        if (message.author === "person") return { ...message, senderName: names.get(sender ?? "") ?? "群成员" };
+        if (message.kind === "message" && timerId && this.index.sql.exec(
           "SELECT 1 FROM directory_bindings WHERE owner=? AND kind='timer' AND id=? AND place=?",
           a.owner, timerId, a.place,
         ).toArray().length) return { ...message, triggerLabel: "定时任务触发" };
