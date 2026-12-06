@@ -97,6 +97,16 @@ async function walk(origin, captures, baseline) {
       assert(headings.bar.includes(name) && headings.names.length === 1 &&
         headings.names[0] === headline, "The toolbar location and page heading are correct: " + name);
     };
+    if (!baseline) {
+      await page.goto(root + "/removed");
+      await page.waitForSelector('main h1:text-is("找不到这个页面")');
+      await page.waitForSelector('main .missing-return[href="/a/acme"]');
+      if (phone) await page.click('main button[aria-label="打开导航"]');
+      const nav = phone ? '[role="dialog"]' : "aside.sidebar";
+      for (const channel of ["飞书", "GitHub"]) {
+        await page.waitForSelector(nav + ' button[aria-label="' + channel + '"]:enabled', { state: "visible" });
+      }
+    }
     for (const [path, name, headline] of [
       ["works", "全部工作", "查看最近的工作"],
       ["workflows", "工作流", "1 个定时在等你确认"],
