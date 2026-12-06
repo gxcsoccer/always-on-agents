@@ -1,6 +1,7 @@
 import { Action } from "./ui/controls";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useContext, useEffect, useRef, useState } from "react";
 import type { WorkflowDetailResponse, WorkflowFeedDetail } from "../../../src/workflow-types";
+import { WorkspaceNavigation, WorkspaceToolbar } from "./components/WorkspaceToolbar";
 import { TimerPanel } from "./TimerPanel";
 import { api, ApiError } from "./api";
 import { useWorkFeed } from "./WorkFeed";
@@ -24,7 +25,6 @@ import {
 type Props = {
   agent: string;
   id?: string;
-  toolbar?: ReactNode;
   params: URLSearchParams;
   navigate: (path: string, replace?: boolean) => void;
   onExpired: () => void;
@@ -32,6 +32,8 @@ type Props = {
 };
 export function Workflows(props: Props) {
   const { agent, id, params, navigate, onExpired } = props;
+  const navigation = useContext(WorkspaceNavigation);
+  const toolbar = <WorkspaceToolbar navigation={navigation} title={workflowPageTitle} locationOnly />;
   const base = "/a/" + agent + "/workflows";
   const feed = useWorkFeed<WorkflowFeedDetail>(id ? "agents/" + agent + "/workflows/" + id : null, onExpired);
   const query = new URLSearchParams(params);
@@ -40,10 +42,10 @@ export function Workflows(props: Props) {
   const close = () => navigate(base + (query.size ? "?" + query : ""));
   const row = () => document.querySelector<HTMLElement>('main a[href^="' + base + '/' + id + '"]');
   if (id && feed.data && feed.data.kind !== "timer" && !feed.error)
-    return <>{props.toolbar}<WorkflowView key={id} {...props} id={id} detail={feed.data} refresh={feed.refresh} invalidate={feed.invalidate} /></>;
+    return <>{toolbar}<WorkflowView key={id} {...props} id={id} detail={feed.data} refresh={feed.refresh} invalidate={feed.invalidate} /></>;
   return (
     <div className="run-layout" data-open={!!id || undefined}>
-      <div className="workspace" style={{ flex: 1 }}>{props.toolbar}<WorkflowIndex {...props} /></div>
+      <div className="workspace" style={{ flex: 1 }}>{toolbar}<WorkflowIndex {...props} /></div>
       {id && (feed.data?.kind === "timer" && !feed.error ? (
         <TimerPanel key={id} {...props} timer={feed.data} close={close} row={row} refresh={feed.refresh} invalidate={feed.invalidate} />
       ) : (

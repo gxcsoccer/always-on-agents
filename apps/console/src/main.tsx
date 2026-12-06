@@ -45,7 +45,7 @@ import { api, ApiError } from "./api";
 
 import { WorkspaceSidebar } from "./components/WorkspaceSidebar";
 import { useSidebarMenuFocus } from "./components/useSidebarMenuFocus";
-import { WorkspaceToolbar } from "./components/WorkspaceToolbar";
+import { WorkspaceNavigation, WorkspaceToolbar } from "./components/WorkspaceToolbar";
 import { SidebarToggle } from "./components/SidebarToggle";
 import { IconButton } from "./components/IconButton";
 import { useWorkList } from "./WorksList";
@@ -596,13 +596,11 @@ export function App() {
     />
   );
   const navigation = (
-    <>
-      <Dialog.Trigger asChild>
-        <IconButton className="sidebar-toggle mobile-toggle" label="打开导航">
-          <WorkbenchIcon name="sidebar" />
-        </IconButton>
-      </Dialog.Trigger>
-    </>
+    <Dialog.Trigger asChild>
+      <IconButton className="sidebar-toggle mobile-toggle" label="打开导航">
+        <WorkbenchIcon name="sidebar" />
+      </IconButton>
+    </Dialog.Trigger>
   );
   const pageHasHeading = Boolean(workflowsPage || (worksPage && (workId || workList.headline)) || (route?.id && authorizations));
   const pageTitle = directoryRoute
@@ -632,6 +630,7 @@ export function App() {
   return (
     <Dialog.Root open={drawer} onOpenChange={openDrawer}>
       <div className={"shell" + (collapsed ? " collapsed" : "")}>
+        <WorkspaceNavigation.Provider value={navigation}>
         <WorkspaceChannels.Provider value={agent?.chat_channels ?? []}>
         <aside
           id="workspace-sidebar"
@@ -736,7 +735,6 @@ export function App() {
               key={viewer.email + "/" + agent.id}
               agent={agent.id}
               id={route.id}
-              toolbar={<WorkspaceToolbar navigation={navigation} title={workflowPageTitle} locationOnly />}
               params={params}
               navigate={navigate}
               onExpired={refreshIdentity}
@@ -925,6 +923,7 @@ export function App() {
           )}
         </main>
         </WorkspaceChannels.Provider>
+        </WorkspaceNavigation.Provider>
       </div>
     </Dialog.Root>
   );
