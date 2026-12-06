@@ -425,7 +425,7 @@ it.each(["absent","malformed","wrong material","retired"] as const)("handles %s 
     const changed=new Registry(ctx,{...env,PERSON_LINK_TOKEN_KEYS:keys} as unknown as Env);
     expect(await changed.lookupViewerLink(f.tenant,f.me.entry)).toBeNull();
     const status=await changed.status();
-    expect(status.identity_token_keys).toBe(mode==="retired"?"ready":mode==="wrong material"?"needs_recheck":"unavailable");
+    expect(status.identity_token_keys).toBe(mode==="retired"?undefined:mode==="wrong material"?"needs_recheck":"unavailable");
   });
   const remaining=await dbRows("SELECT sealed,generation,status,tries FROM person_oauth_credentials WHERE tenant=?",f.tenant);
   if(mode==="retired") expect(remaining).toEqual([]);
