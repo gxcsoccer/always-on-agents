@@ -502,6 +502,7 @@ const controlRoots = {
   Action: ["aoa-action"], IconButton: ["aoa-iconbtn", "aoa-send", "shortcut-tooltip"],
   TextLink: ["aoa-link", "aoa-link--standalone"], Segment: ["aoa-segment", "aoa-seg"],
   SidebarRow: ["aoa-nav"], WorkRows: ["aoa-row"], ListRow: ["template-list-row"],
+  DetailPanel: ["template-detail-bar"],
 };
 function selectorInventory(sheet) {
   const entries = new Map();

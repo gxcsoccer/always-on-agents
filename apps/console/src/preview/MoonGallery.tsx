@@ -17,6 +17,7 @@ import {
   Button,
   Composer,
   CommandPalette,
+  DetailPanel,
   Dialog,
   EmptyState,
   Filters,
@@ -556,6 +557,25 @@ function StepsExample() {
     />
   );
 }
+function DetailPanelExample() {
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <Button onClick={() => setOpen(true)}>查看定时工作流详情</Button>
+      {open && (
+        <DetailPanel data-control-case="detail-panel"
+          context="每周核对 always-on-agents、release-tooling 和 client-integration 的发布候选版本，检查默认分支的合并队列、各端回归测试与预发环境的部署回执，再按服务列出生产环境灰度结果、待处理的回滚和未关闭的问题，将报告发回发布协作群并提醒对应仓库的维护者复核"
+          truncateContext
+          focusTitle
+          headline="正在运行"
+          onClose={() => setOpen(false)}
+        >
+          <p>每周五 11:00 检查发布结果。</p>
+        </DetailPanel>
+      )}
+    </>
+  );
+}
 function ControlsSample() {
   const [scope, setScope] = useState("mine");
   return (
@@ -622,6 +642,7 @@ const examples: { id: string; label: string; render: () => ReactNode }[] = [
     ),
   },
   { id: "panel", label: "设置面板", render: () => <SettingsSample /> },
+  { id: "detail-panel", label: "详情栏", render: () => <DetailPanelExample /> },
   { id: "dialog", label: "确认弹窗", render: () => <DialogExample /> },
   { id: "feedback", label: "横幅、菜单与提示", render: () => <FeedbackExample /> },
   {

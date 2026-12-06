@@ -30,6 +30,10 @@
   "sharedControls": {
     "ui/templates.css": [
       {
+        "component": "DetailPanel",
+        "gallery": "detail-panel"
+      },
+      {
         "component": "ListRow",
         "gallery": "controls"
       }
@@ -85,7 +89,7 @@
     "style.css": 477,
     "ui/moon-ui.css": 281,
     "ui/status.css": 11,
-    "ui/templates.css": 51
+    "ui/templates.css": 53
   },
   "routeChrome": {
     "Dialog.Portal": "Hosts the mobile navigation drawer outside the route content.",
