@@ -17,20 +17,11 @@ textarea {
 button {
   border: 0;
   background: transparent;
-  border-radius: var(--aoa-radius-row);
   cursor: pointer;
-  padding: 6px 10px;
+  padding: 0;
 }
-button:hover,
 :root[data-pointer-input] .menu [data-highlighted]:where(:not([aria-current="true"])) {
   background: var(--aoa-hover);
-}
-button:active {
-  background: var(--aoa-selected);
-}
-button:disabled {
-  opacity: 0.5;
-  cursor: default;
 }
 button:focus-visible,
 textarea:focus-visible {
@@ -44,19 +35,6 @@ h1 {
 }
 p {
   line-height: 1.6;
-}
-.primary,
-.send {
-  background: var(--aoa-ink);
-  color: var(--aoa-on-ink);
-}
-.primary:hover {
-  background: var(--aoa-ink);
-  opacity: 0.88;
-}
-.secondary {
-  border: 1px solid var(--aoa-control);
-  background: var(--aoa-panel);
 }
 small,
 .hint {
@@ -194,7 +172,7 @@ small,
   padding-block: 0;
 }
 :is(.nav, .menu-trigger, .side-work button, .menu [role="menuitem"], .sidebar-toggle, .drawer-close):focus-visible {
-  outline: var(--aoa-focus-ring) solid var(--aoa-ink);
+  outline: var(--aoa-focus-ring) solid var(--aoa-focus);
   outline-offset: calc(-1 * var(--aoa-focus-ring));
 }
 @media (forced-colors: active) {
@@ -233,9 +211,6 @@ small,
 .nav > svg {
   flex: none;
   color: var(--aoa-secondary);
-}
-.menu-trigger[data-state="open"] {
-  background: var(--aoa-hover);
 }
 .menu-avatar {
   width: 22px;
@@ -456,17 +431,6 @@ small,
 .quote {
   justify-content: space-between;
 }
-.send {
-  display: grid;
-  place-items: center;
-  width: 32px;
-  height: 32px;
-  padding: 0;
-  border-radius: var(--aoa-radius-pill);
-}
-.send:disabled {
-  opacity: 0.22;
-}
 .hint kbd {
   font: inherit;
 }
@@ -661,7 +625,7 @@ blockquote {
   gap: 8px;
   align-items: center;
 }
-.invite-controls > input {
+.invite-controls .aoa-field {
   width: 100%;
   min-width: 0;
   height: 32px;
@@ -706,7 +670,7 @@ blockquote {
   box-shadow: var(--aoa-shadow-raise);
 }
 .invite-roles input:focus-visible + span,
-.invite-controls > input:focus-visible {
+.invite-controls .aoa-field:focus-visible {
   outline: 2px solid var(--aoa-focus);
   outline-offset: 2px;
 }
@@ -1090,7 +1054,9 @@ blockquote {
   margin-top: 0;
 }
 .report-prose a {
-  color: var(--aoa-accent);
+  overflow-wrap: anywhere;
+  color: var(--aoa-ink);
+  text-decoration: underline;
   text-underline-offset: 3px;
 }
 .report-prose :not(pre) > code {
@@ -1428,7 +1394,7 @@ blockquote {
   .invite-controls {
     grid-template-columns: auto 1fr;
   }
-  .invite-controls > input,
+  .invite-controls > .aoa-field-target,
   .invite-roles {
     grid-column: 1 / -1;
   }

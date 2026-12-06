@@ -7,9 +7,10 @@ import {
   IconDots,
   IconMessages,
   IconWebhook,
-} from "@tabler/icons-react";
+} from "../ui/icons";
 import agentAvatar from "../../../../brand/avatars-blob/png/manbo.png";
 import {
+  Action,
   Badge,
   Banner,
   Button,
@@ -19,6 +20,8 @@ import {
   Filters,
   Glyph,
   IconButton,
+  ListRow,
+  TextLink,
   Menu,
   Message,
   PageHeader,
@@ -26,6 +29,8 @@ import {
   PanelRow,
   PanelValue,
   SearchField,
+  Input,
+  Segment,
   Sidebar,
   SidebarRow,
   Steps,
@@ -549,7 +554,30 @@ function StepsExample() {
     />
   );
 }
+function ControlsSample() {
+  const [scope, setScope] = useState("mine");
+  return (
+    <div className="gallery-controls">
+      <Input data-control-case="controls" aria-label="搜索工作" placeholder="搜索工作" />
+      <Input disabled aria-label="不可编辑的搜索" placeholder="暂不可用" />
+      <Segment data-control-case="controls" label="工作范围" value={scope} onChange={setScope}
+        options={[{ value: "mine", label: "与我有关" }, { value: "all", label: "全部" }]} />
+      <IconButton data-control-case="controls" label="会话" shortcut="⌘K" icon={IconMessages} />
+      <IconButton label="发送" className="aoa-send" icon={IconMessages} />
+      <IconButton disabled label="不可用的上一项" icon={IconMessages} />
+      <Action data-control-case="controls" type="button" onClick={() => setScope("mine")}>重置筛选</Action>
+      <Button data-control-case="controls" variant="primary">接受邀请</Button>
+      <Button disabled>确认</Button>
+      <TextLink data-control-case="controls" standalone href="#controls">查看输入与操作</TextLink>
+      <SidebarRow data-control-case="controls" current label="当前会话" onClick={() => setScope("mine")} />
+      <ListRow data-control-case="controls" title="查看任务" onOpen={() => setScope("all")} />
+      <WorkRows data-control-case="controls" rows={work.slice(0, 1)} empty={null} onOpen={() => setScope("all")} />
+    </div>
+  );
+}
+
 const examples: { id: string; label: string; render: () => ReactNode }[] = [
+  { id: "controls", label: "输入与操作", render: () => <ControlsSample /> },
   { id: "button", label: "按钮", render: () => <ButtonsExample /> },
   {
     id: "badge",

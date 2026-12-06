@@ -51,9 +51,33 @@ test("permits tokenized shorthands, dynamic geometry and accessible system color
 test("checks both branches of inline styles and paint attributes", () => {
   const source =
     'const row = <svg fill="blue" style={{ borderRadius: 3, color: ok ? "#ddd" : "var(--aoa-ink)", zIndex: -1 }} />';
-  assert.equal(issues("sample.tsx", source).length, 4);
+  assert.equal(issues("sample.tsx", source).length, 5);
+  assert.match(issues("sample.tsx", source).join("\n"), /shared icon/);
 });
 
+test("blocks native-control aliases, fake controls, alternate icons and unreadable type", () => {
+  for (const example of [
+    'const Tag="button"; const el=<Tag/>', 'const el=<div role="button"/>', 'const el=<span onClick={go}/>',
+    'createElement("svg")', 'createElement("button")', 'const el=<textarea/>', 'const el=<select/>', 'const el=<summary/>',
+    'import("@tabler/icons-react/dist/icons")', 'import { Circle } from "lucide-react"',
+    'const props={title:"重复"}; const el=<Tabs.Trigger {...props}/>', 'const el=<Glyph stroke={2}/>',
+  ]) assert.ok(issues("route.tsx", example).length, example);
+  for (const decl of ["font-family:Arial", "line-height:17px", "font-size:var(--aoa-space-4)",
+    "opacity:50%", "opacity:var(--muted)", "filter:opacity(50%)", "color:color-mix(in srgb,var(--aoa-ink) 50%,transparent)"])
+    assert.ok(issues("route.css", ".record{" + decl + "}").length, decl);
+  for (const css of ["html button:hover{color:inherit}",":where(button):active{color:inherit}",
+    "button:not(.quiet){border-radius:var(--aoa-radius-row)}","a:hover{color:inherit}","input{}"])
+    assert.ok(issues("route.css",css).length,css);
+  assert.ok(issues("route.tsx", 'const s={opacity:0.5}').length);
+});
+
+test("keeps button states, icon tooltips, and form controls in shared components", () => {
+  for (const sample of ["button{border-radius:var(--aoa-radius-row)}", ".aoa button:hover{background:var(--aoa-hover)}"])
+    assert.match(issues("sample.css", sample).join("\n"), /button reset/);
+  for (const tag of ["button", "input", "a"])
+    assert.match(issues("sample.tsx", "const x = <" + tag + " />").join("\n"), /shared control/);
+  assert.match(issues("sample.tsx", 'const x = <IconButton title="Search"/>').join("\n"), /tooltip/);
+});
 test("agent instructions use the workspace name in text and labels", () => {
   assert.equal(
     issues("sample.tsx", 'const content = <span aria-label="找助手">发给助手</span>').length,
@@ -147,6 +171,8 @@ test("checks every rendered branch of the workspace and top-level entry routes",
     "<ConversationPage><Settings/></ConversationPage>",
     'route?.page === "settings" && <ConversationPage><Chat/></ConversationPage>',
     'route?.page === "github" && <ListPage headline="GitHub"/>',
+    'route?.page === "unregistered" && <FormPage headline="设置"/>',
+    'route?.page?.includes("settings") && <FormPage headline="设置"/>',
   ])
     assert.equal(projectIssues("main.tsx", shell(bypass)).length, 1);
   assert.equal(projectIssues("main.tsx", "function App(){return <Bare/>;}").length, 1);
@@ -170,6 +196,7 @@ test("CLI compares budgets and unmigrated routes with git, including when the re
       readFileSync(join(project, "design/console-style-exceptions.json"), "utf8"),
     );
     config.exceptions = [];
+    config.sharedControls = {};
     config.selectorCounts = { "style.css": 1 };
     const save = () => write("design/console-style-exceptions.json", JSON.stringify(config));
     const app = "apps/console/src/main.tsx",
@@ -230,6 +257,24 @@ test("CLI compares budgets and unmigrated routes with git, including when the re
     assert.match(run().stderr, /route must start/);
     write(app, "function App(){return <FormPage headline='账号'>内容</FormPage>;}");
     assert.equal(run().status, 0);
+    git("add", "apps", "design");
+    git("-c","user.name=Test","-c","user.email=test@example.invalid","-c","commit.gpgsign=false","commit","-qm","approved template sheet");
+    write("apps/console/src/ui/templates.css", ".one{} .two{}");
+    config.selectorCounts["ui/templates.css"] = 2;
+    config.sharedControls["ui/templates.css"] = [{ component: "Input", gallery: "controls" }];
+    save();
+    assert.match(run().stderr, /named shared component/);
+    mkdirSync(join(dir, "apps/console/src/preview"));
+    write("apps/console/src/preview/MoonGallery.tsx", 'const demo = <Input data-control-case="controls" />;');
+    assert.match(run().stderr, /demonstrated shared control/);
+    write("apps/console/src/ui/templates.css", ".one{} .aoa-field:focus-visible{}");
+    assert.equal(run().status, 0);
+    git("add", "apps", "design");
+    git("-c","user.name=Test","-c","user.email=test@example.invalid","-c","commit.gpgsign=false","commit","-qm","reviewed component");
+    write("apps/console/src/ui/templates.css", ".one{} .aoa-field:focus-visible{} .aoa-field .three{}");
+    config.selectorCounts["ui/templates.css"] = 3;
+    save();
+    assert.match(run().stderr, /exceeds merge-base/);
     delete config.routeChrome["p[role=alert]"];
     save();
     assert.match(run().stderr, /shell exemption/);
