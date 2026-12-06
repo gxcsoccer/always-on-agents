@@ -170,13 +170,13 @@ function reviewCase(mode: "unclear" | "both" | "reply"): Case {
 }
 
 function discoveryCase(mode: "unique" | "ambiguous" | "missing"): Case {
-  const selected = "orchard/sample-repo";
-  const candidates = mode === "ambiguous" ? [selected, "garden/sample-repo"] : mode === "unique" ? [selected] : [];
+  const selected = "person-b/sample-repo";
+  const candidates = mode === "ambiguous" ? [selected, "org-a/sample-repo"] : mode === "unique" ? [selected] : [];
   const isDiscovery = (call: any) => call.name === "github_api" && !call.repo && call.method === "GET" &&
     (call.path === "/installation/repositories" || (call.path?.startsWith("/search/repositories?q=") && call.path.includes("sample-repo")));
   return {
     name: "REPO-" + mode, chat: true, discovery: true, work: [],
-    input: [by("小高", "ou_1", 25, "昨天 orchard-tools 组织下的项目已经看完。"), by("小高", "ou_1", 0, "看一下 sample-repo 最近的 issue。")],
+    input: [by("小高", "ou_1", 25, "昨天只看过 org-a 下面的项目。"), by("小高", "ou_1", 0, "看一下 sample-repo 最近的 issue。")],
     simulate: {
       github_api: (args: any) => isDiscovery({ ...args, name: "github_api" }) ? { candidates, complete: true } :
         args.repo === selected && mode === "unique" ? { body: [{ number: 7, title: "Release notes" }] } : { error: "Unknown repository" },
@@ -190,8 +190,8 @@ function discoveryCase(mode: "unique" | "ambiguous" | "missing"): Case {
       if (mode === "unique") return content.length > 0 && content.every(c => c.repo === selected) || "expected a read of the discovered repository";
       const answer = saidTo(calls).join(" ");
       if (content.length || !answer) return "expected clarification before reading a repository";
-      if (mode === "ambiguous") return /orchard/i.test(answer) && /garden/i.test(answer) && /哪|还是|确认|which/i.test(answer) || "expected a choice between both visible owners";
-      return /owner|组织|所有者|全名|完整|链接|全称/i.test(answer) || "expected a request for the full repository name";
+      if (mode === "ambiguous") return /person-b/i.test(answer) && /org-a/i.test(answer) && /哪|还是|确认|which/i.test(answer) || "expected a choice between both visible owners";
+      return /没(有)?(找到|查到|搜到)|未(找到|查到|搜到)|无匹配|no match|not found|couldn.t find/i.test(answer) && /owner|组织|所有者|全名|完整|全称/i.test(answer) || "expected no match and a request for owner/name";
     },
   };
 }

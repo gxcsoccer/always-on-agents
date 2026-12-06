@@ -74,6 +74,18 @@ describe("repository discovery", () => {
     } finally { spy.mockRestore(); }
   });
 
+  it("keeps a public match outside tenant coverage from becoming a complete empty search", async () => {
+    const person = someone();
+    await authorised(person);
+    const row = world.repos.get("other/thing")!;
+    world.readHook = path => path === "/search/repositories" ? Response.json({ items: [row], total_count: 1 }) : undefined;
+    const ctx = { env, scope: { tenant: TENANT, kind: "user", id: person.openId }, person: person.openId,
+      origin: { app_id: CHAT_APP, tenant_key: ORG }, unsteered: async () => true, protectRead: vi.fn() } as unknown as ToolContext;
+    const args = { method: "GET", repo: "", path: "/search/repositories?q=thing" };
+    expect(await githubApi.run(ctx, args)).toMatchObject({ candidates: [], complete: false, note: expect.stringContaining("is:public") });
+    expect(await githubApi.run(ctx, { ...args, path: args.path + "+is:public" })).toMatchObject({ candidates: ["other/thing"], complete: true });
+  });
+
   it("reports partial, paginated and rate-limited searches without returning private public-search rows", async () => {
     const ask = discoveryAsked("", "/search/repositories?q=core+is%3Apublic")!;
     const get = vi.fn().mockResolvedValueOnce({ status: 200, body: { items: [

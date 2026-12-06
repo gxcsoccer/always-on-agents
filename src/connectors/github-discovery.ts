@@ -97,20 +97,28 @@ export async function discoverRepositories(context: ToolContext, ask: Repository
   const entry = chatReadEntry(context);
   const candidates: string[] = [];
   let complete = found.complete;
+  let publicSearchNeeded = false;
   for (const row of found.candidates) {
     const sees = await grant.sees(row.repo, row.id);
     if (sees === "later" || sees === "unreachable") { complete = false; continue; }
-    if (typeof sees !== "object" || sees.account !== found.account || sees.generation !== standing.generation) continue;
+    if (typeof sees !== "object" || sees.account !== found.account || sees.generation !== standing.generation) {
+      if (ask.kind === "search" && row.public) publicSearchNeeded = true;
+      continue;
+    }
     const read = readCondition(name, row.repo, row.id, sees.account, sees.mark);
     const condition = `github|discovery|${encodeURIComponent(scopeName(scope))}|${read}`;
     const holds = await grantHolds(env, scope, condition, sees.generation).catch(() => undefined);
     if (!holds || holds.state === "not_yet") { complete = false; continue; }
     if (holds.state !== "holds" || !await permitsGithubRead(env, "github_api", entry, String(row.id), {
       kind: "personalOAuth", account: String(sees.account), grant: grant.id.toString(), generation: JSON.stringify([sees.generation, sees.mark]),
-    }) || !await discloseGithubRead(env, entry, String(row.id), condition, sees.generation, true)) continue;
+    }) || !await discloseGithubRead(env, entry, String(row.id), condition, sees.generation, true)) {
+      if (ask.kind === "search" && row.public) publicSearchNeeded = true;
+      continue;
+    }
     context.protectRead({ condition, generation: sees.generation });
     candidates.push(row.repo);
   }
   if (await context.unsteered?.() !== true) return stopped;
-  return { scope: "requester-visible tenant installations", candidates: [...new Set(candidates)], complete, rate_limited: found.limited };
+  return { scope: "requester-visible tenant installations", candidates: [...new Set(candidates)], complete: complete && !publicSearchNeeded, rate_limited: found.limited,
+    ...(publicSearchNeeded && { note: "Repeat the name search with is:public to check public matches outside your visible installations." }) };
 }
