@@ -1,9 +1,11 @@
+import { cleanOrphanLink } from "./membership";
 import type { Entry } from "../connectors/declarations";
 import type { ViewerLink } from "../person-identity";
 import { chatEntry, decodeChat, encodeChat, type ChatPerson } from "./types";
 
 /** A new tenant or a new deployment can be read before anyone has created a link. This path never installs schema. */
-export function lookupRecord(sql: SqlStorage, tenant: string, authenticated: Entry): {counterpart: ViewerLink; chat: ChatPerson} | null {
+export function lookupRecord(storage: DurableObjectStorage, tenant: string, authenticated: Entry): {counterpart: ViewerLink; chat: ChatPerson} | null {
+  const sql = storage.sql;
   if (!sql.exec("SELECT 1 FROM sqlite_master WHERE type='table' AND name='person_links'").toArray().length) return null;
   let match: string;
   let key: string;
@@ -21,7 +23,10 @@ export function lookupRecord(sql: SqlStorage, tenant: string, authenticated: Ent
     JOIN web_accounts a ON a.person=l.web JOIN web_members m ON m.sub=a.sub AND m.tenant=l.tenant
     JOIN feishu_apps f ON f.app_id=json_extract(l.chat,'$[0]') AND f.tenant=l.tenant
     WHERE l.tenant=? AND l.chat IS NOT NULL AND ${match}`,tenant,key).toArray()[0];
-  if (!row) return null;
+  if (!row) {
+    cleanOrphanLink(storage, tenant, authenticated.issuer === "web" ? "web" : "chat", key, "lookup");
+    return null;
+  }
   const chat=decodeChat(row.chat);
   const entry=authenticated.issuer==="web" ? chatEntry(chat) : {issuer:"web",realm:tenant,subject:row.web};
   return {counterpart:{entry,generation:row.generation},chat};

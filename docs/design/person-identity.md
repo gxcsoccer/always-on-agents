@@ -100,6 +100,8 @@ Either entry can unlink after authenticating there, without access to the other 
 
 An agent admin can see every active link in their tenant, including who is linked, when it was established and the two entry kinds. They may remove any link in that tenant. At removal recheck current admin standing, record the actor and reason, and bump the generation. Link management confers no ability to create a link for someone or read their private messages.
 
+Removing workspace membership clears that tenant’s web connector-admin entry, identity link, pending attempts, sealed proof and reconnect marker. Membership removal has its own audit action. A historical orphan is removed only after confirming that the tenant’s populated membership directory excludes the web identity. The upgrade sweep records a system audit and can retry after interruption. Lookup, a conflicting claim and a verified new invitation or owner claim also clear stale state. Automatic cleanup sends no admin-removal notice.
+
 Audit every link, unlink and forced removal with opaque audit references, actor entry kind, agent, action, outcome, time and generation under existing retention. After each committed link or unlink, send a private notice to both entries with an unlink action. It acts on that generation and is idempotent if the link has already ended. It cannot remove a later pairing. Audit readers see administrative events without access to codes, conversation bodies, memory contents or grant credentials.
 
 | Stage | Acceptance before expanding rollout |

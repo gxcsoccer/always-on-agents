@@ -1,5 +1,6 @@
 import { timerDetailRef } from "./timer-console-index";
 import { IdentityTokenKeys } from "./person-links/oauth-keys";
+import { migrateMembership } from "./person-links/membership";
 import { IdentityRenewal } from "./person-links/oauth-refresh";
 import { canManageRole } from "./web/member-types";
 import { recordVerifiedOrganization } from "./person-links/oauth-installation";
@@ -258,7 +259,6 @@ export class Registry extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     ctx.storage.sql.exec(WEB_SCHEMA);
-    PersonLinks.migrateMembership(ctx.storage);
     if (!ctx.storage.sql.exec("SELECT 1 FROM pragma_table_info('web_members') WHERE name='grant_id'").toArray().length)
       ctx.storage.sql.exec("ALTER TABLE web_members ADD COLUMN grant_id TEXT");
     ctx.storage.sql.exec(`
@@ -413,6 +413,7 @@ export class Registry extends DurableObject<Env> {
     this.#addColumn("chat_link_invitations", "press TEXT");
     this.#addColumn("chat_link_invitations", "repo_id INTEGER");
     // Which binding of an account to a person a note is of: a later note of the same account and person is another one.
+    migrateMembership(ctx.storage);
     this.#addColumn("github_people", "binding TEXT");
     // And under which giving of the person's authorisation, by their grant's own count of them, it was made.
     this.#addColumn("github_people", "generation INTEGER");
@@ -1060,11 +1061,11 @@ export class Registry extends DurableObject<Env> {
   async lookupViewerLink(tenant: string, authenticated: Entry): Promise<ViewerLink | null> {
     if (!linkingEnabled(this.env, tenant)) return null;
     const sql = this.ctx.storage.sql;
-    const before = lookupRecord(sql, tenant, authenticated);
+    const before = lookupRecord(this.ctx.storage, tenant, authenticated);
     if (!before || !await this.#renew.current(tenant,before.counterpart.generation)) return null;
     const credential=credentialCurrent(sql,tenant,before.counterpart.generation);
     if (!credential || (credential==="code" && !await liveChatName(this.env, before.chat))) return null;
-    const current = lookupRecord(sql, tenant, authenticated);
+    const current = lookupRecord(this.ctx.storage, tenant, authenticated);
     return current?.counterpart.generation === before.counterpart.generation && credentialCurrent(sql,tenant,current.counterpart.generation) ? current.counterpart : null;
   }
 
@@ -1115,7 +1116,8 @@ export class Registry extends DurableObject<Env> {
   }
 
   async acceptWebOwner(session: string, invite: string) {
-    return claimOwner(this.ctx.storage, await digest(session), await digest(invite));
+    return claimOwner(this.ctx.storage, await digest(session), await digest(invite),
+      (tenant,sub)=>{ PersonLinks.forgetMembership(this.ctx.storage,tenant,sub,{kind:"system",id:"owner_claim"}); });
   }
 
   async closeWebSession(session: string) {

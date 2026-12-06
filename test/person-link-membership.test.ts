@@ -1,11 +1,12 @@
 import { env } from "cloudflare:workers";
 import { runInDurableObject } from "cloudflare:test";
+import { migrateMembership } from "../src/person-links/membership";
 import { Registry } from "../src/registry";
 import type { Env } from "../src/env";
 import { PersonLinks } from "../src/person-links/store";
 import { afterEach, expect, it, vi } from "vitest";
 import { browser, dbRows, identityPath, oauthFixture } from "./person-link-fixture";
-import { member, reg, request } from "./web-session";
+import { invite, member, reg, request } from "./web-session";
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -53,6 +54,9 @@ it("removes only the departed member's credentials and pending attempts, includi
   const current = directory.entries.find((item: any) => item.email === email).id;
   await dbRows("CREATE TABLE IF NOT EXISTS person_oauth_relink(tenant TEXT NOT NULL,web TEXT NOT NULL,PRIMARY KEY(tenant,web))");
   await dbRows("INSERT INTO person_oauth_relink VALUES (?,?)",tenant,me);
+  await reg().setConnectorAdmins(tenant,[
+    {issuer:"web",realm:tenant,subject:me},{issuer:"feishu",realm:"fixture",subject:"independent"},
+  ]);
   const removed = await request(
     "web/agents/" + tenant + "/members",
     { action: "remove", id: current },
@@ -67,10 +71,12 @@ it("removes only the departed member's credentials and pending attempts, includi
     "person_oauth_relink",
   ])
     expect(await dbRows(`SELECT 1 FROM ${table} WHERE tenant=? AND web=?`, tenant, me)).toEqual([]);
-  expect(await dbRows("SELECT actor_kind,actor_ref FROM person_link_audit WHERE tenant=? AND action='removed'",tenant))
+  expect(await dbRows("SELECT actor_kind,actor_ref FROM person_link_audit WHERE tenant=? AND action='membership_removed'",tenant))
     .toEqual([{actor_kind:"web",actor_ref:owner.entry.subject}]);
+  expect(await dbRows("SELECT issuer,subject FROM connector_admins WHERE tenant=?",tenant))
+    .toEqual([{issuer:"feishu",subject:"independent"}]);
   const notices = await dbRows<{ target: string }>(
-    "SELECT target FROM person_link_notices WHERE tenant=? AND text LIKE '%管理员已解除%'",
+    "SELECT target FROM person_link_notices WHERE tenant=? AND text LIKE '%工作台成员身份已移除%'",
     tenant,
   );
   expect(notices.map((n) => n.target).sort()).toEqual(
@@ -93,6 +99,9 @@ it("removes only the departed member's credentials and pending attempts, includi
   await dbRows("DELETE FROM web_members WHERE tenant=? AND sub=?", otherTenant, sub);
   await join(otherTenant);
   expect(await other()).toBeNull();
+  expect(await dbRows("SELECT actor_kind,actor_ref FROM person_link_audit WHERE tenant=? AND action='membership_removed'",otherTenant))
+    .toEqual([{actor_kind:"system",actor_ref:"membership"}]);
+  expect(await dbRows("SELECT 1 FROM person_link_notices WHERE tenant=? AND (text LIKE '%管理员已解除%' OR text LIKE '%成员身份已移除%')",otherTenant)).toEqual([]);
   expect((await request(identityPath(otherTenant), undefined, otherOwner.cookie)).status).toBe(200);
 });
 
@@ -150,12 +159,53 @@ it("hides historical orphans immediately and erases their credentials and attemp
     expect(links.list(other,0).body).toMatchObject({links:[{chat_label:"Test colleague"}]});
     expect(sql.exec("SELECT 1 FROM person_oauth_credentials WHERE tenant=? AND sealed<>''",tenant).toArray()).toHaveLength(1);
     expect(sql.exec("SELECT 1 FROM person_oauth_attempts WHERE tenant=?",tenant).toArray()).toHaveLength(1);
+    sql.exec("CREATE TABLE IF NOT EXISTS registry_migrations(name TEXT PRIMARY KEY)");
     sql.exec("DELETE FROM registry_migrations WHERE name='person_link_membership'");
+    // Other tenants have members, but this tenant's directory is empty: retain all of its proofs.
+    migrateMembership(ctx.storage);
+    expect(sql.exec("SELECT 1 FROM person_oauth_credentials WHERE tenant=?",tenant).toArray()).toHaveLength(1);
+    expect(sql.exec("SELECT 1 FROM registry_migrations WHERE name='person_link_membership'").toArray()).toEqual([]);
+    sql.exec("INSERT INTO web_members(tenant,sub,role) VALUES (?,?,'owner')",tenant,survivor.sub);
+    // A missing membership source and a failed audit both leave the cleanup marker unset.
+    sql.exec("ALTER TABLE web_members RENAME TO membership_backup");
+    try { migrateMembership(ctx.storage); } finally { sql.exec("ALTER TABLE membership_backup RENAME TO web_members"); }
+    expect(sql.exec("SELECT 1 FROM person_oauth_credentials WHERE tenant=?",tenant).toArray()).toHaveLength(1);
+    sql.exec("CREATE TRIGGER fail_sweep BEFORE INSERT ON person_link_audit WHEN NEW.actor_ref='sweep' BEGIN SELECT RAISE(ABORT,'test audit failure'); END");
+    migrateMembership(ctx.storage);
+    expect(sql.exec("SELECT 1 FROM person_oauth_credentials WHERE tenant=?",tenant).toArray()).toHaveLength(1);
+    expect(sql.exec("SELECT 1 FROM registry_migrations WHERE name='person_link_membership'").toArray()).toEqual([]);
+    sql.exec("DROP TRIGGER fail_sweep");
     const off={...env,PERSON_IDENTITY_LINKING:""} as unknown as Env;
     new Registry(ctx,off);
     for(const table of ["person_links","person_link_attempts","person_oauth_attempts","person_oauth_credentials","person_oauth_relink"])
       expect(sql.exec(`SELECT 1 FROM ${table} WHERE tenant=?`,tenant).toArray()).toEqual([]);
     new Registry(ctx,off);
+    expect(sql.exec("SELECT actor_kind,actor_ref FROM person_link_audit WHERE tenant=? AND action='orphaned_membership'",tenant).toArray())
+      .toEqual([{actor_kind:"system",actor_ref:"sweep"},{actor_kind:"system",actor_ref:"sweep"}]);
     expect(sql.exec("SELECT 1 FROM person_oauth_credentials WHERE tenant=? AND sealed<>''",other).toArray()).toHaveLength(1);
   });
+});
+
+
+it.each(["lookup","conflict","owner"] as const)("erases a historical orphan on %s and leaves an audit record",async path=>{
+  const tenant="identity-orphan-"+path, f=await browser(tenant);
+  const who={app:"cli_orphan_"+path,org:"fixture",subject:"ou_stale"};
+  await reg().setFeishuApp(tenant,{app_id:who.app,app_secret:"fixture",transport:"long_connection"});
+  await oauthFixture(tenant,f.cookie,who);
+  await dbRows("DELETE FROM web_members WHERE tenant=? AND sub=?",tenant,f.sub);
+  if(path==="owner"){
+    const invitation=await invite(tenant,f.email);
+    expect((await request("web/invitations/accept",{invite:invitation},f.cookie)).status).toBe(200);
+  } else {
+    await dbRows("INSERT INTO web_members(tenant,sub,role) VALUES (?,'remaining-owner','owner')",tenant);
+    if(path==="lookup") expect(await reg().lookupViewerLink(tenant,f.entry)).toBeNull();
+    else await runInDurableObject(reg(),(_,ctx)=>{
+      const links=new PersonLinks(ctx.storage);
+      expect(links.oauthConflict(tenant,"new-web",JSON.stringify([who.app,who.org,who.subject]))).toBe(false);
+    });
+  }
+  expect(await dbRows("SELECT 1 FROM person_oauth_credentials WHERE tenant=?",tenant)).toEqual([]);
+  expect(await dbRows("SELECT actor_kind,actor_ref,action FROM person_link_audit WHERE tenant=? AND action IN ('membership_removed','orphaned_membership')",tenant))
+    .toEqual([{actor_kind:"system",actor_ref:path==="owner"?"owner_claim":path,action:path==="owner"?"membership_removed":"orphaned_membership"}]);
+  expect(await dbRows("SELECT 1 FROM person_link_notices WHERE tenant=? AND text LIKE '%管理员已解除%'",tenant)).toEqual([]);
 });

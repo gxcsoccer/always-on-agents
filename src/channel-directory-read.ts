@@ -96,7 +96,7 @@ export class DirectoryReads {
       person = entryKey(primary.entry);
     // A stored counterpart can nominate a pilot seat. It acquires no read privileges until the provider confirms it.
     const stored = () =>
-      web && linkingEnabled(this.env, tenant) ? lookupRecord(this.index.sql, tenant, primary.entry!) : null;
+      web && linkingEnabled(this.env, tenant) ? lookupRecord(this.index.storage, tenant, primary.entry!) : null;
     const before = stored(),
       tentative = { entry: primary.entry, linked: before?.counterpart };
     const seat = pilot.viewers.find((v) => ownedBy(tentative, v));
@@ -114,7 +114,7 @@ export class DirectoryReads {
     // Routing two enrolled entry forms to one rate bucket grants no counterpart access to Bearer.
     const recorded =
       before ??
-      (linkingEnabled(this.env, tenant) ? lookupRecord(this.index.sql, tenant, primary.entry) : null);
+      (linkingEnabled(this.env, tenant) ? lookupRecord(this.index.storage, tenant, primary.entry) : null);
     const sharedSeat =
       pilot.viewers.find((v) => ownedBy({ entry: primary.entry, linked: recorded?.counterpart }, v)) ?? seat;
     const seatId = entryKey(sharedSeat);

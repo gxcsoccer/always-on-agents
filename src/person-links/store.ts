@@ -1,3 +1,4 @@
+import { cleanOrphanLink, eraseIdentityRows } from "./membership";
 import { credentialCurrent } from "./lookup-record";
 import type { Entry } from "../connectors/declarations";
 import type { WebIdentityResponse } from "../person-identity";
@@ -338,11 +339,12 @@ export class PersonLinks {
         this.notice(crypto.randomUUID(), tenant, target, text);
     }
   }
-  private notifyBoth(link: Link, seq: number, action: "linked" | "unlinked" | "removed" | "suspended", oauth = false) {
+  private notifyBoth(link: Link, seq: number, action: "linked" | "unlinked" | "removed" | "membership_removed" | "suspended", oauth = false) {
     if(action==="suspended") {
       this.notice("identity:"+seq+":web",link.tenant,link.web,"身份关联已暂停。请在账号设置中点「重新关联」。");
       return;
     }
+    if (action === "membership_removed") return;
     const what =
       action === "linked"
         ? "网页与飞书身份已关联。"
@@ -392,6 +394,7 @@ export class PersonLinks {
         !this.chatMember(tenant, verified)
       )
         return problem(409, "not_confirmed");
+      cleanOrphanLink(this.storage,tenant,"chat",a.chat,"conflict");
       if (current || this.first("SELECT 1 FROM person_links WHERE tenant=? AND chat=?", tenant, a.chat))
         return problem(409, "already_linked");
       const key = this.personKey(tenant, who.person);
@@ -416,6 +419,7 @@ export class PersonLinks {
   }
 
   oauthConflict(tenant:string, web:string, chat:string) {
+    cleanOrphanLink(this.storage,tenant,"chat",chat,"conflict");
     return !!this.first("SELECT 1 FROM person_links WHERE tenant=? AND chat IS NOT NULL AND ((web=? AND chat<>?) OR (chat=? AND web<>?))",
       tenant,web,chat,chat,web);
   }
@@ -443,42 +447,19 @@ export class PersonLinks {
     this.unlink(link,"system","identity","suspended");
   }
 
-  /** Remove historical rows once, including unfinished proofs belonging to a person with no link. */
-  static migrateMembership(storage: DurableObjectStorage) {
-    const sql = storage.sql;
-    sql.exec("CREATE TABLE IF NOT EXISTS registry_migrations (name TEXT PRIMARY KEY)");
-    const migrated = sql.exec("SELECT 1 FROM registry_migrations WHERE name='person_link_membership'").toArray().length;
-    if (migrated) return;
-    storage.transactionSync(() => {
-      for (const table of ["person_links","person_link_attempts","person_oauth_attempts","person_oauth_credentials","person_oauth_relink"]) {
-        if (!sql.exec("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",table).toArray().length) continue;
-        sql.exec(`DELETE FROM ${table} WHERE NOT EXISTS (
-          SELECT 1 FROM web_accounts a JOIN web_members m ON m.sub=a.sub
-          WHERE a.person=${table}.web AND m.tenant=${table}.tenant)`);
-      }
-      sql.exec("INSERT INTO registry_migrations VALUES ('person_link_membership')");
-    });
-  }
-
   /** The caller holds the Registry membership transaction. Check existing schema even when the pilot is disabled. */
   static forgetMembership(storage: DurableObjectStorage, tenant: string, sub: string, actor: {kind:"web"|"system"; id:string}) {
     const sql=storage.sql;
-    if (!sql.exec("SELECT 1 FROM sqlite_master WHERE name='person_links'").toArray().length) return false;
     const web=sql.exec<{person:string}>("SELECT person FROM web_accounts WHERE sub=?",sub).toArray()[0]?.person;
     if (!web) return false;
-    const links=new PersonLinks(storage);
-    const link=links.byWeb(tenant,web);
-    if (link) links.unlink(link,actor.kind,actor.id,"removed");
-    sql.exec("DELETE FROM person_link_attempts WHERE tenant=? AND web=?",tenant,web);
-    sql.exec("DELETE FROM person_links WHERE tenant=? AND web=?",tenant,web);
-    for (const table of ["person_oauth_attempts","person_oauth_credentials","person_oauth_relink"]) {
-      if(sql.exec("SELECT 1 FROM sqlite_master WHERE name=?",table).toArray().length)
-        sql.exec(`DELETE FROM ${table} WHERE tenant=? AND web=?`,tenant,web);
-    }
+    const links=sql.exec("SELECT 1 FROM sqlite_master WHERE name='person_links'").toArray().length ? new PersonLinks(storage) : null;
+    const link=links?.byWeb(tenant,web);
+    if (link) links!.unlink(link,actor.kind,actor.id,"membership_removed");
+    eraseIdentityRows(sql,tenant,web);
     return !!link;
   }
 
-  private unlink(link: Link, actorKind: "web" | "feishu" | "system", actor: string, action: "unlinked" | "removed" | "suspended") {
+  private unlink(link: Link, actorKind: "web" | "feishu" | "system", actor: string, action: "unlinked" | "removed" | "membership_removed" | "suspended") {
     const next = this.audit(link.tenant, link.person_key, actorKind, actor, action, link.generation);
     this.sql.exec(
       "UPDATE person_links SET handle=NULL,chat=NULL,name=NULL,generation=? WHERE tenant=? AND generation=?",
@@ -492,7 +473,11 @@ export class PersonLinks {
       link.web,
       link.chat,
     );
-    this.notifyBoth(link, next, action);
+    if (action === "membership_removed" && actorKind === "web") {
+      const text="工作台成员身份已移除，网页与飞书的关联已解除。";
+      this.notice("identity:"+next+":web",link.tenant,link.web,text);
+      this.notice("identity:"+next+":chat",link.tenant,link.chat!,text);
+    } else this.notifyBoth(link, next, action);
   }
   canManage(tenant: string, who: WebPerson, checkedGeneration?: number) {
     const registered = (entry: Entry) =>
@@ -679,6 +664,7 @@ export class PersonLinks {
         return;
       }
       if (command.kind === "unlink") {
+        cleanOrphanLink(this.storage,tenant,"chat",target,"lookup");
         const link = this.first<Link>(
           "SELECT * FROM person_links WHERE tenant=? AND chat=? AND generation=?",
           tenant,
@@ -690,6 +676,7 @@ export class PersonLinks {
         return;
       }
       if (command.kind === "claim" || command.kind === "invalid") {
+        if (command.kind === "claim") cleanOrphanLink(this.storage,tenant,"chat",target,"conflict");
         if (
           this.first(
             "SELECT 1 FROM person_link_attempts WHERE tenant=? AND chat=? AND state IN ('claimed_dm','confirmed_dm') AND expires>?",
