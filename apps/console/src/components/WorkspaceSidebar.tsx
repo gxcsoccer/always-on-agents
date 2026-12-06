@@ -30,6 +30,7 @@ import {
 } from "../workspace";
 
 import type { RecentPlaces } from "../../../../src/channel-directory-types";
+import type { WorkCapability } from "../use-missing-work-capability";
 import type { WorkSummary } from "../work";
 import { DirectoryNotice, DirectoryScope, type DirectoryRead } from "../PlaceDirectory";
 
@@ -57,6 +58,7 @@ export function WorkspaceSidebar({
   searchOpen,
   onSearchOpenChange,
   searchReadStatus,
+  workDirectory,
   expired = ignoreExpiry,
   expand,
   navigate,
@@ -81,6 +83,7 @@ export function WorkspaceSidebar({
   toggle?: ReactNode;
   searchOpen?: boolean;
   searchReadStatus?: string;
+  workDirectory?: WorkCapability;
   expired?: () => void;
   onSearchOpenChange?: (open: boolean) => void;
   expand: () => void;
@@ -106,7 +109,7 @@ export function WorkspaceSidebar({
   // A deep-linked room can be outside the recent page. Its verified channel still has a rail destination.
   if (activeChannel && activeChannel !== "web" && !channels.some(group => group.id === activeChannel)) {
     const name = workspaceChannelName(agent, activeChannel);
-    if (matches(name)) channels.push({ id: activeChannel, name, rooms: [] });
+    channels.push({ id: activeChannel, name, rooms: [] });
   }
   const pickerLabel = "切换工作台，" + (agent?.name ?? "我的 agent");
   const picker = viewer.agents.length > 0 && (
@@ -166,7 +169,7 @@ export function WorkspaceSidebar({
   const header = (
     <>
       {picker}
-      {agent && <WorkspaceSearch agent={agent} viewer={viewer.email} rooms={rooms} works={works} compact={compact}
+      {agent && <WorkspaceSearch workDirectory={workDirectory} agent={agent} viewer={viewer.email} rooms={rooms} works={works} compact={compact}
         open={searchOpen} change={onSearchOpenChange} readStatus={searchReadStatus} expired={expired} navigate={navigate} />}
       {toggle}
     </>

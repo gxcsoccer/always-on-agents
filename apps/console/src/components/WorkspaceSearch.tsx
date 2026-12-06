@@ -5,6 +5,7 @@ import { placePath, useDirectoryPage } from "../PlaceDirectory";
 import { CommandPalette, IconButton, TextLink, type CommandGroup } from "../ui";
 import { IconBrandGithub, IconFolder, IconMessages, IconSearch, IconWebhook, IconWorld } from "../ui/icons";
 import { workspaceRooms, type Agent, type WorkspaceRoom } from "../workspace";
+import type { WorkCapability } from "../use-missing-work-capability";
 import type { WorkSummary } from "../work";
 
 type WorkHit = { work: DirectoryWork; cursor: string };
@@ -12,8 +13,9 @@ type WorkSearch = { term: string; hits: WorkHit[]; partial: boolean };
 
 const channelIcons = { github: IconBrandGithub, webhook: IconWebhook, web: IconWorld };
 
-export function WorkspaceSearch({ agent, viewer, rooms, works, open, change, readStatus, expired, compact, navigate }: {
+export function WorkspaceSearch({ agent, viewer, rooms, works, open, change, readStatus, workDirectory, expired, compact, navigate }: {
   agent: Agent; viewer: string; rooms: WorkspaceRoom[]; works: WorkSummary[]; compact: boolean;
+  workDirectory?: WorkCapability;
   open?: boolean; change?: (value: boolean) => void; readStatus?: string;
   expired: () => void; navigate: (path: string) => void;
 }) {
@@ -31,8 +33,11 @@ export function WorkspaceSearch({ agent, viewer, rooms, works, open, change, rea
   const places = useDirectoryPage<PlaceSearch>(viewer, searching
     ? root + "/places?" + new URLSearchParams({view: "search", q: term}) : null, expired);
   const [workSearch, setWorkSearch] = useState<WorkSearch>();
+  const missingDirectory = workDirectory?.missing;
+  const markMissing = workDirectory?.markMissing;
   useEffect(() => {
     if (!searching) { setWorkSearch(undefined); return; }
+    if (missingDirectory) { setWorkSearch({ term, hits: [], partial: false }); return; }
     const controller = new AbortController();
     async function read() {
       const hits: WorkHit[] = [];
@@ -59,12 +64,14 @@ export function WorkspaceSearch({ agent, viewer, rooms, works, open, change, rea
         if (controller.signal.aborted) return;
         if (error instanceof ApiError && error.status === 401) { expired(); return; }
         // The private work feed remains the supported search scope on pre-directory servers.
-        setWorkSearch({ term, hits: [], partial: !(error instanceof ApiError && error.status === 404 && !cursor)});
+        const unsupported = error instanceof ApiError && error.status === 404 && !cursor;
+        if (unsupported) markMissing?.();
+        setWorkSearch({ term, hits: [], partial: !unsupported });
       }
     }
     void read();
     return () => controller.abort();
-  }, [root, term, searching, expired]);
+  }, [root, term, searching, expired, missingDirectory, markMissing]);
   const fromServer = workspaceRooms(agent, places.data?.items ?? [], id => placePath(base, undefined, id));
   const candidates = [...rooms, ...fromServer].map(room => ({
     id: room.path, title: room.name, detail: room.channelName,

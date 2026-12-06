@@ -4,7 +4,7 @@ import { issueRunOutcomes, type Page, type WorkSummary as DirectoryWork } from "
 import { DirectoryRetry, useDirectoryPage } from "./PlaceDirectory";
 import { RunDetails } from "./RunDetails";
 import { isFinishedWork, useWorkFeed } from "./WorkFeed";
-import { useMissingWorkCapability } from "./use-missing-work-capability";
+import type { WorkCapability } from "./use-missing-work-capability";
 import { runStatus, sameRun, type RunTarget } from "./run-status";
 import { Action, Button, EmptyState, ListRow, TabList, type Attention } from "./ui";
 import { attentionFor, timeOf, WORK_PAGE_SIZE, type WorkSummary } from "./work";
@@ -92,6 +92,7 @@ export function useWorkList({
   agent,
   channels,
   capability,
+  workDirectory,
   viewer,
   params,
   page,
@@ -101,6 +102,7 @@ export function useWorkList({
 }: {
   agent?: string;
   channels: Agent["chat_channels"];
+  workDirectory: WorkCapability;
   capability: "pending" | "available" | "missing";
   viewer?: string;
   params: URLSearchParams;
@@ -121,7 +123,7 @@ export function useWorkList({
   const [verifiedDirectory, setVerifiedDirectory] = useState<string>();
   const [refusal, setRefusal] = useState<{ identity: string; path: string; until: number }>();
   const [lastCount, setLastCount] = useState<{ identity: string; at: number; value: number | string }>();
-  const { missing, markMissing } = useMissingWorkCapability(viewer, agent);
+  const { missing, markMissing } = workDirectory;
   const knownMissing = missing && !cursor;
   const needsCapability = filter !== "all" && !cursor && verifiedDirectory !== identity;
   const probe = needsCapability && capability === "missing";

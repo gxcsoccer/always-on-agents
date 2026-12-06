@@ -4,6 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { useWorkList } from "../src/WorksList";
 import { ListPage } from "../src/ui";
 import { useDirectoryPage } from "../src/PlaceDirectory";
+import { useMissingWorkCapability } from "../src/use-missing-work-capability";
 import { useWorkBadge } from "../src/use-work-badge";
 import { WORK_PAGE_SIZE, type WorkSummary } from "../src/work";
 
@@ -52,7 +53,9 @@ function Works({ query, viewer, rows, capability = "available" }: {
   query: string; viewer: string; rows?: WorkSummary[]; capability?: "available" | "pending" | "missing";
 }) {
   const params = new URLSearchParams(query);
+  const workDirectory = useMissingWorkCapability(viewer, "acme");
   const page = useWorkList({
+    workDirectory,
     agent: "acme",
     capability,
     channels: [{ id: "feishu", display_name: "工作消息" }],
@@ -376,7 +379,8 @@ it("remembers a missing root work directory across visits and filters only withi
   const visit = (agent: string | undefined, viewer: string | undefined, query = "") =>
     act(() => root.render(<DirectoryVisit agent={agent} viewer={viewer} query={query} />));
   function DirectoryVisit({ agent, viewer, query }: { agent?: string; viewer?: string; query: string }) {
-    const list = useWorkList({ agent, viewer, params: new URLSearchParams(query), channels: [], capability: "missing",
+    const workDirectory = useMissingWorkCapability(viewer, agent);
+    const list = useWorkList({ workDirectory, agent, viewer, params: new URLSearchParams(query), channels: [], capability: "missing",
       page: 0, expired, navigate, legacy });
     return <>{list.content}</>;
   }
