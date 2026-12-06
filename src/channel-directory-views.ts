@@ -116,8 +116,9 @@ export async function directoryView({
       else if (recent) index.recordRecentUnknown(tenant, person, viewer.linked?.entry, gen, a.place);
     }
     if (!visible) {
+      // Another member can change the revision while this viewer's own participation stays the same.
       if (
-        live?.revision === a.revision &&
+        live &&
         a.channel === "feishu_group" &&
         proof.visibility === false &&
         live.activity === a.activity

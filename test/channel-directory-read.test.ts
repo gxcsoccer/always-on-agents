@@ -975,24 +975,79 @@ it.each(["large", "absent"] as const)(
   15000,
 );
 
+it("records the viewer's definitive denial when a third party joins during the group's live proof", async () => {
+  await seen("oc_hidden", member, 300);
+  await seen("oc_a", member, 200);
+  await seen("oc_b", member, 100);
+  const calls: string[] = [];
+  let joins = 0;
+  provider(
+    async (url) => {
+      if (!url.pathname.includes("/oc_hidden/")) return members(2);
+      await env.REGISTRY.getByName("global").directoryMembership(
+        group("oc_hidden"),
+        realm,
+        "joined",
+        ["ou_joiner_" + ++joins],
+        Date.now(),
+      );
+      return yes({ items: [], has_more: false });
+    },
+    calls,
+    (url) =>
+      url.pathname.endsWith("/is_in_chat")
+        ? yes({ is_in_chat: true })
+        : yes({ external: false, tenant_key: org, name: "群-" + url.pathname.split("/").at(-1) }),
+  );
+  const recent = () => get("places?view=recent");
+  const first = await (await recent()).json<RecentPlaces>();
+  expect(first.channels[0].items.map((row) => row.name)).toEqual(["群-oc_a"]);
+  calls.length = 0;
+  const stable = await (await recent()).text();
+  expect((JSON.parse(stable) as RecentPlaces).channels[0].items.map((row) => row.name)).toEqual([
+    "群-oc_a",
+    "群-oc_b",
+  ]);
+  expect(await (await recent()).text()).toBe(stable);
+  expect(joins).toBe(1);
+  expect(calls.some((path) => path.includes("oc_hidden"))).toBe(false);
+}, 15000);
+
 it.each(["recent", "search"])(
-  "discards the entire %s view when the linked identity is unlinked during group proof",
+  "discards the entire %s view if the link is removed at the final identity check",
   async (view) => {
     await reg.setConnectorAdmins(tenant, []);
     const cookie = await directoryWebSession(true);
     await dm(web);
     await seen("oc_unlinked");
-    const outcomes: number[] = [];
-    provider(async () => {
-      const result = await env.REGISTRY.getByName("global").personLinkWeb(tenant, token, {
-        kind: "unlink", generation: 1,
-      });
-      outcomes.push(result.status);
+    const events: string[] = [];
+    provider(() => {
+      events.push("group members");
       return members(2);
     });
-    const result = await get("places?view=" + view, cookie, true);
-    expect(outcomes).toEqual([200]);
-    expect([result.status, await result.text()]).toEqual([404, '{"error":"unavailable"}']);
+    await runInDurableObject(reg, (instance) => {
+      const proto: typeof instance = Object.getPrototypeOf(instance);
+      const hasWebMember = proto.hasWebMember;
+      vi.spyOn(proto, "hasWebMember").mockImplementationOnce(async function (
+        this: typeof instance,
+        tenantId,
+        person,
+      ) {
+        const stillMember = await hasWebMember.call(this, tenantId, person);
+        const unlink = await this.personLinkWeb(tenant, token, { kind: "unlink", generation: 1 });
+        events.push("final identity check / unlink " + unlink.status);
+        return stillMember;
+      });
+    });
+    try {
+      const result = await get("places?view=" + view, cookie, true);
+      expect(events).toEqual(["group members", "final identity check / unlink 200"]);
+      expect([result.status, await result.text()]).toEqual([404, '{"error":"unavailable"}']);
+    } finally {
+      await runInDurableObject(reg, () => {
+        vi.restoreAllMocks();
+      });
+    }
   },
 );
 
