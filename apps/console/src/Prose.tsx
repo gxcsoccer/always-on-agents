@@ -50,11 +50,6 @@ const components: Components = {
   pre: ({ children }) => <CodeBlock>{children}</CodeBlock>,
   // Reading a report never fetches resources named inside it. Links open only
   // when the reader follows an explicit web address.
-  pre: ({ children }) => (
-    <pre role="region" tabIndex={0} aria-label="代码块">
-      {children}
-    </pre>
-  ),
   img: ({ alt }) => alt || null,
   a: ({ href, children }) =>
     href && /^https?:\/\//i.test(href) ? (
