@@ -18,7 +18,10 @@ import {
 import { Button, DetailPanel, Dialog, RecordRow, StatusWord, TextLink } from "./ui";
 import { submitTimerRepositoryAction, timerRepositoryAction } from "./workflow-feed";
 
+export type TimerFeedback = { role: "alert" | "status"; message: string };
 type Props = {
+  feedback?: TimerFeedback;
+  inform: (feedback?: TimerFeedback) => void;
   agent: string;
   timer: TimerDetail;
   params: URLSearchParams;
@@ -37,10 +40,11 @@ function RepositoryAction({
   refresh,
   invalidate,
   onExpired,
-  onReceipt,
-}: Pick<Props, "agent" | "timer" | "refresh" | "invalidate" | "onExpired"> & {
+  inform,
+  place,
+}: Pick<Props, "agent" | "timer" | "refresh" | "invalidate" | "onExpired" | "inform"> & {
   repo: TimerRepository;
-  onReceipt: (msg: string) => void;
+  place?: string;
 }) {
   const action = timerRepositoryAction(repo);
   const request = useRef<AbortController | null>(null);
@@ -67,6 +71,7 @@ function RepositoryAction({
     const controller = new AbortController();
     request.current = controller;
     setBusy(true);
+    inform();
     setError("");
     try {
       const result = await submitTimerRepositoryAction(
@@ -81,16 +86,23 @@ function RepositoryAction({
         const message =
           result === "resumed"
             ? "已恢复这个仓库的读取。"
-            : "已请求发送新的确认。送达后，请在原会话回复。";
+            : "已请求发送新的确认。送达后，请在" + (place ?? "原会话") + "回复。";
         setReceipt(message);
-        onReceipt(message);
+        inform({ role: "status", message });
         refresh();
       }
     } catch (e) {
       if (controller.signal.aborted) return;
       if (e instanceof ApiError && e.status === 401) return onExpired();
-      if (e instanceof ApiError && [403, 404, 409, 412, 503].includes(e.status))
+      if (e instanceof ApiError && [403, 404, 409, 412, 503].includes(e.status)) {
+        const message = e.status === 503
+          ? "暂时无法确认仓库读取状态，请稍后重试。"
+          : e.status === 409 || e.status === 412
+            ? "仓库读取状态已变化，请查看最新状态后再决定。"
+            : "当前无法执行这个仓库操作，请查看最新的可用操作。";
+        inform({ role: "alert", message });
         return invalidate();
+      }
       if (e instanceof ApiError && e.status === 429) {
         setRetryAt(e.retryAt);
         setError(
@@ -157,13 +169,12 @@ export function TimerPanel(props: Props) {
     .join(" · ");
   const activeRead = timer.status === "active" && read.state !== "normal";
   const mayAct = read.repositories.filter((repo) => timerRepositoryAction(repo));
-  const [notice, setNotice] = useState("");
   const repoAction = (repo: TimerRepository) => (
     <RepositoryAction
       key={JSON.stringify([timer.etag, repo.repo])}
       {...props}
       repo={repo}
-      onReceipt={setNotice}
+      place={place}
     />
   );
   const base = "/a/" + encodeURIComponent(agent);
@@ -173,7 +184,12 @@ export function TimerPanel(props: Props) {
     (timer.place.channel === "web" ? base : placePath(base, undefined, timer.place.id));
   const turn = params.get("turn"),
     scope = params.get("scope");
-  const target = turn && scope ? { turn_id: turn, scope } : undefined;
+  const requested = turn && scope ? { turn_id: turn, scope } : undefined;
+  const merged = useRef<{ origin: RunTarget; next: RunTarget } | undefined>(undefined);
+  const direct = recentRuns.find(entry => sameRun(entry.run, requested))?.run;
+  const mergedFrom = sameRun(requested, merged.current?.next) ? merged.current?.origin : undefined;
+  const origin = direct ?? recentRuns.find(entry => sameRun(entry.run, mergedFrom))?.run;
+  const target = origin ? requested : undefined;
   const returnRun = useRef<RunTarget | undefined>(undefined);
   const runLink = () => {
     const record = recentRuns.findIndex((run) => sameRun(run.run, returnRun.current));
@@ -196,13 +212,17 @@ export function TimerPanel(props: Props) {
     }
     return path + (q.size ? "?" + q : "");
   };
+  const invalidPath = (params.has("turn") || params.has("scope")) && !target ? runPath() : undefined;
+  useEffect(() => {
+    if (invalidPath) navigate(invalidPath, true);
+  }, [invalidPath, navigate]);
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
     if (!turn || !scope) return;
     const tick = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(tick);
   }, [turn, scope]);
-  if (target)
+  if (target && origin)
     return (
       <RunDetails
         key={JSON.stringify(target)}
@@ -215,7 +235,11 @@ export function TimerPanel(props: Props) {
         returnTarget={runLink}
         escapeScope={row}
         close={() => navigate(runPath(), true)}
-        openMerged={(run) => navigate(runPath(run), true)}
+        openMerged={(run) => {
+          // RunDetails passes the merged target from the currently visible server response.
+          merged.current = { origin, next: run };
+          navigate(runPath(run), true);
+        }}
       />
     );
   return (
@@ -249,7 +273,11 @@ export function TimerPanel(props: Props) {
       footer={
         source && (
           <div className="access-pager">
-            <TextLink standalone href={source}>回到原会话</TextLink>
+            <TextLink standalone href={source} onClick={(event) => {
+              if (event.button !== 0 || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+              event.preventDefault();
+              navigate(source);
+            }}>回到原会话</TextLink>
             {timer.status !== "stopped" && (
               <span className="detail-note">可在原会话中请求停止这个定时。</span>
             )}
@@ -257,7 +285,7 @@ export function TimerPanel(props: Props) {
         )
       }
     >
-      {notice && <p role="status">{notice}</p>}
+      {props.feedback && <p role={props.feedback.role}>{props.feedback.message}</p>}
       <section style={{ marginTop: "var(--aoa-space-8)" }}>
         <div className="aoa-section">
           <h2>它读的仓库</h2>{" "}

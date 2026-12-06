@@ -101,9 +101,15 @@ it.each([true, false])(
         ".template-head .detail-actions button",
       );
       if (visible) {
+        const source = panel.querySelector<HTMLAnchorElement>("footer a")!;
+        const modified = new MouseEvent("click", { bubbles: true, cancelable: true, ctrlKey: true });
+        expect(source.dispatchEvent(modified)).toBe(true);
+        expect(navigate).not.toHaveBeenCalled();
+        await act(async () => source.click());
+        expect(navigate).toHaveBeenLastCalledWith("/a/acme?place=group");
         await act(async () => action!.click());
         expect(http.mock.calls.filter(([_, init]) => init?.method === "POST")).toHaveLength(1);
-        expect(panel.querySelector('[role="status"]')?.textContent).toContain("已请求发送");
+        expect(panel.querySelector('[role="status"]')?.textContent).toContain("送达后，请在群「开发群」回复。");
       } else expect(action).toBeNull();
       await act(async () =>
         panel
@@ -119,3 +125,99 @@ it.each([true, false])(
     }
   },
 );
+
+const secondRef = "d".repeat(64);
+const origin = "/a/acme/workflows";
+const first = { ...timer, place: { id: "group", name: "开发群", channel: "feishu_group" as const } };
+const second: TimerDetail = {
+  ...first, id: "another", detailRef: secondRef, name: "第二个定时",
+  recentRuns: [{ at: 98, outcome: "answered", run: { turn_id: "r2", scope: "web" } }],
+};
+
+async function walk(initial: string, run: (view: {
+  host: HTMLElement;
+  navigation: ReturnType<typeof vi.fn>;
+  requests: { path: string; method: string }[];
+}) => Promise<void>, failure?: number) {
+  const host = document.createElement("main");
+  document.body.append(host);
+  const root = createRoot(host);
+  const measure = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect")
+    .mockReturnValue(new DOMRect(0, 0, 1100, 860));
+  const requests: { path: string; method: string }[] = [];
+  const expired = vi.fn();
+  const navigation = vi.fn((path: string) => render(path));
+  function render(address: string) {
+    const url = new URL(address, "http://localhost");
+    root.render(<Workflows agent="acme" params={url.searchParams} id={url.pathname.split("/")[4]}
+      navigate={navigation} onExpired={expired} works={[]} />);
+  }
+  vi.stubGlobal("fetch", vi.fn(async (address: string, init?: RequestInit) => {
+    const url = new URL(address, "http://localhost");
+    const route = url.pathname.split("/acme/")[1];
+    const method = init?.method ?? "GET";
+    requests.push({ path: route, method });
+    if (method === "POST") return Response.json({}, { status: failure ?? 202 });
+    if (route === "workflows") return Response.json({ items: [first, second] });
+    if (route === "workflows/" + first.detailRef) return Response.json(first);
+    if (route === "workflows/" + second.detailRef) return Response.json(second);
+    if (route === "runs/r1" || route === "runs/r3") {
+      const merged = route === "runs/r1";
+      return Response.json({
+        turn_id: merged ? "r1" : "r3", scope: "web", started_at: 99, ended_at: 101,
+        outcome: merged ? "merged" : "answered", reason_code: merged ? "merged" : "answered",
+        ...(merged && { merged_into: "r3" }), title: "一次运行", revision: 1, can: { stop: false },
+        origin: { kind: "timer" }, steps: [], deliveries: [], not_reached: [],
+      });
+    }
+    return Response.json({}, { status: 404 });
+  }));
+  try {
+    await act(async () => render(initial));
+    await run({ host, navigation, requests });
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    measure.mockRestore();
+    vi.unstubAllGlobals();
+  }
+}
+
+it.each(["turn=r2&scope=web", "turn=r1&scope=other", "turn=r3&scope=web", "turn=r1"])(
+  "replaces an unverified run URL without requesting that run (%s)", async query => {
+    const path = origin + "/" + first.detailRef + "?kind=timer";
+    await walk(path + "&" + query, async ({ host, navigation, requests }) => {
+      expect(navigation).toHaveBeenLastCalledWith(path, true);
+      expect(host.querySelector("[data-timer-run]")).toBeTruthy();
+      expect(requests.filter(r => r.path.startsWith("runs/"))).toEqual([]);
+    });
+  },
+);
+
+it("follows a server-projected merge and clears the nested run when switching timers", async () => {
+  const path = origin + "/" + first.detailRef + "?kind=timer";
+  await walk(path + "&turn=r1&scope=web", async ({ host, navigation, requests }) => {
+    const merged = [...host.querySelectorAll("button")].find(b => b.textContent === "查看合并后的处理");
+    expect(merged).toBeTruthy();
+    await act(async () => merged!.click());
+    expect(navigation).toHaveBeenLastCalledWith(path + "&turn=r3&scope=web", true);
+    expect(requests.some(r => r.path === "runs/r3")).toBe(true);
+    const next = host.querySelector<HTMLAnchorElement>(`a[href*="${secondRef}"]`)!;
+    expect(next.getAttribute("href")).toBe(origin + "/" + secondRef + "?kind=timer");
+    await act(async () => next.click());
+    expect(host.querySelector("[data-template=detail]")?.textContent).toContain("第二个定时");
+    expect(host.querySelector("[data-timer-run]")).toBeTruthy();
+  });
+});
+
+it.each([
+  [403, "当前无法执行"], [404, "当前无法执行"], [409, "状态已变化"],
+  [412, "状态已变化"], [503, "暂时无法确认"],
+] as const)("keeps a failed operation visible after the detail reloads (%i)", async (status, reason) => {
+  await walk(origin + "/" + first.detailRef, async ({ host, requests }) => {
+    const action = host.querySelector<HTMLButtonElement>(".template-head .detail-actions button")!;
+    await act(async () => action.click());
+    expect(host.querySelector("[data-template=detail] [role=alert]")?.textContent).toContain(reason);
+    expect(requests.filter(r => r.path === "workflows/" + first.detailRef)).toHaveLength(2);
+  }, status);
+});

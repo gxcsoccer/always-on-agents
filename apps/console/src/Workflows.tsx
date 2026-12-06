@@ -2,7 +2,7 @@ import { Action } from "./ui/controls";
 import { useContext, useEffect, useRef, useState } from "react";
 import type { WorkflowDetailResponse, WorkflowFeedDetail } from "../../../src/workflow-types";
 import { WorkspaceNavigation, WorkspaceToolbar } from "./components/WorkspaceToolbar";
-import { TimerPanel } from "./TimerPanel";
+import { TimerPanel, type TimerFeedback } from "./TimerPanel";
 import { api, ApiError } from "./api";
 import { useWorkFeed } from "./WorkFeed";
 import { WorkflowIndex } from "./WorkflowList";
@@ -33,23 +33,29 @@ type Props = {
 export function Workflows(props: Props) {
   const { agent, id, params, navigate, onExpired } = props;
   const navigation = useContext(WorkspaceNavigation);
+  const [feedback, setFeedback] = useState<{ id: string; value: TimerFeedback }>();
+  const currentFeedback = feedback?.id === id ? feedback?.value : undefined;
+  useEffect(() => setFeedback(undefined), [id]);
   const toolbar = <WorkspaceToolbar navigation={navigation} title={workflowPageTitle} locationOnly />;
-  const base = "/a/" + agent + "/workflows";
+  const base = "/a/" + encodeURIComponent(agent) + "/workflows";
   const feed = useWorkFeed<WorkflowFeedDetail>(id ? "agents/" + agent + "/workflows/" + id : null, onExpired);
   const query = new URLSearchParams(params);
   query.delete("turn");
   query.delete("scope");
   const close = () => navigate(base + (query.size ? "?" + query : ""));
-  const row = () => document.querySelector<HTMLElement>('main a[href^="' + base + '/' + id + '"]');
+  const row = () => document.querySelector<HTMLElement>('main .workflow-index .template-list-row[aria-current="true"]');
   if (id && feed.data && feed.data.kind !== "timer" && !feed.error)
     return <>{toolbar}<WorkflowView key={id} {...props} id={id} detail={feed.data} refresh={feed.refresh} invalidate={feed.invalidate} /></>;
   return (
     <div className="run-layout" data-open={!!id || undefined}>
       <div className="workspace" style={{ flex: 1 }}>{toolbar}<WorkflowIndex {...props} /></div>
       {id && (feed.data?.kind === "timer" && !feed.error ? (
-        <TimerPanel key={id} {...props} timer={feed.data} close={close} row={row} refresh={feed.refresh} invalidate={feed.invalidate} />
+        <TimerPanel key={id} {...props} timer={feed.data} close={close} row={row}
+          feedback={currentFeedback} inform={value => setFeedback(value ? { id, value } : undefined)}
+          refresh={feed.refresh} invalidate={feed.invalidate} />
       ) : (
         <DetailPanel focusTitle headline="工作流" onClose={close} returnTarget={row} escapeScope={row}>
+          {currentFeedback && <p role={currentFeedback.role}>{currentFeedback.message}</p>}
           {feed.error ? <p role="alert">暂时无法查看这个工作流。 <Button onClick={feed.refresh}>再查一次</Button></p> : <p role="status">正在读取详情…</p>}
         </DetailPanel>
       ))}
