@@ -7,13 +7,13 @@ import { privateSessionKey } from "../src/events";
 import { PersonLinks } from "../src/person-links/store";
 import { BrainStore } from "../src/brain/store";
 import { projectBindings } from "../src/brain/directory-bindings";
-import { entryKey, originKey, type DirectoryOrigin } from "../src/channel-directory-index";
+import { ChannelDirectoryIndex, entryKey, originKey, type DirectoryOrigin } from "../src/channel-directory-index";
 import { DirectoryQuota, PageCallBudget } from "../src/channel-directory-budget";
 import { personInChat, chatFactsFor } from "../src/connectors/feishu-api";
 import { directoryFixtures } from "./fixtures/channel-directory";
 import { APP, setupGithubWorld, someone } from "./github-world";
 import { call, model, say } from "./helpers";
-import type { Page, Place, BindingSummary } from "../src/channel-directory-types";
+import type { Page, Place, BindingSummary, PlaceSearch, RecentPlaces } from "../src/channel-directory-types";
 import { digest } from "../src/web/accounts";
 
 const tenant = "directory-read",
@@ -36,7 +36,7 @@ function get(route: string, headers: HeadersInit = backend(), webPath = false) {
   );
 }
 const group = (id: string) => tenant + ":chat:" + id;
-async function seen(id: string, person = member) {
+async function seen(id: string, person = member, at = 10) {
   await reg.publishDirectory(
     group(id),
     [
@@ -46,7 +46,7 @@ async function seen(id: string, person = member) {
         rev: 1,
         origin: { channel: "feishu_group", realm },
         person,
-        at: 10,
+        at,
       },
     ],
     0,
@@ -749,4 +749,175 @@ it("keeps an ordinary private timer's verified firing outcome when it has no nat
     ])[0];
     expect(item.lastRun).toEqual({ at: expect.any(Number), outcome: "queued", run: null });
   });
+});
+
+async function repositories(chat: string, count: number) {
+  await runInDurableObject(reg, (_i, s) => {
+    s.storage.sql.exec("INSERT OR IGNORE INTO github_installations VALUES('9',?)", tenant);
+    for (let i = 0; i < count; i++) {
+      const key = String(i).padStart(2, "0");
+      s.storage.sql.exec(
+        `INSERT INTO chat_repo_links(tenant,chat,repo,version,linked_at,repo_id,installation,app_id,tenant_key,repo_id_source)
+        VALUES(?,?,?,?,?,?,'9',?,?,'verified')`,
+        tenant,
+        chat,
+        "org/repo-" + key,
+        "v" + key,
+        100 + i,
+        10 + i,
+        app,
+        org,
+      );
+    }
+    new ChannelDirectoryIndex(s.storage).registerLinkedGroup(group(chat));
+  });
+}
+function namedGroups(calls: string[] = []) {
+  provider(
+    () => members(2),
+    calls,
+    (url) =>
+      url.pathname.endsWith("/is_in_chat")
+        ? yes({ is_in_chat: true })
+        : yes({ external: false, tenant_key: org, name: "群-" + url.pathname.split("/").at(-1) }),
+  );
+}
+
+it("returns five recent channel buckets in one read and rechecks only the newest eligible groups", async () => {
+  await dm();
+  await seen("oc_old", member, 50);
+  await seen("oc_new", member, 200);
+  await seen("oc_middle", member, 100);
+  await repositories("oc_new", 3);
+  // On upgrade an existing place has a verified presence edge but no new-style activity row yet.
+  await runInDurableObject(reg, (_i, s) =>
+    s.storage.sql
+      .exec(
+        "DELETE FROM directory_activity WHERE place IN (SELECT place FROM directory_places WHERE owner=?)",
+        group("oc_new"),
+      )
+      .toArray(),
+  );
+  const calls: string[] = [];
+  namedGroups(calls);
+  const response = await get("places?view=recent");
+  expect(response.status).toBe(200);
+  const page = await response.json<RecentPlaces>();
+  expect(page.notices).toEqual(["large_groups_omitted"]);
+  expect(page.channels.map((p) => [p.channel, p.total])).toEqual([
+    ["feishu_group", null],
+    ["feishu_dm", 1],
+    ["github", null],
+    ["webhook", 0],
+    ["web", 0],
+  ]);
+  expect(page.channels[0].items.map((p) => p.name)).toEqual(["群-oc_new", "群-oc_middle"]);
+  expect(page.channels[2].items.map((p) => p.name)).toEqual(["org/repo-02", "org/repo-01"]);
+  expect(calls).toHaveLength(6);
+  expect(calls.some((path) => path.includes("oc_old"))).toBe(false);
+});
+
+it("names the primary web place and does not count the linked identity's private places", async () => {
+  await dm(web);
+  await dm();
+  const cookie = await directoryWebSession(true);
+  provider(() => members(2));
+  const response = await get("places?view=recent", cookie, true);
+  expect(response.status).toBe(200);
+  const page = await response.json<RecentPlaces>();
+  expect(page.channels.find((row) => row.channel === "web")).toMatchObject({
+    total: 1,
+    items: [{ name: "对话", channel: "web" }],
+  });
+  expect(page.channels.find((row) => row.channel === "feishu_dm")).toMatchObject({ total: 0, items: [] });
+});
+
+it("returns identical search bytes for a hidden match and an absent one, including continuation and notices", async () => {
+  const route = "places?view=search&channel=feishu_group&q=隐私";
+  const absent = await get(route);
+  expect(absent.status).toBe(200);
+  const empty = await absent.text();
+  await seen("oc_hidden");
+  provider(
+    () => yes({ items: [{ member_id: "not-the-viewer" }], has_more: false }),
+    [],
+    (url) =>
+      url.pathname.endsWith("/is_in_chat")
+        ? yes({ is_in_chat: true })
+        : yes({ external: false, tenant_key: org, name: "隐私" }),
+  );
+  const hidden = await get(route);
+  expect(hidden.status).toBe(200);
+  expect(await hidden.text()).toBe(empty);
+  expect(JSON.parse(empty)).toEqual({ items: [], canContinue: true, notices: ["large_groups_omitted"] });
+});
+
+it("searches past the initial group window on one explicit continuation", async () => {
+  for (const name of ["oc_first", "oc_second", "oc_third"]) await seen(name);
+  const last = await runInDurableObject(
+    reg,
+    (_i, state) =>
+      state.storage.sql
+        .exec<{
+          owner: string;
+        }>("SELECT owner FROM directory_places WHERE tenant=? ORDER BY place DESC LIMIT 1", tenant)
+        .one()
+        .owner.split(":")
+        .at(-1)!,
+  );
+  const calls: string[] = [];
+  namedGroups(calls);
+  const path = "places?view=search&q=" + last.toUpperCase();
+  const first = await (await get(path)).json<PlaceSearch>();
+  expect(first).toEqual({ items: [], canContinue: true, notices: ["large_groups_omitted"] });
+  expect(calls).toHaveLength(6);
+  calls.length = 0;
+  const next = await (await get(path + "&continue=1")).json<PlaceSearch>();
+  expect(next.items.map((row) => row.name)).toEqual(["群-" + last]);
+  expect(calls).toHaveLength(3);
+});
+
+it("paginates only live verified matches and binds their opaque cursor to the query", async () => {
+  await seen("oc_many");
+  await repositories("oc_many", 3);
+  namedGroups();
+  const path = "places?view=search&channel=github&q=REPO&limit=1";
+  const first = await (await get(path)).json<PlaceSearch>();
+  expect(first.items.map((p) => p.name)).toEqual(["org/repo-00"]);
+  expect(first.nextCursor).toBeTruthy();
+  const cursor = "&cursor=" + first.nextCursor!;
+  const next = await (await get(path + cursor)).json<PlaceSearch>();
+  expect(next.items.map((p) => p.name)).toEqual(["org/repo-01"]);
+  const wrong = await get(path.replace("REPO", "other") + cursor);
+  expect(wrong.status).toBe(404);
+  expect(await wrong.json()).toEqual({ error: "unavailable" });
+  for (const candidate of [cursor, "&cursor=forged"]) {
+    const wrongView = await get("places?view=recent" + candidate);
+    expect(wrongView.status).toBe(404);
+    expect(await wrongView.json()).toEqual({ error: "unavailable" });
+  }
+  provider(() => yes({ items: [], has_more: false }));
+  const revoked = await get(path + cursor);
+  expect(revoked.status).toBe(404);
+  expect(await revoked.json()).toEqual({ error: "unavailable" });
+});
+
+it("finds a repository beyond one parent's bounded source window and enforces input limits", async () => {
+  await seen("oc_many");
+  await repositories("oc_many", 17);
+  namedGroups();
+  const path = "places?view=search&channel=github&q=REPO-16";
+  expect((await (await get(path)).json<PlaceSearch>()).items).toEqual([]);
+  expect((await (await get(path + "&continue=1")).json<PlaceSearch>()).items.map((p) => p.name)).toEqual([
+    "org/repo-16",
+  ]);
+  for (const query of [
+    "view=recent&limit=3",
+    "view=search&channel=unknown",
+    "view=search&q=" + "a".repeat(101),
+    "view=search&continue=1&cursor=x",
+    "q=old",
+  ]) {
+    expect((await get("places?" + query)).status).toBe(400);
+  }
 });

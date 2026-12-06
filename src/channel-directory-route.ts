@@ -1,6 +1,7 @@
 import { apiError, apiJson, connectorViewer } from "./connector-viewer";
 import type { Env } from "./env";
 import { registry } from "./registry";
+import { placeChannels, type Place } from "./channel-directory-types";
 import type { DirectoryQuery } from "./channel-directory-pages";
 import { SESSION_COOKIE, webCookie } from "./web/session";
 
@@ -17,28 +18,53 @@ export async function directoryRoute(
   if (viewer instanceof Response) return viewer;
   const url = new URL(request.url),
     params = url.searchParams;
-  const allowed = route === "bindings" ? ["kind", "place", "cursor", "limit"] : ["cursor", "limit"];
+  const view = params.get("view");
+  const allowed =
+    route === "bindings"
+      ? ["kind", "place", "cursor", "limit"]
+      : view === "search"
+        ? ["view", "channel", "q", "cursor", "limit", "continue"]
+        : view === "recent"
+          ? ["view", "limit", "cursor"]
+          : ["cursor", "limit"];
   if ([...params.keys()].some((key) => !allowed.includes(key) || params.getAll(key).length !== 1))
     return apiError(400, "invalid_filter", "Invalid directory filter.");
   const kind = params.get("kind"),
     place = params.get("place"),
     cursor = params.get("cursor");
   if (
-    (cursor !== null && (cursor.length > 128 || !cursor)) ||
+    (cursor !== null && (view === "recent" || cursor.length > 128 || !cursor)) ||
     (place !== null && (place.length > 128 || !place))
   )
     return apiJson({ error: "unavailable" }, 404);
-  const limit = Number(params.get("limit") ?? 8);
+  const limit = Number(params.get("limit") ?? (view === "recent" ? 2 : 8));
+  const channel = params.get("channel"),
+    rawTerm = params.get("q") ?? "",
+    advance = params.get("continue");
+  if (
+    (channel !== null && !placeChannels.some((value) => channel === value)) ||
+    [...rawTerm].length > 100 ||
+    (advance !== null && (advance !== "1" || cursor !== null))
+  ) {
+    return apiError(400, "invalid_filter", "Invalid directory filter.");
+  }
   if (
     !Number.isInteger(limit) ||
     limit < 1 ||
-    limit > 20 ||
+    limit > (view === "recent" ? 2 : 20) ||
     (kind !== null && kind !== "timer" && kind !== "workflow") ||
     (route === "places" && (kind !== null || place !== null))
   )
     return apiError(400, "invalid_filter", "Invalid directory filter.");
   const web = url.pathname.startsWith("/v1/web/") || webCookie(request, SESSION_COOKIE) !== undefined;
-  const result = await registry(env).readDirectory(viewer, web, { route, kind, place, cursor, limit });
+  const query: DirectoryQuery = { route, kind, place, cursor, limit };
+  if (view === "recent" || view === "search") query.view = view;
+  if (view === "search") {
+    query.term = rawTerm.trim().normalize("NFC").toLowerCase();
+    if (channel) query.channel = channel as Place["channel"];
+    if (advance) query.advance = true;
+  }
+  const result = await registry(env).readDirectory(viewer, web, query);
   const response = apiJson(result.body, result.status);
   if (result.status === 429) response.headers.set("Retry-After", "10");
   return response;

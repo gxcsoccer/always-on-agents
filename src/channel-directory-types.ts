@@ -29,3 +29,16 @@ export type PlacesPage = Page<Place> & { notices?: ["large_groups_omitted"] };
 
 /** A place-filtered read returns the verified place even when it has no visible bindings. */
 export type BindingsPage = Page<BindingSummary> & { place?: Place };
+
+export const placeChannels = [
+  "feishu_group",
+  "feishu_dm",
+  "github",
+  "webhook",
+  "web",
+] as const satisfies readonly Place["channel"][];
+export type RecentPlaces = {
+  channels: { channel: Place["channel"]; items: Place[]; total: number | null }[];
+  notices: ["large_groups_omitted"];
+};
+export type PlaceSearch = PlacesPage & { canContinue: boolean };

@@ -17,14 +17,15 @@ import {
   type DirectorySnapshot,
   type Position,
 } from "./channel-directory-pages";
+import { directoryView } from "./channel-directory-views";
 import { DirectoryQuota, PageCallBudget } from "./channel-directory-budget";
-import type { Place, BindingSummary, Page, PlacesPage, BindingsPage } from "./channel-directory-types";
+import type { Place, BindingSummary, Page, PlacesPage, BindingsPage, RecentPlaces, PlaceSearch } from "./channel-directory-types";
 import type { OwnerSummary } from "./brain/directory-bindings";
 import type { DirectoryPilot } from "./channel-directory-config";
 import { registry } from "./registry";
 
 type PageReply =
-  | { status: 200; body: Page<Place | BindingSummary> | PlacesPage | BindingsPage }
+  | { status: 200; body: Page<Place | BindingSummary> | PlacesPage | BindingsPage | RecentPlaces | PlaceSearch }
   | { status: 404 | 429 | 503; body: { error: string } };
 const miss = (): PageReply => ({ status: 404, body: { error: "unavailable" } });
 const limited = (error: "directory_viewer_quota" | "directory_proof_limited"): PageReply => ({ status: 429, body: { error } });
@@ -118,24 +119,28 @@ export class DirectoryReads {
         if (!snapshot) return miss();
         const handle = q.place === null ? undefined : this.pages.resolve(tenant, person, gen, q.place);
         if (q.place !== null && !handle) return miss();
-        const answer = await this.collect(
-          viewer,
-          admin,
-          q,
-          snapshot,
-          handle,
-          budget,
-          async () => {
-            if (web && !(await registry(this.env).hasWebMember(tenant, primary.entry!.subject))) return false;
-            return (
-              (!admin || (await liveViewerAdmin(this.env, viewer, async () => currentLink()))) &&
-              currentLink() &&
-              before?.counterpart.generation === stored()?.counterpart.generation
-            );
-          },
-          person,
-          gen,
-        );
+        const stillCurrent = async () => {
+          if (web && !(await registry(this.env).hasWebMember(tenant, primary.entry!.subject))) return false;
+          return (
+            (!admin || (await liveViewerAdmin(this.env, viewer, async () => currentLink()))) &&
+            currentLink() &&
+            before?.counterpart.generation === stored()?.counterpart.generation
+          );
+        };
+        const answer = q.view
+          ? await directoryView({
+              index: this.index,
+              pages: this.pages,
+              viewer,
+              admin,
+              q,
+              snapshot,
+              person,
+              gen,
+              prove: (a) => this.proof(a, viewer, admin, budget),
+              current: async () => !budget.exhausted && (await stillCurrent()),
+            })
+          : await this.collect(viewer, admin, q, snapshot, handle, budget, stillCurrent, person, gen);
         return budget.exhausted ? limited("directory_proof_limited") : answer;
       } catch {
         return budget.exhausted ? limited("directory_proof_limited") : unavailable();
@@ -299,13 +304,7 @@ export class DirectoryReads {
         }>("SELECT revision FROM directory_places WHERE place=? AND active=1", a.place)
         .toArray()[0];
       if (live?.revision === a.revision && proof.exclude)
-        this.index.sql.exec(
-          "INSERT OR REPLACE INTO directory_excluded VALUES(?,?,?,?)",
-          a.place,
-          a.revision,
-          proof.exclude,
-          Date.now() + 600_000,
-        );
+        this.index.exclude(a.place,a.revision,proof.exclude);
       const allowed = live?.revision === a.revision && proof.visibility === true;
       if (live?.revision !== a.revision || proof.visibility === false)
         this.pages.revoke(tenant, person, a.place);

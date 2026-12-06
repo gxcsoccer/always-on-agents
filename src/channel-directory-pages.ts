@@ -1,3 +1,4 @@
+import type { Place } from "./channel-directory-types";
 import type { BindingKey } from "./brain/directory-bindings";
 import type { ChannelDirectoryIndex } from "./channel-directory-index";
 
@@ -8,14 +9,19 @@ export type DirectoryQuery = {
   place: string | null;
   cursor: string | null;
   limit: number;
+  view?: "recent" | "search";
+  channel?: Place["channel"];
+  term?: string;
+  advance?: boolean;
 };
-export type Position = { parent: string; key: string | null; inside: boolean };
+export type Position = { parent: string; key: string | null; inside: boolean; finished?: boolean };
 export type DirectorySnapshot = {
   places: number;
   bindings: number;
   at: number;
   position: Position;
   guards: Record<string, number>;
+  matches?: { parent: string; child: string }[];
 };
 export type PlaceHandle = { parent: string; child: string; rev: number };
 const lifetime = 15 * 60_000;
@@ -95,7 +101,7 @@ export class DirectoryPages {
   after(tenant: string, person: string, gen: string, q: DirectoryQuery): DirectorySnapshot | null {
     if (q.cursor === null) {
       const fresh = this.first();
-      if (!q.place) {
+      if (!q.place && (!q.view || q.advance)) {
         const row = this.sql
           .exec<{
             position: string;
@@ -149,6 +155,12 @@ export class DirectoryPages {
         JSON.stringify(position),
         Date.now() + lifetime,
       );
+    if (q.view === "search")
+      this.sql.exec(
+        "DELETE FROM directory_refresh WHERE rowid IN (SELECT rowid FROM directory_refresh WHERE tenant=? AND person=? AND json_extract(filters,'$[1]')='search' ORDER BY rowid DESC LIMIT -1 OFFSET 8)",
+        tenant,
+        person,
+      );
   }
 
   save(tenant: string, person: string, gen: string, q: DirectoryQuery, snapshot: DirectorySnapshot) {
@@ -175,6 +187,7 @@ export class DirectoryPages {
   }
 
   private filters(q: DirectoryQuery) {
+    if (q.view) return JSON.stringify([q.route,q.view,q.channel ?? null,q.term ?? "",q.limit]);
     return JSON.stringify([q.route, q.kind, q.place, q.limit]);
   }
 
