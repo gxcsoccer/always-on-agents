@@ -33,11 +33,22 @@ afterEach(async () => {
   vi.unstubAllGlobals();
   vi.useRealTimers();
 });
-async function mount() {
+async function mount(configuredChannels?: readonly string[]) {
   await act(async () => root.render(
-    <ChatIdentityPanel agent="fixture" name="测试伙伴" focus={false} onExpired={vi.fn()} />,
+    <ChatIdentityPanel agent="fixture" name="测试伙伴" focus={false} configuredChannels={configuredChannels} onExpired={vi.fn()} />,
   ));
 }
+it.each([
+  [[], "聊天"],
+  [["飞书"], "飞书"],
+  [["飞书", "Slack"], "聊天"],
+] as const)("uses only a single configured channel name", async (channels, expected) => {
+  reply(none);
+  await mount(channels);
+  expect(host.textContent).toContain("先关联你的" + expected + "账号");
+  expect(host.querySelector("button")?.textContent).toBe("关联" + expected + "账号");
+});
+
 async function click(label: string, scope: ParentNode = host) {
   const button = Array.from(scope.querySelectorAll("button")).find(b => b.textContent === label);
   expect(button, label).toBeDefined();
@@ -47,7 +58,7 @@ async function start() {
   reply(none);
   await mount();
   reply({ code, attempt, expires_at: expires }, 201);
-  await click("关联聊天身份");
+  await click("关联聊天账号");
 }
 async function advance(ms: number) {
   await act(async () => { await vi.advanceTimersByTimeAsync(ms); });
@@ -117,7 +128,7 @@ it("focuses the issued step and keeps the code out of storage, navigation and re
 it("unlinks using the generation observed on the linked response and rereads the account", async () => {
   reply({ ...none, link: { state: "linked", display_name: "林澈" } }, 200, { ETag: '"7"' });
   await mount();
-  expect(live()).toBe("已关联飞书身份。");
+  expect(live()).toBe("已关联聊天账号。");
   await click("解除关联");
   reply({ state: "unlinked" });
   reply(none);
@@ -126,5 +137,5 @@ it("unlinks using the generation observed on the linked response and rereads the
   expect(unlink?.[1]?.method).toBe("POST");
   expect(JSON.parse(String(unlink?.[1]?.body))).toEqual({ generation: 7 });
   expect(http.mock.calls.at(-1)?.[0]).toBe(path);
-  expect(host.textContent).toContain("尚未关联聊天身份");
+  expect(host.textContent).toContain("先关联你的聊天账号");
 });

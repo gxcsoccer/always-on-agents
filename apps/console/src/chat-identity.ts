@@ -1,6 +1,10 @@
 import type { WebIdentityResponse } from "../../../src/person-identity";
 import type { LinkChallenge } from "../../../src/person-links/web-contract";
 
+export function chatChannelName(configured: readonly string[] = []): string {
+  return (configured.length === 1 && configured[0].trim()) || "聊天";
+}
+
 export type IdentityView =
   | {
       state:
