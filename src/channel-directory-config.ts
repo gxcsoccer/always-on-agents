@@ -4,6 +4,16 @@ import type { Entry } from "./connectors/declarations";
 
 export type DirectoryPilot = { mode: "shadow" | "read"; viewers: Entry[]; groupMessages?: boolean; callsPerMinute?:number; callsPerSecond?:number };
 
+export const directoryLimits = {
+  // Route starts bound how often one viewer can wake the membership proof.
+  startsPerSeatMinute: 20,
+  startsPerSeatSecond: 6,
+  // Physical calls count provider requests across pages, tabs and viewers.
+  callsPerSeatMinute: 48,
+  callsPerTenantMinute: 100,
+  callsPerTenantSecond: 5,
+} as const;
+
 export function worksMode(env: Pick<Env, "CONSOLE_CROSS_PLACE_WORKS">, tenant:string) {
   const value = env.CONSOLE_CROSS_PLACE_WORKS;
   if (!value || value==="off") return "off";
@@ -35,7 +45,8 @@ export function directoryPilots(
         (pilot.groupMessages === undefined || typeof pilot.groupMessages === "boolean") &&
         Array.isArray(pilot.viewers) &&
         pilot.viewers.length <= 2 &&
-        pilot.viewers.every(isViewerEntry) && within(pilot.callsPerMinute,100) && within(pilot.callsPerSecond,5)
+        pilot.viewers.every(isViewerEntry) && within(pilot.callsPerMinute, directoryLimits.callsPerTenantMinute) &&
+        within(pilot.callsPerSecond, directoryLimits.callsPerTenantSecond)
       )
         pilots.set(tenant, pilot);
     }
