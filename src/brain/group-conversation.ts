@@ -5,7 +5,7 @@ import type { GroupMessage } from "../channel-directory-types";
 import type { WebRunReference } from "../run-panel";
 import { HISTORY_KEPT_MS } from "./history";
 import type { BrainStore } from "./store";
-import { has } from "./workflow-records";
+import { definitions, has, workflowName } from "./workflow-records";
 import { visibleGroupReports } from "./group-reports";
 import type { GroupReportAccess } from "../group-report-access";
 
@@ -19,8 +19,10 @@ type Stored = {
   text: string | null;
   delivery: "unconfirmed" | "failed" | null;
   run: string | null;
+  outbox: number | null;
 };
-type PageResult = { items: GroupMessage[]; ceiling: number; before: number | null };
+type PageRow = { message: GroupMessage; timerId?: string };
+type PageResult = { items: PageRow[]; ceiling: number; before: number | null };
 const empty: PageResult = { items: [], ceiling: 0, before: null };
 
 /** A stable position is allocated on first visibility. The native event still owns all words.
@@ -148,6 +150,7 @@ export async function groupConversation(
         JOIN events child ON child.parent=parent.subject AND child.who<>parent.who AND child.seq>parent.seq
     )
     SELECT e.seq,e.token,e.at,e.who,e.text,e.delivery,e.run,
+      (SELECT source FROM group_message_order WHERE seq=e.seq AND side='out') AS outbox,
       (SELECT p.token FROM events p JOIN admitted ap ON ap.seq=p.seq WHERE p.subject=e.parent AND p.who<>e.who AND p.seq<e.seq LIMIT 1) AS parent
     FROM events e JOIN admitted a ON a.seq=e.seq WHERE e.seq<?7 ORDER BY e.seq DESC LIMIT ?8`,
     ceiling,
@@ -158,24 +161,31 @@ export async function groupConversation(
     sinceAt,
     mark?.before ?? Number.MAX_SAFE_INTEGER,
     limit + 1,
-    JSON.stringify(reports),
+    JSON.stringify([...reports.keys()]),
   );
   const more = selected.length > limit;
   const rows = selected.slice(0, limit).reverse();
   const rowId = (key: string) => digest(JSON.stringify([viewer.tenant, viewer.entry, key]));
   const items = await Promise.all(
-    rows.map(async (item): Promise<GroupMessage> => {
+    rows.map(async (item): Promise<PageRow> => {
       const coords = {
         id: await rowId(item.token),
         at: item.at,
         ...(item.parent && { replyTo: await rowId(item.parent) }),
       };
       if (item.who === "person")
-        return { ...coords, kind: "message", author: "person", text: item.text };
+        return { message: { ...coords, kind: "message", author: "person", text: item.text } };
       const run = s.turns ? { run: reference(s, item.run, realm) } : {};
-      return item.delivery
-        ? { ...coords, kind: "delivery", author: "agent", state: item.delivery, ...run }
-        : { ...coords, kind: "message", author: "agent", text: item.text, ...run };
+      if (item.delivery)
+        return { message: { ...coords, kind: "delivery", author: "agent", state: item.delivery, ...run } };
+      const message: GroupMessage = { ...coords, kind: "message", author: "agent", text: item.text, ...run };
+      const binding = item.outbox === null ? null : reports.get(item.outbox);
+      if (binding?.kind === "workflow" && definitions(s, binding.id).length) {
+        // The report proof already matched the current native definition to this exact group and realm.
+        const name = workflowName(s, binding.id);
+        message.triggerLabel = name === binding.id ? "工作流触发" : "工作流「" + name + "」触发";
+      }
+      return { message, ...(binding?.kind === "timer" && { timerId: binding.id }) };
     }),
   );
   return { items, ceiling, before: more ? rows[0].seq : null };

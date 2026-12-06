@@ -3,6 +3,7 @@ import { ownedBy } from "../person-identity";
 import type { GroupReportAccess } from "../group-report-access";
 import { timerRoom, workflowRoom } from "./channel-directory";
 import { placeOf } from "./reminders";
+import type { BindingKey } from "./directory-bindings";
 import type { BrainStore } from "./store";
 import { has, type Confirmed } from "./workflow-records";
 
@@ -19,7 +20,14 @@ export async function visibleGroupReports(
   since: number,
   ceiling: number,
   access: Pick<GroupReportAccess, "publicRepository">,
-): Promise<number[]> {
+): Promise<Map<number, BindingKey | null>> {
+  const accepted = new Map<number, BindingKey | null>();
+  const admit = (outbox: number, binding: BindingKey) => {
+    const prior = accepted.get(outbox);
+    // A delivered post remains visible if it has two proven origins, but cannot name one as its trigger.
+    if (prior === undefined) accepted.set(outbox, binding);
+    else if (prior?.kind !== binding.kind || prior.id !== binding.id) accepted.set(outbox, null);
+  };
   const bounds = `k.side='out' AND k.seq<=?1 AND k.at>=?2 AND o.created_at>=?2
     AND o.status='sent' AND o.text!='' AND json_type(o.receipt,'$.subject')='text'
     AND json_extract(o.target,'$.connector')=?3 AND json_extract(o.target,'$.address.app_id')=?4
@@ -40,7 +48,7 @@ export async function visibleGroupReports(
     AND json_extract(t.target,'$.address.app_id')=?4 AND json_extract(t.target,'$.address.chat_id')=?5`,
       ...args,
     );
-  const timerIds = () =>
+  const admitTimers = () =>
     timers()
       .filter((row) => {
         const origin = timerRoom(s, row.native);
@@ -52,9 +60,11 @@ export async function visibleGroupReports(
           placeOf(row.bound) === placeOf(row.target)
         );
       })
-      .map((row) => row.id);
-  if (!(has(s, "workflow_output") && has(s, "workflow_jobs") && has(s, "team_workflows")))
-    return timerIds();
+      .forEach((row) => admit(row.id, { kind: "timer", id: row.native }));
+  if (!(has(s, "workflow_output") && has(s, "workflow_jobs") && has(s, "team_workflows"))) {
+    admitTimers();
+    return accepted;
+  }
   const posts = () =>
     s.rows<WorkflowPost>(
       `SELECT o.id,o.target,w.job AS native,w.generation,d.value AS definition,j.source
@@ -112,10 +122,9 @@ export async function visibleGroupReports(
     if (disclosable) approved.add(JSON.stringify(post));
   }
   // A source or destination can change while another binding is being checked.
-  return [
-    ...timerIds(),
-    ...posts()
-      .filter((p) => approved.has(JSON.stringify(p)))
-      .map((p) => p.id),
-  ];
+  admitTimers();
+  for (const post of posts()) {
+    if (approved.has(JSON.stringify(post))) admit(post.id, { kind: "workflow", id: post.native });
+  }
+  return accepted;
 }

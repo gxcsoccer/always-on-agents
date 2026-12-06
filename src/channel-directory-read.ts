@@ -495,7 +495,14 @@ export class DirectoryReads {
         snapshot.messages = { since: admitted, before: data.before, ceiling: data.ceiling };
         nextCursor = this.pages.save(tenant, person, gen, q, snapshot);
       }
-      return { status: 200, body: { items: data.items, ...(nextCursor && {nextCursor}) } };
+      const items = data.items.map(({ message, timerId }) => {
+        if (timerId && this.index.sql.exec(
+          "SELECT 1 FROM directory_bindings WHERE owner=? AND kind='timer' AND id=? AND place=?",
+          a.owner, timerId, a.place,
+        ).toArray().length) return { ...message, triggerLabel: "定时任务触发" };
+        return message;
+      });
+      return { status: 200, body: { items, ...(nextCursor && {nextCursor}) } };
     }
     if (!handle) window.push(...eligible(p.parent, brains + 1 - window.length));
     const groupsAllowed = viewer.linked ? 1 : 2;

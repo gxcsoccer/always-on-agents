@@ -522,6 +522,12 @@ it("serves delivered bound reports only while the original audience and current 
       db.exec("INSERT INTO workflow_output VALUES(?,?,1)", key, key);
     }
   });
+  const batch = await brain.directoryPrepare();
+  await reg.publishDirectory(scope, batch!.changes, batch!.lag);
+  await runInDurableObject(brain, (_i, state) => {
+    state.storage.sql.exec("CREATE TABLE IF NOT EXISTS workflow_chat_names(id TEXT PRIMARY KEY,place TEXT NOT NULL,name TEXT NOT NULL, UNIQUE(place,name COLLATE NOCASE))");
+    state.storage.sql.exec("INSERT INTO workflow_chat_names VALUES('flow',?,'CI 失败通报')", JSON.stringify([scope, "chat"]));
+  });
   const chatTransport = globalThis.fetch;
   let publicSource = true,
     lookups = 0;
@@ -542,9 +548,19 @@ it("serves delivered bound reports only while the original audience and current 
     "timer report",
   ]);
   expect(roots.every((r) => r.author === "agent" && !r.replyTo)).toBe(true);
+  expect(roots).toContainEqual(expect.objectContaining({text: "timer report", triggerLabel: "定时任务触发"}));
+  expect(roots).toContainEqual(expect.objectContaining({text: "event report", triggerLabel: "工作流「CI 失败通报」触发"}));
+  expect(JSON.stringify(roots)).not.toContain("tick");
+  await runInDurableObject(reg, (_i, state) =>
+    void state.storage.sql.exec("UPDATE directory_bindings SET place=NULL WHERE owner=? AND kind='timer' AND id='clock'", scope));
+  await runInDurableObject(brain, (_i, state) =>
+    void state.storage.sql.exec("DELETE FROM workflow_chat_names WHERE id='flow'"));
+  const unnamed = await read();
+  expect(unnamed.find(r => r.kind === "message" && r.text === "timer report")).not.toHaveProperty("triggerLabel");
+  expect(unnamed).toContainEqual(expect.objectContaining({text: "event report", triggerLabel: "工作流触发"}));
   publicSource = false;
   expect((await read()).map((r) => r.kind === "message" && r.text)).toEqual(["timer report"]);
-  expect(lookups).toBe(2);
+  expect(lookups).toBe(3);
   provider(() => members(101));
   const oversized = await request("places/" + place.id + "/messages");
   expect(oversized.status).toBe(404);
