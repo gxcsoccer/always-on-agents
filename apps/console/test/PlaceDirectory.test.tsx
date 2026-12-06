@@ -1,9 +1,11 @@
+import { ApiError } from "../src/api";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { directoryFixtures } from "../../../test/fixtures/channel-directory";
 import type { PlacesPage } from "../../../src/channel-directory-types";
 import {
+  directoryRetryAt,
   DirectoryNotice,
   DirectoryScope,
   PlaceView,
@@ -102,6 +104,25 @@ it("discards a late page from the previous viewer", async () => {
   await act(async () => finish(ok(directoryFixtures.severalGroups.places)));
   expect(host.textContent).toContain("我的网页会话");
   expect(host.textContent).not.toContain("产品讨论");
+});
+it("limits the directory wait and ignores invalid Retry-After values", () => {
+  const now = Date.UTC(2026, 11, 6);
+  for (const [header, seconds] of [[null, 10], ["3.5", 10], ["forever", 10], ["9999", 60],
+    [new Date(now + 7000).toUTCString(), 7]] as const) {
+    expect(directoryRetryAt(new ApiError(429, "later", undefined, header), now)).toBe(now + seconds * 1000);
+  }
+});
+it("starts a new wait on a second 429 and clears the notice on viewer switch", async () => {
+  const limited = () => new Response("{}", { status: 429, headers: { "Retry-After": "1" } });
+  http.mockResolvedValueOnce(limited()).mockResolvedValueOnce(limited());
+  await act(async () => root.render(<Directory viewer="one" />));
+  await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+  await act(async () => host.querySelector("button")!.click());
+  expect(host.querySelector("button")!.disabled).toBe(true);
+  expect(host.querySelector('[role="alert"]')!.textContent).not.toContain("秒");
+  http.mockResolvedValueOnce(ok({ items: [] }));
+  await act(async () => root.render(<Directory viewer="two" />));
+  expect(host.textContent).not.toContain("重试");
 });
 it("counts down the server delay and shows retry progress until the refetch finishes", async () => {
   http.mockResolvedValueOnce(new Response("{}", { status: 429, headers: { "Retry-After": "3" } }));
