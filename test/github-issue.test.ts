@@ -7543,6 +7543,29 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       expect(lines[0]).not.toContain(VAULT);
     });
 
+    it("the original setter can ask again after a chat prompt expires and only their later reply grants the read", async () => {
+      const {group} = await member("fresh-timer-question");
+      model.replies([sets()], [say("")]);
+      await group.says(`每天检查 ${PRIVATE} 的 issue`);
+      await rowsOf(group.stub,"UPDATE timers SET delegation=json_remove(delegation,'$.grants')");
+      model.replies([reads({repo:PRIVATE,what:"issue",number:7})],[say("")]);
+      await fire(group.stub);
+      const [old]=await pendingsOf(group.stub);
+      expect(old.delivered).toBeDefined();
+      await rowsOf(group.stub,"UPDATE meta SET value=json_set(value,'$.delivered.at',1) WHERE key=?","reminder_confirm:"+old.id);
+      model.replies([call("request_timer_confirmation",{timer:null,repository:null})],[say("")]);
+      await group.says("麻烦再发一次确认，我想让这个提醒重新检查。");
+      const prompts=await pendingsOf(group.stub);
+      expect(prompts.find(p=>p.id===old.id)?.state).toBe("void");
+      const fresh=prompts.filter(p=>p.state==="asked");
+      expect(fresh).toHaveLength(1);
+      expect(fresh[0].delivered?.subject).toBeTruthy();
+      expect(JSON.parse(await delegationOf(group.stub)).grants).toBeUndefined();
+      model.replies([call("confirm_reminder",{notice:null})],[say("")]);
+      await group.replies(fresh[0].delivered.subject.replace("feishu:message:",""),"确认，按这条消息写的恢复读取");
+      expect(JSON.parse(await delegationOf(group.stub)).grants[0]).toMatchObject({repo:PRIVATE,basis:{kind:"personal"}});
+    });
+
     it("restores a private repository read from the original setter's current personal authorization", async () => {
       const chat = "console-personal-timer", {ann,group} = await member(chat);
       model.replies([sets()], [say("")]);

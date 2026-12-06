@@ -34,8 +34,8 @@ export async function projectBindings(
       if (!admits(origin)) continue;
       const projected = await consoleTimer(env,s,viewer,id,false,requestedOrigin);
       if (!projected || projected === "unavailable") continue;
-      const { name, setter, status: standing, lastRun, detailRef, schedule, isSetter, read } = projected.item;
-      rows.push({ kind, id, name, setter, standing, lastRun, detailRef, schedule, isSetter, read });
+      const { name, setter, status: standing, lastRun, detailRef, schedule, isSetter, attention, read } = projected.item;
+      rows.push({ kind, id, name, setter, standing, lastRun, detailRef, schedule, isSetter, attention, read });
     } else {
       const row = definitions(s, id)[0];
       if (!row) continue;

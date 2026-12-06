@@ -84,7 +84,7 @@ async function workflowListing(read: (path: string) => Promise<Response>) {
   let incomplete: true | undefined;
   let cursor: string | undefined;
   do {
-    const response = await read(cursor ? "workflows?cursor=" + encodeURIComponent(cursor) : "workflows");
+    const response = await read("workflows?kind=workflow" + (cursor ? "&cursor="+encodeURIComponent(cursor) : ""));
     expect(response.status).toBe(200);
     const page = await response.json<{ items: WorkflowItem[]; nextCursor?: string; incomplete?:true }>();
     incomplete ||= page.incomplete;

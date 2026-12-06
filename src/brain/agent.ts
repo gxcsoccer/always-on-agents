@@ -1,4 +1,4 @@
-import { consoleTimer, resumeTimer, type TimerResumeInput } from "./console-timer";
+import { consoleTimer, requestTimerPrompt, resumeTimer, type TimerResumeInput } from "./console-timer";
 import { projectBindings, type BindingKey } from "./directory-bindings";
 import { BrainChannelDirectory } from "./channel-directory";
 import { directoryPilot } from "../channel-directory-config";
@@ -1049,6 +1049,11 @@ export class BrainAgent extends DurableObject<Env> {
   async consoleTimerView(viewer: ConnectorViewer, id:string, detail:boolean) {
     const result = await consoleTimer(this.env,this.#store,viewer,id,detail);
     return result && (result === "unavailable" ? result : detail ? result.detail : result.item);
+  }
+  async consoleRequestTimerPrompt(viewer:ConnectorViewer,input:TimerResumeInput) {
+    const result = await requestTimerPrompt(this.env,this.#store,this.#outbox,viewer,input.id,input);
+    if (result === "queued") await this.#wakeBy(Date.now());
+    return result;
   }
   async consoleResumeTimer(viewer: ConnectorViewer, input:TimerResumeInput) {
     const result = await resumeTimer(this.env,this.#store,viewer,input);

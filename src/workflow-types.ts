@@ -67,11 +67,14 @@ export type TimerRepository = {
   firstPausedAt: number | null;
   notice: TimerNotice;
   can: { resume: boolean };
-  resumeVia?: "original_entry";
+  next: "resume_here" | "reply_to_prompt" | "request_prompt" | "wait_for_delivery" | "wait_for_access" | "wait_for_other" | null;
+  promptExpiresAt?: number;
+  itemRef?: string;
   resume: null | { itemRef: string; basis: "public" | "chat_installation" | "personal"; repoId: number; accountLogin?: string };
 };
 export type TimerListItem = {
   kind: "timer"; id: string; detailRef: string; name: string; status: WorkflowItem["status"];
+  attention: "viewer" | "other" | null;
   setter: BindingSummary["setter"]; isSetter: boolean; place?: Place; lastRun: BindingSummary["lastRun"];
   schedule: { nextDueAt: number | null; repeatEverySeconds: number | null };
   read: TimerReadSummary;

@@ -58,7 +58,7 @@ export async function workflowsApi(
   const [id, action, itemRef, verb] = path;
   const stopping = path.length === 2 && action === "stop";
   const resuming =
-    path.length === 4 && action === "timer-reads" && /^[a-f0-9]{64}$/.test(itemRef) && verb === "resume";
+    path.length === 4 && action === "timer-reads" && /^[a-f0-9]{64}$/.test(itemRef) && (verb === "resume" || verb === "request-prompt");
   if ((path.length > 1 && !stopping && !resuming) || (id && !/^[a-f0-9]{64}$/.test(id))) return invisible();
   const method = stopping || resuming ? "POST" : "GET";
   if (request.method !== method) return apiError(405, "method_not_allowed", "Use " + method + ".");
@@ -166,12 +166,15 @@ export async function workflowsApi(
         const body = await request.json().catch(() => null);
         if (!body || typeof body !== "object" || Array.isArray(body) || Object.keys(body).length)
           return apiError(400, "invalid_request", "Supply an empty JSON object.");
-        const result = await brain.consoleResumeTimer(viewer, {
+        const input = {
           id: candidate.timer,
           version,
           key,
           itemRef,
-        });
+        };
+        const result = verb === "request-prompt" ? await brain.consoleRequestTimerPrompt(viewer,input) : await brain.consoleResumeTimer(viewer,input);
+        if (result === "queued") return apiJson({state:"queued"},202);
+        if (result === "limited") return apiError(429,"rate_limited","Please wait before requesting another confirmation.");
         if (result === "unavailable") return apiError(503, "temporarily_unavailable", "Group membership could not be verified.");
         if (result === "missing") return invisible();
         if (result === "forbidden")

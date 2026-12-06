@@ -39,6 +39,7 @@ export type PendingConfirm = {
   why?: string;
   /** The firing it was paused in (for a reminder that is over: made up for once). */
   firing: string;
+  requestedBy?: string[];
   at: number;
   /** As delivered: the message's own name and when it was sent. Until then nothing confirms it. */
   delivered?: { subject: string | null; at: number };

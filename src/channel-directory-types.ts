@@ -16,6 +16,7 @@ export type BindingSummary = Readonly<{
   detailRef?: string;
   schedule?: TimerListItem["schedule"];
   isSetter?: boolean;
+  attention?: TimerListItem["attention"];
   read?: TimerListItem["read"];
   standing: "active" | "paused" | "stopped";
   pauseReason?: WorkflowItem["pauseReason"];

@@ -1,3 +1,4 @@
+import { requestTimerPrompt } from "./console-timer";
 import type { WorkflowWords } from "./workflow-chat-view";
 import { declaredSchedule, githubChangeProbe, prepareGithubTriggers, triggerMode, type GithubTriggers } from "../connectors/github-trigger-dispatch";
 import { checkLowApproval } from "./github-low-approvals";
@@ -390,6 +391,7 @@ export class RunTools {
       for (const [at, each] of candidates.entries()) open_notices.push((await this.#b.noticeShowable(each.id).catch(() => false)) ? { notice: each.id, position: at + 1, repo: each.item.repo, repo_id: each.item.repo_id } : { notice: each.id, position: at + 1, details: "hidden" });
       return { ok: false, open_notices, note: `More than one notice of a reminder here waits for this person's confirmation. If their message makes plain which one they mean (position is the order they were sent in), call this again with that notice's id; if you are not sure, ask them which; ${nothing} so far.` };
     }
+    if (found.requestedBy?.includes(own.source_id)) return {ok:false,note:"The request for a fresh prompt cannot confirm it. The setter must reply after delivery."};
     const mark = markNow(this.#s, own);
     if (!mark) return { ok: false, note: `The message this would rest on was taken back or changed; ${nothing}.` };
     // Where several people talk: a chat of the organisation's own, with them still in it, now (as the notice was shown).
@@ -888,19 +890,27 @@ export class RunTools {
           // Where it was set: where it speaks when it fires, wherever the conversation has gone by then.
           // (Of a run with no place of its own kept, where its messages go; of one that has none at all, none: it is not thereby one from before.)
           sql.exec("INSERT OR IGNORE INTO timer_where (timer_id, target) SELECT ?1, COALESCE((SELECT target FROM run_place WHERE run_id = ?2), CASE WHEN NOT EXISTS (SELECT 1 FROM run_place WHERE run_id = ?2) THEN (SELECT target FROM sessions WHERE id = ?3) END)", id, run.id, run.session_id);
-          if (!made) {
-            const target=this.#s.rows<{target:string|null}>("SELECT target FROM timer_where WHERE timer_id=?",id)[0]?.target;
-            const place=placeOf(target);
-            const inputs=this.#b.requests.basis(run.id);
-            const creators=inputs.map(e=>place && placeOf(e.reply_to)===place ? inputAuthority({
-              ...e,principal:JSON.parse(e.principal),data:JSON.parse(e.data ?? "{}"),text:e.text ?? undefined,
-              reply_to:e.reply_to ? JSON.parse(e.reply_to) : undefined,
-            },this.#s.scope()).entry : null);
-            if (creators[0] && creators.every(e=>JSON.stringify(e)===JSON.stringify(creators[0])))
-              this.#s.setMeta("timer_creator:"+id,JSON.stringify(creators[0]));
-          }
-          // A firing that schedules its next step has no person to confirm setup to.
-          if (made || this.#s.meta("timer_creator:" + id)) {
+          const target = this.#s.rows<{target:string|null}>("SELECT target FROM timer_where WHERE timer_id=?",id)[0]?.target;
+          const place = placeOf(target);
+          const inputs = this.#b.requests.basis(run.id);
+          const people = inputs.map(event => {
+            const principal = JSON.parse(event.principal);
+            const samePlace = target && (event.reply_to === target || (place && placeOf(event.reply_to) === place));
+            if (event.kind !== "message" || principal.kind !== "human" || !principal.id || !samePlace) return null;
+            const data = JSON.parse(event.data ?? "{}");
+            if (data.card) return null;
+            return {
+              person: JSON.stringify([event.source,principal.id]),
+              entry: inputAuthority({...event,principal,data,text:event.text ?? undefined,
+                reply_to:event.reply_to ? JSON.parse(event.reply_to) : undefined},this.#s.scope()).entry,
+            };
+          });
+          const person = people[0];
+          const humanSetup = person && people.every(each => each?.person === person.person);
+          if (!made && humanSetup && person.entry && people.every(each => JSON.stringify(each?.entry) === JSON.stringify(person.entry)))
+            this.#s.setMeta("timer_creator:"+id,JSON.stringify(person.entry));
+          // Only a person setting a timer gets a setup confirmation. An autonomous next step has nobody to confirm to.
+          if (made || humanSetup) {
             const noteLine = this.#b.outbox.notice("timerSetupNote",run.session_id).replace("{note}",()=>note);
             sql.exec("INSERT INTO setup_disclosures(idem,run_id,target,text) SELECT ?,?,target,? FROM timer_where WHERE timer_id=?",
               "timer-note:"+id,run.id,noteLine,id);
@@ -1599,6 +1609,24 @@ export class RunTools {
         })),
       }),
       cancelTimer: (id) => ({ ok: true, cancelled: cancelTimer(this.#s, id) }),
+      requestTimerPrompt: async (call, id, repo) => {
+        const acting = this.#b.actingFor(run.id);
+        const inputs = this.#b.requests.basis(run.id);
+        const place = this.#s.rows<{target:string|null}>("SELECT target FROM run_place WHERE run_id=?",run.id)[0]?.target;
+        const origin = placeOf(place);
+        if (!origin || !place || acting?.connector !== "feishu" || acting.delegated || !inputs.length ||
+          this.#b.requests.continuationOf(run.id) || !inputs.every(e => e.source === "feishu" && e.kind === "message" &&
+            JSON.parse(e.principal).kind === "human" && JSON.parse(e.principal).id === acting.person && !JSON.parse(e.data ?? "{}").card && placeOf(e.reply_to) === origin))
+          return {state:"forbidden"};
+        const entry = {issuer:"feishu",realm:JSON.stringify([acting.origin.app_id,acting.origin.tenant_key]),subject:acting.person};
+        const viewer = {tenant:this.#s.scope().tenant,entry,role:"member" as const};
+        const timers = id ? [{id}] : this.#s.rows<{id:string}>(`SELECT t.id FROM timers t JOIN sessions s ON s.session_key=t.session_key
+          WHERE s.id=? AND json_extract(t.delegation,'$.person')=? AND t.status IN ('active','done') ORDER BY t.created_at DESC LIMIT 2`,run.session_id,acting.person);
+        if (timers.length !== 1) return {state:timers.length ? "ambiguous_timer" : "unavailable"};
+        const state = await requestTimerPrompt(this.#b.env,this.#s,this.#b.outbox,viewer,timers[0].id,
+          {session:run.session_id, place, repository:repo, key:"chat:"+run.id+":"+call, requestedBy:inputs.map(e=>e.source_id)});
+        return {state};
+      },
       confirmReminder: async (notice) => this.#confirmReminder(run, notice),
 
       handOver: async (callId, name, title, brief, options, continueFrom, replaces, then = [], attach = []) => {

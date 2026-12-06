@@ -1,4 +1,11 @@
-import { liveViewerAdmin, linkIsCurrent, workflowViewer, type ConnectorViewer } from "../connector-viewer";
+import { placeOf } from "./reminders";
+import type { Outbox } from "./outbox";
+import {
+  liveViewerAdmin,
+  linkIsCurrent,
+  workflowViewer,
+  type ConnectorViewer,
+} from "../connector-viewer";
 import { digest } from "../connectors/declarations/content";
 import { chatFactsFor } from "../connectors/feishu-api";
 import { chatIs, standsInChat } from "../connectors/feishu-docs";
@@ -16,7 +23,15 @@ import { originKey } from "../channel-directory-index";
 import { timerLastRun } from "./binding-runs";
 import { timerRoom } from "./channel-directory";
 import { delegationOf, delegationStands } from "./delegation";
-import { confirmConsoleItem, pauseNotice, sameItem, timerDelegationSummary } from "./reminder-confirm";
+import {
+  CONFIRM_FOR_MS,
+  confirmConsoleItem,
+  openFor,
+  queueNotice,
+  pauseNotice,
+  sameItem,
+  timerDelegationSummary,
+} from "./reminder-confirm";
 import type { BrainStore } from "./store";
 
 const reasons: Record<string, TimerReadReason> = {
@@ -51,8 +66,9 @@ export function timerSnapshot(s: BrainStore, id: string) {
     data: string | null;
     delegation: string | null;
     session_key: string;
+    session_id: string | null;
   }>(
-    "SELECT status,due_at,every_s,created_at,note,data,delegation,session_key FROM timers WHERE id=? AND json_extract(data,'$.task_id') IS NULL",
+    "SELECT status,due_at,every_s,created_at,note,data,delegation,session_key,(SELECT id FROM sessions WHERE session_key=timers.session_key) AS session_id FROM timers WHERE id=? AND json_extract(data,'$.task_id') IS NULL",
     id,
   )[0];
   if (!row) return;
@@ -67,8 +83,10 @@ export function timerSnapshot(s: BrainStore, id: string) {
   const lapseStatus = lapseKey
     ? s.rows<{ status: string }>("SELECT status FROM outbox WHERE idem=?", lapseKey)[0]?.status
     : null;
-  const target = s.rows<{ target: string | null }>("SELECT target FROM timer_where WHERE timer_id=?", id)[0]
-    ?.target;
+  const target = s.rows<{ target: string | null }>(
+    "SELECT target FROM timer_where WHERE timer_id=?",
+    id,
+  )[0]?.target;
   return { row, origin, summary, lapse, lapseStatus, target };
 }
 
@@ -86,24 +104,46 @@ export async function consoleTimer(
   if (viewer.tenant !== scope.tenant || !viewer.entry || !snap) return;
   const { row, origin, summary, lapse } = snap;
   const directory = directoryOrigin !== undefined && directoryOrigin === originKey(origin);
-  const authority = !directory || summary?.repositories.length ? await workflowViewer(env, viewer) : undefined;
+  const authority =
+    !directory || summary?.repositories.length ? await workflowViewer(env, viewer) : undefined;
   const named: { name?: string } = {};
   const member = async (requireMembership = action) => {
     if (directory) return true; // The directory validates this exact audience after collecting every native row.
     if (viewer.linked && !(await linkIsCurrent(env, viewer))) return false;
     if (origin.channel !== "feishu_group")
-      return (origin.channel === "web" || !!authority?.who) && ownedBy({ entry: viewer.entry }, origin.entry);
-    if (!requireMembership && viewer.role === "agentAdmin" && await liveViewerAdmin(env,viewer)) {
-      const [app, org]=JSON.parse(origin.realm) as [string,string];
+      return (
+        (origin.channel === "web" || !!authority?.who) &&
+        ownedBy({ entry: viewer.entry }, origin.entry)
+      );
+    if (
+      !requireMembership &&
+      viewer.role === "agentAdmin" &&
+      (await liveViewerAdmin(env, viewer))
+    ) {
+      const [app, org] = JSON.parse(origin.realm) as [string, string];
       if ((await registry(env).feishuApp(app))?.tenant !== scope.tenant) return false;
-      const facts = await chatFactsFor(env,app,scope.id,named).catch(() => null);
-      if (facts?.member.code === 0 && facts.member.status === 200 && facts.member.is_in_chat === false) return false;
-      const state = facts && chatIs(facts,org);
+      const facts = await chatFactsFor(env, app, scope.id, named).catch(() => null);
+      if (
+        facts?.member.code === 0 &&
+        facts.member.status === 200 &&
+        facts.member.is_in_chat === false
+      )
+        return false;
+      const state = facts && chatIs(facts, org);
       return state === "unknown" || !state ? "unknown" : state === "internal";
     }
     const who = authority?.who;
     if (!who || JSON.stringify([who.chat_app_id, who.tenant_key]) !== origin.realm) return false;
-    const result = await standsInChat(env, who.chat_app_id, scope.id, who.open_id, who.tenant_key, named, undefined, !detail);
+    const result = await standsInChat(
+      env,
+      who.chat_app_id,
+      scope.id,
+      who.open_id,
+      who.tenant_key,
+      named,
+      undefined,
+      !detail,
+    );
     return result === "unknown" ? "unknown" : result === "yes";
   };
   if (detail) {
@@ -117,14 +157,20 @@ export async function consoleTimer(
   const realm = origin.channel === "feishu_group" ? origin.realm : origin.entry.realm;
   const setter =
     d?.person && d.connector === "feishu"
-      ? { issuer: "feishu", realm: JSON.stringify([d.origin.app_id, d.origin.tenant_key]), subject: d.person }
+      ? {
+          issuer: "feishu",
+          realm: JSON.stringify([d.origin.app_id, d.origin.tenant_key]),
+          subject: d.person,
+        }
       : (creator ??
         (typeof data.by === "string"
           ? { issuer: origin.channel === "web" ? "web" : "feishu", realm, subject: data.by }
           : null));
   const isSetter = sameEntry(viewer.entry, setter);
   const linkedSetter = !isSetter && ownedBy(viewer, setter);
-  const setterInPlace = isSetter && (!detail || viewer.role!=="agentAdmin" || (await member(true)) === true);
+  const owner = isSetter || linkedSetter;
+  const setterInPlace =
+    owner && (!detail || viewer.role !== "agentAdmin" || (await member(true)) === true);
   const refs = await timerDetailRef(s.scopeName(), id);
   const repositories: TimerRepository[] = [];
   let incomplete = false,
@@ -136,13 +182,17 @@ export async function consoleTimer(
   const current = summary?.repositories ?? [];
   for (const item of current) {
     const prev = d?.grants?.find((g) => g.repo === item.repo);
-    const revoked = item.basis === "personal" && (data.pauseReason?.code === "grant_revoked" || !!lapse);
+    const revoked =
+      item.basis === "personal" && (data.pauseReason?.code === "grant_revoked" || !!lapse);
     const paused = (item.state !== "granted" && item.state !== "cancelled") || revoked;
     const at: number | null =
       item.pause?.at ?? (revoked ? (data.pauseReason?.at ?? lapse?.at ?? null) : null);
     const pending = pauseNotice(s, id, item.repo);
     const n = paused
-      ? delivery(pending?.status ?? (revoked ? snap.lapseStatus : null) ?? null, pending?.delivered ?? false)
+      ? delivery(
+          pending?.status ?? (revoked ? snap.lapseStatus : null) ?? null,
+          pending?.delivered ?? false,
+        )
       : "none";
     const connected = await repositoryOf(env, scope.tenant, item.repo, "viewer");
     const identity = await readingIdentity(env, scope, item.repo, connected, true);
@@ -175,6 +225,7 @@ export async function consoleTimer(
     }
     if (!detail) continue;
     let resume: TimerRepository["resume"] = null;
+    let promptRef: string | undefined;
     if (
       paused &&
       setterInPlace &&
@@ -190,8 +241,16 @@ export async function consoleTimer(
           ).length)) &&
       delegationStands(s, id, d.created_at) === "live"
     ) {
-      const candidate = await reminderGrant(env, scope, d.origin, d.person, d.place, item.repo, identity);
-      if (typeof candidate === "object" && (!prev || sameItem(prev, candidate))) {
+      const candidate = await reminderGrant(
+        env,
+        scope,
+        d.origin,
+        d.person,
+        d.place,
+        item.repo,
+        identity,
+      );
+      if (typeof candidate === "object" && (!prev || prev.repo_id === candidate.repo_id)) {
         const { basis } = candidate;
         const itemRef = await digest([
           refs,
@@ -201,31 +260,56 @@ export async function consoleTimer(
           JSON.stringify(basis),
         ]);
         proposals.set(itemRef, candidate);
-        resume = {
-          itemRef,
-          basis:
-            basis.kind === "anonymous"
-              ? "public"
-              : basis.kind === "chat-bound"
-                ? "chat_installation"
-                : "personal",
-          repoId: candidate.repo_id,
-          ...(basis.kind === "personal" && basis.login ? { accountLogin: basis.login } : {}),
-        };
+        if (row.session_id && d.connector === "feishu") promptRef = itemRef;
+        if (isSetter && (!prev || sameItem(prev, candidate)))
+          resume = {
+            itemRef,
+            basis:
+              basis.kind === "anonymous"
+                ? "public"
+                : basis.kind === "chat-bound"
+                  ? "chat_installation"
+                  : "personal",
+            repoId: candidate.repo_id,
+            ...(basis.kind === "personal" && basis.login ? { accountLogin: basis.login } : {}),
+          };
       }
+    }
+    const chatNotice = paused && owner ? openFor(s, id, item.repo) : undefined;
+    const canReply =
+      chatNotice?.state === "asked" &&
+      !!chatNotice.delivered &&
+      chatNotice.made === d?.created_at &&
+      chatNotice.place === snap.target &&
+      chatNotice.setter === setter?.subject &&
+      chatNotice.item.repo_id === repoId;
+    let next: TimerRepository["next"] = null;
+    if (paused) {
+      if (!owner) next = "wait_for_other";
+      else if (resume) next = "resume_here";
+      else if (canReply) next = "reply_to_prompt";
+      else if (chatNotice?.state === "asked" && !chatNotice.delivered) next = "wait_for_delivery";
+      else next = promptRef ? "request_prompt" : "wait_for_access";
     }
     repositories.push({
       repo: item.repo,
-      state: paused ? (item.state === "pending-confirm" ? "pending_confirmation" : "paused") : "normal",
+      state: paused
+        ? item.state === "pending-confirm"
+          ? "pending_confirmation"
+          : "paused"
+        : "normal",
       reason: paused
         ? revoked
           ? "authorization_lapsed"
-          : (reasons[item.pause?.why] ?? (item.state === "unconfirmed" ? "legacy_basis_missing" : "unknown"))
+          : (reasons[item.pause?.why] ??
+            (item.state === "unconfirmed" ? "legacy_basis_missing" : "unknown"))
         : null,
       firstPausedAt: at,
       notice: n,
       can: { resume: !!resume },
-      ...(linkedSetter && paused && {resumeVia: "original_entry" as const}),
+      next,
+      ...(promptRef && { itemRef: promptRef }),
+      ...(canReply && { promptExpiresAt: chatNotice.delivered!.at + CONFIRM_FOR_MS }),
       resume,
     });
   }
@@ -254,11 +338,12 @@ export async function consoleTimer(
         ? ("all_paused" as const)
         : ("partly_paused" as const),
     totalCount: visibleCount,
-    ...(incomplete && {incomplete: true as const}),
+    ...(incomplete && { incomplete: true as const }),
     pausedCount,
     firstPausedAt,
     notice,
   };
+  const attention = !pausedCount ? null : owner ? ("viewer" as const) : ("other" as const);
   const item = {
     kind: "timer" as const,
     id,
@@ -272,31 +357,58 @@ export async function consoleTimer(
           : ("stopped" as const),
     ...(place && { place }),
     isSetter,
+    attention,
     setter: isSetter ? { name: "我" } : null,
-    schedule: { nextDueAt: row.status === "active" ? row.due_at : null, repeatEverySeconds: row.every_s },
+    schedule: {
+      nextDueAt: row.status === "active" ? row.due_at : null,
+      repeatEverySeconds: row.every_s,
+    },
     lastRun: timerLastRun(s, viewer, origin, id, row.session_key),
     read,
   };
   const etag = await digest([
     refs,
-    row.created_at, row.status, row.note, row.due_at, row.every_s,
+    row.created_at,
+    row.status,
+    row.note,
+    row.due_at,
+    row.every_s,
     viewer.entry,
     viewer.linked?.generation ?? null,
     repositories,
+    attention,
   ]);
   const exposed: TimerDetail = { ...item, etag, read: { ...read, repositories } };
-  return { item, detail: exposed, snapshot: JSON.stringify(snap), origin: originKey(origin), proposals };
+  return {
+    item,
+    detail: exposed,
+    owner,
+    snapshot: JSON.stringify(snap),
+    origin: originKey(origin),
+    proposals,
+  };
 }
 
 export type TimerResumeInput = { id: string; itemRef: string; version: string; key: string };
-export async function resumeTimer(env: Env, s: BrainStore, viewer: ConnectorViewer, input: TimerResumeInput) {
+export async function resumeTimer(
+  env: Env,
+  s: BrainStore,
+  viewer: ConnectorViewer,
+  input: TimerResumeInput,
+) {
   const view = await consoleTimer(env, s, viewer, input.id, true, undefined, true);
   if (view === "unavailable") return view;
   if (!view) return "missing";
   if (!view.item.isSetter) return "forbidden";
   const receipt =
     "console_timer_resume:" +
-    (await digest([s.scopeName(), input.id, viewer.entry, viewer.linked?.generation ?? null, input.key]));
+    (await digest([
+      s.scopeName(),
+      input.id,
+      viewer.entry,
+      viewer.linked?.generation ?? null,
+      input.key,
+    ]));
   const request = JSON.stringify([input.version, input.itemRef]);
   if (viewer.linked && !(await linkIsCurrent(env, viewer))) return "missing";
   return s.transaction(() => {
@@ -314,5 +426,102 @@ export async function resumeTimer(env: Env, s: BrainStore, viewer: ConnectorView
       item: input.itemRef,
     });
     return "resumed";
+  });
+}
+
+/** Request one guarded Feishu question. The authenticated chat reply is the only step that can change a grant. */
+export async function requestTimerPrompt(
+  env: Env,
+  s: BrainStore,
+  outbox: Pick<Outbox, "notify">,
+  viewer: ConnectorViewer,
+  id: string,
+  request:
+    | { key: string; itemRef: string; version: string }
+    | {
+        key: string;
+        repository: string | null;
+        session: string;
+        place: string;
+        requestedBy: string[];
+      },
+) {
+  const chat = "session" in request;
+  const view = await consoleTimer(env, s, viewer, id, true, undefined, true);
+  if (view === "unavailable") return view;
+  if (!view) return "missing";
+  if (!view.owner || (chat && !view.item.isSetter)) return "forbidden";
+  const d = delegationOf(s, id);
+  if (!d?.place || d.connector !== "feishu") return "forbidden";
+  const timer = s.rows<{ session: string; target: string; firing: string | null }>(
+    `SELECT sessions.id AS session,w.target,(SELECT source_id FROM inbox WHERE source='timer' AND kind='timer'
+      AND json_extract(principal,'$.id')=t.id AND json_extract(data,'$.redo') IS NULL ORDER BY id DESC LIMIT 1) AS firing
+      FROM timers t JOIN sessions ON sessions.session_key=t.session_key JOIN timer_where w ON w.timer_id=t.id WHERE t.id=?`,
+    id,
+  )[0];
+  if (
+    !timer ||
+    timer.target !== d.place ||
+    (chat && (timer.session !== request.session || placeOf(d.place) !== placeOf(request.place)))
+  )
+    return "forbidden";
+  const receipt =
+    "timer_prompt_request:" +
+    (await digest([s.scopeName(), viewer.entry, viewer.linked?.generation ?? null, request.key]));
+  const fingerprint = JSON.stringify(
+    chat ? [id, request.repository] : [id, request.itemRef, request.version],
+  );
+  if (viewer.linked && !(await linkIsCurrent(env, viewer))) return "missing";
+  return s.transaction(() => {
+    const previous = s.meta(receipt);
+    if (previous !== undefined) return previous === fingerprint ? "queued" : "conflict";
+    if (
+      view.snapshot !== JSON.stringify(timerSnapshot(s, id)) ||
+      (!chat && view.detail.etag !== request.version)
+    )
+      return "changed";
+    const candidates = chat
+      ? [...view.proposals.values()].filter(
+          (row) => !request.repository || row.repo === request.repository,
+        )
+      : [view.proposals.get(request.itemRef)].filter((item): item is ReminderGrant => !!item);
+    if (candidates.length > 1) return "ambiguous";
+    const item = candidates[0];
+    if (!item) return "forbidden";
+    // Shared by chat and web, scoped to the original conversation. Replays consume no additional capacity.
+    const now = Date.now(),
+      rateKey = "timer_prompt_rate:" + timer.session;
+    const recent: { timer: string; repo: string; at: number }[] = JSON.parse(
+      s.meta(rateKey) ?? "[]",
+    );
+    const window = recent.filter((event) => event.at > now - 3_600_000);
+    if (
+      window.length >= 5 ||
+      window.some(
+        (event) => event.timer === id && event.repo === item.repo && event.at > now - 60_000,
+      )
+    )
+      return "limited";
+    const reason = view.detail.read.repositories.find((row) => row.repo === item.repo)?.reason;
+    queueNotice(
+      s,
+      outbox,
+      {
+        timer: id,
+        made: d.created_at,
+        setter: d.person,
+        session_id: timer.session,
+        place: d.place,
+        item,
+        firing: timer.firing ?? "",
+        ...(chat && { requestedBy: request.requestedBy }),
+      },
+      reason === "legacy_basis_missing"
+        ? "set before its items were kept"
+        : "waiting to be confirmed",
+    );
+    s.setMeta(rateKey, JSON.stringify([...window, { timer: id, repo: item.repo, at: now }]));
+    s.setMeta(receipt, fingerprint);
+    return "queued";
   });
 }

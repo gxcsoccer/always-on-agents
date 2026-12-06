@@ -421,7 +421,8 @@ describe("workflow console", () => {
     expect(first.items[0].runsAs).not.toHaveProperty("memberId");
     expect(first.items.map((r:any) => r.id)).toEqual(groupIds.slice(0,20));
     expect(await (await flows(member,"?cursor=" + first.nextCursor)).json()).toMatchObject({items:[{id:groupIds[20]}]});
-    expect(await (await flows(outsider)).json()).toEqual({items:[]});
+    expect(await (await flows(outsider)).json()).toMatchObject({items:[]});
+    expect(await (await flows(outsider,"?kind=workflow")).json()).toEqual({items:[]});
     expect((await flows(member,"/"+privateId)).status).toBe(404);
     expect((await flows(owner,"/"+privateId)).status).toBe(200);
     expect((await flows(outsider,"/"+privateId,{admin:true})).status).toBe(403);

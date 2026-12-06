@@ -1,3 +1,4 @@
+import {delivered, noticeIdem, pendings, CONFIRM_FOR_MS} from "../src/brain/reminder-confirm";
 import { env, exports } from "cloudflare:workers";
 import { createExecutionContext, runInDurableObject, waitOnExecutionContext } from "cloudflare:test";
 import worker from "../src/index";
@@ -1369,6 +1370,7 @@ it("lists existing timers, verifies the original place, and resumes just the set
     repos:[repo,hidden],made_from:[],created_at:10,tools:["github_api"],actions:["read","say"]};
   await runInDurableObject(brain,(_i,state)=>{
     const s=new BrainStore(state);
+    s.sql.exec("INSERT OR IGNORE INTO sessions(id,session_key,target,created_at,updated_at) VALUES(?,'chat',?,1,1)","session-"+id,target);
     s.sql.exec("INSERT INTO timers(id,due_at,every_s,note,status,created_at,session_key,delegation) VALUES(?, ?,3600,'共同看到的任务','active',10,'chat',?)",id,Date.now()+86400000,JSON.stringify(delegation));
     s.sql.exec("INSERT INTO timer_where(timer_id,target) VALUES(?,?)",id,target);
     s.setMeta("reminder_pause:"+id+":"+repo,JSON.stringify({why:"set before its items were kept",source:"repository",at:100}));
@@ -1398,7 +1400,12 @@ it("lists existing timers, verifies the original place, and resumes just the set
   expect((await post(other)).status).toBe(403);
   const cookie = await directoryWebSession(true);
   const linked = await (await get(path,cookie,true)).json<any>();
-  expect(linked).toMatchObject({isSetter:false,read:{repositories:[{repo,resume:null,resumeVia:"original_entry"}]}});
+  expect(linked).toMatchObject({isSetter:false,read:{repositories:[{repo,resume:null}]}});
+  expect(linked).toMatchObject({attention:"viewer",read:{repositories:[{next:"request_prompt"}]}});
+  expect(initial).toMatchObject({attention:"viewer",read:{repositories:[{next:"resume_here"}]}});
+  expect(peer).toMatchObject({attention:"other",read:{repositories:[{next:"wait_for_other"}]}});
+  const linkedList=await (await get("workflows?kind=timer",cookie,true)).json<any>();
+  expect(linkedList.items.find((row:any)=>row.id===id)).toMatchObject({attention:"viewer",isSetter:false});
   const linkedPost = await exports.default.fetch(new Request("https://agent.test/v1/web/agents/"+tenant+"/"+path+
     "/timer-reads/"+initial.read.repositories[0].resume.itemRef+"/resume", {method:"POST",headers:{...cookie,Origin:"https://agent.test",
       "X-AOA-Web":"1","Content-Type":"application/json","If-Match":'"'+linked.etag+'"',"Idempotency-Key":"linked"},body:"{}"}));
@@ -1409,6 +1416,28 @@ it("lists existing timers, verifies the original place, and resumes just the set
   expect(afterHiddenChange.etag).toBe(initial.etag);
   expect(afterHiddenChange.read).toEqual(initial.read);
   expect(afterHiddenChange.read).not.toHaveProperty("hiddenCount");
+  const requestPrompt=(tag=linked.etag,key="linked-prompt") => exports.default.fetch(new Request(
+    "https://agent.test/v1/web/agents/"+tenant+"/"+path+"/timer-reads/"+linked.read.repositories[0].itemRef+"/request-prompt",
+    {method:"POST",headers:{...cookie,Origin:"https://agent.test","X-AOA-Web":"1","Content-Type":"application/json",
+      "If-Match":'"'+tag+'"',"Idempotency-Key":key},body:"{}"}));
+  expect((await requestPrompt()).status).toBe(202);
+  expect((await requestPrompt()).status).toBe(202);
+  const pendingView=await (await get(path,cookie,true)).json<any>();
+  expect((await requestPrompt(pendingView.etag,"another-key")).status).toBe(429);
+  const notice=await runInDurableObject(brain,(_i,state)=>{
+    const store=new BrainStore(state);
+    expect(JSON.parse(store.rows<{delegation:string}>("SELECT delegation FROM timers WHERE id=?",id)[0].delegation).grants).toBeUndefined();
+    const queued=pendings(store).filter(p=>p.timer===id && p.state==="asked");
+    expect(queued).toHaveLength(1);
+    delivered(store,noticeIdem(queued[0].id),"feishu:message:fixture",Date.now());
+    return queued[0].id;
+  });
+  const linkedWithNotice=async ()=>(await (await get(path,cookie,true)).json<any>()).read.repositories[0];
+  expect(await linkedWithNotice()).toMatchObject({next:"reply_to_prompt",promptExpiresAt:expect.any(Number),resume:null});
+  await runInDurableObject(brain,(_i,state)=>state.storage.sql.exec(
+    "UPDATE meta SET value=json_set(value,'$.delivered.at',?) WHERE key=?",Date.now()-CONFIRM_FOR_MS-1,noticeIdem(notice)).toArray());
+  expect(await linkedWithNotice()).toMatchObject({next:"request_prompt"});
+  await runInDurableObject(brain,(_i,state)=>state.storage.sql.exec("DELETE FROM meta WHERE key=?",noticeIdem(notice)).toArray());
   uncertain=true;
   const partial=await get("workflows?kind=timer");
   expect(partial.status).toBe(200);
@@ -1426,7 +1455,7 @@ it("lists existing timers, verifies the original place, and resumes just the set
   expect(await (await post()).json()).toEqual({state:"resumed"});
   expect(await (await post()).json()).toEqual({state:"resumed"});
   expect((await post(member,"0".repeat(64))).status).toBe(409);
-  expect((await read()).read).toMatchObject({state:"normal",totalCount:1,pausedCount:0,incomplete:true});
+  expect(await read()).toMatchObject({attention:null,read:{state:"normal",totalCount:1,pausedCount:0,incomplete:true}});
   const grants=await runInDurableObject(brain,(_i,state)=>JSON.parse(state.storage.sql.exec<{delegation:string}>("SELECT delegation FROM timers WHERE id=?",id).one().delegation));
   expect(grants.grants.map((g:any)=>g.repo)).toEqual([repo]);
   expect(grants.legacy).toBe(true);
