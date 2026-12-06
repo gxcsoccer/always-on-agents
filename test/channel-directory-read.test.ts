@@ -2361,15 +2361,30 @@ it("rechecks web admin standing after proving the group and before returning its
   await repositories("oc_role_changed", 1);
   const cookie = await directoryWebSession(false);
   await reg.setConnectorAdmins(tenant, [web]);
-  try {
-    provider(async () => {
-      await reg.setConnectorAdmins(tenant, []);
-      return members(2);
+  const events: string[] = [];
+  provider(() => {
+    events.push("proved member list");
+    return members(2);
+  });
+  await runInDurableObject(reg, (instance) => {
+    const proto: typeof instance = Object.getPrototypeOf(instance);
+    const hasWebMember = proto.hasWebMember;
+    vi.spyOn(proto, "hasWebMember").mockImplementationOnce(async function (
+      this: typeof instance,
+      tenantId,
+      person,
+    ) {
+      await this.setConnectorAdmins(tenantId, []);
+      events.push("revoked admin");
+      return hasWebMember.call(this, tenantId, person);
     });
+  });
+  try {
     const response = await get("places?view=recent", cookie, true);
-    expect(response.status).toBe(404);
-    expect(await response.json()).toEqual({error: "unavailable"});
+    expect(events).toEqual(["proved member list", "revoked admin"]);
+    expect([response.status, await response.json()]).toEqual([404, {error: "unavailable"}]);
   } finally {
+    await runInDurableObject(reg, () => { vi.restoreAllMocks(); });
     await reg.setConnectorAdmins(tenant, []);
   }
 });
