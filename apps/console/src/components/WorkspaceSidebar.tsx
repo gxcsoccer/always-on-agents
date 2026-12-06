@@ -43,6 +43,7 @@ export function WorkspaceSidebar({
   works,
   directory,
   directoryCursor,
+  showDirectoryNotices = true,
   openDirectory,
   toggle,
   expand,
@@ -59,6 +60,7 @@ export function WorkspaceSidebar({
   works: WorkSummary[];
   directory: DirectoryRead;
   directoryCursor?: string;
+  showDirectoryNotices?: boolean;
   openDirectory: (cursor?: string) => void;
   toggle?: ReactNode;
   expand: () => void;
@@ -277,6 +279,7 @@ export function WorkspaceSidebar({
       )}
       {channels.filter((c) => c.id === "feishu").map(renderChannel)}
       {!compact &&
+        showDirectoryNotices &&
         (!term || matches("飞书")) &&
         !channels.some((c) => c.id === "feishu") &&
         (directory.data?.notices?.includes("large_groups_omitted") ||
@@ -303,7 +306,7 @@ export function WorkspaceSidebar({
       {term && !channels.length && !filteredWorks.length && !matches("工作流") && (
         <p className="directory-notice">本页没有匹配项。</p>
       )}
-      {!compact && (
+      {!compact && showDirectoryNotices && (
         <DirectoryNotice
           read={directory}
           cursor={directoryCursor}
@@ -365,7 +368,9 @@ export function WorkspaceSidebar({
             }
           />
         )}
-        {!compact && channel.id === "feishu" && <DirectoryScope read={directory} />}
+        {!compact && showDirectoryNotices && channel.id === "feishu" && (
+          <DirectoryScope read={directory} />
+        )}
       </div>
     );
   }

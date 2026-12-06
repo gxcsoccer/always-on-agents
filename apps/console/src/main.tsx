@@ -4,7 +4,6 @@ import {
   DirectoryNotice,
   DirectoryScope,
   useDirectoryPage,
-  placeKinds,
   placePath,
 } from "./PlaceDirectory";
 import { ChatIdentityPanel } from "./ChatIdentityPanel";
@@ -414,7 +413,8 @@ function App() {
     refreshIdentity,
   );
   const places = directory.data?.items ?? [];
-  const place = directoryRoute ? places.find((p) => p.id === params.get("place")) : undefined;
+  const placeId = directoryRoute ? params.get("place") : null;
+  const directoryIndex = directoryRoute && placeId === null;
   const roomPath = (id: string) => placePath(base, directoryCursor, id);
   const rooms = workspaceRooms(agent, places, roomPath);
   const openDirectory = (cursor?: string) => navigate(placePath(base, cursor));
@@ -531,11 +531,12 @@ function App() {
       area={area}
       membersPage={membersPage}
       key={viewer.email + "/" + base}
-      path={place ? roomPath(place.id) : directoryRoute ? address : path.replace(/\/$/, "")}
+      path={placeId ? roomPath(placeId) : directoryRoute ? address : path.replace(/\/$/, "")}
       rooms={rooms}
       works={works}
       directory={directory}
       directoryCursor={directoryCursor}
+      showDirectoryNotices={!directoryIndex}
       openDirectory={openDirectory}
       toggle={
         !mobile && (
@@ -561,7 +562,7 @@ function App() {
     </>
   );
   const pageTitle = directoryRoute
-    ? (place?.name ?? (params.has("place") ? "会话" : "会话目录"))
+    ? "会话目录"
     : workflowsPage
       ? workflowPageTitle
       : area === "chat"
@@ -606,13 +607,11 @@ function App() {
               {side(false, true)}
             </Dialog.Content>
           </Dialog.Portal>
-          {!(agent && workId) && (
+          {!(agent && workId) && placeId === null && (
             <WorkspaceToolbar
               navigation={navigation}
               title={pageTitle}
-              context={
-                privateChat ? "网页私聊" : place ? placeKinds[place.channel] + " · 只读" : undefined
-              }
+              context={privateChat ? "网页私聊" : undefined}
             />
           )}
           {error && (
@@ -621,15 +620,15 @@ function App() {
             </p>
           )}
           {agent && directoryRoute ? (
-            params.has("place") ? (
+            placeId !== null ? (
               <PlaceView
-                key={viewer.email + "/" + agent.id + "/" + params.get("place")}
+                key={viewer.email + "/" + agent.id + "/" + placeId}
                 viewer={viewer.email}
                 agent={agent.id}
-                place={place}
+                placeId={placeId}
+                navigation={navigation}
                 expired={refreshIdentity}
                 unavailable={() => openDirectory()}
-                loading={!directory.data && !directory.status}
               />
             ) : (
               <section className="aoa place-page">

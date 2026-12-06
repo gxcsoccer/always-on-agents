@@ -18,13 +18,13 @@ import {
   type Position,
 } from "./channel-directory-pages";
 import { DirectoryQuota, PageCallBudget } from "./channel-directory-budget";
-import type { Place, BindingSummary, Page, PlacesPage } from "./channel-directory-types";
+import type { Place, BindingSummary, Page, PlacesPage, BindingsPage } from "./channel-directory-types";
 import type { OwnerSummary } from "./brain/directory-bindings";
 import type { DirectoryPilot } from "./channel-directory-config";
 import { registry } from "./registry";
 
 type PageReply =
-  | { status: 200; body: Page<Place | BindingSummary> | PlacesPage }
+  | { status: 200; body: Page<Place | BindingSummary> | PlacesPage | BindingsPage }
   | { status: 404 | 429 | 503; body: { error: string } };
 const miss = (): PageReply => ({ status: 404, body: { error: "unavailable" } });
 const limited = (): PageReply => ({ status: 429, body: { error: "temporarily_unavailable" } });
@@ -37,10 +37,12 @@ const ok = (
   nextCursor: string | null,
   incomplete: boolean,
   route: DirectoryQuery["route"],
+  place?: Place,
 ): PageReply => ({
   status: 200,
   body: {
     items,
+    ...(place && { place }),
     ...(nextCursor && { nextCursor }),
     ...(incomplete && { incomplete: true }),
     ...(route === "places" && { notices: ["large_groups_omitted"] as ["large_groups_omitted"] }),
@@ -286,6 +288,7 @@ export class DirectoryReads {
     if (budget.exhausted) return limited();
     if (!(await stillCurrent())) return miss();
     const output: (Place | BindingSummary)[] = [];
+    let scopedPlace: Place | undefined;
     let incomplete = false,
       next: Position | null = null;
     for (const [i, { a, candidates, more }] of segments.entries()) {
@@ -320,16 +323,19 @@ export class DirectoryReads {
           a.channel === "feishu_group"
             ? this.index.sources(tenant, parseScope(a.owner).id, a.realm, snapshot.at)
             : [];
-        if (handle?.child && !sources.some((s) => s.version === handle.child)) return miss();
+        const source = handle?.child ? sources.find((s) => s.version === handle.child) : undefined;
+        if (handle?.child && !source) return miss();
+        const placeFor = (id: string, repo?: string): Place => ({
+          id,
+          channel: repo === undefined ? (a.channel as Place["channel"]) : "github",
+          name: repo ?? proof.name,
+        });
+        if (q.place !== null) scopedPlace = placeFor(q.place, source?.repo);
         for (const c of candidates) {
           if (q.route === "bindings" && !c.binding) continue;
           if (c.source && !sources.some((s) => s.version === c.source!.version)) continue;
           if (output.length === q.limit) break;
-          const place: Place = {
-            id: this.pages.issue(tenant, person, gen, a, c.source?.version),
-            channel: c.source ? "github" : (a.channel as Place["channel"]),
-            name: c.source?.repo ?? proof.name,
-          };
+          const place = placeFor(this.pages.issue(tenant, person, gen, a, c.source?.version), c.source?.repo);
           output.push(c.binding ? { ...c.binding, place } : place);
           next = { parent: a.place, key: c.key, inside: true };
         }
@@ -350,6 +356,6 @@ export class DirectoryReads {
       if (!output.length) next = null;
     }
     const cursor = next ? this.pages.save(tenant, person, gen, q, { ...snapshot, position: next }) : null;
-    return ok(output, cursor, incomplete, q.route);
+    return ok(output, cursor, incomplete, q.route, scopedPlace);
   }
 }

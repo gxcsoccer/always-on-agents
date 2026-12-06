@@ -26,3 +26,6 @@ export type Page<T> = {
 
 /** Set from enrollment on every pilot places page, including an empty page. */
 export type PlacesPage = Page<Place> & { notices?: ["large_groups_omitted"] };
+
+/** A place-filtered read returns the verified place even when it has no visible bindings. */
+export type BindingsPage = Page<BindingSummary> & { place?: Place };
