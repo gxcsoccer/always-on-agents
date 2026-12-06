@@ -31,9 +31,13 @@ export function useDirectoryPage<T>(
     data?: T;
     status?: number;
     retryAt?: number;
+    retrying?: boolean;
   }>();
   const [revision, setRevision] = useState(0);
-  const retry = useCallback(() => setRevision((v) => v + 1), []);
+  const retry = useCallback(() => {
+    setState((previous) => previous?.key === key ? { ...previous, retrying: true } : previous);
+    setRevision((v) => v + 1);
+  }, [key]);
   useEffect(() => {
     if (!path || !viewer) {
       setState(undefined);
@@ -61,7 +65,7 @@ export function useDirectoryPage<T>(
       } catch (error) {
         if (controller.signal.aborted) return;
         const status = error instanceof ApiError ? error.status : 503;
-        retryAfter = status === 429 ? Date.now() + 10_000 : 0;
+        retryAfter = error instanceof ApiError && status === 429 ? (error.retryAt ?? Date.now() + 10_000) : 0;
         setState({ key, status, retryAt: retryAfter || undefined });
         if (status === 401) expired();
       } finally {
@@ -87,16 +91,24 @@ export function useDirectoryPage<T>(
 }
 export type DirectoryRead = ReturnType<typeof useDirectoryPage<PlacesPage>>;
 
-function Retry({ retryAt, retry }: { retryAt?: number; retry: () => void }) {
+function Retry({ read }: { read: Pick<DirectoryRead, "retryAt" | "retry" | "retrying"> }) {
+  const { retryAt, retrying, retry } = read;
   const [now, tick] = useState(Date.now);
   useEffect(() => {
     if (!retryAt) return;
-    const timer = setTimeout(() => tick(Date.now()), Math.max(0, retryAt - Date.now()) + 1);
+    let timer: ReturnType<typeof setTimeout>;
+    function update() {
+      const time = Date.now();
+      tick(time);
+      if (time < retryAt!) timer = setTimeout(update, Math.min(1000, retryAt! - time));
+    }
+    update();
     return () => clearTimeout(timer);
   }, [retryAt]);
+  const remaining = Math.max(0, Math.ceil(((retryAt ?? 0) - now) / 1000));
   return (
-    <button type="button" onClick={retry} disabled={!!retryAt && now < retryAt}>
-      重试
+    <button type="button" onClick={retry} disabled={retrying || remaining > 0}>
+      {retrying ? "正在重试…" : remaining ? remaining + " 秒后重试" : "重试"}
     </button>
   );
 }
@@ -108,7 +120,7 @@ export function DirectoryScope({ read }: { read: DirectoryRead }) {
       {page?.notices?.includes("large_groups_omitted") && <p>部分大群暂不在这里显示</p>}
       {page?.incomplete && (
         <p>
-          部分会话暂时无法确认。 <Retry retry={read.retry} />
+          部分会话暂时无法确认。 <Retry read={read} />
         </p>
       )}
     </div>
@@ -131,7 +143,7 @@ export function DirectoryNotice({
     <div className="directory-notice">
       {read.status && read.status !== 404 && (
         <p role="alert">
-          暂时无法读取会话。 <Retry retry={read.retry} retryAt={read.retryAt} />
+          暂时无法读取会话。 <Retry read={read} />
         </p>
       )}
       {cursor && read.status === 404 && <p>此页已不可用。</p>}
@@ -199,7 +211,7 @@ export function PlaceView({
                     "此页已不可用。"
                   ) : (
                     <>
-                      暂时无法读取工作流。 <Retry retry={read.retry} retryAt={read.retryAt} />
+                      暂时无法读取工作流。 <Retry read={read} />
                     </>
                   )}
                 </p>
@@ -223,7 +235,7 @@ export function PlaceView({
                   )}
                   {data.incomplete && (
                     <p>
-                      部分工作流暂时无法确认。 <Retry retry={read.retry} />
+                      部分工作流暂时无法确认。 <Retry read={read} />
                     </p>
                   )}
                 </>

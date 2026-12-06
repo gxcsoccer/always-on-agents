@@ -103,6 +103,25 @@ it("discards a late page from the previous viewer", async () => {
   expect(host.textContent).toContain("我的网页会话");
   expect(host.textContent).not.toContain("产品讨论");
 });
+it("counts down the server delay and shows retry progress until the refetch finishes", async () => {
+  http.mockResolvedValueOnce(new Response("{}", { status: 429, headers: { "Retry-After": "3" } }));
+  await act(async () => root.render(<Directory viewer="member" />));
+  const button = host.querySelector("button")!;
+  expect(button.textContent).toBe("3 秒后重试");
+  await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+  expect(button.textContent).toBe("2 秒后重试");
+  expect(button.disabled).toBe(true);
+  await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+  expect(button.disabled).toBe(false);
+  let finish!: (response: Response) => void;
+  http.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+  await act(async () => button.click());
+  expect(button.textContent).toBe("正在重试…");
+  expect(button.disabled).toBe(true);
+  await act(async () => finish(ok(directoryFixtures.severalGroups.places)));
+  expect(host.textContent).toContain("客户支持");
+  expect(http).toHaveBeenCalledTimes(2);
+});
 it("requests bindings only for the visible handle and leaves group history read-only", async () => {
   const sample = directoryFixtures.severalGroups;
   const place = sample.bindings.items[0].place;
