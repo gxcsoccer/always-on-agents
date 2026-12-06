@@ -3,25 +3,30 @@ import { apiError, apiJson, invisible, workflowViewer, type ConnectorViewer } fr
 import { appendImpact, type Affects, type GrantImpact } from "./workflow-types";
 import type { Env } from "./env";
 import { registry } from "./registry";
-import { workflowPlaces } from "./workflow-index";
+import { backfillWorkflowPage, indexedWorkflowPlaces, workflowPlaces } from "./workflow-index";
 
 type Position = { scope: string; id: string };
 export async function authorizationImpact(
   env: Env,
-  tenant: string,
+  viewer: ConnectorViewer,
   grant?: GrantImpact,
   visible?: (scope: string) => Promise<PlaceVisibility>,
 ): Promise<Affects> {
+  const tenant = viewer.tenant;
   const affects: Affects = { timers: [], workflows: [] };
-  if (grant)
-    for await (const scope of workflowPlaces(env, tenant, { grant: grant.name })) {
+  if (grant) {
+    if (await backfillWorkflowPage(env, tenant)) affects.incomplete = true;
+    for await (const scope of indexedWorkflowPlaces(env, tenant, { grant: grant.name })) {
       const found = await env.BRAIN.getByName(scope).authorizationImpact(
         tenant,
         grant,
         !visible || (await visible(scope)) === true,
+        viewer,
       );
+      if (found.timers.length) await registry(env).indexConsoleTimers(scope, found.timers.map(timer => timer.id));
       appendImpact(affects, found, true);
     }
+  }
   return affects;
 }
 

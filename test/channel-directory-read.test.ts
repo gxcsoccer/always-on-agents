@@ -1,3 +1,4 @@
+import { consoleTimer } from "../src/brain/console-timer";
 import {delivered, noticeIdem, pendings, CONFIRM_FOR_MS} from "../src/brain/reminder-confirm";
 import { env, exports } from "cloudflare:workers";
 import { createExecutionContext, runInDurableObject, waitOnExecutionContext } from "cloudflare:test";
@@ -1359,6 +1360,46 @@ it("finds a repository beyond one parent's bounded source window and enforces in
   ]) {
     expect((await get("places?" + query)).status).toBe(400);
   }
+});
+
+it("shows only this timer's recent recorded firings, once per native turn, within its original audience", async () => {
+  const who = { ...web, subject: "web/timer-history" };
+  const owner = tenant + ":user:" + who.subject;
+  const brain = env.BRAIN.getByName(owner);
+  const session = privateSessionKey("web", {});
+  await runInDurableObject(brain, async (_agent, state) => {
+    const store = new BrainStore(state, "record");
+    store.sql.exec("INSERT INTO timers(id,due_at,note,created_at,status,session_key) VALUES('repeat',0,'提醒',1,'done',?)", session);
+    store.sql.exec("INSERT INTO timer_where(timer_id,target) VALUES('repeat',?)", JSON.stringify({ connector: "web", address: { session } }));
+    const view = { tenant, entry: who, role: "member" } as const;
+    const detail = async () => {
+      const result = await consoleTimer(env, store, view, "repeat", true);
+      if (!result || result === "unavailable") throw Error("Expected timer detail");
+      return result.detail;
+    };
+    expect((await detail()).recentRuns).toEqual([]);
+    const fire = (timer: string, n: number, room = session) => {
+      const source = timer + ":" + n;
+      store.insertEvent({ source: "timer", source_id: source, kind: "timer", session_key: room,
+        principal: { kind: "timer", id: timer, explicit: false } });
+      const input = store.rows<{ id: number }>("SELECT id FROM inbox WHERE source_id=?", source)[0];
+      const turn = store.turns!.from("inbound", String(input.id))!;
+      store.sql.exec("UPDATE turn_runs SET decided=? WHERE id=?", n, turn);
+      return turn;
+    };
+    for (let n = 1; n <= 20; n++) fire("repeat", n);
+    const first = fire("repeat", 21);
+    store.turns!.merge(fire("repeat", 22), first);
+    const mixed = fire("repeat", 23);
+    store.turns!.merge(fire("another-timer", 24), mixed);
+    fire("repeat", 25, "other-session");
+    const history = await detail();
+    expect(history.lastRun).toBeNull();
+    expect(history.recentRuns.map(row => row.at)).toEqual(Array.from({length:18}, (_, i) => 21-i));
+    expect(history.recentRuns.every(row => row.run === null)).toBe(true);
+    expect(await consoleTimer(env, store, { ...view, entry: { ...who, subject:"someone-else" } }, "repeat", true)).toBeUndefined();
+    expect(await consoleTimer(env, store, { ...view, tenant:"another-tenant" }, "repeat", true)).toBeUndefined();
+  });
 });
 
 it("lists existing timers, verifies the original place, and resumes just the setter's chosen repository", async () => {

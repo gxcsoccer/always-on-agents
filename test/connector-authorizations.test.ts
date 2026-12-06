@@ -1,3 +1,4 @@
+import { timerDetailRef } from "../src/timer-console-index";
 import { teamWorkflowsEnabled } from "../src/env";
 import { BrainStore } from "../src/brain/store";
 import { TurnRuns } from "../src/brain/turn-runs";
@@ -482,6 +483,18 @@ describe("workflow console", () => {
     });
   });
 
+  it.runIf(teamWorkflowsEnabled(deployment))("bounds legacy work per authorization detail and resumes from the stored index", async () => {
+    const person = newPerson();
+    await seed(person);
+    for (let i = 0; i < 14; i++) await db().noteScope(tenant + ":user:legacy-" + i);
+    const headers = backend(entry(person));
+    const [mine] = (await list(headers)).authorizations;
+    const detail = async () => (await get(headers, "/" + mine.id)).json<any>();
+    expect((await detail()).affects).toEqual({timers:[],workflows:[],incomplete:true});
+    expect((await db().unindexedWorkflowPlaces(tenant)).length).toBe(2);
+    expect((await detail()).affects).toEqual({timers:[],workflows:[]});
+  });
+
   it.runIf(teamWorkflowsEnabled(deployment))("resumes a paused reminder only on same-account authorization and fires the preserved schedule",async () => {
     await setupGithubWorld();
     tenant=TENANT;
@@ -504,6 +517,14 @@ describe("workflow console", () => {
     });
     await db().indexWorkflowPlace(scope,[],[await grantName(person.who)]);
     const headers=backend(entry(person)), [mine]=(await list(headers)).authorizations;
+    const path = "/" + mine.id;
+    const ref = await timerDetailRef(scope, timer);
+    const preview = await (await get(headers, path)).json<any>();
+    expect(preview.affects).toEqual({timers:[{ id:timer, name:"Reminder", detailRef:ref }], workflows:[]});
+    const detail = await exports.default.fetch(new Request("https://api.test/v1/agents/" + tenant + "/workflows/" + ref, {headers}));
+    expect(detail.status).toBe(200);
+    expect(await detail.json()).toMatchObject({id:timer, detailRef:ref, recentRuns:[]});
+    expect((await (await get(operator,path)).json<any>()).affects).toEqual({timers:[],workflows:[],hasHiddenDependents:true});
     expect(await (await revoke(headers,mine.id,mine.authorization.version!)).json()).toMatchObject({affects:{timers:[{id:timer,name:"Reminder"}]}});
     const episode=()=>runInDurableObject(brain,(_,s)=>s.storage.sql.exec("SELECT 1 FROM delegation_told WHERE timer_id=? AND kind='lapse'",timer).toArray().length);
     const status=()=>runInDurableObject(brain,(_,s)=>s.storage.sql.exec<{status:string}>("SELECT status FROM timers WHERE id=?",timer).one().status);
@@ -542,7 +563,9 @@ describe("workflow console", () => {
     const headers = backend(entry(owner));
     const [mine] = (await list(headers)).authorizations;
     const affects = {timers:[{id:timer,name:"Review reminder"}],workflows:[{id,name:"My reviews"},{id:paused,name:"Manually paused"}].sort((a,b)=>a.id.localeCompare(b.id))};
-    expect(await (await get(headers,"/"+mine.id)).json()).toMatchObject({affects});
+    // This legacy reminder has no recorded timer_where or original session. Its destination cannot be verified.
+    expect((await (await get(headers,"/"+mine.id)).json<any>()).affects)
+      .toEqual({timers:[], workflows:affects.workflows, hasHiddenDependents:true});
     const first = await revoke(headers,mine.id,mine.authorization.version!);
     expect(await first.json()).toEqual({id:mine.id,state:"revoked",affects});
     const pauseReason = {code:"grant_revoked",authorization:{id:mine.id,member:owner.openId}};

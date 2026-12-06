@@ -1,4 +1,4 @@
-import { consoleTimer, requestTimerPrompt, resumeTimer, type TimerResumeInput } from "./console-timer";
+import { consoleTimer, timerDependants, requestTimerPrompt, resumeTimer, type TimerResumeInput } from "./console-timer";
 import { projectBindings, type BindingKey } from "./directory-bindings";
 import { BrainChannelDirectory } from "./channel-directory";
 import { directoryPilot } from "../channel-directory-config";
@@ -1115,9 +1115,13 @@ export class BrainAgent extends DurableObject<Env> {
     if (affected.workflows.length || affected.timers.length) await this.#wakeBy(Date.now());
     return affected;
   }
-  async authorizationImpact(tenant: string, grant: GrantImpact, visible = true) {
+  async authorizationImpact(tenant: string, grant: GrantImpact, visible: boolean, viewer: ConnectorViewer) {
     const found = grantImpact(this.#store,tenant,grant);
-    if (visible) return found;
+    if (visible) {
+      if (!found.timers.length) return found;
+      const timers = await timerDependants(this.env, this.#store, viewer, found.timers);
+      return { ...found, timers, ...(timers.length < found.timers.length && { hasHiddenDependents: true as const }) };
+    }
     const result: Affects = {timers:[], workflows:[]};
     appendImpact(result,found,false);
     return result;

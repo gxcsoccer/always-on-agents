@@ -109,6 +109,10 @@ A web entry and a Feishu entry have separate ownership today. An ordinary unlink
 
 GitHub authorization detail includes `recentUses: [{at, run: {scope, turn_id}}]`. The first confirmed personal GitHub request in a turn records it once. Coverage includes business reads and confirmed ticketed writes. Up to 20 distinct turns from the current authorization are retained for 30 days. Opening the detail checks each run against its current audience. Unrecorded, purged and inaccessible runs do not appear. There is no historical backfill.
 
+A timer detail at `workflows/{detailRef}` includes `recentRuns`, newest firing first. It considers the last 20 recorded firings for that timer in its original session. Firings that shared a turn appear once. Each row contains `at`, `outcome` and either a native `run: {scope, turn_id}` or `run: null`. An ordinary firing can have an outcome without a panel link. A turn shared with another audience is omitted. With no retained records the array is empty. List rows still carry only `lastRun`.
+
+On a GitHub authorization detail, `affects.workflows[]` carries `id` and `name`. Each visible `affects.timers[]` also carries `detailRef` for `workflows/{detailRef}?kind=timer`. If there are dependencies the viewer cannot inspect, `hasHiddenDependents: true` is the only indication. While legacy scopes are being indexed, `affects.incomplete: true` means the list can grow on a later read.
+
 For POST and DELETE, send `X-AOA-Web: 1` and `Content-Type: application/json`. The browser supplies an `Origin` matching `PUBLIC_ORIGIN`. Preserve each endpoint's concurrency headers, such as `If-Match` and `Idempotency-Key` for revocation and workflow stop. A missing or expired session returns 401, failed CSRF checks return 403, and an inaccessible agent or resource returns 404. An unavailable web sign-in configuration returns 503. Trusted backends use the original `/v1/agents/{agent}` routes with Bearer credentials and `X-Aoa-Viewer`. Requests authenticated by a web session ignore caller-supplied viewer and role assertions.
 
 ## The admin API
