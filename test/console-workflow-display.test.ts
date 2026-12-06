@@ -32,16 +32,17 @@ it("keeps workflow configuration independent of its latest recorded run", () => 
   expect(why({ ...item, status: "stopped" })).toBeUndefined();
 });
 it("names the event and its visible source without exposing an opaque trigger key", () => {
-  expect(trigger(workflow, true)).toBe("事件触发 · Pull Request 评审更新 · acme/click");
+  expect(trigger(workflow, { groupChannel: "飞书" })).toBe("事件 · Pull Request 评审更新 · acme/click · 飞书群 发布协作");
+  expect(trigger(workflow)).toBe("Pull Request 评审更新 · acme/click");
   expect(
     trigger(
       {
         ...workflow,
         trigger: { kind: "unknown", events: ["internal-key"], repositoryHidden: true },
       },
-      true,
+      { groupChannel: "飞书" },
     ),
-  ).toBe("触发方式未记录 · 发布协作");
+  ).toBe("触发方式未记录 · 飞书群 发布协作");
 });
 it("does not round an almost exhausted allowance up to full usage or divide by zero", () => {
   expect(usage(workflow)).toEqual({

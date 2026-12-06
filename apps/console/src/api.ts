@@ -15,7 +15,7 @@ export class ApiError extends Error {
 }
 type Mutation = { method: "DELETE" | "POST"; headers: Record<string, string> };
 
-function retryDeadline(value: string | null): number | undefined {
+export function retryDeadline(value: string | null | undefined): number | undefined {
   if (!value) return;
   if (/^\d+$/.test(value)) {
     const at = Date.now() + Number(value) * 1000;

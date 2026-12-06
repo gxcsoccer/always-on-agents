@@ -111,7 +111,11 @@ GitHub authorization detail includes `recentUses: [{at, run: {scope, turn_id}}]`
 
 A timer detail at `workflows/{detailRef}` includes `recentRuns`, newest firing first. It considers the last 20 recorded firings for that timer in its original session. Firings that shared a turn appear once. Each row contains `at`, `outcome` and either a native `run: {scope, turn_id}` or `run: null`. An ordinary firing can have an outcome without a panel link. A turn shared with another audience is omitted. With no retained records the array is empty. List rows still carry only `lastRun`.
 
+The console opens a timer alongside the workflow list. Its repository actions follow the viewer-specific next step. A firing with a run reference opens its run details. A visible source conversation has a return link in the footer, where the setter can request a stop in the original conversation.
+
 On a GitHub authorization detail, `affects.workflows[]` carries `id` and `name`. Each visible `affects.timers[]` also carries `detailRef` for `workflows/{detailRef}`. If there are dependencies the viewer cannot inspect, `hasHiddenDependents: true` is the only indication. While legacy scopes are being indexed, `affects.incomplete: true` means the list can grow on a later read.
+
+The timer list verifies the original conversation audience before probing repository visibility. If a paused repository would now be read on a different basis or under a different account, the setter confirms it in that conversation.
 
 For POST and DELETE, send `X-AOA-Web: 1` and `Content-Type: application/json`. The browser supplies an `Origin` matching `PUBLIC_ORIGIN`. Preserve each endpoint's concurrency headers, such as `If-Match` and `Idempotency-Key` for revocation and workflow stop. A missing or expired session returns 401, failed CSRF checks return 403, and an inaccessible agent or resource returns 404. An unavailable web sign-in configuration returns 503. Trusted backends use the original `/v1/agents/{agent}` routes with Bearer credentials and `X-Aoa-Viewer`. Requests authenticated by a web session ignore caller-supplied viewer and role assertions.
 

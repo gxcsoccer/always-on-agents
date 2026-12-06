@@ -13,7 +13,17 @@ export class GroupReportAccess extends RpcTarget {
     super();
   }
 
-  publicRepository(id: number): Promise<boolean> {
+  async repositories(ids: number[]): Promise<boolean | "next_page"> {
+    if (!(await this.confirmedMember())) return false;
+    const needed = ids.filter(id => !this.proofs.has(id));
+    // A report must have all its proofs on the same page. An individually oversized report is withheld.
+    if (needed.length > this.budget.remainingReads())
+      return this.proofs.size ? "next_page" : false;
+    for (const id of ids) if (!(await this.publicRepository(id))) return false;
+    return true;
+  }
+
+  private publicRepository(id: number): Promise<boolean> {
     if (!Number.isSafeInteger(id) || id <= 0) return Promise.resolve(false);
     const found = this.proofs.get(id);
     if (found) return found;
@@ -23,7 +33,6 @@ export class GroupReportAccess extends RpcTarget {
   }
 
   private async check(id: number) {
-    if (!(await this.confirmedMember())) return false;
     const allowance = this.budget.group();
     await allowance.reserve("read");
     const response = await getWith(undefined)("/repositories/" + id);

@@ -14,6 +14,7 @@ export function useWorkFeed<T>(
   path: string | null,
   onExpired: () => void,
   load: (path: string, data: undefined, signal: AbortSignal) => Promise<T> = api<T>,
+  refreshIntervalMs = 5000,
 ) {
   const [state, setState] = useState<{ path: string; data?: T; error?: string; status?: number }>();
   const [revision, setRevision] = useState(0);
@@ -30,6 +31,7 @@ export function useWorkFeed<T>(
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
     let reading = false;
+    let nextFocusReadAt = 0;
     async function read() {
       if (!path || controller.signal.aborted || document.hidden || reading) return;
       clearTimeout(timer);
@@ -53,17 +55,23 @@ export function useWorkFeed<T>(
         }));
       } finally {
         reading = false;
-        if (!controller.signal.aborted) timer = setTimeout(read, 5000);
+        if (!controller.signal.aborted) {
+          nextFocusReadAt = Date.now() + refreshIntervalMs;
+          timer = setTimeout(read, refreshIntervalMs);
+        }
       }
     }
+    function onVisibility() {
+      if (Date.now() >= nextFocusReadAt) void read();
+    }
     void read();
-    document.addEventListener("visibilitychange", read);
+    document.addEventListener("visibilitychange", onVisibility);
     return () => {
       controller.abort();
       clearTimeout(timer);
-      document.removeEventListener("visibilitychange", read);
+      document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [path, onExpired, revision, load]);
+  }, [path, onExpired, revision, load, refreshIntervalMs]);
   return {
     data: state?.path === path ? state?.data : undefined,
     status: state?.path === path ? state?.status : undefined,

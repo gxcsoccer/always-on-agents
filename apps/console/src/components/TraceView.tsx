@@ -1,7 +1,7 @@
 import { WorkbenchIcon } from "./WorkbenchIcon";
 import { EmptyState } from "./EmptyState";
 import { traceTimeline } from "./traceTimeline";
-import type { TraceSpan } from "../work";
+import { dayOf, type TraceSpan } from "../work";
 
 const labels: Record<string, string> = {
   "brain.web.receive": "接收网页消息",
@@ -71,7 +71,7 @@ export function TraceView({ spans }: { spans: TraceSpan[] }) {
                 <dt>开始时间</dt>
                 <dd>
                   <time dateTime={new Date(row.start).toISOString()}>
-                    {new Date(row.start).toLocaleDateString("zh-CN")} {clock.format(row.start)}.
+                    {dayOf(row.start)} {clock.format(row.start)}.
                     {String(new Date(row.start).getMilliseconds()).padStart(3, "0")}
                   </time>
                 </dd>

@@ -1,5 +1,5 @@
 import { consoleTimer } from "../src/brain/console-timer";
-import {delivered, noticeIdem, pendings, CONFIRM_FOR_MS} from "../src/brain/reminder-confirm";
+import {confirmConsoleItem, delivered, noticeIdem, pendings, CONFIRM_FOR_MS} from "../src/brain/reminder-confirm";
 import { env, exports } from "cloudflare:workers";
 import { createExecutionContext, runInDurableObject, waitOnExecutionContext } from "cloudflare:test";
 import worker from "../src/index";
@@ -447,9 +447,9 @@ it("filters native workflow rows and cursors to the member's verified place and 
   expect(second.nextCursor).toBeUndefined();
 }, 15000);
 
-it("serves delivered bound reports only while the original audience and current source admit their text", async () => {
+it.each(["visibility", "pagination", "budget", "report reply", "mention and report reply"])("serves delivered bound reports with current source proof: %s", async (scenario) => {
   const request = await pilotRequest(),
-    roomId = "reports",
+    roomId = "reports-" + scenario,
     scope = pilotTenant + ":chat:" + roomId;
   const brain = env.BRAIN.getByName(scope);
   await reg.publishDirectory(
@@ -467,7 +467,8 @@ it("serves delivered bound reports only while the original audience and current 
     0,
   );
   provider(() => members(1));
-  const [place] = (await (await request("places")).json<Page<Place>>()).items;
+  const places = (await (await request("places")).json<Page<Place>>()).items;
+  const [place] = places;
   const when = Date.now(),
     address = { app_id: pilotApp, chat_id: roomId },
     dest = JSON.stringify({ connector: pilotPerson.issuer, address });
@@ -591,6 +592,81 @@ it("serves delivered bound reports only while the original audience and current 
     expect(res.status, await res.clone().text()).toBe(200);
     return (await res.json<MessagesPage>()).items;
   };
+  if (scenario === "report reply" || scenario === "mention and report reply") {
+    // This one report needs more distinct source reads than a whole page permits.
+    const mentioned = scenario === "mention and report reply";
+    await runInDurableObject(brain, (_i, state) => {
+      const sql = state.storage.sql;
+      const { value } = sql.exec<{value: string}>("SELECT value FROM team_workflows WHERE id='flow'").one();
+      const definition = JSON.parse(value);
+      const grant = definition.active.spec.grants[0];
+      definition.active.spec.grants = Array.from({length: 9}, (_, n) => ({ ...grant, resource: String(200 + n) }));
+      sql.exec("UPDATE team_workflows SET value=? WHERE id='flow'", JSON.stringify(definition));
+      const data = { group: true, mentioned_agent: mentioned, written_at: when + 1,
+        chat_id: roomId, origin: { app_id: pilotApp, tenant_key: org },
+        replied_directly: true, replies_to: "feishu:message:flow" };
+      sql.exec("INSERT INTO inbox(source,source_id,kind,session_key,principal,text,data,reply_to,status,received_at) VALUES(?,'followup','message','chat',?,'My question',?,?,'done',?)",
+        pilotPerson.issuer, JSON.stringify({ kind: "human", explicit: true, id: pilotPerson.subject }),
+        JSON.stringify(data), dest, when + 1);
+    });
+    const messages = await read();
+    expect(messages.map(row => row.kind === "message" && row.text)).toEqual(
+      mentioned ? ["timer report", "My question"] : ["timer report"],
+    );
+    if (mentioned) expect(messages[1]).not.toHaveProperty("replyTo");
+    return;
+  }
+  if (scenario === "pagination" || scenario === "budget") {
+    await runInDurableObject(brain, (_i, state) => {
+      const sql = state.storage.sql;
+      for (let n = 0; n < 6; n++) {
+        const key = "report-" + n;
+        sql.exec("INSERT INTO team_workflows SELECT tenant,kind,?,json_set(value,'$.active.spec.grants[0].resource',?) FROM team_workflows WHERE id='flow'", key, String(100+n));
+        sql.exec("INSERT INTO workflow_jobs(id,generation,source,config,started) SELECT ?,generation,source,config,started FROM workflow_jobs WHERE id='flow'", key);
+        sql.exec("INSERT INTO workflow_output VALUES(?,?,1)", key, key);
+        sql.exec("INSERT INTO outbox(idem,target,text,status,next_at,created_at,sent_at,authored,receipt) VALUES(?,?,?,'sent',0,?,?,1,?)",
+          key,dest,key,when+n+1,when+n+1,JSON.stringify({subject:"feishu:message:"+key}));
+      }
+    });
+    const checked: number[] = [];
+    vi.stubGlobal("fetch", async (input:RequestInfo|URL, init?:RequestInit) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.host !== "api.github.com") return chatTransport(input, init);
+      const id = Number(url.pathname.split("/").at(-1));
+      checked.push(id);
+      return Response.json({id, private:false});
+    });
+    if (scenario === "budget") {
+      const path = "places/" + place.id + "/messages?limit=20";
+      const response = await request(path);
+      expect(response.status).toBe(200);
+      const page = await response.json<MessagesPage>();
+      expect(checked.length).toBeGreaterThan(0);
+      expect(checked.length).toBeLessThan(6);
+      expect(page.items.map(row => row.kind === "message" && row.text))
+        .toEqual([...checked].reverse().map(id => "report-" + (id - 100)));
+      expect(page.nextCursor).toEqual(expect.any(String));
+      const next = await request(path + "&cursor=" + page.nextCursor);
+      expect(next.status).toBe(200);
+      const earlier = await next.json<MessagesPage>();
+      expect(earlier.items.length).toBeGreaterThan(0);
+      expect(earlier.items.every(row => !page.items.some(first => first.id === row.id))).toBe(true);
+      return;
+    }
+    let cursor: string | undefined;
+    const delivered: string[] = [];
+    do {
+      const response = await request("places/"+place.id+"/messages?limit=2"+(cursor ? "&cursor="+cursor : ""));
+      expect(response.status).toBe(200);
+      const page = await response.json<MessagesPage>();
+      delivered.push(...page.items.flatMap(row => row.kind === "message" && row.text ? [row.text] : []));
+      cursor = page.nextCursor;
+      expect(delivered.length).toBeLessThanOrEqual(8);
+    } while (cursor);
+    expect(delivered.sort()).toEqual(["event report", ...Array.from({length:6}, (_,n) => "report-"+n), "timer report"]);
+    expect(new Set(checked).size).toBe(7);
+    return;
+  }
   const roots = await read();
   expect(roots.map((r) => r.kind === "message" && r.text).sort()).toEqual([
     "event report",
@@ -614,7 +690,7 @@ it("serves delivered bound reports only while the original audience and current 
   const oversized = await request("places/" + place.id + "/messages");
   expect(oversized.status).toBe(404);
   expect(await oversized.json()).toEqual({ error: "unavailable" });
-});
+}, 20000);
 
 it.runIf(env.RUN_OUTCOMES === "record")(
   "serves a checked technical target and preserves the web work path",
@@ -2266,6 +2342,22 @@ it("shows only this timer's recent recorded firings, once per native turn, withi
   });
 });
 
+it("preserves the granted basis when a different read needs confirmation in its original place", async () => {
+  const chat = "oc_fixture_basis", id = "fixture-basis", repo = "fixture/report";
+  const target = JSON.stringify({ connector: "feishu", address: { app_id: app, chat_id: chat } });
+  const item = { repo, repo_id: 79, setter: member.subject, place: target, actions: ["read"] as ["read"] };
+  const saved = { ...item, basis: { kind: "personal", account: 1234, generation: 1, mark: "fixture" } };
+  const delegation = { connector: "feishu", origin: { app_id: app, tenant_key: org }, person: member.subject,
+    place: target, repos: [repo], grants: [saved], made_from: [], created_at: 10 };
+  await runInDurableObject(env.BRAIN.getByName(group(chat)), (_i, state) => {
+    const store = new BrainStore(state);
+    store.sql.exec("INSERT INTO timers(id,due_at,every_s,note,status,created_at,session_key,delegation) VALUES(?,100,60,'fixture','active',10,'chat',?)",
+      id, JSON.stringify(delegation));
+    expect(confirmConsoleItem(store, id, { ...item, basis: { kind: "anonymous" } })).toBe(false);
+    expect(JSON.parse(store.rows<{delegation:string}>("SELECT delegation FROM timers WHERE id=?", id)[0].delegation).grants).toEqual([saved]);
+  });
+});
+
 it("lists existing timers, verifies the original place, and resumes just the setter's chosen repository", async () => {
   const chat="oc_fixture_timer_read", owner=group(chat), brain=env.BRAIN.getByName(owner);
   const id="tmr_fixture_read", target=JSON.stringify({connector:"feishu",address:{app_id:app,chat_id:chat}});
@@ -2288,10 +2380,13 @@ it("lists existing timers, verifies the original place, and resumes just the set
   const chatFetch=globalThis.fetch;
   vi.stubGlobal("fetch",async (input:RequestInfo|URL, init?:RequestInit)=>{
     const u=new URL(input instanceof Request ? input.url : input.toString());
-    if (u.host==="api.github.com") return u.pathname==="/repos/"+repo ? Response.json({id:repoId,full_name:repo,private:false,visibility:"public"}) : new Response("",{status:404});
+    if (u.host==="api.github.com") { calls.push("github"); return u.pathname==="/repos/"+repo ? Response.json({id:repoId,full_name:repo,private:false,visibility:"public"}) : new Response("",{status:404}); }
     return chatFetch(input,init);
   });
   const listing=await (await get("workflows?kind=timer")).json<any>();
+  const membership = calls.findIndex(path => path.endsWith("/members"));
+  expect(membership).toBeGreaterThanOrEqual(0);
+  expect(calls.indexOf("github")).toBeGreaterThan(membership);
   const listed=listing.items.find((r:any)=>r.id===id);
   expect(listed).toMatchObject({kind:"timer",name:"共同看到的任务",isSetter:true,read:{totalCount:1,pausedCount:1,incomplete:true}});
   const path="workflows/"+listed.detailRef;
@@ -2357,9 +2452,11 @@ it("lists existing timers, verifies the original place, and resumes just the set
   expect(await linkedWithNotice()).toMatchObject({next:"request_prompt"});
   await runInDurableObject(brain,(_i,state)=>state.storage.sql.exec("DELETE FROM meta WHERE key=?",noticeIdem(notice)).toArray());
   uncertain=true;
+  calls.length = 0;
   const partial=await get("workflows?kind=timer");
   expect(partial.status).toBe(200);
   expect(await partial.json()).toMatchObject({items:[],incomplete:true});
+  expect(calls).not.toContain("github");
   expect((await get(path)).status).toBe(503);
   uncertain=false;
   repoId=80;

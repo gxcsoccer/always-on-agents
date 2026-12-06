@@ -1,45 +1,61 @@
-import { useEffect, useState } from "react";
-import { api, ApiError } from "./api";
+import { useEffect, useRef, useState } from "react";
+import { api, ApiError, retryDeadline } from "./api";
 
 import type { Badge as WorkBadge } from "../../../src/channel-directory-types";
 type BadgeRead = { key: string; data?: WorkBadge; unavailable?: boolean };
 
-export function useWorkBadge(agent: string | undefined, viewer: string | undefined, expired: () => void) {
+export function useWorkBadge(agent: string | undefined, viewer: string | undefined, expired: () => void, active = true) {
   const key = JSON.stringify([agent, viewer]);
+  const nextRead = useRef<{ key: string; at: number }>(undefined);
   const [result, setResult] = useState<BadgeRead>();
   useEffect(() => {
-    if (!agent || !viewer) return;
+    if (!agent || !viewer) {
+      nextRead.current = undefined;
+      setResult(undefined);
+      return;
+    }
+    if (!active) return;
+    const endpoint = "agents/" + encodeURIComponent(agent) + "/works/badge";
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
     let reading = false;
-    let next = 0;
-    let pendingSince: number | undefined;
+    let next = nextRead.current?.key === key ? nextRead.current.at : 0;
+    function schedule() {
+      // Long HTTP-date backoffs can exceed the browser's signed 32-bit timer limit.
+      timer = setTimeout(read, Math.min(2_147_483_647, Math.max(0, next - Date.now())));
+    }
     async function read() {
       clearTimeout(timer);
       if (document.hidden || reading || controller.signal.aborted) return;
       if (Date.now() < next) {
-        timer = setTimeout(read, next - Date.now());
+        schedule();
         return;
       }
       reading = true;
-      let delay = 60_000;
+      let retryAt = 0;
       try {
-        const data = await api<WorkBadge>("agents/" + agent + "/works/badge", undefined, controller.signal);
+        const data = await api<WorkBadge>(endpoint, undefined, controller.signal);
         if (controller.signal.aborted) return;
         setResult({ key, data });
-        if ("pending" in data) {
-          pendingSince ??= Date.now();
-          if (Date.now() - pendingSince < 60_000) delay = 10_000;
-          else pendingSince = undefined;
-        } else pendingSince = undefined;
       } catch (e) {
         if (controller.signal.aborted) return;
-        setResult({ key, unavailable: e instanceof ApiError && e.status === 404 });
-        if (e instanceof ApiError && e.status === 401) expired();
+        const status = e instanceof ApiError ? e.status : undefined;
+        if (e instanceof ApiError) {
+          retryAt = Math.max(e.retryAt ?? 0, retryDeadline(e.retryAfterHeader?.trim()) ?? 0);
+        }
+        if (status === 401 || status === 403 || status === 404) {
+          setResult({ key, unavailable: status === 404 });
+          if (status === 401) expired();
+        } else {
+          setResult(previous => ({ key, data: previous?.key === key ? previous.data : undefined }));
+        }
       } finally {
         reading = false;
-        next = Date.now() + delay;
-        if (!controller.signal.aborted && !document.hidden) timer = setTimeout(read, delay);
+        if (!controller.signal.aborted) {
+          next = Math.max(Date.now() + 60_000, retryAt);
+          nextRead.current = { key, at: next };
+          if (!document.hidden) schedule();
+        }
       }
     }
     void read();
@@ -49,6 +65,6 @@ export function useWorkBadge(agent: string | undefined, viewer: string | undefin
       clearTimeout(timer);
       document.removeEventListener("visibilitychange", read);
     };
-  }, [agent, viewer, expired, key]);
-  return result?.key === key ? result : undefined;
+  }, [agent, viewer, expired, key, active]);
+  return active && result?.key === key ? result : undefined;
 }

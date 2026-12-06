@@ -27,6 +27,11 @@
 .template-head > :is(button, a) {
   margin-top: var(--aoa-space-3);
 }
+.aoa-tabs small {
+  margin-inline-start: var(--aoa-space-1);
+  color: var(--aoa-secondary);
+  font: var(--aoa-type-count);
+}
 .template-tabs {
   margin-top: var(--aoa-space-6);
   border-bottom: 1px solid var(--aoa-line);
@@ -64,8 +69,6 @@
   min-width: 0;
   min-height: 0;
   flex-direction: column;
-}
-.template-detail {
   width: min(100%, var(--aoa-layout-detail));
   flex: none;
   background: var(--aoa-panel);
@@ -174,10 +177,10 @@ a.template-record:hover {
 }
 @container (max-width:760px) {
   .aoa .template-list-row {
-    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-columns: var(--compact-list-columns, minmax(0, 1fr) auto);
     gap: var(--aoa-space-3);
   }
   .template-list-row > .template-time {
-    display: none;
+    display: var(--compact-list-time, none);
   }
 }

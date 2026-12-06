@@ -37,16 +37,18 @@ export const pauseNotice = (item: WorkflowItem) =>
   item.status === "paused" && item.pauseReason?.notice === "original_place_unavailable"
     ? "原会话不可用，暂停通知未送达"
     : undefined;
-export function trigger(item: WorkflowItem, includeKind = false) {
+export function trigger(item: WorkflowItem, list?: { groupChannel?: string }) {
   const detail = [...new Set(item.trigger.events.flatMap((e) => (events[e] ? [events[e]] : [])))];
-  const kind = triggers[item.trigger.kind];
-  return [
-    includeKind || !detail.length || item.trigger.kind === "mixed" ? kind : null,
-    detail.join("、"),
-    item.trigger.repository?.fullName ?? (includeKind ? item.scope.name : null),
-  ]
-    .filter(Boolean)
-    .join(" · ");
+  const kind = item.trigger.kind;
+  const repository = item.trigger.repository?.fullName;
+  if (list) {
+    const label = kind === "event" ? "事件" : kind === "schedule" ? "定时" : triggers[kind];
+    const place = item.scope.kind === "chat"
+      ? (list.groupChannel ?? "") + "群 " + item.scope.name : item.scope.name;
+    return [...new Set([label, ...detail, repository, place].filter(Boolean))].join(" · ");
+  }
+  return [!detail.length || kind === "mixed" ? triggers[kind] : null, detail.join("、"), repository]
+    .filter(Boolean).join(" · ");
 }
 export function usage(item: WorkflowItem) {
   const limit = item.limits.dailyTokens,
