@@ -24,6 +24,7 @@ const timer: TimerDetail = {
   name: "每日检查",
   status: "active",
   isSetter: false,
+  can: { stop: false },
   etag: "c".repeat(64),
   attention: "viewer",
   setter: null,

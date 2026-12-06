@@ -79,7 +79,7 @@ export type TimerListItem = {
   schedule: { nextDueAt: number | null; repeatEverySeconds: number | null };
   read: TimerReadSummary;
 };
-export type TimerDetail = TimerListItem & { recentRuns: NonNullable<TimerListItem["lastRun"]>[]; etag: string; read: TimerReadSummary & { repositories: TimerRepository[] } };
+export type TimerDetail = TimerListItem & { can: { stop: boolean }; recentRuns: NonNullable<TimerListItem["lastRun"]>[]; etag: string; read: TimerReadSummary & { repositories: TimerRepository[] } };
 export type WorkflowFeedItem = TimerListItem | (WorkflowItem & { kind?: "workflow" });
 export type WorkflowFeedDetail = TimerDetail | (WorkflowDetailResponse & { kind?: "workflow" });
 

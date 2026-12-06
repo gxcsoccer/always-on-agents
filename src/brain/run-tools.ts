@@ -29,7 +29,7 @@ import { observeReminder } from "../connectors/github-reminder-authority";
 import { personalProof, readDiscussion, readingIdentity, reminderGrant } from "../connectors/github-read";
 import { standsInChat } from "../connectors/feishu-docs";
 import { firingItemOf, noteFiringItem } from "./basis";
-import { answered, pauseNotice, queuePausedStatus, openHere, queueNotice, cancelTimer, confirm as confirmItem, pause as pauseItem, noticeIdem as confirmIdem, openFor as openConfirm, pendingKey, sameItem } from "./reminder-confirm";
+import { answered, pauseNotice, queuePausedStatus, openHere, queueNotice, cancelTimerReceipt, confirm as confirmItem, pause as pauseItem, noticeIdem as confirmIdem, openFor as openConfirm, pendingKey, sameItem } from "./reminder-confirm";
 import { type PlatformStanding, UNVERIFIABLE_REQUEST, basisHolds, basisOf, freeze, pinBasis, pinsAt, pinsOf, resolveBasis } from "./basis";
 import { AS_HEARD, type Delegation, type Mark, delegationOf, delegationStands, firingOf, firingStands, markNow, markNowOf, markOf, noteMarks, sayLapsed, sayOnScope, tellOnce, toSync, usedWell, writesStand, keptAnchorsHold } from "./delegation";
 import { standingOfMark } from "./revisions";
@@ -1616,7 +1616,7 @@ export class RunTools {
           ...(t.before === TIMER_TO_BE_SET_ANEW ? { has_nowhere_to_speak: "it was set before the place a timer speaks at was kept, and that place could not be made out: cancel it and set it again where it should speak" } : {}),
         })),
       }),
-      cancelTimer: (id) => ({ ok: true, cancelled: cancelTimer(this.#s, id) }),
+      cancelTimer: (id) => cancelTimerReceipt(this.#s, id),
       requestTimerPrompt: async (call, id, repo) => {
         const acting = this.#b.actingFor(run.id);
         const inputs = this.#b.requests.basis(run.id);

@@ -53,6 +53,41 @@ function encodeCursor(p: Position) {
     .replaceAll("/", "_")
     .replace(/=+$/, "");
 }
+function mutationPrecondition(request: Request) {
+  const tag = request.headers.get("If-Match"),
+    key = request.headers.get("Idempotency-Key");
+  if (!tag || !key)
+    return apiError(428, "precondition_required", "Supply If-Match and Idempotency-Key.");
+  const version = /^"([a-f0-9]{64})"$/.exec(tag)?.[1];
+  if (!version || !/^[A-Za-z0-9._:-]{1,128}$/.test(key))
+    return apiError(
+      400,
+      "invalid_precondition",
+      "Supply one quoted version and a valid idempotency key.",
+    );
+  return { version, key };
+}
+
+export async function stopTimerApi(request: Request, viewer: ConnectorViewer, env: Env, ref: string) {
+  if (!/^[a-f0-9]{64}$/.test(ref) || viewer.entry?.issuer !== "web") return invisible();
+  if (request.method !== "POST") return apiError(405,"method_not_allowed","Use POST.");
+  // Malformed requests are refused before the lookup, so their answer never reveals whether a timer exists.
+  const precondition = mutationPrecondition(request);
+  if (precondition instanceof Response) return precondition;
+  const body = await request.json().catch(() => null);
+  if (!body || typeof body !== "object" || Array.isArray(body) || Object.keys(body).length)
+    return apiError(400, "invalid_request", "Supply an empty JSON object.");
+  const [candidate] = await registry(env).consoleTimerCandidates(viewer.tenant, ref, true);
+  if (!candidate) return invisible();
+  const outcome = await env.BRAIN.getByName(candidate.scope).consoleStopTimer(viewer, candidate.timer, precondition.version, precondition.key);
+  if (outcome === "missing") return invisible();
+  if (outcome === "forbidden") return apiError(403,"forbidden","Only the setter or an agent admin can stop this timer.");
+  if (outcome === "unavailable") return apiError(503,"temporarily_unavailable","Group membership could not be verified.");
+  if (outcome === "changed") return apiError(412, "version_mismatch", "The timer changed. Read it again.");
+  if (outcome === "conflict") return apiError(409, "idempotency_conflict", "This key was used for another stop.");
+  return apiJson(outcome);
+}
+
 export async function workflowsApi(
   request: Request,
   url: URL,
@@ -95,17 +130,9 @@ export async function workflowsApi(
     })) {
       const brain = env.BRAIN.getByName(scope);
       if (stopping) {
-        const tag = request.headers.get("If-Match"),
-          key = request.headers.get("Idempotency-Key");
-        if (!tag || !key)
-          return apiError(428, "precondition_required", "Supply If-Match and Idempotency-Key.");
-        const version = /^"([a-f0-9]{64})"$/.exec(tag)?.[1];
-        if (!version || !/^[A-Za-z0-9._:-]{1,128}$/.test(key))
-          return apiError(
-            400,
-            "invalid_precondition",
-            "Supply one quoted version and a valid idempotency key.",
-          );
+        const precondition = mutationPrecondition(request);
+        if (precondition instanceof Response) return precondition;
+        const { version, key } = precondition;
         const outcome = await brain.consoleStop(authority, { id, version, key });
         if (outcome === "unavailable")
           return apiError(503, "temporarily_unavailable", "Group membership could not be verified.");
@@ -156,17 +183,9 @@ export async function workflowsApi(
       inspected = candidate.ref;
       const brain = env.BRAIN.getByName(candidate.scope);
       if (resuming) {
-        const tag = request.headers.get("If-Match"),
-          key = request.headers.get("Idempotency-Key");
-        if (!tag || !key)
-          return apiError(428, "precondition_required", "Supply If-Match and Idempotency-Key.");
-        const version = /^"([a-f0-9]{64})"$/.exec(tag)?.[1];
-        if (!version || !/^[A-Za-z0-9._:-]{1,128}$/.test(key))
-          return apiError(
-            400,
-            "invalid_precondition",
-            "Supply one quoted version and a valid idempotency key.",
-          );
+        const precondition = mutationPrecondition(request);
+        if (precondition instanceof Response) return precondition;
+        const { version, key } = precondition;
         const body = await request.json().catch(() => null);
         if (!body || typeof body !== "object" || Array.isArray(body) || Object.keys(body).length)
           return apiError(400, "invalid_request", "Supply an empty JSON object.");

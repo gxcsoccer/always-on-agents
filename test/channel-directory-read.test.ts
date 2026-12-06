@@ -2,7 +2,7 @@ import { groupRequesterSubject } from "../src/channel-directory-read";
 import { recordedReasonText } from "../src/run-reason-text";
 import { projectWorks } from "../src/brain/directory-works";
 import { consoleTimer } from "../src/brain/console-timer";
-import {confirmConsoleItem, delivered, noticeIdem, pendings, CONFIRM_FOR_MS} from "../src/brain/reminder-confirm";
+import {cancelTimer, confirmConsoleItem, delivered, noticeIdem, pendings, CONFIRM_FOR_MS} from "../src/brain/reminder-confirm";
 import { oauthFixture } from "./person-link-fixture";
 import { env, exports } from "cloudflare:workers";
 import { createExecutionContext, runInDurableObject, waitOnExecutionContext } from "cloudflare:test";
@@ -12,6 +12,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { privateSessionKey } from "../src/events";
 import { PersonLinks } from "../src/person-links/store";
 import { BrainStore } from "../src/brain/store";
+import { Registry } from "../src/registry";
 import { projectBindings } from "../src/brain/directory-bindings";
 import { ChannelDirectoryIndex, entryKey, originKey, type DirectoryOrigin } from "../src/channel-directory-index";
 import { DirectoryQuota, PageCallBudget } from "../src/channel-directory-budget";
@@ -2450,6 +2451,134 @@ it("shows only this timer's recent recorded firings, once per native turn, withi
     expect(await consoleTimer(env, store, { ...view, tenant:"another-tenant" }, "repeat", true)).toBeUndefined();
   });
 });
+
+it.each(["setter", "peer", "admin", "suspended", "removed", "not enrolled", "finished", "web membership ends", "linked identity ends", "admin role ends"] as const)(
+  "stops a visible timer through the web session under current %s standing", async role => {
+    const disabled = role === "not enrolled";
+    const agent = disabled ? "timer-stop-off" : tenant;
+    const application = disabled ? "cli_stop_off" : app;
+    const admin = role === "admin" || role === "admin role ends" || disabled;
+    if (disabled) {
+      await reg.createTenant(agent, "Unenrolled");
+      await reg.setFeishuApp(agent, { app_id: application, app_secret: "fixture", transport: "long_connection" });
+      await reg.saveFeishuToken(application, "token", Date.now() + 60_000);
+    }
+    const chat = "oc_web_stop_" + role, scope = agent + ":chat:" + chat, id = "timer-" + role;
+    const url = "https://agent.test/v1/web/agents/" + agent;
+    const target = JSON.stringify({connector:"feishu", address:{app_id:application, chat_id:chat}});
+    const brain = env.BRAIN.getByName(scope);
+    const cookie = await directoryWebSession(!admin, agent);
+    const setter = role === "peer" ? "ou_other" : member.subject;
+    const d = {connector:"feishu",origin:{app_id:application,tenant_key:org},person:setter,place:target,
+      repos:[], grants:[], made_from:[], created_at:1};
+    await runInDurableObject(brain,(_i,state)=>{
+      const s = new BrainStore(state);
+      s.sql.exec("INSERT INTO sessions(id,session_key,target,created_at,updated_at) VALUES('home','chat',?,1,1)",target);
+      s.sql.exec("INSERT INTO inbox(source,source_id,kind,session_key,principal,text,status,received_at) VALUES('feishu','greeting','message','chat',?,'你好','done',1)",
+        JSON.stringify({kind: "human", id: member.subject}));
+      for (const timer of [id, "chat-control"]) {
+        s.sql.exec("INSERT INTO timers(id,due_at,every_s,note,status,created_at,session_key,delegation) VALUES(?,9999999999999,3600,'提醒','active',1,'chat',?)",timer,JSON.stringify(d));
+        s.sql.exec("INSERT INTO timer_where(timer_id,target) VALUES(?,?)",timer,target);
+      }
+      if (role === "finished") s.sql.exec("UPDATE timers SET status='done',every_s=NULL WHERE id=?", id);
+    });
+    await reg.indexConsoleTimers(scope,[id],true);
+    const [row] = await reg.consoleTimerCandidates(agent,"");
+    provider(()=>members(1));
+    await reg.setConnectorAdmins(agent, admin ? [{ ...web, realm: agent }] : []);
+    const detail = () => exports.default.fetch(new Request(url + "/workflows/" + row.ref, { headers: cookie }));
+    const first = await detail();
+    expect(first.status).toBe(200);
+    const current = await first.json<{etag:string;can:{stop:boolean}}>();
+    expect(current.can.stop).toBe(!disabled && role !== "peer" && role !== "finished");
+    const stop = (etag:string,ref=row.ref,csrf=true,key="web-stop") => exports.default.fetch(new Request(url+"/timers/"+ref+"/stop",{
+      method:"POST",headers:{...cookie,Origin:"https://agent.test","Content-Type":"application/json","If-Match":'"'+etag+'"',...(key && {"Idempotency-Key":key}),...(csrf && {"X-AOA-Web":"1"})},
+      body:"{}",
+    }));
+    if (disabled) {
+      const response = await stop(current.etag);
+      const unknown = await stop(current.etag, "0".repeat(64));
+      expect([response.status, unknown.status]).toEqual([404, 404]);
+      expect(await response.json()).toEqual(await unknown.json());
+      expect(await brain.consoleStopTimer({ tenant: agent, entry: { ...web, realm: agent }, role: "agentAdmin" }, id, current.etag, "off")).toBe("missing");
+      return;
+    }
+    expect((await stop(current.etag,row.ref,false)).status).toBe(403);
+    if (role === "finished") {
+      expect((await stop(current.etag)).status).toBe(403);
+      await runInDurableObject(brain, (_i, state) => {
+        expect(state.storage.sql.exec("SELECT status FROM timers WHERE id=?", id).one().status).toBe("done");
+      });
+      return;
+    }
+    if (role === "web membership ends" || role === "linked identity ends" || role === "admin role ends") {
+      // The opening detail and route authentication succeed. The last Registry read observes the new standing.
+      const webMember = vi.spyOn(Registry.prototype, "hasWebMember");
+      const links = vi.spyOn(Registry.prototype, "viewerLinkResult");
+      const admins = vi.spyOn(Registry.prototype, "isConnectorAdmin");
+      webMember.mockImplementationOnce(async () => {
+        if (role === "linked identity ends") links.mockResolvedValue({ link: null });
+        if (role === "admin role ends") admins.mockResolvedValue(false);
+        return role !== "web membership ends";
+      });
+      try {
+        expect((await stop(current.etag)).status).toBe(role === "admin role ends" ? 403 : 404);
+        expect(webMember).toHaveBeenCalled();
+        await runInDurableObject(brain, (_i, state) => {
+          expect(state.storage.sql.exec("SELECT status FROM timers WHERE id=?", id).one().status).toBe("active");
+          expect(state.storage.sql.exec("SELECT id FROM outbox WHERE idem LIKE 'console-timer-stop:%'").toArray()).toEqual([]);
+        });
+      } finally {
+        webMember.mockRestore();
+        links.mockRestore();
+        admins.mockRestore();
+      }
+      return;
+    }
+    if (role === "suspended") provider(()=>members(1),[],undefined,()=>yes({
+      user:{open_id:member.subject, tenant_key:org, name:"测试成员", status:{is_activated:false,is_resigned:true}},
+    }));
+    if (role === "removed") provider(()=>members(0));
+    if (role === "peer" || role === "removed" || role === "suspended") {
+      expect((await stop(current.etag)).status).toBe(role === "peer" ? 403 : 404);
+      return;
+    }
+    // An index entry in another tenant cannot be resolved under this session.
+    const other = tenant+"-foreign:chat:elsewhere";
+    await reg.indexConsoleTimers(other,[id],true);
+    const [foreign] = await reg.consoleTimerCandidates(tenant+"-foreign","");
+    const hidden = await stop(current.etag,foreign.ref), unknown = await stop(current.etag,"0".repeat(64));
+    expect(hidden.status).toBe(404);
+    expect(unknown.status).toBe(404);
+    expect(await hidden.json()).toEqual(await unknown.json());
+    expect((await stop(current.etag, row.ref, true, "")).status).toBe(428);
+    // A malformed stop is refused the same way for an unknown or foreign timer, so it reveals nothing.
+    expect((await stop(current.etag, "0".repeat(64), true, "")).status).toBe(428);
+    expect((await stop(current.etag, foreign.ref, true, "")).status).toBe(428);
+    expect((await stop("0".repeat(64))).status).toBe(412);
+    const control = await runInDurableObject(brain, (_i,state) => {
+      const store = new BrainStore(state);
+      return cancelTimer(store, "chat-control");
+    });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const response = await stop(current.etag);
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({status:"stopped",receipt:{ok:true,cancelled:control}});
+    }
+    expect((await stop("0".repeat(64))).status).toBe(409);
+    expect((await stop(current.etag, row.ref, true, "fresh-key")).status).toBe(403);
+    expect(await (await detail()).json()).toMatchObject({status:"stopped",can:{stop:false}});
+    await runInDurableObject(brain, (_i,state)=>{
+      const s = new BrainStore(state);
+      expect(s.rows<{detail:string}>("SELECT detail FROM audit WHERE action='timer.stopped'").map(r=>JSON.parse(r.detail))).toEqual([
+        expect.objectContaining({timer:id,via:"web",role,actor:web})]);
+      const label = role === "admin" ? "管理员" : "测试成员";
+      expect(s.rows<{detail: string}>("SELECT detail FROM audit WHERE action='timer.stopped'").map(r => JSON.parse(r.detail).actorLabel)).toEqual([label]);
+      expect(s.rows("SELECT target,text FROM outbox WHERE idem LIKE 'console-timer-stop:%'")).toEqual([
+        {target, text: "这个定时已从工作台停止，操作人：" + label + "。"},
+      ]);
+    });
+  },15000);
 
 it("preserves the granted basis when a different read needs confirmation in its original place", async () => {
   const chat = "oc_fixture_basis", id = "fixture-basis", repo = "fixture/report";
