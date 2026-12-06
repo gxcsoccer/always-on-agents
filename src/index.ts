@@ -1,3 +1,4 @@
+import { matchConsoleRoute } from "./web/console-routes";
 /**
  * The Worker entry: a stateless ingress. It authenticates, works out which tenant and scope a
  * request belongs to, and hands it to that scope's Brain. It holds no state and does no work itself,
@@ -31,7 +32,7 @@ export default {
     const path = url.pathname.split("/").filter(Boolean);
     try {
       if (url.pathname === "/healthz") return json({ ok: true });
-      if (env.ASSETS && (request.method === "GET" || request.method === "HEAD") && (url.pathname === "/" || /^\/a\/[a-z0-9][a-z0-9-]{0,39}(?:\/(?:(?:settings\/)?members|works(?:\/[a-f0-9-]{36})?))?\/?$/.test(url.pathname) || url.pathname === "/account/agents")) {
+      if (env.ASSETS && (request.method === "GET" || request.method === "HEAD") && matchConsoleRoute(url.pathname)) {
         // Each release names a different script. An old shell validator must not select a
         // 304 for the new deep link, or the browser can request a bundle that was retired.
         const asset = await env.ASSETS.fetch(new Request(new URL("/", url), { method: request.method }));

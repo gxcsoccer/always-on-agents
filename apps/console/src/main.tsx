@@ -1,3 +1,4 @@
+import { matchConsoleRoute } from "../../../src/web/console-routes";
 import type { PlacesPage } from "../../../src/channel-directory-types";
 import {
   PlaceView,
@@ -380,16 +381,13 @@ function App() {
     setViewer(undefined);
     void load();
   }, [load]);
-  const route =
-    /^\/a\/([a-z0-9-]+)(\/settings(?:\/(?:github|account|authorizations(?:\/[a-f0-9]{32})?))?|\/(?:settings\/)?members|\/workflows(?:\/[a-f0-9]{64})?|\/works(?:\/([a-f0-9-]{36}))?)?\/?$/.exec(
-      path,
-    );
-  const agent = viewer?.agents.find((a) => a.id === route?.[1]);
-  const membersPage = route?.[2]?.endsWith("/members") ?? false;
-  const settingsHome = path === "/settings" || route?.[2] === "/settings";
-  const githubSettings = route?.[2] === "/settings/github";
-  const authorizations = route?.[2]?.startsWith("/settings/authorizations");
-  const accountSettings = route?.[2] === "/settings/account";
+  const route = matchConsoleRoute(path);
+  const agent = viewer?.agents.find((a) => a.id === route?.agent);
+  const membersPage = route?.page === "members";
+  const settingsHome = route?.page === "settings";
+  const githubSettings = route?.page === "github";
+  const authorizations = route?.page === "authorizations";
+  const accountSettings = route?.page === "account-settings";
   const inSettings = !!(
     membersPage ||
     settingsHome ||
@@ -397,10 +395,10 @@ function App() {
     authorizations ||
     accountSettings
   );
-  const workflowsPage = route?.[2]?.startsWith("/workflows") ?? false;
-  const worksPage = route?.[2]?.startsWith("/works") ?? false;
+  const workflowsPage = route?.page === "workflows";
+  const worksPage = route?.page === "works";
   const base = agent ? "/a/" + agent.id : "";
-  const directoryRoute = !!agent && !route?.[2] && (params.has("places") || params.has("place"));
+  const directoryRoute = !!agent && route?.page === "chat" && (params.has("places") || params.has("place"));
   const directoryCursor = directoryRoute ? params.get("directoryPage") || undefined : undefined;
   const directory = useDirectoryPage<PlacesPage>(
     viewer?.email,
@@ -420,7 +418,7 @@ function App() {
   const openDirectory = (cursor?: string) => navigate(placePath(base, cursor));
   const privateChat = !!agent && !inSettings && !worksPage && !workflowsPage && !directoryRoute;
   const issuesOnly = params.get("status") === "issues";
-  const workId = route?.[3];
+  const workId = worksPage ? route.id : undefined;
   const feed = useWorkFeed<{ works: WorkSummary[] }>(
     agent
       ? "agents/" +
@@ -656,7 +654,7 @@ function App() {
             <Workflows
               key={viewer.email + "/" + agent.id}
               agent={agent.id}
-              id={route?.[2]?.split("/")[2]}
+              id={route.id}
               params={params}
               navigate={navigate}
               onExpired={refreshIdentity}
@@ -678,7 +676,7 @@ function App() {
               agent={agent.id}
               onExpired={refreshIdentity}
               navigate={navigate}
-              id={route?.[2]?.split("/")[3]}
+              id={route.id}
             />
           ) : settingsHome || accountSettings ? (
             <section className="aoa settings-page workspace-settings-page">

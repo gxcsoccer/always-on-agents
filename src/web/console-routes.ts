@@ -1,0 +1,31 @@
+/** Browser navigation and the Worker's HTML fallback must recognize the same pages. */
+const agentPages = [
+  ["chat", /^$/],
+  ["members", /^\/(?:settings\/)?members$/],
+  ["settings", /^\/settings$/],
+  ["github", /^\/settings\/github$/],
+  ["authorizations", /^\/settings\/authorizations(?:\/([a-f0-9]{32}))?$/],
+  ["account-settings", /^\/settings\/account$/],
+  ["workflows", /^\/workflows(?:\/([a-f0-9]{64}))?$/],
+  ["works", /^\/works(?:\/([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}))?$/],
+] as const;
+
+type ConsoleRoute = {
+  page: (typeof agentPages)[number][0] | "home" | "agents";
+  agent?: string;
+  id?: string;
+};
+
+export function matchConsoleRoute(pathname: string): ConsoleRoute | undefined {
+  if (pathname === "/") return { page: "home" };
+  if (pathname === "/settings") return { page: "settings" };
+  if (pathname === "/account/agents") return { page: "agents" };
+
+  const match = /^\/a\/([a-z0-9][a-z0-9-]{0,39})(\/.*)?$/.exec(pathname);
+  if (!match) return;
+  const path = (match[2] ?? "").replace(/\/$/, "");
+  for (const [page, pattern] of agentPages) {
+    const detail = pattern.exec(path);
+    if (detail) return { page, agent: match[1], id: detail[1] };
+  }
+}
