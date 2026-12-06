@@ -430,6 +430,9 @@
   text-align: right;
 }
 .aoa .aoa-row {
+  min-height: var(--aoa-space-row-list);
+  padding-block: var(--aoa-space-1);
+  align-items: center;
   position: relative;
   border-bottom: 1px solid var(--aoa-line);
 }

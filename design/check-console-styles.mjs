@@ -364,7 +364,17 @@ function checkRoutes(tree, report, { legacy = new Map(), capture = false, routeC
             if (Object.hasOwn(routeChrome, chrome)) {
               // Keep the drawer, toolbar and error announcement limited to their existing
               // subtree. A screen inserted under an exempt tag still needs a template.
-              const signature = "chrome:" + nativeControlMarkup(leaf);
+              // This boolean changes the toolbar title's heading level on pages with their own h1.
+              // Keep every other attribute and any rendered children in the frozen chrome signature.
+              let markup = nativeControlMarkup(leaf);
+              if (chrome === "WorkspaceToolbar" && ts.isJsxSelfClosingElement(leaf)) {
+                const heading = leaf.attributes.properties.find(prop => prop.name?.text === "locationOnly");
+                if (heading?.initializer && ts.isJsxExpression(heading.initializer) &&
+                    heading.initializer.expression && ts.isIdentifier(heading.initializer.expression)) {
+                  markup = markup.replace(heading.getFullText(tree), "");
+                }
+              }
+              const signature = "chrome:" + markup;
               if (capture) legacy.set(signature, (legacy.get(signature) ?? 0) + 1);
               else if (legacy.get(signature) > 0) legacy.set(signature, legacy.get(signature) - 1);
               else issue(leaf);

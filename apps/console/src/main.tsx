@@ -19,7 +19,7 @@ import avatar from "../../../brand/avatars-blob/png/manbo.png";
 import "../../../brand/spec/moon.css";
 import "./style.css";
 import "./components/components.css";
-import { Button, PageHeader, Panel, PanelRow } from "./ui";
+import { Button, Panel, PanelRow } from "./ui";
 import { Chat, type Message } from "./Chat";
 import { WorkspaceChannels } from "./workspace";
 import { RunDetails, WorkReceipt } from "./RunDetails";
@@ -574,6 +574,7 @@ export function App() {
       </Dialog.Trigger>
     </>
   );
+  const pageHasHeading = Boolean(worksPage || inSettings || workflowsPage);
   const pageTitle = directoryRoute
     ? "会话目录"
     : workflowsPage
@@ -625,6 +626,7 @@ export function App() {
             <WorkspaceToolbar
               navigation={navigation}
               title={missingAgent ? agent?.name ?? "工作台" : pageTitle}
+              locationOnly={pageHasHeading}
               context={privateChat ? "网页私聊" : undefined}
             />
           )}
@@ -700,8 +702,7 @@ export function App() {
               id={route.id}
             />
           ) : settingsHome || accountSettings ? (
-            <section className="aoa settings-page workspace-settings-page">
-              <PageHeader title={accountSettings || !agent ? "账号" : "设置"} />
+            <FormPage headline={accountSettings || !agent ? "账号" : "设置"} contentClassName="workspace-settings-page">
               {agent && !accountSettings && (
                 <Panel title="渠道与授权">
                   <PanelRow
@@ -763,7 +764,7 @@ export function App() {
                   }
                 />
               </Panel>
-            </section>
+            </FormPage>
           ) : agent ? (
             membersPage ? (
               canManage ? (
