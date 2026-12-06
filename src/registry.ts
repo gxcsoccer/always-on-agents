@@ -198,7 +198,7 @@ export class Registry extends DurableObject<Env> {
     const sql = this.ctx.storage.sql;
     const unreadable = sql.exec("SELECT 1 FROM sqlite_master WHERE name='person_oauth_credentials'").toArray().length &&
       sql.exec("SELECT 1 FROM person_oauth_credentials WHERE status='key_unavailable' LIMIT 1").toArray().length;
-    return {version, identity_token_keys: unreadable ? "needs_recheck" : "ready"};
+    return unreadable ? {version, identity_token_keys: "needs_recheck"} : {version};
   }
 
   async githubSetupSeen(target:RepoSetup) {
