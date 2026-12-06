@@ -20,6 +20,7 @@ type Row = {
   kid: string;
   sealed: string;
 };
+export const scheduledRenewal = "status IN ('active','retry','refreshing','key_unavailable')";
 const timeout = 60_000;
 
 export class IdentityRenewal {
@@ -222,7 +223,7 @@ export class IdentityRenewal {
     for (const r of this.sql
       .exec<{ tenant: string; generation: number }>(
         `SELECT tenant,generation FROM person_oauth_credentials
-      WHERE tenant IN (SELECT value FROM json_each(?)) AND status IN ('active','retry','refreshing','key_unavailable') AND due<=?
+      WHERE tenant IN (SELECT value FROM json_each(?)) AND ${scheduledRenewal} AND due<=?
       ORDER BY due,generation LIMIT 1`,
         enabled,
         Date.now(),
@@ -234,7 +235,7 @@ export class IdentityRenewal {
         `SELECT min(at) AS at FROM (
       SELECT ? AS at UNION ALL
       SELECT min(due) FROM person_oauth_credentials
-      WHERE status IN ('active','retry','refreshing','key_unavailable') AND tenant IN (SELECT value FROM json_each(?)))`,
+      WHERE ${scheduledRenewal} AND tenant IN (SELECT value FROM json_each(?)))`,
         cleanup,
         enabled,
       )

@@ -19,10 +19,12 @@ const headers = {
   "referrer-policy": "no-referrer",
   "x-content-type-options": "nosniff",
 };
-export function oauthResult(result: { ok: boolean; error?: keyof typeof refusalText }) {
+const accountPage = (tenant: string) => "/a/" + encodeURIComponent(tenant) + "/settings/account";
+
+export function oauthResult(result: { ok: boolean; error?: keyof typeof refusalText }, tenant: string) {
   const error = result.error;
   return Response.json(
-    error ? { error, message: refusalText[error], restart_url: "/settings" } : result,
+    error ? { error, message: refusalText[error], restart_url: accountPage(tenant) } : result,
     {
       status: !error ? 200 : statuses[error],
       headers,
@@ -57,10 +59,12 @@ export async function oauthCallback(request: Request, env: Env) {
   if (!result.ok && result.error === "disabled")
     return Response.json({ error: "not_found" }, { status: 404, headers });
   if (!result.ok) {
+    const tenant = "tenant" in result && typeof result.tenant === "string" ? result.tenant : undefined;
+    const restart = tenant ? '<a href="' + accountPage(tenant) + '">重新开始关联</a>' : '<a href="/">返回工作台</a>';
     const page =
       '<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>账号关联</title><p>' +
       refusalText[result.error] +
-      '</p><a href="/settings">重新开始关联</a></html>';
+      "</p>" + restart + "</html>";
     return new Response(page, {
       status: statuses[result.error],
       headers: {
@@ -71,7 +75,7 @@ export async function oauthCallback(request: Request, env: Env) {
     });
   }
   const settings = new URL(
-    "/a/" + encodeURIComponent(result.tenant) + "/settings/account",
+    accountPage(result.tenant),
     url.origin,
   );
   settings.searchParams.set("identity_channel", "feishu");

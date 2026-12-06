@@ -138,11 +138,11 @@ export async function handleWeb(request: Request, env: Env, path: string[]): Pro
       return config ? json({redirect_uri:redirectUri(env),...config}) : json({error:"not_found"},404);
     }
     if (post && action==="start" && data.channel===undefined && (data.installation===undefined || typeof data.installation==="string"))
-      return oauthResult(await reg.identityOAuthStart(path[1],token,data.installation));
+      return oauthResult(await reg.identityOAuthStart(path[1],token,data.installation), path[1]);
     const id=post ? data.attempt : url.searchParams.get("attempt");
-    if (post && action==="cancel" && typeof id==="string" && /^[0-9a-f-]{36}$/.test(id)) return oauthResult(await reg.identityOAuthCancel(path[1],id,token));
+    if (post && action==="cancel" && typeof id==="string" && /^[0-9a-f-]{36}$/.test(id)) return oauthResult(await reg.identityOAuthCancel(path[1],id,token), path[1]);
     if (typeof id==="string" && /^[0-9a-f-]{36}$/.test(id) && action===(post?"confirm":"confirmation"))
-      return oauthResult(await reg.identityOAuthConfirm(path[1],id,token,post));
+      return oauthResult(await reg.identityOAuthConfirm(path[1],id,token,post), path[1]);
     return json({error:"invalid_link_request"},400);
   }
   if (path[2] === "identity") return webLinkRoute(env,path[1],token,request,path.slice(3),data);
