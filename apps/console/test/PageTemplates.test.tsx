@@ -167,8 +167,10 @@ it("renders mixed timer and event records with scoped links and the viewer's act
     await render("");
     expect(host.querySelector("h1")?.textContent).toBe("1 个定时在等你确认");
     const rows = [...host.querySelectorAll<HTMLAnchorElement>(".template-list-row")];
-    expect(rows.map(row => row.querySelector(".template-row-status")?.textContent)).toEqual(["待确认，未检查", "部分仓库暂停检查", "运行中", "已停止"]);
+    expect(rows.map(row => row.querySelector(".template-row-status")?.textContent)).toEqual(["待确认，未检查", "部分仓库暂停检查", "运行中", ""]);
     expect(rows.map(row => row.querySelector(".status-mark")?.getAttribute("data-attention"))).toEqual(["wait", "unsure", undefined, undefined]);
+    expect(rows[2].querySelector(".template-row-status .sr-only")?.textContent).toBe("运行中");
+    expect(rows[3].querySelector(".template-time")?.textContent).toBe("已停止");
     expect(rows[0].pathname).toBe("/a/sample/workflows/detail-mine");
     expect([...host.querySelectorAll('[role="tab"]')].map(el => el.textContent)).toEqual(["全部4", "定时4", "事件触发1"]);
     await render("kind=event&cursor=next");

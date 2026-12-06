@@ -2,7 +2,8 @@ import { useCallback, useContext } from "react";
 import { Tabs } from "radix-ui";
 import type { TimerListItem } from "../../../src/workflow-types";
 import { useWorkFeed } from "./WorkFeed";
-import { dayOf, timeOf } from "./work";
+import { timeOf } from "./work";
+import { calendarDay } from "./workflow-date";
 import { dateTime, runStatus } from "./run-status";
 import { pauseNotice, trigger, usage, why } from "./workflow-display";
 import { readWorkflowListPage, workflowAttention, workflowDetailRef, type WorkflowRow } from "./workflow-feed";
@@ -75,7 +76,7 @@ function listHeading(rows: WorkflowRow[], limited: boolean) {
   const descriptions = [];
   const row = mine.length === 1 ? mine[0] : undefined;
   if (row?.kind === "timer" && row.read.state === "all_paused" && !row.read.incomplete && row.read.firstPausedAt != null && row.read.totalCount === 1) {
-    descriptions.push("它从" + dayOf(row.read.firstPausedAt) + "起没有检查过仓库。");
+    descriptions.push("它从 " + calendarDay(row.read.firstPausedAt) + " 起没有检查过仓库。");
   }
   const totals = [
     mine.length && others.length ? "另有 " + others.length + " 个在等别人处理" : null,
@@ -93,13 +94,13 @@ function rowView(row: WorkflowRow, channel?: string) {
     const prefix = place?.channel === "feishu_group" ? (channel ?? "") + "群" : place?.channel === "feishu_dm" ? (channel ?? "") + "私聊" : "";
     const source = place && [prefix, place.name].filter(Boolean).join(" ");
     return { status, at: row.lastRun?.at, stoppedAt: null,
-      note: ["定时", timerSchedule(row.schedule), source, !row.isSetter && row.setter?.name ? row.setter.name + "设定" : null].filter(Boolean).join(" · "),
-      facts: undefined };
+      note: ["定时", timerSchedule(row.schedule), source].filter(Boolean).join(" · "),
+      setter: row.isSetter ? undefined : row.setter?.name, facts: undefined };
   }
   const last = row.lastTurn && runStatus(row.lastTurn.outcome);
   const today = usage(row);
   return { status, at: row.lastTurn?.at, stoppedAt: row.stoppedAt,
-    note: trigger(row, true),
+    note: trigger(row, true), setter: row.createdBy?.name,
     facts: [why(row), pauseNotice(row), today.label, today.detail, last?.label].filter(Boolean).join(" · ") };
 }
 
@@ -141,9 +142,13 @@ export function WorkflowIndex({ agent, id, params, navigate, onExpired }: {
                 const view = rowView(row, channel);
                 const ref = workflowDetailRef(row);
                 const href = path(kind, cursor, ref);
-                const at = view.stoppedAt ?? view.at;
-                const time = at == null ? "尚无运行" : dayOf(at) + " " + timeOf(at) + (view.stoppedAt != null ? " 停止" : "");
-                return <ListRow key={ref} title={row.name} note={view.note} status={<span title={view.facts}>{view.status.text}</span>}
+                const stopped = row.status === "stopped";
+                const time = stopped ? (view.stoppedAt == null ? "已停止" : calendarDay(view.stoppedAt) + "停止")
+                  : view.at == null ? "尚无运行" : calendarDay(view.at) + " " + timeOf(view.at);
+                const setter = view.setter && !["我", "你"].includes(view.setter) ? <span className="workflow-setter">{view.setter}设定</span> : null;
+                // The time column carries a stop. Routine rows only need attention text for screen readers.
+                const status = stopped ? undefined : <span className={view.status.attention ? undefined : "sr-only"} title={view.facts}>{view.status.text}</span>;
+                return <ListRow key={ref} title={<>{row.name}{setter}</>} note={view.note} status={status}
                   attention={view.status.attention} time={time} selected={id === ref} href={href} onOpen={() => navigate(href)} />;
               })}
               {filter.value === kind && !rows.some(row => matches(row, kind)) && <p>本页没有此类工作流。</p>}

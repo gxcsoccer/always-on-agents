@@ -35,12 +35,17 @@ const event = {
   lastTurn: { at: at(0, 9, 12), outcome: "delivered", workId: null }, trigger: { kind: "event", events: ["check_run"] },
   runsAs: { kind: "installation" }, can: { stop: false },
 };
+const stoppedEvent = {
+  ...event, id: ref(5), name: "有人请我评审 PR 时，先看一遍再提醒我", status: "stopped",
+  stoppedAt: at(-4, 10), createdBy: { memberId: "lin", name: "小林" }, trigger: { kind: "event", events: ["pull_request"] },
+};
 const a = "/v1/web/agents/acme/";
 const directory = p => ({ items: [group, release], ...p });
 const samples = {
   "/v1/web/session": { email: "review@example.invalid", agents: [{ id: "acme", name: "安溥", role: "owner", chat_channels: [{ id: "feishu", display_name: "飞书" }] }] },
   [a + "places"]: directory(), [a + "messages"]: { messages: [], more: false },
   [a + "works"]: { works: [] }, [a + "works/badge"]: { count: 0 },
+  [a + "workflows/" + stoppedEvent.id]: { ...stoppedEvent, recentTurns: [], etag: "sample-stop" },
   [a + "workflows/" + event.id]: { ...event, recentTurns: [], etag: "sample" },
 };
 for (const row of timers) {
@@ -54,9 +59,12 @@ const server = createServer(async (req, res) => {
   const { pathname, searchParams } = new URL(req.url, "http://localhost");
   if (pathname.startsWith("/v1/web/")) {
     let data = samples[pathname];
+    if (pathname === a + "places" && searchParams.get("view") === "recent") {
+      data = { channels: [{ channel: "feishu_group", items: [group, release], total: 2 }], notices: [] };
+    }
     if (pathname === a + "workflows") {
       const cursor = searchParams.get("cursor");
-      if (!cursor) data = { items: [event, ...timers.slice(0, 2)], nextCursor: "timer." + ref(2) };
+      if (!cursor) data = { items: [event, stoppedEvent, ...timers.slice(0, 2)], nextCursor: "timer." + ref(2) };
       else if (cursor === "timer." + ref(2)) data = { items: timers.slice(2) };
       else if (cursor === "incomplete") data = { items: [], incomplete: true };
       else if (cursor === "empty") data = { items: [] };

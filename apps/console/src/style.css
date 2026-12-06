@@ -1456,6 +1456,7 @@ blockquote {
 .access-impact li { padding-top:var(--aoa-space-2); }
 .access-impact li span { color:var(--aoa-secondary); }
 .workflow-page .access-back { align-self:flex-start; }
+.workflow-setter { margin-inline-start:var(--aoa-space-2); color:var(--aoa-secondary); font:var(--aoa-type-caption); white-space:nowrap; }
 .workflow-index-footer {
   margin-top: var(--aoa-space-4);
   padding-top: var(--aoa-space-4);
