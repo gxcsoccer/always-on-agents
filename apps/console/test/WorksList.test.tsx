@@ -188,17 +188,19 @@ it("reads only the requested filter or cursor and reuses only a proven issue cou
   });
   await show("status=open");
   expect(requests).toEqual(["view=all&status=open"]);
-  expect(host.querySelector("h1")?.textContent).toBe("查看最近的工作");
+  expect(host.querySelector("h1")?.textContent).toBe("正在进行的工作");
   await show();
-  expect(host.querySelector("h1")?.textContent).toBe("1 件事出了问题");
+  expect(host.querySelector("h1")?.textContent).toBe("查看最近的工作");
   await show("status=issues");
   expect(host.querySelector("h1")?.textContent).toBe("至少 1 件事出了问题");
   await show("status=issues&cursor=another");
   expect(host.querySelector("h1")?.textContent).toBe("至少 1 件事出了问题");
   await show("status=open");
-  expect(host.querySelector("h1")?.textContent).toBe("至少 1 件事出了问题");
+  expect(host.querySelector("h1")?.textContent).toBe("正在进行的工作");
+  expect(host.querySelector("[role=tablist]")?.textContent).toContain("出问题的1+");
   await show("status=open", "different");
-  expect(host.querySelector("h1")?.textContent).toBe("查看最近的工作");
+  expect(host.querySelector("h1")?.textContent).toBe("正在进行的工作");
+  expect(host.querySelector("[role=tablist]")?.textContent).not.toContain("1+");
   expect(requests).toEqual([
     "view=all&status=open", "view=all", "view=all&status=issues",
     "view=all&status=issues&cursor=another", "view=all&status=open", "view=all&status=open",
@@ -345,4 +347,21 @@ it("drops the badge count for another viewer or workspace, and for an unfinished
   } finally {
     vi.useRealTimers();
   }
+});
+
+it("keeps calm work rows free of status words and describes the selected finished tab", async () => {
+  const updatedAt = new Date().setHours(12, 5, 0, 0);
+  const visible = ["executing", "delivered", "execution_error"].map((outcome, i) => ({
+    ...groupWork, id: String(i), updatedAt, outcome,
+  }));
+  fetcher.mockImplementation(async input => Response.json({
+    items: url(input).searchParams.get("status") === "finished" ? visible.slice(1) : visible,
+  }));
+  await show();
+  expect([...host.querySelectorAll(".template-row-status")].map(el => el.textContent)).toEqual(["", "", "执行出错"]);
+  expect(host.querySelector("time")?.title).toBe("今天 12:05");
+  expect(host.querySelector("time")?.textContent).toBe("今天 12:05");
+  await show("status=finished");
+  expect(host.querySelector("h1")?.textContent).toBe("已经结束的工作");
+  expect(host.querySelectorAll(".template-row-status .status-word")).toHaveLength(1);
 });

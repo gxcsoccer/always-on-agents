@@ -6,8 +6,9 @@ import { RunDetails } from "./RunDetails";
 import { useWorkFeed } from "./WorkFeed";
 import { runStatus, sameRun, type RunTarget } from "./run-status";
 import { Action, Button, EmptyState, ListRow, TabList, type Attention } from "./ui";
-import { attentionFor, dayOf, timeOf, WORK_PAGE_SIZE, type WorkSummary } from "./work";
+import { attentionFor, timeOf, WORK_PAGE_SIZE, type WorkSummary } from "./work";
 import type { Agent } from "./workspace";
+import { calendarDay } from "./workflow-date";
 
 const filters = [
   { value: "all", label: "全部" },
@@ -188,14 +189,15 @@ export function useWorkList({
     Date.now() < lastCount.at + 60_000 ? lastCount.value : undefined;
   const issueCount = fallback ? rows.filter(row => legacyMatches(row, "issues")).length : measured ?? cachedCount;
   const tabs = filters.map((tab) => ({ ...tab, count: tab.value === "issues" ? issueCount : undefined }));
-  const headline =
+  const issuesHeadline =
     typeof issueCount === "number" && issueCount > 0
       ? issueCount + " 件事出了问题"
       : typeof issueCount === "string"
         ? "至少 " + issueCount.slice(0, -1) + " 件事出了问题"
         : issueCount === 0
           ? "当前没有需排查的工作"
-          : "查看最近的工作";
+          : "需要排查的工作";
+  const headline = { all: "查看最近的工作", issues: issuesHeadline, open: "正在进行的工作", finished: "已经结束的工作" }[filter];
   const checkingPrivate = !fallback && !legacy.data && legacy.status !== 403 && legacy.status !== 404 && visible.some(work => work.place.channel === "web");
   const items: ListItem[] = fallback
     ? legacyFiltered.slice(current * WORK_PAGE_SIZE, (current + 1) * WORK_PAGE_SIZE).map((work) => ({
@@ -289,30 +291,26 @@ export function useWorkList({
         )}
         <Tabs.Root value={filter} onValueChange={(value) => navigate(listUrl(base, value as Filter))}>
           <TabList label="工作筛选" items={tabs} />
-          <Tabs.Content ref={listRef} className="works-results" value={filter}>
+          <Tabs.Content ref={listRef} className="works-results" data-detail-open={selectedRun ? true : undefined} value={filter}>
             {(loadingFilter || (checkingPrivate && !legacy.error)) && <p role="status">正在读取工作…</p>}
             {checkingPrivate && legacy.error && <p role="alert">暂时无法读取网页交办的工作。 <Action onClick={legacy.refresh}>重试</Action></p>}
             {limited && <p role="alert">现在查不了，请稍后再试。 <DirectoryRetry read={read} /></p>}
-            {!loadingFilter && items.map((item) => (
-              <ListRow
-                key={item.key}
-                title={item.title}
-                note={item.note}
-                status={item.status}
-                attention={item.level}
-                time={
-                  <time
-                    dateTime={new Date(item.updatedAt).toISOString()}
-                    title={new Date(item.updatedAt).toLocaleString("zh-CN")}
-                  >
-                    {dayOf(item.updatedAt)} {timeOf(item.updatedAt)}
-                  </time>
-                }
-                selected={!!selectedHref && selectedHref === item.href}
-                href={item.href}
-                onOpen={item.href ? () => navigate(item.href!) : undefined}
-              />
-            ))}
+            {!loadingFilter && items.map((item) => {
+              const timestamp = calendarDay(item.updatedAt) + " " + timeOf(item.updatedAt);
+              return (
+                <ListRow
+                  key={item.key}
+                  title={item.title}
+                  note={item.note}
+                  status={item.level ? item.status : undefined}
+                  attention={item.level}
+                  time={<time dateTime={new Date(item.updatedAt).toISOString()} title={timestamp}>{timestamp}</time>}
+                  selected={!!selectedHref && selectedHref === item.href}
+                  href={item.href}
+                  onOpen={item.href ? () => navigate(item.href!) : undefined}
+                />
+              );
+            })}
             {!fallback && read.data?.incomplete && (
               <p role="status">
                 部分记录暂时无法确认。 <DirectoryRetry read={read} />

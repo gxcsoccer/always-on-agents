@@ -68,7 +68,7 @@ async function walk(origin, captures, baseline) {
         headings.names[0] === headline, "The toolbar location and page heading are correct: " + name);
     };
     for (const [path, name, headline] of [
-      ["works", "全部工作", "3 件事出了问题"],
+      ["works", "全部工作", "查看最近的工作"],
       ["workflows", "工作流", "1 个定时在等你确认"],
       ["settings", "设置", "设置"],
     ]) {
@@ -277,14 +277,31 @@ async function walk(origin, captures, baseline) {
       if (!baseline) {
         await page.goto(origin+"/a/acme/works?status=open");
         await checkWorkRows(2);
+        await page.waitForSelector('main h1:text-is("正在进行的工作")');
+        assert(await page.evaluate(() => [...document.querySelectorAll(".works-results .template-row-status")].every(el => !el.textContent)),
+          "Calm open work rows omit state words");
+        assert(await page.evaluate(() => [...document.querySelectorAll(".works-results time")].every(el => el.title === el.textContent && !el.title.includes("/"))),
+          "Work timestamp labels match the visible calendar date");
         const cold = await directoryRequests();
         assert(cold.length === 3 && cold.includes("places?view=recent&limit=2") && cold.includes("badge") &&
           cold.includes("works?view=all&status=open"), "Cold work route reads the sidebar twice and the selected list once: " + cold);
+        const privateReads = () => page.evaluate(() => performance.getEntriesByType("resource")
+          .filter(entry => new URL(entry.name).pathname.endsWith("/works") && !new URL(entry.name).search).length);
+        const privateBeforeFocus = await privateReads();
+        await page.evaluate(() => {
+          for (let i = 0; i < 12; i++) {
+            window.dispatchEvent(new Event("focus"));
+            document.dispatchEvent(new Event("visibilitychange"));
+          }
+        });
+        await wait(80);
+        assert((await directoryRequests()).length === cold.length && (await privateReads()) === privateBeforeFocus,
+          "Repeated window focus and visibility changes reuse the current work list, recent places and badge");
         await page.click('[aria-label="工作筛选"] [role="tab"]:text-is("全部")');
         await checkWorkRows(5);
         const afterAll = await directoryRequests();
         assert(afterAll.length === cold.length + 1 && afterAll.at(-1) === "works?view=all", "The all tab needs one fresh list read");
-        await page.waitForSelector('main h1:has-text("3 件事出了问题")');
+        await page.waitForSelector('main h1:text-is("查看最近的工作")');
         assert(await page.evaluate(() => !document.querySelector("main .aoa-rows__head") && !document.querySelector("main").textContent.includes("当前网页私聊 ·")), "Work scope must follow the data");
         if (!phone) {
           await page.waitForSelector('.aoa-sidebar .nav-count');
@@ -306,10 +323,17 @@ async function walk(origin, captures, baseline) {
         }
         await page.click('[role="tab"]:has-text("出问题的")');
         await checkWorkRows(3);
+        await page.waitForSelector('main h1:text-is("3 件事出了问题")');
         const afterIssues = await directoryRequests();
         assert(afterIssues.length === afterAll.length + 1 && afterIssues.at(-1) === "works?view=all&status=issues", "The issues tab needs one fresh list read");
         assert(await page.evaluate(() => [...document.querySelectorAll("main .works-results .status-word")].every(el => el.querySelector(".status-mark") && getComputedStyle(el).color === getComputedStyle(el.closest("main")).color)), "Only the work status mark carries attention colour");
         await page.click("main .works-results a:first-of-type");
+        await page.waitForSelector('[data-template="detail"]');
+        assert(await page.evaluate(() => {
+          const panel = document.querySelector('[data-template="detail"]');
+          const box = panel.getBoundingClientRect();
+          return box.top === 0 && Math.abs(box.bottom - innerHeight) <= 1 && getComputedStyle(panel).boxShadow === "none";
+        }), "The work panel occupies the full height without a shadow");
         await page.click('button:text-is("技术细节")');
         await page.waitForSelector(".detail-technical");
         if (!phone) {
