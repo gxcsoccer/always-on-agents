@@ -618,7 +618,7 @@ it.each(["visibility", "pagination", "budget", "report reply", "mention and repo
       for (let n = 0; n < 6; n++) {
         const key = "report-" + n;
         sql.exec("INSERT INTO team_workflows SELECT tenant,kind,?,json_set(value,'$.active.spec.grants[0].resource',?) FROM team_workflows WHERE id='flow'", key, String(100+n));
-        sql.exec("INSERT INTO workflow_jobs(id,generation,source,started) SELECT ?,generation,source,started FROM workflow_jobs WHERE id='flow'", key);
+        sql.exec("INSERT INTO workflow_jobs(id,generation,source,config,started) SELECT ?,generation,source,config,started FROM workflow_jobs WHERE id='flow'", key);
         sql.exec("INSERT INTO workflow_output VALUES(?,?,1)", key, key);
         sql.exec("INSERT INTO outbox(idem,target,text,status,next_at,created_at,sent_at,authored,receipt) VALUES(?,?,?,'sent',0,?,?,1,?)",
           key,dest,key,when+n+1,when+n+1,JSON.stringify({subject:"feishu:message:"+key}));
