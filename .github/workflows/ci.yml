@@ -82,6 +82,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # Each job matches a switch combination a deployment may run. The rollout stages in
+        # docs/deploy/connector-workflow-rollout.md map as follows:
+        #   stage 1 (compare)             github-*-shadow jobs
+        #   stage 2 (serve reads)         github-read
+        #   stage 3a (serve writes)       github-read,github-write
+        #   stage 3b/LIVE                 github-read,github-write,github-triggers
+        #   stage 4, #407 round 0         team-workflows-live (LIVE + shadow)
+        #   #407 round 1                  run-outcomes-shadow (LIVE + shadow + record)
+        #   (workflows shadow alone)      team-workflows
+        #   stage 5 (dispatch)            team-workflows-dispatch
+        #   stage 6 (dispatch + record)   run-outcomes
+        # A combination needs its own job here before a deployment turns it on (CONTRIBUTING.md).
         include:
           - declarations: github-read
           - declarations: github-read-shadow
@@ -92,9 +104,16 @@ jobs:
           - declarations: github-read,github-write,github-triggers
           - job: team-workflows
             workflows: shadow
+          - job: team-workflows-live
+            declarations: github-read,github-write,github-triggers
+            workflows: shadow
           - job: team-workflows-dispatch
             declarations: github-read,github-write,github-triggers
             workflows: dispatch
+          - job: run-outcomes-shadow
+            declarations: github-read,github-write,github-triggers
+            workflows: shadow
+            outcomes: record
           - job: run-outcomes
             declarations: github-read,github-write,github-triggers
             workflows: dispatch
