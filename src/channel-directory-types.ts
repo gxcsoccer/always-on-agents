@@ -6,6 +6,20 @@ export type Place = {
   channel: "feishu_group" | "feishu_dm" | "github" | "webhook" | "web";
   name: string;
 };
+export type WorkSummary = {
+  id: string;
+  source: Place["channel"] | "timer";
+  place: Place;
+  title: string;
+  outcome: RunOutcome | null;
+  status: "open" | "waiting" | "finished";
+  updatedAt: number;
+  startedAt: number | null;
+  endedAt: number | null;
+  needsMe: boolean;
+  run: RunReference | null;
+};
+export type Badge = {count:number} | {atLeast:100} | {pending:true};
 export type DirectoryPerson = { name: string; ref?: string };
 export type BindingSummary = Readonly<{
   kind: "timer" | "workflow";

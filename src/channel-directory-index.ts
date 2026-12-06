@@ -1,12 +1,15 @@
 import type { Entry } from "./connectors/declarations";
 import { parseScope } from "./events";
 import { GroupMessageAudience } from "./group-message-audience";
+import type { WorkIndexFields } from "./brain/directory-works";
+import { DirectoryWorkIndex } from "./channel-directory-works";
 
 export type DirectoryOrigin =
   | { channel: "web" | "feishu_dm"; entry: Entry }
   | { channel: "feishu_group"; realm: string };
 
 export type DirectoryChange =
+  | {kind:"turn"|"task"; id:string; rev:number; origin:DirectoryOrigin|null; fields:WorkIndexFields|null}
   | {
       kind: "presence";
       id: string;
@@ -36,6 +39,9 @@ export function originKey(origin: DirectoryOrigin) {
 export class ChannelDirectoryIndex {
   readonly sql: SqlStorage;
   private historyAudience?: GroupMessageAudience;
+
+  private workIndex?: DirectoryWorkIndex;
+  works() { return this.workIndex ??= new DirectoryWorkIndex(this.sql); }
 
   groupHistory() {
     return this.historyAudience ??= new GroupMessageAudience(this.sql);
@@ -195,6 +201,12 @@ export class ChannelDirectoryIndex {
         if (change.kind === "presence") {
           const place = this.place(owner, change.origin);
           this.edge(tenant, place, change.person, true, change.at);
+          continue;
+        }
+        if (change.kind==="task" || change.kind==="turn") {
+          const place=origin && this.place(owner,origin);
+          if(place && origin && origin.channel!=="feishu_group") this.edge(tenant,place,origin.entry,true,0);
+          this.works().publish(owner,place,change);
           continue;
         }
         const previous = this.sql
@@ -469,8 +481,8 @@ export class ChannelDirectoryIndex {
   ) {
     const [app, org] = JSON.parse(realm) as [string, string];
     return this.sql
-      .exec<{ version: string; repo: string; at: number }>(
-        `SELECT l.version,l.repo,l.linked_at AS at FROM chat_repo_links l
+      .exec<{ version: string; repo: string; repository: string; at: number }>(
+        `SELECT l.version,l.repo,l.linked_at AS at,cast(l.repo_id AS TEXT) AS repository FROM chat_repo_links l
       JOIN github_installations i ON i.installation_id=l.installation AND i.tenant=l.tenant
       WHERE l.tenant=? AND l.chat=? AND l.app_id=? AND l.tenant_key=? AND l.repo_id_source='verified'
       AND l.repo_id IS NOT NULL AND l.linked_at<=?

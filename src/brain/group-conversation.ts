@@ -6,11 +6,19 @@ import type { WebRunReference } from "../run-panel";
 import { HISTORY_KEPT_MS } from "./history";
 import type { BrainStore } from "./store";
 import { has } from "./workflow-records";
+import { visibleGroupReports } from "./group-reports";
+import type { GroupReportAccess } from "../group-report-access";
 
 type PageMark = { before: number; ceiling: number };
 type Stored = {
-  seq: number; token: string; parent: string | null; at: number; who: "person" | "agent";
-  text: string | null; delivery: "unconfirmed" | "failed" | null; run: string | null;
+  seq: number;
+  token: string;
+  parent: string | null;
+  at: number;
+  who: "person" | "agent";
+  text: string | null;
+  delivery: "unconfirmed" | "failed" | null;
+  run: string | null;
 };
 type PageResult = { items: GroupMessage[]; ceiling: number; before: number | null };
 const empty: PageResult = { items: [], ceiling: 0, before: null };
@@ -26,6 +34,10 @@ function timeline(s: BrainStore) {
       CREATE TRIGGER group_message_in AFTER INSERT ON inbox
       WHEN NEW.kind='message' AND json_extract(NEW.data,'$.group')=1 AND json_extract(NEW.principal,'$.explicit')=1 BEGIN
         INSERT OR IGNORE INTO group_message_order(side,source,at) VALUES('in',NEW.id,NEW.received_at);
+      END;
+      CREATE TRIGGER group_message_first_out AFTER INSERT ON outbox
+      WHEN NEW.status IN ('sent','unverified','dead') AND json_type(NEW.target,'$.address.chat_id')='text' BEGIN
+        INSERT OR IGNORE INTO group_message_order(side,source,at) VALUES('out',NEW.id,coalesce(NEW.sent_at,NEW.created_at));
       END;
       CREATE TRIGGER group_message_out AFTER UPDATE OF status ON outbox
       WHEN NEW.status IN ('sent','unverified','dead') AND json_type(NEW.target,'$.address.chat_id')='text'
@@ -53,20 +65,40 @@ const wholeGroup = `json_extract(o.target,'$.connector')=?2
 /** Eligibility is applied before keyset pagination. An excluded row contributes no count,
  * continuation, or parent handle. No archive/ambient text is used to reconstruct a source. */
 export async function groupConversation(
-  s: BrainStore, viewer: ConnectorViewer, realm: string, since: number,
-  mark: PageMark | undefined, limit: number,
+  s: BrainStore,
+  viewer: ConnectorViewer,
+  realm: string,
+  since: number,
+  mark: PageMark | undefined,
+  limit: number,
+  access: Pick<GroupReportAccess, "publicRepository">,
 ): Promise<PageResult> {
-  const scope = s.scope(), chat = viewerChatEntry(viewer);
-  if (scope.kind !== "chat" || scope.tenant !== viewer.tenant || !chat || chat.realm !== realm ||
-      !Number.isSafeInteger(since) || since <= 0 || !Number.isInteger(limit) || limit < 1 || limit > 20) return empty;
-  const [app, organization] = JSON.parse(realm) as [string,string];
+  const scope = s.scope(),
+    chat = viewerChatEntry(viewer);
+  if (
+    scope.kind !== "chat" ||
+    scope.tenant !== viewer.tenant ||
+    !chat ||
+    chat.realm !== realm ||
+    !Number.isSafeInteger(since) ||
+    since <= 0 ||
+    !Number.isInteger(limit) ||
+    limit < 1 ||
+    limit > 20
+  )
+    return empty;
+  const [app, organization] = JSON.parse(realm) as [string, string];
   timeline(s);
-  const ceiling = mark?.ceiling ?? s.rows<{ n: number }>("SELECT coalesce(max(seq),0) AS n FROM group_message_order")[0].n;
+  const ceiling =
+    mark?.ceiling ??
+    s.rows<{ n: number }>("SELECT coalesce(max(seq),0) AS n FROM group_message_order")[0].n;
   const sinceAt = Math.max(since, Date.now() - HISTORY_KEPT_MS);
+  const reports = await visibleGroupReports(s, realm, chat.issuer, app, sinceAt, ceiling, access);
   const refused = s.turns
     ? "(SELECT p.receipt FROM spans p WHERE p.outbound_id=cast(o.id AS TEXT) AND p.receipt IS NOT NULL ORDER BY p.started_at DESC,p.rowid DESC LIMIT 1)"
     : "NULL";
-  const selected = s.rows<Stored>(`WITH RECURSIVE
+  const selected = s.rows<Stored>(
+    `WITH RECURSIVE
     people AS (
       SELECT k.seq,k.token,k.at,'person' AS who,i.text,NULL AS delivery,NULL AS run,
         i.source||':message:'||i.source_id AS subject,
@@ -77,6 +109,7 @@ export async function groupConversation(
       AND json_extract(i.data,'$.chat_id')=?4 AND json_extract(i.data,'$.origin.tenant_key')=?5
       AND json_extract(i.data,'$.written_at')>=?6 AND json_extract(i.data,'$.written_at')<=k.at
       AND json_extract(i.principal,'$.kind')='human' AND json_extract(i.principal,'$.explicit')=1
+      AND coalesce(json_extract(i.principal,'$.unlinked'),0)=0 AND json_type(i.reply_to,'$.address.open_id') IS NULL
       AND json_extract(i.data,'$.group')=1 AND i.kind='message' AND i.text IS NOT NULL AND i.text!=''
       AND json_type(i.data,'$.ambient') IS NULL AND json_type(i.data,'$.routed_from') IS NULL
       AND json_type(i.data,'$.question') IS NULL AND json_type(i.data,'$.about_question') IS NULL
@@ -100,37 +133,76 @@ export async function groupConversation(
       AND ((o.status='sent' AND a.restricted=0 AND a.receipt_subject IS NOT NULL AND a.receipt_subject=json_extract(o.receipt,'$.subject')
         AND o.text!='' AND NOT EXISTS(SELECT 1 FROM revisions r WHERE r.subject=a.receipt_subject AND r.deleted=1))
         OR o.status='unverified' OR (o.status='dead' AND ${refused} IN ('refused','unconfirmed')))
-    ), events AS (SELECT * FROM people UNION ALL SELECT * FROM replies),
+    ), reports AS (
+      SELECT k.seq,k.token,k.at,'agent' AS who,o.text,NULL AS delivery,o.idem AS run,
+        json_extract(o.receipt,'$.subject') AS subject,NULL AS parent,1 AS root
+      FROM json_each(?9) accepted JOIN outbox o ON o.id=accepted.value
+      JOIN group_message_order k ON k.side='out' AND k.source=o.id
+      WHERE o.status='sent' AND o.text!='' AND ${wholeGroup}
+        AND NOT EXISTS(SELECT 1 FROM revisions r WHERE r.subject=json_extract(o.receipt,'$.subject') AND r.deleted=1)
+    ), events AS (SELECT * FROM people UNION ALL SELECT * FROM replies WHERE seq NOT IN (SELECT seq FROM reports)
+                  UNION ALL SELECT * FROM reports),
     admitted(seq) AS (
       SELECT seq FROM events WHERE root=1
       UNION SELECT child.seq FROM admitted JOIN events parent ON parent.seq=admitted.seq
-        JOIN events child ON child.parent=parent.subject AND child.who<>parent.who AND child.seq<>parent.seq
+        JOIN events child ON child.parent=parent.subject AND child.who<>parent.who AND child.seq>parent.seq
     )
     SELECT e.seq,e.token,e.at,e.who,e.text,e.delivery,e.run,
-      (SELECT p.token FROM events p JOIN admitted ap ON ap.seq=p.seq WHERE p.subject=e.parent LIMIT 1) AS parent
+      (SELECT p.token FROM events p JOIN admitted ap ON ap.seq=p.seq WHERE p.subject=e.parent AND p.who<>e.who AND p.seq<e.seq LIMIT 1) AS parent
     FROM events e JOIN admitted a ON a.seq=e.seq WHERE e.seq<?7 ORDER BY e.seq DESC LIMIT ?8`,
-    ceiling, chat.issuer, app, scope.id, organization, sinceAt, mark?.before ?? Number.MAX_SAFE_INTEGER, limit+1);
+    ceiling,
+    chat.issuer,
+    app,
+    scope.id,
+    organization,
+    sinceAt,
+    mark?.before ?? Number.MAX_SAFE_INTEGER,
+    limit + 1,
+    JSON.stringify(reports),
+  );
   const more = selected.length > limit;
-  const rows = selected.slice(0,limit).reverse();
-  const rowId = (key: string) => digest(JSON.stringify([viewer.tenant,viewer.entry,key]));
-  const items = await Promise.all(rows.map(async (item): Promise<GroupMessage> => {
-    const coords = { id: await rowId(item.token), at: item.at, ...(item.parent && { replyTo: await rowId(item.parent) }) };
-    if (item.who === "person") return { ...coords, kind: "message", author: "person", text: item.text };
-    const run = s.turns ? { run: reference(s,item.run,realm) } : {};
-    return item.delivery
-      ? { ...coords, kind: "delivery", author: "agent", state: item.delivery, ...run }
-      : { ...coords, kind: "message", author: "agent", text: item.text, ...run };
-  }));
+  const rows = selected.slice(0, limit).reverse();
+  const rowId = (key: string) => digest(JSON.stringify([viewer.tenant, viewer.entry, key]));
+  const items = await Promise.all(
+    rows.map(async (item): Promise<GroupMessage> => {
+      const coords = {
+        id: await rowId(item.token),
+        at: item.at,
+        ...(item.parent && { replyTo: await rowId(item.parent) }),
+      };
+      if (item.who === "person")
+        return { ...coords, kind: "message", author: "person", text: item.text };
+      const run = s.turns ? { run: reference(s, item.run, realm) } : {};
+      return item.delivery
+        ? { ...coords, kind: "delivery", author: "agent", state: item.delivery, ...run }
+        : { ...coords, kind: "message", author: "agent", text: item.text, ...run };
+    }),
+  );
   return { items, ceiling, before: more ? rows[0].seq : null };
 }
 
 function reference(s: BrainStore, key: string | null, realm: string): WebRunReference | null {
   if (!key || !s.turns) return null;
-  const id = s.turns.from("outbox",key);
+  const id = s.turns.from("outbox", key);
   const turn = id && s.turns.get(id);
   if (!turn) return null;
-  const authority = s.turns.authority(turn,s.scope());
-  if (authority.kind !== "chat" || authority.entry?.realm !== realm) return null;
-  return { scope:s.scopeName(),turn_id:turn.id,outcome:turn.outcome,reason_code:turn.reason,
-    started_at:turn.started,ended_at:turn.ended };
+  const authority = s.turns.authority(turn, s.scope());
+  if (
+    authority.entry?.issuer !== "feishu" ||
+    authority.entry.realm !== realm ||
+    s.stops
+      .inputs(turn.id)
+      .some(
+        (input) => input.entry?.realm !== realm || input.entry.issuer !== authority.entry?.issuer,
+      )
+  )
+    return null;
+  return {
+    scope: s.scopeName(),
+    turn_id: turn.id,
+    outcome: turn.outcome,
+    reason_code: turn.reason,
+    started_at: turn.started,
+    ended_at: turn.ended,
+  };
 }

@@ -60,6 +60,8 @@ export class PageCallBudget {
     private tenant: string,
     private seat: string,
     private caps: Pick<DirectoryPilot, "callsPerMinute" | "callsPerSecond"> = {},
+    private maxReads=6,
+    private includingToken=false,
   ) {}
 
   group(): MembershipBudget & { cutoff: boolean; absent: boolean } {
@@ -76,7 +78,7 @@ export class PageCallBudget {
         this.exhausted = true;
       },
       reserve: async (kind: "read" | "token") => {
-        if (this.exhausted || this.readCalls >= 6 || (kind === "token" && this.tokenReserved)) {
+        if (this.exhausted || this.readCalls + Number(this.includingToken && this.tokenReserved) >= this.maxReads || (kind === "token" && this.tokenReserved)) {
           this.exhausted = true;
           throw Error("Directory call budget");
         }
