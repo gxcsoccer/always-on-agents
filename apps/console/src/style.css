@@ -60,7 +60,7 @@ small,
   position: relative;
   margin-top: -5vh;
 }
-.brand-mark {
+.signin .brand-mark {
   width: 44px;
   height: 44px;
   object-fit: contain;
@@ -1439,8 +1439,8 @@ blockquote {
 .access-page .aoa-panel__main { min-width:0; overflow-wrap:anywhere; }
 .access-query { padding: var(--aoa-space-4); }
 .access-page .access-ready { display:grid; gap:var(--aoa-space-4); }
-.access-ready form,.access-ready form label,.access-pager { display:flex; align-items:center; gap:var(--aoa-space-2); flex-wrap:wrap; }
-.access-ready input { max-width:100%; border:1px solid var(--aoa-line); }
+.access-ready form,.access-ready form label,.access-pager { max-width:100%; display:flex; align-items:center; gap:var(--aoa-space-2); flex-wrap:wrap; }
+.access-ready input { width:var(--aoa-layout-input-max); max-width:100%; border:1px solid var(--aoa-line); }
 .access-ready .aoa-panel__row a,.access-page .access-back { color:var(--aoa-ink); }
 .access-confirm { max-height:85dvh; overflow:auto; }
 .access-impact { margin-block:var(--aoa-space-4); }

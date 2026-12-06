@@ -22,6 +22,7 @@ import { flushSync } from "react-dom";
 import { ConversationPage, FormPage, ListPage } from "./ui/templates";
 import { WorkbenchIcon } from "./components/WorkbenchIcon";
 import avatar from "../../../brand/avatars-blob/png/manbo.png";
+import workspaceMark from "../../../brand/logo/aoa-mark-mono.svg";
 import "../../../brand/spec/moon.css";
 import "./style.css";
 import "./components/components.css";
@@ -524,7 +525,7 @@ export function App() {
   const callbackChannel = params.get("identity_channel");
   const validCallback = !params.has("identity_attempt") || (callbackChannel === oauthChannel?.id && !!params.get("identity_attempt"));
   const configuration = useWorkFeed<ChannelConfig>(canManage && agent && oauthChannel && inSettings
-    ? "agents/" + encodeURIComponent(agent.id) + "/identity/oauth/" + encodeURIComponent(oauthChannel.id) + "/config" : null, refreshIdentity);
+    ? "agents/" + encodeURIComponent(agent.id) + "/identity/oauth/" + encodeURIComponent(oauthChannel.id) + "/config" : null, refreshIdentity, undefined, false);
   const managedChannel = !configuration.error && configuration.data?.redirect_uri ? oauthChannel : undefined;
   useEffect(() => {
     if (viewer && !invite && path === "/" && viewer.agents.length) {
@@ -668,16 +669,14 @@ export function App() {
           ? "全部工作"
           : area === "settings"
             ? channelSettings ? "设置 · " + (managedChannel?.id === route?.id ? managedChannel?.display_name ?? "渠道" : "渠道") : githubSettings
-              ? "设置 · 渠道 · GitHub"
+              ? "设置 · GitHub"
               : authorizations
                 ? "设置 · 我的授权"
                 : accountSettings
                   ? "设置 · 账号"
                   : settingsHome
                     ? "设置"
-                    : canManage
-                      ? "成员"
-                      : "成员管理"
+                    : "设置 · 成员"
             : path.startsWith("/a/")
               ? "无法打开此 agent"
               : "我的 agent";
@@ -824,8 +823,6 @@ export function App() {
             <FormPage aria-labelledby="workspace-title" contentClassName="workspace-settings-page">
               {agent && !accountSettings && (
                 <Panel title="渠道与授权">
-                  {managedChannel && <PanelRow title={managedChannel.display_name}
-                    action={<Button onClick={() => navigate("/a/" + agent.id + "/settings/channels/" + managedChannel.id)}>查看渠道设置</Button>} />}
                   <PanelRow
                     title="GitHub"
                     description="查看仓库里可用的操作"
@@ -835,6 +832,9 @@ export function App() {
                       </Button>
                     }
                   />
+                  {managedChannel && <PanelRow title={managedChannel.display_name}
+                    description={managedChannel.id === "feishu" ? "查看飞书账号授权与应用配置。" : "查看渠道账号授权与应用配置。"}
+                    action={<Button onClick={() => navigate("/a/" + agent.id + "/settings/channels/" + managedChannel.id)}>查看渠道设置</Button>} />}
                   <PanelRow
                     title="我的授权"
                     description="查看和撤销个人授权"
@@ -944,7 +944,7 @@ export function App() {
               {!viewer.agents.length && <p>请让管理员添加你的 Gmail，或打开所有者邀请链接。</p>}
               {viewer.agents.map((a) => (
                 <Action className="agent-row" key={a.id} onClick={() => navigate("/a/" + a.id)}>
-                  <img src={avatar} alt="" />
+                  <img className="brand-mark" src={workspaceMark} alt="" />
                   {a.name} <small>{roleName[a.role]}</small>
                 </Action>
               ))}

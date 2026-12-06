@@ -18,7 +18,7 @@ import {
 } from "../ui/icons";
 import { Glyph, Sidebar, SidebarRow } from "../ui";
 import { WorkbenchIcon } from "./WorkbenchIcon";
-import avatar from "../../../../brand/avatars-blob/png/manbo.png";
+import workspaceMark from "../../../../brand/logo/aoa-mark-mono.svg";
 import {
   canManageAgent,
   groupRooms,
@@ -110,12 +110,12 @@ export function WorkspaceSidebar({
         {compact ? (
           <Tooltip side="right" label={pickerLabel}>
             <DropdownMenu.Trigger aria-describedby={undefined} className="aoa-action menu-trigger workspace-picker" aria-label={pickerLabel}>
-              <img src={avatar} alt="" />
+              <img className="brand-mark" src={workspaceMark} alt="" />
             </DropdownMenu.Trigger>
           </Tooltip>
         ) : (
           <DropdownMenu.Trigger className="aoa-action menu-trigger workspace-picker" aria-label={pickerLabel}>
-            <img src={avatar} alt="" />
+            <img className="brand-mark" src={workspaceMark} alt="" />
             <strong>{agent?.name ?? "我的 agent"}</strong>
             <WorkbenchIcon name="switchWorkspace" />
           </DropdownMenu.Trigger>
@@ -145,7 +145,7 @@ export function WorkspaceSidebar({
                   )
                 }
               >
-                <img className="menu-avatar" src={avatar} alt="" />
+                <img className="menu-avatar brand-mark" src={workspaceMark} alt="" />
                 <span className="menu-identity">
                   <strong>{a.name}</strong>
                   <small>{roleName[a.role]}</small>
