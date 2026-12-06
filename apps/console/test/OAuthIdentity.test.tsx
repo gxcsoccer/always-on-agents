@@ -99,3 +99,17 @@ it("copies the exact configured redirect URL and explains unknown delivery", asy
   expect(writeText).toHaveBeenCalledWith(uri);
   expect(host.querySelector('button[aria-label="已复制"]')).toBeTruthy();
 });
+
+it("explains a rate-limited start and returns to the account without another POST", async () => {
+  const unlinked = { linking: "available", link: { state: "none" } };
+  reply(unlinked);
+  await mount(null);
+  reply({ error: "limited" }, 429);
+  await click("关联飞书账号");
+  expect(host.textContent).toContain("关联请求过于频繁，请稍后再试。");
+  reply(unlinked);
+  await click("重新开始关联");
+  expect(host.textContent).toContain("尚未关联");
+  expect(fetchMock.mock.calls.filter(([, opts]) => opts?.method === "POST")).toHaveLength(1);
+  expect(navigate).not.toHaveBeenCalled();
+});

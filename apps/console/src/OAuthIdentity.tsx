@@ -23,6 +23,7 @@ const refusal = {
   session: "请在发起关联的浏览器会话中打开账号设置。",
   organization: "这个聊天账号无法用于当前工作台。",
   conflict: "这个聊天账号暂时无法关联。",
+  limited: "关联请求过于频繁，请稍后再试。",
   not_ready: "这个工作台的聊天渠道还没准备好，请稍后再试。",
 } as const;
 type View = { state: "loading" | "none" | "suspended" } |
