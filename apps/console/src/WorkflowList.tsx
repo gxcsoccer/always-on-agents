@@ -118,7 +118,7 @@ export function WorkflowIndex({ agent, id, params, navigate, onExpired }: {
   const unavailable = error && !rows.length;
   const empty = data && !error && !rows.length && !more && !data.incomplete;
   const heading = rows.length ? listHeading(rows) : undefined;
-  const headline = loadingMore && rows.length ? `已读取 ${rows.length} 个工作流` : heading?.headline;
+  const partial = !loadingMore && (error || data?.incomplete || data?.requestLimitReached);
   function path(filter: Kind, page: string | null, ref?: string) {
     const search = new URLSearchParams();
     if (page) search.set("cursor", page);
@@ -127,11 +127,11 @@ export function WorkflowIndex({ agent, id, params, navigate, onExpired }: {
   }
   const hint = "在对话里说明要定时做什么，或者什么事发生时做什么。";
   return (
-    <ListPage aria-labelledby="workspace-title" headline={headline ?? (unavailable ? "暂时无法查看工作流"
-      : loadingMore ? "正在读取工作流…" : empty ? "还没有工作流" : data?.incomplete ? "部分工作流暂时无法确认" : data ? "本页没有工作流" : "正在读取工作流…")}
-      summary={(loadingMore ? undefined : heading?.summary) ?? (empty ? hint : undefined)} contentClassName={id ? "workflow-index work-list-rows work-list-rows-open" : "workflow-index work-list-rows"}>
+    <ListPage aria-labelledby="workspace-title" headline={heading?.headline ?? (unavailable ? "暂时无法查看工作流"
+      : loadingMore ? "工作流" : empty ? "还没有工作流" : data?.incomplete ? "部分工作流暂时无法确认" : data ? "本页没有工作流" : "工作流")}
+      summary={heading?.summary ?? (empty ? hint : undefined)} contentClassName={id ? "workflow-index work-list-rows work-list-rows-open" : "workflow-index work-list-rows"}>
       {unavailable ? <p role="alert">暂时无法查看工作流。 <Button onClick={refresh}>再查一次</Button></p>
-        : !data ? <p role="status">正在读取工作流…</p>
+        : !data ? <footer className="workflow-index-footer"><span role="status">正在读取工作流…</span></footer>
         : empty ? <Button onClick={() => navigate("/a/" + encodeURIComponent(agent))}>去对话</Button>
         : <>
           {!!rows.length && <Tabs.Root value={kind} onValueChange={value => navigate(path(value as Kind, cursor))}>
@@ -160,8 +160,8 @@ export function WorkflowIndex({ agent, id, params, navigate, onExpired }: {
             {error ? <span role="alert">工作流未能全部更新。 <Button variant="quiet" onClick={refresh}>重试</Button></span>
               : loadingMore ? <span role="status">正在读取后续工作流…</span>
               : data.incomplete ? <span>部分工作流暂时无法确认，未在此列出。 <Button variant="quiet" onClick={refresh}>重试</Button></span> : <span>要新建一个，{hint}</span>}
-            {more && <div className="access-pager">
-              <span>类型筛选与计数仅含本页。</span>
+            {(partial || more) && <div className="access-pager">
+              {partial && <span>类型筛选与计数仅含本页。</span>}
               {cursor && <Button onClick={() => navigate(path(kind, null))}>回到首页</Button>}
               {!loadingMore && data.nextCursor && <Button onClick={() => navigate(path(kind, data.nextCursor!))}>下一页</Button>}
             </div>}

@@ -233,23 +233,44 @@ async function walk(origin, captures, baseline) {
       }
       if(phone) assert(enabled.hit>=44, "coarse pointer target must reach 44");
       await snapshot("send-link", width, theme);
-      if (phone && !baseline) {
-        await page.click('button[aria-label="打开导航"]');
-        await checkEdges('[role="dialog"] .aoa-nav');
-        await page.click('[role="dialog"] button[aria-label="搜索会话和工作"]');
-        const selector = '[role="dialog"] input.directory-search';
-        await page.waitForSelector(selector);
-        const target = await page.evaluate(s => {
-          const input = document.querySelector(s);
-          const label = input.closest("label");
-          const field = input.getBoundingClientRect(), box = label.getBoundingClientRect();
-          input.blur();
-          return { graphic: field.height, hit: box.height, x: field.left + 12, y: box.top + 1 };
-        }, selector);
-        assert(target.graphic === 32 && target.hit >= 44, "search input must stay 32 inside a 44px label");
-        await page.cdp("Input.dispatchTouchEvent", {type: "touchStart", touchPoints: [{x:target.x, y:target.y}]});
-        await page.cdp("Input.dispatchTouchEvent", {type: "touchEnd", touchPoints: []});
-        await page.waitForFunction(s => document.activeElement === document.querySelector(s), selector);
+      if (!baseline) {
+        if (phone) {
+          await page.click('button[aria-label="打开导航"]');
+          await checkEdges('[role="dialog"] .aoa-nav');
+        }
+        const scope = phone ? '[role="dialog"]' : 'aside';
+        const slot = scope + ' .sidebar-search', trigger = slot + ' button', input = slot + ' input';
+        const metrics = () => page.evaluate(s => {
+          const slot = document.querySelector(s);
+          const box = slot.firstElementChild.getBoundingClientRect(), icon = slot.querySelector("svg").getBoundingClientRect();
+          return [box.left, box.top, box.width, box.height, icon.left, icon.top];
+        }, slot);
+        const idle = await metrics();
+        await page.click(trigger);
+        await page.waitForSelector(input);
+        assert(JSON.stringify(await metrics()) === JSON.stringify(idle), "search must open in the same row and keep its icon aligned");
+        assert(await page.evaluate(s => !document.querySelector(s), trigger), "editing must replace the trigger");
+        const field = await page.evaluate(s => {
+          const rect = document.querySelector(s).getBoundingClientRect();
+          return [rect.left, rect.width, rect.height];
+        }, input);
+        assert(field[0] === idle[0] && field[1] === idle[2], "input must fill the original search row");
+        if (phone) assert(field[2] === 32 && idle[3] >= 44, "search graphic must stay 32 inside a 44px target");
+        else assert(field[2] === idle[3], "desktop input and trigger heights must match");
+        await page.focus(scope + ' .workspace-picker');
+        await page.waitForSelector(trigger);
+        if (phone) {
+          await page.cdp("Input.dispatchTouchEvent", {type: "touchStart", touchPoints: [{x:idle[0]+12, y:idle[1]+1}]});
+          await page.cdp("Input.dispatchTouchEvent", {type: "touchEnd", touchPoints: []});
+        } else await page.click(trigger);
+        await page.waitForFunction(s => document.activeElement === document.querySelector(s), input);
+        await page.fill(input, "工作");
+        await page.focus(scope + ' .workspace-picker');
+        assert(await page.evaluate(s => document.querySelector(s)?.value === "工作", input), "a nonempty search must survive blur");
+        await page.focus(input);
+        await page.keyboard.press("Escape");
+        await page.waitForFunction(s => document.activeElement?.matches(s), trigger);
+        if (phone) await page.keyboard.press("Escape");
       }
       if(!phone) {
         const current=".aoa-nav[aria-current]", picker=".workspace-picker", toggle=".aoa-sidebar__head .sidebar-toggle";

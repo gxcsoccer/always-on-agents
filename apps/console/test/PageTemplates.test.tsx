@@ -178,7 +178,7 @@ it("renders mixed timer and event records with scoped links and the viewer's act
     expect([...host.querySelectorAll('[role="tab"]')].map(el => el.textContent)).toEqual(["全部4", "定时4", "事件触发1"]);
     await render("kind=event&cursor=next");
     expect(host.querySelector("h1")?.textContent).toBe("1 个定时在等你确认");
-    expect(host.querySelector(".access-pager")?.textContent).toContain("类型筛选与计数仅含本页");
+    expect(host.querySelector(".access-pager")?.textContent).toBe("回到首页");
     expect(host.querySelectorAll(".template-list-row")).toHaveLength(1);
     expect(host.querySelector<HTMLAnchorElement>(".template-list-row")?.search).toBe("?cursor=next&kind=event");
   } finally {

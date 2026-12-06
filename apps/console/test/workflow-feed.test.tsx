@@ -87,7 +87,8 @@ it("fills the visible list across two-candidate timer pages and keeps incomplete
 });
 
 it.each([200, 503, 403])("renders the first visible rows while the continuation is pending (%i)", async status => {
-  const http = servePages([{ items: [timer], nextCursor: "timer.second" }]);
+  const stopped = { ...timer, status: "stopped" as const };
+  const http = servePages([{ items: [stopped], nextCursor: "timer.second" }]);
   let finish!: (response: Response) => void;
   http.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
   const host = document.createElement("div");
@@ -97,15 +98,21 @@ it.each([200, 503, 403])("renders the first visible rows while the continuation 
       navigate={vi.fn()} onExpired={vi.fn()} />));
     expect(host.querySelector("a")?.textContent).toContain(timer.name);
     expect(host.querySelector('[role="status"]')?.textContent).toContain("正在读取后续");
+    expect(host.querySelector("h1")?.textContent).toBe("工作流均已停止");
+    expect(host.textContent).toContain("1 个已停止。");
+    expect(host.textContent).not.toContain("类型筛选与计数仅含本页");
     expect(host.textContent).not.toContain("下一页");
     await act(async () => finish(Response.json(status === 200 ? {
-      items: [{ ...timer, detailRef: "second", name: "后续工作流" }], nextCursor: "events",
+      items: [{ ...stopped, detailRef: "second", name: "后续工作流" }], nextCursor: "events",
     } : {}, { status })));
     if (status === 200) {
       expect(host.querySelectorAll("a")).toHaveLength(2);
       expect(host.textContent).toContain("下一页");
+      expect(host.textContent).toContain("2 个已停止。");
+      expect(host.textContent).not.toContain("类型筛选与计数仅含本页");
     } else {
       expect(host.querySelector('[role="alert"]')).not.toBeNull();
+      if (status === 503) expect(host.textContent).toContain("类型筛选与计数仅含本页");
       expect(host.querySelectorAll("a")).toHaveLength(status === 403 ? 0 : 1);
     }
   } finally {
@@ -196,7 +203,7 @@ it.each([readWorkflowPage, readWorkflowListPage])("bounds consecutive invisible 
   const http = servePages([...pages, { items: [timer] }]);
   const page = await read("acme", null, freshSignal());
   expect(http).toHaveBeenCalledTimes(10);
-  expect(page).toEqual({ items: [], nextCursor: "timer.10", ...(read === readWorkflowPage && { incomplete: true }) });
+  expect(page).toEqual({ items: [], nextCursor: "timer.10", ...(read === readWorkflowPage ? { incomplete: true } : { requestLimitReached: true }) });
   expect(await read("acme", page.nextCursor!, freshSignal())).toEqual({ items: [timer] });
   expect(http.mock.calls.at(-1)?.[0]).toBe("/v1/web/agents/acme/workflows?cursor=timer.10");
 });

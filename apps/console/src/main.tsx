@@ -664,18 +664,21 @@ export function App() {
         >
           {side(collapsed)}
         </aside>
+        <Dialog.Portal>
+          <Dialog.Overlay className="overlay" />
+          <Dialog.Content className="aoa drawer" onEscapeKeyDown={event => {
+            // Let the search field return to its navigation row before dismissing the drawer.
+            if (event.target instanceof HTMLInputElement && event.target.matches(".directory-search")) event.preventDefault();
+          }}>
+            <Dialog.Title className="sr-only">工作台导航</Dialog.Title>
+            <Dialog.Description className="sr-only">切换 agent 或管理账号</Dialog.Description>
+            <Dialog.Close className="drawer-close" aria-label="关闭导航">
+              <WorkbenchIcon name="close" />
+            </Dialog.Close>
+            {side(false, true)}
+          </Dialog.Content>
+        </Dialog.Portal>
         <main className="workspace" data-private-chat={privateChat || undefined}>
-          <Dialog.Portal>
-            <Dialog.Overlay className="overlay" />
-            <Dialog.Content className="aoa drawer">
-              <Dialog.Title className="sr-only">工作台导航</Dialog.Title>
-              <Dialog.Description className="sr-only">切换 agent 或管理账号</Dialog.Description>
-              <Dialog.Close className="drawer-close" aria-label="关闭导航">
-                <WorkbenchIcon name="close" />
-              </Dialog.Close>
-              {side(false, true)}
-            </Dialog.Content>
-          </Dialog.Portal>
           {!(agent && workId) && !globalWorkList && !(agent && workflowsPage && !scopedList) && placeId === null && (
             <WorkspaceToolbar
               navigation={navigation}

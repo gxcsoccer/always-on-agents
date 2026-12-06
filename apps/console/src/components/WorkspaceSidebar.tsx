@@ -1,5 +1,6 @@
 import { Input, Tooltip } from "../ui/controls";
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { DropdownMenu } from "radix-ui";
 import {
   IconChevronDown,
@@ -80,9 +81,10 @@ export function WorkspaceSidebar({
   const managing = area === "settings";
   const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({});
   const [searching, search] = useState(false);
+  const searchSlot = useRef<HTMLDivElement>(null);
   const [query, setQuery] = useState("");
   const badgeLabel = (localBadge ? "当前网页私聊有 " : "有 ") + waitingCount + " 件待你处理";
-  const term = searching ? query.trim().toLocaleLowerCase() : "";
+  const term = searching && !compact ? query.trim().toLocaleLowerCase() : "";
   const matches = (value: string) => value.toLocaleLowerCase().includes(term);
   const filteredWorks = works.filter((work) => matches(work.title));
   const roomMatches = (room: WorkspaceRoom) => matches(room.name) || matches(room.channelName);
@@ -162,12 +164,29 @@ export function WorkspaceSidebar({
       {managing ? (
         <SidebarRow label="回到工作" icon={IconArrowLeft} compact={compact} onClick={() => navigate(returnAddress)} />
       ) : agent && (
-        <SidebarRow label="搜索会话和工作" icon={IconSearch} compact={compact}
-          expanded={searching && !compact} onClick={() => {
-            if (compact) expand();
-            search(compact || !searching);
-            setQuery("");
-          }} />
+        <div className="sidebar-search" ref={searchSlot}>
+          {searching && !compact ? (
+            <label className="aoa-nav aoa-field-target">
+              <Input insideLabel className="directory-search" aria-label="搜索本页会话和工作"
+                placeholder="搜索会话和工作" autoFocus value={query}
+                onChange={event => setQuery(event.target.value)}
+                onBlur={() => { if (!query.trim()) search(false); }}
+                onKeyDown={event => {
+                  if (event.key !== "Escape" || event.nativeEvent.isComposing) return;
+                  event.preventDefault();
+                  flushSync(() => { setQuery(""); search(false); });
+                  searchSlot.current?.querySelector("button")?.focus();
+                }} />
+              <Glyph icon={IconSearch} />
+            </label>
+          ) : (
+            <SidebarRow label="搜索会话和工作" icon={IconSearch} compact={compact} onClick={() => {
+              if (compact) expand();
+              setQuery("");
+              search(true);
+            }} />
+          )}
+        </div>
       )}
       {toggle}
     </>
@@ -225,26 +244,6 @@ export function WorkspaceSidebar({
       compact={compact}
       onSettings={() => navigate(base + "/settings")}
     >
-      {searching && !compact && (
-        <Input
-          className="directory-search"
-          aria-label="搜索本页会话和工作"
-          placeholder="搜索本页会话和工作"
-          autoFocus
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Escape") {
-              search(false);
-              setQuery("");
-              e.currentTarget
-                .closest("nav")
-                ?.querySelector<HTMLButtonElement>('[aria-label="搜索会话和工作"]')
-                ?.focus();
-            }
-          }}
-        />
-      )}
       {agent && showChat && (
         <div className="directory-group">
           <SidebarRow
