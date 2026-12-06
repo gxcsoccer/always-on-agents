@@ -482,80 +482,80 @@ function Readiness({ agent, onExpired, navigate, params }: Props & { params: URL
   return (
     <div className="access-ready">
       <div className="aoa-panel access-query">
-      <form
-        onSubmit={(e) => {
-          e.preventDefault();
-          const next = new URLSearchParams(params);
-          if (input.trim()) next.set("repository", input.trim());
-          else next.delete("repository");
-          if (selected === input.trim()) feed.refresh();
-          else navigate("/a/" + agent + "/settings/github" + (next.size ? "?" + next : ""));
-        }}
-      >
-        <label className="aoa-field-target">
-          仓库
-          <Input
-            insideLabel
-            aria-label="仓库"
-            className="aoa-input"
-            placeholder="owner/name"
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-          />
-        </label>
-        <Button type="submit">查看</Button>
-      </form>
-      {feed.error ? (
-        <ReadProblem status={feed.status} retry={feed.refresh} resource />
-      ) : !feed.data ? (
-        <p role="status">正在读取仓库权限…</p>
-      ) : !selected ? (
-        <p>输入仓库名，查看这里可用的操作和触发条件。</p>
-      ) : (
-        <p>{rows.filter((row) => row.state === "ready").length} 项已就绪，共 {rows.length} 项。</p>
-      )}
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            const next = new URLSearchParams(params);
+            if (input.trim()) next.set("repository", input.trim());
+            else next.delete("repository");
+            if (selected === input.trim()) feed.refresh();
+            else navigate("/a/" + agent + "/settings/github" + (next.size ? "?" + next : ""));
+          }}
+        >
+          <label className="aoa-field-target">
+            仓库
+            <Input
+              insideLabel
+              aria-label="仓库"
+              className="aoa-input"
+              placeholder="owner/name"
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+            />
+          </label>
+          <Button type="submit">查看</Button>
+        </form>
+        {feed.error ? (
+          <ReadProblem status={feed.status} retry={feed.refresh} resource />
+        ) : !feed.data ? (
+          <p role="status">正在读取仓库权限…</p>
+        ) : !selected ? (
+          <p>输入仓库名，查看这里可用的操作和触发条件。</p>
+        ) : (
+          <p>{rows.filter((row) => row.state === "ready").length} 项已就绪，共 {rows.length} 项。</p>
+        )}
       </div>
       {selected && feed.data && !feed.error && readinessGroups.map((title) => {
-            const group = rows.filter((row) => groupFor(row) === title);
-            if (!group.length) return null;
-            return (
-              <Panel key={title} title={title + " · " + group.length}>
-                {group.map((row) => {
-                  const link = safeFixLink(row.fixLink);
-                  const missing = missingRequirements(row);
-                  return (
-                    <PanelRow
-                      key={row.action}
-                      title={row.label["zh-CN"] ?? row.label.en}
-                      description={[
-                        reasonText[row.reason] ?? "暂时无法确认。",
-                        missing.length ? "仍需 " + missing.join("、") : null,
-                        row.observedAt !== null ? "核对于 " + dateTime(row.observedAt) : null,
-                      ]
-                        .filter(Boolean)
-                        .join(" ")}
-                      action={
-                        link ? (
-                          <TextLink standalone href={link} target="_blank" rel="noreferrer">
-                            去 GitHub 设置 ↗
-                          </TextLink>
-                        ) : (
-                          row.reason === "personal_authorization_not_checked" && (
-                            <Button
-                              onClick={() => navigate("/a/" + agent + "/settings/authorizations")}
-                            >
-                              我的授权
-                            </Button>
-                          )
-                        )
-                      }
-                    />
-                  );
-                })}
-              </Panel>
-            );
-          })}
-          {selected && feed.data && !feed.error && !rows.length && <p>这个仓库暂无可用操作记录。</p>}
+        const group = rows.filter((row) => groupFor(row) === title);
+        if (!group.length) return null;
+        return (
+          <Panel key={title} title={title + " · " + group.length}>
+            {group.map((row) => {
+              const link = safeFixLink(row.fixLink);
+              const missing = missingRequirements(row);
+              return (
+                <PanelRow
+                  key={row.action}
+                  title={row.label["zh-CN"] ?? row.label.en}
+                  description={[
+                    reasonText[row.reason] ?? "暂时无法确认。",
+                    missing.length ? "仍需 " + missing.join("、") : null,
+                    row.observedAt !== null ? "核对于 " + dateTime(row.observedAt) : null,
+                  ]
+                    .filter(Boolean)
+                    .join(" ")}
+                  action={
+                    link ? (
+                      <TextLink standalone href={link} target="_blank" rel="noreferrer">
+                        去 GitHub 设置 ↗
+                      </TextLink>
+                    ) : (
+                      row.reason === "personal_authorization_not_checked" && (
+                        <Button
+                          onClick={() => navigate("/a/" + agent + "/settings/authorizations")}
+                        >
+                          我的授权
+                        </Button>
+                      )
+                    )
+                  }
+                />
+              );
+            })}
+          </Panel>
+        );
+      })}
+      {selected && feed.data && !feed.error && !rows.length && <p>这个仓库暂无可用操作记录。</p>}
     </div>
   );
 }

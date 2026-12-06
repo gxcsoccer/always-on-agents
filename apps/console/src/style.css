@@ -187,10 +187,10 @@ small,
   font: var(--aoa-type-body-strong);
 }
 .nav-count {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--aoa-space-2);
   margin-inline-start: auto;
+  color: var(--aoa-secondary);
+  font: var(--aoa-type-count);
+  font-variant-numeric: tabular-nums;
 }
 .side-top {
   margin: 0 0 8px;

@@ -84,6 +84,8 @@ async function walk(origin, captures, baseline) {
       return { framed:!!el.closest(".aoa-panel"), inset:el.getBoundingClientRect().left-document.querySelector("main").getBoundingClientRect().left };
     });
     assert(!empty.framed && empty.inset>=12 && empty.inset<=40,"Empty binding list should be a quiet line at the content edge");
+    await page.goto(root+"/workflows?place=release");
+    await page.waitForSelector('main p.detail-note:has-text("这里还没有可查看的工作流。")');
     await page.goto(root+"?scope=web&turn="+"b".repeat(32));
     await page.waitForSelector(".detail-records");
     assert(!(await page.evaluate(()=>document.querySelector(".detail-records").innerText)).includes("sandbox.start"),"Processing records have readable step names");
@@ -256,12 +258,12 @@ async function walk(origin, captures, baseline) {
         await page.waitForSelector('.aoa-seg [role="radio"]');
         await checkWorkRows(4);
         if (!phone) {
-          await page.waitForSelector('.aoa-sidebar .aoa-badge');
+          await page.waitForSelector('.aoa-sidebar .nav-count');
           const badge = await page.evaluate(() => {
-            const el = document.querySelector(".aoa-sidebar .aoa-badge");
-            return { text: el.textContent, neutral: !el.classList.contains("aoa-badge--needs") };
+            const el = document.querySelector(".aoa-sidebar .nav-count");
+            return { text: el.textContent, neutral: getComputedStyle(el).backgroundColor === "rgba(0, 0, 0, 0)" };
           });
-          assert(badge.text === "3 待确认" && badge.neutral, "Use the viewer's verified neutral decision count");
+          assert(badge.text === "3" && badge.neutral, "Use the viewer's verified neutral decision count");
           const row = "main a.aoa-row:first-of-type";
           const rest = await style(row);
           await pointer(row);

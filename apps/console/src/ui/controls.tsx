@@ -78,7 +78,7 @@ export function Badge({
   suffix,
   needsAttention = false,
 }: {
-  count?: number | "100+";
+  count?: number;
   label: string;
   suffix?: string;
   needsAttention?: boolean;
@@ -86,6 +86,7 @@ export function Badge({
   return (
     <span
       role="img"
+      data-nav-count={count !== undefined || undefined}
       aria-label={label}
       className={
         count === undefined

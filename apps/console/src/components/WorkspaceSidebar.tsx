@@ -17,7 +17,7 @@ import {
   IconMessages,
   IconWorld,
 } from "../ui/icons";
-import { Badge, Glyph, IconButton, Sidebar, SidebarRow } from "../ui";
+import { Glyph, IconButton, Sidebar, SidebarRow } from "../ui";
 import { WorkbenchIcon } from "./WorkbenchIcon";
 import avatar from "../../../../brand/avatars-blob/png/manbo.png";
 import {
@@ -268,11 +268,7 @@ export function WorkspaceSidebar({
             hint={!!waitingCount ? badgeLabel : undefined}
             end={
               !!waitingCount && (
-                <Badge
-                  count={waitingCount}
-                  suffix={compact ? undefined : "待确认"}
-                  label={badgeLabel}
-                />
+                <span className="nav-count" data-nav-count aria-hidden="true">{waitingCount}</span>
               )
             }
           />

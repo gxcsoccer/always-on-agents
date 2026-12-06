@@ -428,7 +428,7 @@ export function GroupListRows({
           );
         })}
       {Array.isArray(read.data.items) && !read.data.items.length && !read.data.incomplete && (
-        <p>这里还没有可查看的{section === "works" ? "工作" : "工作流"}。</p>
+        <p className="detail-note">这里还没有可查看的{section === "works" ? "工作" : "工作流"}。</p>
       )}
       {read.data.incomplete && (
         <p>
