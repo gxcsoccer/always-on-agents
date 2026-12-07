@@ -755,6 +755,7 @@ it.runIf(env.RUN_OUTCOMES === "record")(
       turns.keep("run-1", "model:run-1:0:1", "input", { input: [{ role: "user", content: "the asker's words" }] });
       turns.keep("run-1", "model:run-1:0:1", "output", [{ type: "function_call", name: "send_message" }]);
       turns.close("run-1", "model:run-1:0:1", now + 5, { attributes: { "gen_ai.usage.input_tokens": 10, "gen_ai.usage.output_tokens": 5, "aoa.disposition": "done", "aoa.next": JSON.stringify(["send_message"]) } });
+      turns.clear("run-1");
       return id;
     });
     const path = "runs/" + id + "?scope=" + encodeURIComponent(scope);
@@ -800,9 +801,20 @@ it.runIf(env.RUN_OUTCOMES === "record")(
     await runInDurableObject(brain, (_i, s) => {
       const db = s.storage.sql;
       db.exec("INSERT INTO runs(id,session_id,status,started_at) VALUES('run-1','s1','done',0),('run-0','s1','done',0)");
-      db.exec("INSERT INTO inbox(source,source_id,kind,session_key,principal,received_at,run_id,data) VALUES('feishu','m0','message','k','{}',0,'run-0',?)", JSON.stringify({ subject: "feishu:m0" }));
-      db.exec("INSERT INTO revisions(subject,revision,deleted,holder) VALUES('feishu:m0',1,1,'')");
+      // A message heard as it came, in another of this place's conversations, edited since.
+      db.exec("INSERT INTO inbox(source,source_id,kind,session_key,principal,received_at,run_id,data) VALUES('feishu','m0','message','k','{}',0,'run-0',?)", JSON.stringify({ subject: "feishu:m0", revision: 1, holder: "h1" }));
+      db.exec("INSERT INTO revisions(subject,revision,deleted,holder) VALUES('feishu:m0',2,0,'h2')");
     });
+    expect(await (await piece("input")).json()).toEqual({ withheld: "recalled" });
+    // One the connector gave no revision for, known by its own name, taken back.
+    await runInDurableObject(brain, (_i, s) => {
+      const db = s.storage.sql;
+      db.exec("DELETE FROM revisions");
+      expect(db.exec("SELECT count(*) AS n FROM inbox").one().n).toBe(1);
+      db.exec("UPDATE inbox SET data=NULL");
+    });
+    expect((await piece("input")).status).toBe(200);
+    await runInDurableObject(brain, (_i, s) => s.storage.sql.exec("INSERT INTO revisions(subject,revision,deleted,holder) VALUES('feishu:message:m0',0,1,'')"));
     expect(await (await piece("input")).json()).toEqual({ withheld: "recalled" });
     await runInDurableObject(brain, (_i, s) => {
       const db = s.storage.sql,

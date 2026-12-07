@@ -904,7 +904,7 @@ export class Runner {
       }
       // The call was made: what it spent is counted, here and for the tenant, even if the run is no longer this object's.
       const trueUp = () => this.#b.registry().adjustUsage(this.#s.scope().tenant, response.usage.total_tokens - MODEL_CALL_RESERVE, reservedOn).catch(() => undefined);
-      const used = { [GEN_AI.inputTokens]: response.usage.input_tokens, [GEN_AI.outputTokens]: response.usage.output_tokens };
+      const used = { [GEN_AI.inputTokens]: response.usage.input_tokens, [GEN_AI.outputTokens]: response.usage.output_tokens, [GEN_AI.cachedInputTokens]: response.usage.cached_tokens };
       this.#s.turns?.keep(runId, modelAttempt, "output", response.output);
       if (!this.#stillActive(runId)) {
         // The call reached the provider: its step stays, marked as not used.
@@ -1097,6 +1097,8 @@ export class Runner {
       this.#s.sql.exec("UPDATE inbox SET status = ? WHERE run_id = ? AND status = 'claimed'", as === "done" ? "done" : "dead", runId);
       // (Why is the system's own word for it: never what was thrown, which may quote what was read.)
       this.#s.sql.exec("UPDATE runs SET status = ?, ended_at = ?, retry_at = NULL, error = ? WHERE id = ?", as, now, as === "failed" ? reason.slice(0, 1_000) : null, runId);
+      // Ended without its own cleanup: what its steps kept is not shown from the trace.
+      this.#s.turns?.withhold(runId, "unsettled");
       this.#s.sql.exec("DELETE FROM meta WHERE key = ?", `parked:${runId}`);
       if (this.#s.meta("active_run") === runId) this.#s.sql.exec("DELETE FROM meta WHERE key = 'active_run'");
       if (as === "failed") this.#s.turns?.decide(this.#s.turns.from("run",runId),"execution_error","runtime_failed");
@@ -1266,6 +1268,9 @@ export class Runner {
       this.#forgetRead(run, true);
       this.#forgetPersonal(run);
       this.#forgetOutside(run, read);
+      // Ended normally: what its steps kept may now be shown, unless one of the above withheld it.
+      if (status !== "failed") this.#s.turns?.clear(runId);
+      else this.#s.turns?.withhold(runId, "unsettled");
       if (this.#s.meta("active_run") === runId) this.#s.sql.exec("DELETE FROM meta WHERE key = 'active_run'");
       // The pictures it was shown are let go with it.
       if (this.#shown?.run === runId) this.#shown = undefined;

@@ -10,6 +10,7 @@ export const GEN_AI = {
   executeTool: "execute_tool",
   model: "gen_ai.request.model",
   inputTokens: "gen_ai.usage.input_tokens",
+  cachedInputTokens: "gen_ai.usage.cache_read.input_tokens",
   outputTokens: "gen_ai.usage.output_tokens",
   tool: "gen_ai.tool.name",
 } as const;

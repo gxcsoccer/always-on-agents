@@ -1083,16 +1083,28 @@ export class BrainAgent extends DurableObject<Env> {
   }
 
   /**
-   * Why what a step of this turn kept may not be shown now, though nothing withheld it when the run ended:
-   * its answer has since been kept to one person, or a message in its conversation that came before
-   * the step has since been taken back (the step's input may hold its words).
+   * Why what a step of this turn kept may not be shown now, though its run ended clear: its answer has since been
+   * kept to one person, or a message heard here before the step (in any of this place's conversations, a thread's
+   * start included) has since been taken back or changed, so the step's input may hold words that no longer stand.
+   * Where that cannot be told, nothing is shown.
    */
   #withheldNow(turn: string, before: number): WithheldReason | undefined {
     const runs = "SELECT source FROM turn_origins WHERE kind='run' AND turn=?";
     if (this.#store.rows(`SELECT 1 FROM outbox WHERE private=1 AND run_id IN (${runs}) LIMIT 1`, turn).length) return "private";
-    if (this.#store.rows(
-      `SELECT 1 FROM inbox i JOIN runs r ON r.id=i.run_id JOIN revisions v ON v.subject=json_extract(i.data,'$.subject') AND v.deleted=1
-       WHERE i.received_at<=? AND r.session_id IN (SELECT session_id FROM runs WHERE id IN (${runs})) LIMIT 1`, before, turn).length) return "recalled";
+    // Heard as it was given, its subject and revision; one taken back before it arrived leaves a recalled row.
+    if (this.#store.rows("SELECT 1 FROM sqlite_master WHERE name='side_chat'").length &&
+      this.#store.rows("SELECT 1 FROM side_chat WHERE recalled=1 AND received_at<=? LIMIT 1", before).length) return "recalled";
+    const heard = this.#store.rows<InboxRow>("SELECT * FROM inbox WHERE kind='message' AND received_at<=?", before);
+    const marks = heard.flatMap((row) => markOf(row) ?? []);
+    for (let at = 0; at < marks.length; at += 200) {
+      const some = marks.slice(at, at + 200);
+      const now = new Map(this.#store.rows<{ subject: string; revision: number; deleted: number; holder: string }>(
+        `SELECT subject,revision,deleted,holder FROM revisions WHERE subject IN (${some.map(() => "?").join(",")})`, ...some.map((mark) => mark.subject)).map((row) => [row.subject, row]));
+      for (const mark of some) {
+        const stands = now.get(mark.subject);
+        if (stands && (stands.deleted === 1 || stands.revision > mark.revision || (mark.revision > 0 && stands.revision === mark.revision && stands.holder !== mark.holder))) return "recalled";
+      }
+    }
     return undefined;
   }
 

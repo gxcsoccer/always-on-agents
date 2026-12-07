@@ -38,11 +38,12 @@ export type PanelStep = {
 /** Why a step's content is not shown: it held what is not to be read again from here. "outside": text a
  * connector gave (a document, a repository); "history": the conversation's record, read back; "personal": work
  * done in one person's name where several people talk; "recalled": a message in it was taken back since;
- * "private": its answer was kept to the person it was for. */
-export type WithheldReason = "outside" | "history" | "personal" | "recalled" | "private";
+ * "private": its answer was kept to the person it was for; "unsettled": its run has not ended normally (it is under
+ * way, waiting to be tried again, was stopped, or was given up), so what it may show is not decided. */
+export type WithheldReason = "outside" | "history" | "personal" | "recalled" | "private" | "unsettled";
 /** A kept part's size; its text is read a piece at a time. */
 export type PartSize = { chars: number; truncated: boolean };
-export type StepDetail = { model?: string; input_tokens?: number; output_tokens?: number; input?: PartSize; output?: PartSize; withheld?: WithheldReason };
+export type StepDetail = { model?: string; input_tokens?: number; output_tokens?: number; cached_input_tokens?: number; input?: PartSize; output?: PartSize; withheld?: WithheldReason };
 /** Viewer-scoped display fields can be absent or hidden: subject, title, origin.label,
  * requested_by, repository, stopped_by and wait.on. A trimmed step may expose only its
  * operation title and an empty evidence list. Neither implies the underlying fact is absent. */

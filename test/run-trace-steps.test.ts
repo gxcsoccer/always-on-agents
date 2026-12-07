@@ -197,4 +197,10 @@ it.runIf(env.RUN_OUTCOMES === "record")("ends a model step whose turn was stoppe
   expect(terminal.outcome).toBe("stopped");
   expect(terminal.steps.filter((s) => s.state === "active")).toEqual([]);
   expect(terminal.steps.filter((s) => !s.detail_hidden).map((s) => [s.title, s.summary])).toEqual([["思考", "中断了，结果不明"]]);
+  // Stopped before its own cleanup: what its step kept is gone, and the run is withheld for good.
+  const kept = await runInDurableObject((env as unknown as Env).BRAIN.getByName(tenant + ":user:" + person), (_b, state) => ({
+    content: state.storage.sql.exec("SELECT 1 FROM span_content").toArray().length,
+    states: state.storage.sql.exec<{ state: string }>("SELECT state FROM span_content_runs").toArray().map((row) => row.state),
+  }));
+  expect(kept).toEqual({ content: 0, states: ["unsettled"] });
 }, 12_000);
