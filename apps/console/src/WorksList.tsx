@@ -349,7 +349,7 @@ export function useWorkList({
               !fallback && !loadingFilter && (sourceOptions.length > 1 || sourceFilter !== "all") && (
                 <Menu
                   label="按来源筛选"
-                  selected={sourceFilter === "all" ? "全部来源" : selectedSourceLabel ?? sourceFilter}
+                  selected={sourceFilter}
                   trigger={
                     <Action
                       type="button"
@@ -358,11 +358,18 @@ export function useWorkList({
                       aria-label="按来源筛选"
                     >
                       <Glyph icon={IconFilter2} inline />
-                      <span>{sourceFilter === "all" ? "全部来源" : "来源：" + (selectedSourceLabel ?? sourceFilter)}</span>
+                      <span>
+                        {sourceFilter === "all"
+                          ? "全部来源"
+                          : selectedSourceLabel
+                            ? "来源：" + selectedSourceLabel
+                            : "来源筛选"}
+                      </span>
                       <Glyph icon={IconChevronDown} inline />
                     </Action>
                   }
                   items={[{ value: "all", label: "全部来源" }, ...sourceOptions].map((option) => ({
+                    value: option.value,
                     label: option.label,
                     onSelect: () => navigate(resultUrl(filter, 0, cursor, undefined, option.value)),
                   }))}

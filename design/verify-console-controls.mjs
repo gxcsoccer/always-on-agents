@@ -659,7 +659,11 @@ async function walk(origin, captures, baseline, names) {
         await page.keyboard.press("Escape");
         await page.waitForFunction(title => document.activeElement?.matches("a.template-list-row") &&
           document.activeElement.textContent.includes(title), phone ? "把结果" : "跑一下");
-        if(phone) { await checkEdges('[aria-label="工作筛选"] [role="tab"]'); await snapshot('coarse-scope',width,theme); }
+        if(phone) {
+          await checkEdges('[aria-label="工作筛选"] [role="tab"]');
+          await checkEdges('main .aoa-tabs-bar button[aria-label="按来源筛选"]');
+          await snapshot('coarse-scope',width,theme);
+        }
         if(!phone) {
           await page.goto(origin+"/a/acme/works/00000000-0000-4000-8000-000000000009");
           const row='.bench .scrubber button[aria-pressed="true"]';

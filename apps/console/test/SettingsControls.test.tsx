@@ -228,10 +228,31 @@ it("renders All Works as a clean single row with accent waiting badge, folds omi
   expect(host.querySelector('[aria-label="哨兵测试"]')).toBeNull();
   expect(host.querySelector(".directory-notice")).toBeNull();
   const allRooms = host.querySelector<HTMLButtonElement>('[aria-label="全部 2 个会话 ›"]')!;
-  expect(allRooms.getAttribute("aria-description")).toContain("部分大群暂不在这里显示");
+  expect(allRooms.getAttribute("aria-description")).toBe("部分大群暂不在这里显示");
   expect(allRooms.querySelector(".sidebar-info-mark")).not.toBeNull();
   expect(host.querySelector(".sidebar-subtree")).not.toBeNull();
   expect(host.querySelector(".account-email small")?.textContent).toBe("@example.invalid");
   await act(async () => allWorks.click());
   expect(navigate).toHaveBeenCalledWith(base + "/works");
+});
+
+it("hides redundant all-channel links when every item is shown and highlights the all-channel row on directory pages", async () => {
+  const base = "/a/acme";
+  const repo = { channel: "github" as const, name: "acme/click", id: "repo" };
+  const rooms = workspaceRooms(agent, [repo], id => base + "?place=" + id);
+  await act(() => root.render(
+    <WorkspaceSidebar viewer={{ email: "member@example.invalid", agents: [agent] }} agent={agent} area="chat"
+      returnAddress={base} path={base + "?place=repo"} compact={false} activeChannel="github" rooms={rooms}
+      recentChannels={[{ channel: "github", items: [repo], total: 1 }]}
+      waitingCount={0} works={[]} directory={{ retry: vi.fn() }} openDirectory={vi.fn()} expand={vi.fn()} navigate={vi.fn()} />,
+  ));
+  expect(host.querySelector('[aria-label="全部 1 个仓库 ›"]')).toBeNull();
+  await act(() => root.render(
+    <WorkspaceSidebar viewer={{ email: "member@example.invalid", agents: [agent] }} agent={agent} area="chat"
+      returnAddress={base} path={base + "?places=1&channel=github"} compact={false} activeChannel="github" rooms={rooms}
+      recentChannels={[{ channel: "github", items: [repo], total: 4 }]}
+      waitingCount={0} works={[]} directory={{ retry: vi.fn() }} openDirectory={vi.fn()} expand={vi.fn()} navigate={vi.fn()} />,
+  ));
+  expect(host.querySelector('[aria-label="全部 4 个仓库 ›"]')?.getAttribute("aria-current")).toBe("page");
+  expect(host.querySelector('[aria-label="GitHub"]')?.getAttribute("aria-current")).toBeNull();
 });

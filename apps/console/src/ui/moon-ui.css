@@ -215,7 +215,7 @@
   margin-left: var(--aoa-space-6);
   width: calc(100% - var(--aoa-space-6));
   padding-left: var(--aoa-space-2);
-  color: color-mix(in srgb, var(--aoa-ink) 74%, var(--aoa-secondary));
+  color: var(--aoa-secondary);
 }
 .aoa .aoa-nav--sub:hover {
   color: var(--aoa-ink);

@@ -410,11 +410,14 @@ export function WorkspaceSidebar({
     const total = exact ? saved.reduce((sum, group) => sum + (group.total ?? 0), 0) : null;
     const icon = channel.id === "github" ? IconBrandGithub : channel.id === "webhook" ? IconWebhook : IconMessages;
     const unit = channel.id === "github" ? "仓库" : channel.id === "webhook" ? "来源" : "会话";
-    const showAllChannel = expanded && !compact && saved.length > 0 && total !== 0;
+    const showAllChannel =
+      expanded && !compact && saved.length > 0 && (total === null || total > channel.rooms.length);
+    const inChannelDirectory =
+      active && !selectedChild && new URLSearchParams(path.split("?")[1] ?? "").get("places") === "1";
     const hasOmittedGroups = Boolean(
       showDirectoryNotices && channel.id === "feishu" && directory.data?.notices?.includes("large_groups_omitted"),
     );
-    const omittedLabel = "部分大群暂不在这里显示，可在全部会话中查找";
+    const omittedLabel = "部分大群暂不在这里显示";
     const hasSubtree = expanded && !compact && (channel.rooms.length > 0 || showAllChannel);
     return (
       <div className="directory-group" key={channel.id}>
@@ -422,7 +425,7 @@ export function WorkspaceSidebar({
           label={channel.name}
           icon={icon}
           compact={compact}
-          current={active && (compact || !expanded || !selectedChild)}
+          current={active && (compact || !expanded || (!selectedChild && !(inChannelDirectory && showAllChannel)))}
           expanded={compact ? undefined : expanded}
           hint={hasOmittedGroups && !showAllChannel ? omittedLabel : undefined}
           end={!compact && <Glyph inline icon={expanded ? IconChevronDown : IconChevronRight} />}
@@ -448,6 +451,7 @@ export function WorkspaceSidebar({
                 sub
                 muted
                 label={total === null ? `全部${unit} ›` : `全部 ${total} 个${unit} ›`}
+                current={inChannelDirectory}
                 hint={hasOmittedGroups ? omittedLabel : undefined}
                 end={
                   hasOmittedGroups && (

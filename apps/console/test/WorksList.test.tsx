@@ -526,6 +526,10 @@ it("leads with a calm conclusion on a verified healthy page and filters sources 
   expect(host.querySelectorAll(".template-list-row")).toHaveLength(1);
   expect(host.querySelector(".template-list-row")?.textContent).toContain("检查依赖升级");
   expect(fetcher).toHaveBeenCalledTimes(1);
+  await show("source=unknown_raw_id");
+  const unknownTrigger = host.querySelector<HTMLButtonElement>('.aoa-tabs-bar button[aria-label="按来源筛选"]')!;
+  expect(unknownTrigger.textContent).toBe("来源筛选");
+  expect(unknownTrigger.textContent).not.toContain("unknown_raw_id");
   fetcher.mockResolvedValueOnce(Response.json({ items: [] }));
   await show("source=github", "empty-viewer");
   expect(host.querySelector("h1")?.textContent).toBe("查看最近的工作");

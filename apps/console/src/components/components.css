@@ -69,13 +69,11 @@ svg[data-icon] {
   gap: 12px;
   padding: 6px 0 18px;
 }
-.trace-heading h2,
-.empty-state h2 {
+.trace-heading h2 {
   font: var(--aoa-type-body-strong);
   margin: 0;
 }
-.trace-heading > span,
-.empty-state p {
+.trace-heading > span {
   font: var(--aoa-type-note);
   color: var(--aoa-secondary);
 }
@@ -203,10 +201,13 @@ svg[data-icon] {
   color: var(--aoa-secondary);
 }
 .empty-state h2 {
-  margin-top: 8px;
+  font: var(--aoa-type-body-strong);
+  margin: 8px 0 0;
   color: var(--aoa-ink);
 }
 .empty-state p {
+  font: var(--aoa-type-note);
+  color: var(--aoa-secondary);
   margin: 4px 0;
 }
 @container (max-width: 655px) {
@@ -422,7 +423,7 @@ svg[data-icon] {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 26px;
+  min-height: 26px;
   padding: 0 var(--aoa-space-2);
   color: var(--aoa-secondary);
   font: var(--aoa-type-label);
@@ -431,4 +432,10 @@ svg[data-icon] {
 .aoa .works-source-trigger[data-filtered] {
   color: var(--aoa-ink);
   background: color-mix(in srgb, var(--aoa-ink) 7%, transparent);
+}
+@media (max-width: 599px), (pointer: coarse) {
+  .aoa .works-source-trigger {
+    min-height: 44px;
+    min-width: 44px;
+  }
 }

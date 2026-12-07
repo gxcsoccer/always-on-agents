@@ -1209,7 +1209,7 @@ blockquote {
 }
 
 @media (max-width: 599px) {
-  .aoa-tabs-bar { border-bottom: 0; }
+  .aoa-tabs-bar { gap: var(--aoa-space-1); border-bottom: 0; }
   .aoa-tabs-bar > .aoa-tabs { flex-basis: 100%; border-bottom: 1px solid color-mix(in srgb, var(--aoa-line) 65%, transparent); }
   .work-head {
     padding: 0 14px;
@@ -1540,7 +1540,7 @@ blockquote {
 .directory-notice { margin: var(--aoa-space-3) var(--aoa-space-2); font: var(--aoa-type-caption); color: var(--aoa-secondary); }
 .directory-notice p { margin-block: var(--aoa-space-1); }
 .directory-notice button { text-decoration: underline; }
-.aoa-nav[data-muted] .aoa-nav__label { color: var(--aoa-secondary); font: var(--aoa-type-caption); }
+.aoa-nav[data-muted]:not([aria-current]) .aoa-nav__label { color: var(--aoa-secondary); font: var(--aoa-type-caption); }
 .place-page { container-type: inline-size; align-self: stretch; width: 100%; min-width: 0; overflow: auto; padding: var(--aoa-space-6); }
 .place-page .place-history { color: var(--aoa-secondary); margin-bottom: var(--aoa-space-6); }
 @media (pointer: coarse) {
