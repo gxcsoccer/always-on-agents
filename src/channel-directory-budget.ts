@@ -51,6 +51,9 @@ export class DirectoryQuota {
   }
 }
 
+/** One member of a group, as the page's membership check read it. */
+export type GroupMember = { id: string; open: boolean; name: string; org: string };
+
 export class PageCallBudget {
   private readCalls = 0;
   private tokenReserved = false;
@@ -75,10 +78,16 @@ export class PageCallBudget {
     return true;
   }
 
-  group(): MembershipBudget & { cutoff: boolean; absent: boolean } {
-    const proof = {
+  group(): MembershipBudget & { cutoff: boolean; absent: boolean; members?: GroupMember[] } {
+    const proof: MembershipBudget & { cutoff: boolean; absent: boolean; members?: GroupMember[] } = {
       cutoff: false,
       absent: false,
+      roster: (items) => {
+        proof.members = items.flatMap(each => typeof each.member_id === "string" ? [{
+          id: each.member_id, open: each.member_id_type === "open_id",
+          name: typeof each.name === "string" ? each.name : "", org: typeof each.tenant_key === "string" ? each.tenant_key : "",
+        }] : []);
+      },
       botAbsent: () => {
         proof.absent = true;
       },

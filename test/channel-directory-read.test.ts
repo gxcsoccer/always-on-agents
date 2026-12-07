@@ -21,7 +21,7 @@ import { directoryFixtures } from "./fixtures/channel-directory";
 import { APP, setupGithubWorld, someone } from "./github-world";
 import { call, model, say } from "./helpers";
 import type { Page, Place, BindingSummary, PlaceSearch, RecentPlaces, MessagesPage } from "../src/channel-directory-types";
-import { GroupSenderNames } from "../src/group-sender-names";
+import { GroupSenderNames, memberNames } from "../src/group-sender-names";
 import { digest } from "../src/web/accounts";
 import { TurnRuns } from "../src/brain/turn-runs";
 import type { WorkflowItem } from "../src/workflow-types";
@@ -200,8 +200,11 @@ it("reads only addressed group events after the viewer's proven standing, includ
       }),
     );
   const traffic: string[] = [];
-  provider(() => members(1), traffic, undefined, () =>
-    yes({user: {open_id: asker.subject, tenant_key: org, name: "林青"}}));
+  // Feishu's member list names each member and their organisation; its user lookup does not say the organisation.
+  provider(() => yes({ items: [
+    { member_id: member.subject, member_id_type: "open_id", name: "测试成员", tenant_key: org },
+    { member_id: asker.subject, member_id_type: "open_id", name: "林青", tenant_key: org },
+  ], has_more: false }), traffic, undefined, () => yes({user: {open_id: asker.subject, name: "林青"}}));
   const places = await request("places");
   expect(places.status).toBe(200);
   const [place] = (await places.json<Page<Place>>()).items;
@@ -283,8 +286,8 @@ it("reads only addressed group events after the viewer's proven standing, includ
     "and the tests?",
   ]);
   expect(page.items[1]).toHaveProperty("senderName", "林青");
-  const contact = "/open-apis/contact/v3/users/" + asker.subject;
-  expect(traffic.indexOf(contact)).toBeGreaterThan(traffic.findIndex(path => path.endsWith("/members")));
+  // Names come from the member list the membership check read: one read, no second one.
+  expect(traffic.filter(path => path.endsWith("/members"))).toHaveLength(1);
   expect(JSON.stringify(page)).not.toContain(asker.subject);
   expect(page.items[1].replyTo).toBe(page.items[0].id);
   expect(page.nextCursor).toEqual(expect.any(String));
@@ -302,7 +305,7 @@ it("reads only addressed group events after the viewer's proven standing, includ
     },
   ]);
   expect(oldest.nextCursor).toBeUndefined();
-  expect(traffic.filter(path => path.includes("/contact/"))).toEqual([contact]);
+  expect(traffic.filter(path => path.includes("/contact/"))).toEqual([]);
   const revokedTraffic: string[] = [];
   provider(() => yes({ items: [], has_more: false }), revokedTraffic);
   const revoked = await request(path);
@@ -397,6 +400,20 @@ it.each(["workflows?place=", "works?view=all&place="])(
     expect(await reply(await request(route + place.id))).toEqual(hidden);
   },
 );
+
+it("names group senders only from the page's member list, within the organization", () => {
+  const members = [
+    { id: "ou_outside", open: true, name: "外部成员", org: "other-org" },
+    { id: "ou_odd", open: false, name: "Odd", org },
+    { id: "ou_asker", open: true, name: " 林青 ", org },
+    { id: "ou_unasked", open: true, name: "没说话", org },
+    { id: "ou_handle", open: true, name: "ou_handle", org },
+  ];
+  const found = memberNames(members, ["ou_outside", "ou_odd", "ou_asker", "ou_handle", "ou_left"], tenant, realm);
+  expect([...found]).toEqual([["ou_asker", "林青"]]);
+  // Nothing is kept between pages: a member gone from the list is unnamed on the next one.
+  expect(memberNames([], ["ou_asker"], tenant, realm).size).toBe(0);
+});
 
 it("opens a linked web member's scoped workflow list and rejects the same handle after unlinking", async () => {
   await seen("oc_linked_filter");
@@ -1041,7 +1058,8 @@ it.runIf(env.RUN_OUTCOMES === "record")(
         target,
         now + 1,
       );
-      turns.link("outbox", "msg:maybe", id);
+      // As the runner keeps it: the reply is found through the run that wrote it.
+      turns.link("run", "reply", id);
       return id;
     });
     const batch = await brain.directoryPrepare();
