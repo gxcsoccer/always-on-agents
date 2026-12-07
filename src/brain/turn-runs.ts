@@ -2,7 +2,7 @@ import { ownedBy, type ViewerIdentity } from "../person-identity";
 import type { Entry } from "../connectors/declarations";
 import { privateSessionKey, type InboundEvent, type Scope } from "../events";
 import { AOA_DISPOSITION, AOA_NEXT, GEN_AI, nextWords, stepWords } from "../trace-names";
-import { canTransition, openOutcome, outcomeReasons, type ReasonCode, type AttemptReceipt, type PanelStep, type StepDetail, type RunOutcome, type RunPanel, type Stage, type TurnAuthority } from "../run-panel";
+import { canTransition, openOutcome, outcomeReasons, type ReasonCode, type AttemptReceipt, type PanelStep, type StepDetail, type WithheldReason, type RunOutcome, type RunPanel, type Stage, type TurnAuthority } from "../run-panel";
 
 type Turn = {
   id: string; outcome: RunOutcome; reason: ReasonCode; revision: number; started: number; decided: number;
@@ -40,6 +40,10 @@ const schema = [
 ];
 /** One part of one step is kept up to this many characters: a whole conversation sent to the model fits. */
 const CONTENT_LIMIT = 400_000;
+/** The most of a part read at once. */
+export const PART_LIMIT = 64_000;
+const PICTURE_NOT_KEPT = "[a picture shown for this turn only; not kept]";
+const AOA_WITHHELD = "aoa.content_withheld";
 /** Steps opened by this object and not yet closed: per storage handle, so a fresh object after a
  * restart starts with none, and anything still open in storage then belongs to a vanished attempt. */
 const liveSteps = new WeakMap<SqlStorage, Set<string>>();
@@ -214,19 +218,31 @@ export class TurnRuns {
       WHERE turn_id=? AND stage='assistant' AND status='active' AND (attempt_key LIKE ? OR attempt_key LIKE ?)`,
       at,JSON.stringify({"aoa.disposition":"interrupted"}),id,"model:"+run+":%","tool:"+run+":%");
   }
-  /** Keeps what went into ("input") or came out of ("output") a step of this run. */
+  /** Keeps what went into ("input") or came out of ("output") a step of this run. A picture's bytes are
+   * not kept: they were shown for this turn only, and a line stands in their place. */
   keep(run: string, key: string, part: "input" | "output", value: unknown) {
     const id = this.from("run",run);
     if (!id) return;
-    const text = typeof value === "string" ? value : JSON.stringify(value) ?? "";
+    const text = typeof value === "string" ? value : JSON.stringify(value, (k, v) => k === "image_url" && typeof v === "string" && v.startsWith("data:") ? PICTURE_NOT_KEPT : v) ?? "";
     this.db.exec("INSERT OR REPLACE INTO span_content(turn_id,attempt_key,part,body,truncated) VALUES(?,?,?,?,?)",
       id,key,part,text.slice(0,CONTENT_LIMIT),Number(text.length > CONTENT_LIMIT));
   }
-  /** Each step's technical detail, by span: model and tokens from its attributes, and its kept content. */
+  /** The run's steps no longer show what went into or came out of them, and say why: what it read is
+   * not to be read again from here (outside text, the conversation's record, work done in a person's name). */
+  withhold(run: string, reason: WithheldReason) {
+    const id = this.from("run",run);
+    if (!id) return;
+    const steps = "turn_id=? AND (attempt_key LIKE ? OR attempt_key LIKE ?)";
+    this.db.exec(`DELETE FROM span_content WHERE ${steps}`,id,"model:"+run+":%","tool:"+run+":%");
+    this.db.exec(`UPDATE spans SET attributes=json_patch(attributes,?) WHERE stage='assistant' AND ${steps}`,
+      JSON.stringify({[AOA_WITHHELD]:reason}),id,"model:"+run+":%","tool:"+run+":%");
+  }
+  /** Each step's technical detail, by span: model and tokens from its attributes, and the size of its kept
+   * content. No content: a part is read on its own (see `part`), by whoever may read it then. */
   details(turn: string): Map<string, StepDetail> {
     const result = new Map<string, StepDetail>();
-    const rows = this.db.exec<{span_id:string;attributes:string;part:string|null;body:string|null;truncated:number|null}>(
-      `SELECT s.span_id,s.attributes,c.part,c.body,c.truncated FROM spans s
+    const rows = this.db.exec<{span_id:string;attributes:string;part:string|null;chars:number|null;truncated:number|null}>(
+      `SELECT s.span_id,s.attributes,c.part,length(c.body) AS chars,c.truncated FROM spans s
        LEFT JOIN span_content c ON c.turn_id=s.turn_id AND c.attempt_key=s.attempt_key
        WHERE s.turn_id=? AND s.stage='assistant'`,turn).toArray();
     for (const row of rows) {
@@ -235,13 +251,22 @@ export class TurnRuns {
         if (typeof a[GEN_AI.model] === "string") d.model = a[GEN_AI.model] as string;
         if (typeof a[GEN_AI.inputTokens] === "number") d.input_tokens = a[GEN_AI.inputTokens] as number;
         if (typeof a[GEN_AI.outputTokens] === "number") d.output_tokens = a[GEN_AI.outputTokens] as number;
+        if (typeof a[AOA_WITHHELD] === "string") d.withheld = a[AOA_WITHHELD] as WithheldReason;
         return d;
       })();
-      if (row.part === "input" || row.part === "output") detail[row.part] = row.body ?? "";
-      if (row.truncated) detail.truncated = true;
+      if (!detail.withheld && (row.part === "input" || row.part === "output")) detail[row.part] = {chars:row.chars ?? 0,truncated:Boolean(row.truncated)};
       result.set(row.span_id, detail);
     }
     return result;
+  }
+  /** One piece of a step's kept input or output: at most `limit` characters from `offset`. */
+  part(turn: string, span: string, part: "input" | "output", offset: number, limit = PART_LIMIT): {text:string;offset:number;next:number|null;total:number;truncated:boolean;started_at:number} | undefined {
+    const row = this.db.exec<{body:string;truncated:number;started_at:number;attributes:string}>(
+      `SELECT c.body,c.truncated,s.started_at,s.attributes FROM spans s JOIN span_content c ON c.turn_id=s.turn_id AND c.attempt_key=s.attempt_key
+       WHERE s.turn_id=? AND s.span_id=? AND s.stage='assistant' AND c.part=?`,turn,span,part).toArray()[0];
+    if (!row || typeof (JSON.parse(row.attributes || "{}") as Record<string, unknown>)[AOA_WITHHELD] === "string") return undefined;
+    const from = Math.min(Math.max(0, Math.floor(offset)), row.body.length), to = Math.min(row.body.length, from + Math.min(limit, PART_LIMIT));
+    return {text:row.body.slice(from,to),offset:from,next:to < row.body.length ? to : null,total:row.body.length,truncated:Boolean(row.truncated),started_at:row.started_at};
   }
   /** When a turn ends, its steps still open in storage that no attempt here is waiting on end as
    * interrupted; a step a live attempt is waiting on is closed by that attempt, as observed. */

@@ -28,7 +28,7 @@ import { reposIn } from "../connectors/repos-in";
 import { CANDIDATE_MS } from "./repo-intent";
 import { AS_HEARD, delegationOf, delegationStands, firingOf, firingStands, type Mark, markNowOf, marksOf, readsGiven, syncing, tellOnce, usedWell, writesStand } from "./delegation";
 import type { Acting } from "./requests";
-import { type Item, ModelError, type ModelRequest, type ModelResponse, type ToolDefinition } from "../model/openai";
+import { type Item, ModelError, REQUEST_OPTIONS, type ModelRequest, type ModelResponse, type ToolDefinition } from "../model/openai";
 import type { registry } from "../registry";
 import { MODEL_CALL_RESERVE, limitsFrom } from "../limits";
 import { MAX_OWN_TEXT } from "./reply-scope";
@@ -885,7 +885,8 @@ export class Runner {
       // A step a previous attempt of this run left open ended without an answer that was seen.
       this.#s.turns?.abandon(runId, modelStarted);
       this.#s.turns?.begin(runId, modelAttempt, { name: chatSpanName(model), operation: GEN_AI.chat, kind: "client", started: modelStarted, attributes: { [GEN_AI.model]: model } });
-      this.#s.turns?.keep(runId, modelAttempt, "input", { instructions, input, tools: offered.map((tool) => tool.name) });
+      // The request as sent, without its address or key.
+      this.#s.turns?.keep(runId, modelAttempt, "input", { model, instructions, input, tools: offered, ...REQUEST_OPTIONS });
       try {
         response = await this.#b.respond({
           baseUrl: this.#b.env.OPENAI_BASE_URL,
@@ -1567,6 +1568,8 @@ export class Runner {
     const given = this.#s.meta(`personal:${run.id}`) !== undefined;
     this.#s.sql.exec("DELETE FROM meta WHERE key = ?", `personal:${run.id}`);
     if (calls.size === 0 && !given) return;
+    // What its steps kept is not shown from the trace either.
+    this.#s.turns?.withhold(run.id, "personal");
     for (const each of rows) if (each.user && (each.item as { _carried?: boolean })._carried === true) this.#s.sql.exec("DELETE FROM items WHERE run_id = ? AND seq = ?", run.id, each.seq);
     // Cleared as a run that read outside text is: marked, and left to that.
     this.#s.sql.exec("UPDATE items SET outside = 1 WHERE run_id = ? AND is_user = 0 AND outside = 0", run.id);
@@ -1580,6 +1583,8 @@ export class Runner {
   #forgetRead(run: RunRow, ended = false): void {
     // Only a run that read it has anything to look for.
     if (this.#s.meta(`history:${run.id}`) === undefined) return;
+    // Nor from the trace: the steps after the reading carried what it gave.
+    this.#s.turns?.withhold(run.id, "history");
     if (ended) this.#s.sql.exec("DELETE FROM meta WHERE key IN (?, ?)", `history:${run.id}`, `review_choices:${run.id}`);
     const items = this.#s.rows<{ seq: number; item: string }>("SELECT seq, item FROM items WHERE session_id = ? AND run_id = ? AND is_user = 0 AND (item LIKE '%read_history%' OR item LIKE '%resolve_review_targets%' OR item LIKE '%function_call_output%')", run.session_id, run.id).map((each) => ({ seq: each.seq, item: JSON.parse(each.item) as Item }));
     const calls = new Set(items.filter((each) => each.item.type === "function_call" && (each.item.name === "read_history" || each.item.name === "resolve_review_targets")).map((each) => String(each.item.call_id)));
@@ -1600,6 +1605,7 @@ export class Runner {
     // Also as a record (never shown to the model as such): what this turn read, whether or not anything it said reached the person.
     this.append(run.session_id, run.id, { role: "assistant", content: this.#s.scope().kind === "chat" ? GROUP_OUTSIDE_REMOVED : outsideRemoved(links), ...(read.length > 0 ? { _reads: read } : {}) } as Item);
     this.#s.sql.exec("UPDATE items SET outside = 2 WHERE run_id = ? AND is_user = 0", run.id);
+    this.#s.turns?.withhold(run.id, "outside");
     this.#s.sql.exec("UPDATE outbox SET private = 1 WHERE run_id = ?", run.id);
     // A receipt can already be archived when a later step makes the turn private.
     if (this.#s.scope().kind === "chat") this.#s.sql.exec("UPDATE said SET restricted = 1 WHERE run_id = ?", run.id);

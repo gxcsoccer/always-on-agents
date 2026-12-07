@@ -767,17 +767,43 @@ it.runIf(env.RUN_OUTCOMES === "record")(
     const ref = panel.technical_detail.ref.split("/agents/" + pilotTenant + "/")[1];
     const detail = await request(ref, webSeat);
     expect(detail.status).toBe(200);
-    expect(await detail.json()).toMatchObject({
+    const technical = await detail.json<{ steps: { title: string; span_id: string; detail?: Record<string, unknown> }[] }>();
+    expect(technical).toMatchObject({
       turn_id: id,
       steps: [
         expect.objectContaining({ stage: "inbound" }),
         expect.objectContaining({ title: "思考", detail: {
           model: "test-model", input_tokens: 10, output_tokens: 5,
-          input: expect.stringContaining("the asker's words"), output: expect.stringContaining("send_message"),
+          input: { chars: expect.any(Number), truncated: false }, output: { chars: expect.any(Number), truncated: false },
         } }),
       ],
     });
+    // The step list carries sizes only; each part is read on its own, a piece at a time.
+    expect(JSON.stringify(technical)).not.toContain("the asker's words");
+    const thought = technical.steps.find((step) => step.title === "思考")!;
+    const piece = (part: string, who = webSeat, offset = 0) => request(ref + "&" + new URLSearchParams({ span: thought.span_id, part, offset: String(offset) }), who);
+    const input = await (await piece("input")).json<{ text: string; offset: number; next: number | null; total: number }>();
+    expect(input).toMatchObject({ offset: 0, next: null, total: (thought.detail!.input as { chars: number }).chars });
+    expect(input.text).toContain("the asker's words");
+    expect((await (await piece("output")).json<{ text: string }>()).text).toContain("send_message");
+    expect((await piece("input", webSeat, 1e9)).status).toBe(200);
+    expect((await piece("sideways")).status).toBe(404);
+    expect((await piece("input", pilotPerson)).status).toBe(404);
     expect((await request(ref, pilotPerson)).status).toBe(404);
+    // Once the answer is kept to one person, what the turn's steps kept is no longer shown from here: the reason is.
+    await runInDurableObject(brain, (_i, s) => s.storage.sql.exec("INSERT INTO outbox(idem,run_id,target,text,private,next_at,created_at) VALUES('msg:kept',?,'{}','',1,0,0)", "run-1"));
+    expect(await (await piece("input")).json()).toEqual({ withheld: "private" });
+    const after = await (await request(ref, webSeat)).json<{ steps: { title: string; detail?: Record<string, unknown> }[] }>();
+    expect(after.steps.find((step) => step.title === "思考")!.detail).toEqual({ model: "test-model", input_tokens: 10, output_tokens: 5, withheld: "private" });
+    await runInDurableObject(brain, (_i, s) => s.storage.sql.exec("DELETE FROM outbox WHERE idem='msg:kept'"));
+    // A message in the conversation, said before the step, taken back since: the step's input may hold its words.
+    await runInDurableObject(brain, (_i, s) => {
+      const db = s.storage.sql;
+      db.exec("INSERT INTO runs(id,session_id,status,started_at) VALUES('run-1','s1','done',0),('run-0','s1','done',0)");
+      db.exec("INSERT INTO inbox(source,source_id,kind,session_key,principal,received_at,run_id,data) VALUES('feishu','m0','message','k','{}',0,'run-0',?)", JSON.stringify({ subject: "feishu:m0" }));
+      db.exec("INSERT INTO revisions(subject,revision,deleted,holder) VALUES('feishu:m0',1,1,'')");
+    });
+    expect(await (await piece("input")).json()).toEqual({ withheld: "recalled" });
     await runInDurableObject(brain, (_i, s) => {
       const db = s.storage.sql,
         sess = privateSessionKey("web", {}),

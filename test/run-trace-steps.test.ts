@@ -35,6 +35,10 @@ it.runIf(env.RUN_OUTCOMES === "record")("shows each model call, tool call and th
   const calls = kept.filter((row) => row.attempt_key.startsWith("model:"));
   expect(calls.filter((row) => row.part === "input")).toHaveLength(3);
   expect(calls[0].body).toContain("What do you remember?");
+  // The request as sent: every offered tool in full, and no key or address.
+  expect(JSON.parse(calls[0].body)).toMatchObject({ parallel_tool_calls: false, store: false });
+  expect(JSON.parse(calls[0].body).tools.find((tool: { name: string }) => tool.name === "memory_list")).toMatchObject({ description: expect.any(String), parameters: expect.any(Object) });
+  expect(calls[0].body).not.toMatch(/Bearer|apiKey|baseUrl/);
   expect(calls.find((row) => row.part === "output")!.body).toContain("memory_list");
   const tool = kept.filter((row) => row.attempt_key.startsWith("tool:"));
   // The memory lookup's arguments and result are kept; a delivered reply is shown by its delivery instead.

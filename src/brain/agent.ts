@@ -40,6 +40,7 @@ import { DurableObject } from "cloudflare:workers";
 
 import { placeKind, shows, unshown, amend, aside, closeInvitation, currentRevision, immutableInbox, holds, canRevisit, deliver, direct, offeredFor, pictures, quoted, received, standingOf, saysWhoWrites, stillIs, toolsOf, toolsOn, trusts, unreceived, wanted, writes } from "../connectors";
 import { webMessages, webQuote, webSessionKey, ensureWebTimeline } from "../web/history";
+import type { WithheldReason } from "../run-panel";
 import { workSpan } from "../work-trace";
 import { WORK_PAGE_SIZE, workOrder } from "../web/work-list";
 import { recordWorkSpan, listWorks, workTitle, workRow, workDetail, decisionFor } from "../web/works";
@@ -1052,8 +1053,51 @@ export class BrainAgent extends DurableObject<Env> {
     return { audience:member ? audience : {entry:viewer.entry}, detailed:member && owner, canControl:ownStop || (admin && inputs.length>0), ownStop, attribution, inputs };
   }
 
-  /** `withDetail`: for the technical view, each step also carries what went into and came out of it. */
+  /** `withDetail`: for the technical view, each step also carries its model, token counts and the size of what went into and came out of it. */
   async readTurnPanel(id: string, viewer: ConnectorViewer, technicalRef?: string, withDetail = false) {
+    const seen = await this.#turnPanel(id, viewer, technicalRef);
+    if (!seen) return null;
+    const { panel, record } = seen;
+    if (panel.technical_detail && withDetail) {
+      const details = this.#store.turns!.details(record.id);
+      for (const step of panel.steps) {
+        const detail = details.get(step.span_id);
+        if (!detail) continue;
+        const withheld = detail.withheld ?? this.#withheldNow(record.id, step.started_at);
+        step.detail = withheld ? { model: detail.model, input_tokens: detail.input_tokens, output_tokens: detail.output_tokens, withheld } : detail;
+      }
+    }
+    return panel;
+  }
+
+  /** A piece of one step's kept input or output, for the technical view only, as its sources stand now. */
+  async readStepPart(id: string, viewer: ConnectorViewer, technicalRef: string, span: string, part: "input" | "output", offset: number) {
+    const seen = await this.#turnPanel(id, viewer, technicalRef);
+    if (!seen?.panel.technical_detail || !seen.panel.steps.some((step) => step.span_id === span)) return null;
+    const piece = this.#store.turns!.part(seen.record.id, span, part, offset);
+    if (!piece) return null;
+    const withheld = this.#withheldNow(seen.record.id, piece.started_at);
+    if (withheld) return { withheld };
+    const { started_at: _, ...rest } = piece;
+    return rest;
+  }
+
+  /**
+   * Why what a step of this turn kept may not be shown now, though nothing withheld it when the run ended:
+   * its answer has since been kept to one person, or a message in its conversation that came before
+   * the step has since been taken back (the step's input may hold its words).
+   */
+  #withheldNow(turn: string, before: number): WithheldReason | undefined {
+    const runs = "SELECT source FROM turn_origins WHERE kind='run' AND turn=?";
+    if (this.#store.rows(`SELECT 1 FROM outbox WHERE private=1 AND run_id IN (${runs}) LIMIT 1`, turn).length) return "private";
+    if (this.#store.rows(
+      `SELECT 1 FROM inbox i JOIN runs r ON r.id=i.run_id JOIN revisions v ON v.subject=json_extract(i.data,'$.subject') AND v.deleted=1
+       WHERE i.received_at<=? AND r.session_id IN (SELECT session_id FROM runs WHERE id IN (${runs})) LIMIT 1`, before, turn).length) return "recalled";
+    return undefined;
+  }
+
+  /** The panel as this viewer may see it, with the technical view offered only to the person whose request the turn answers. */
+  async #turnPanel(id: string, viewer: ConnectorViewer, technicalRef?: string) {
     const access = await this.#turnAccess(id, viewer);
     const turns = this.#store.turns;
     const record = turns?.get(id);
@@ -1076,19 +1120,9 @@ export class BrainAgent extends DurableObject<Env> {
           webSessionKey,
           webSessionKey,
         ).length > 0;
-      if (!hasWebWork) {
-        panel.technical_detail = { ref: technicalRef };
-        // Only where the technical view is offered: to the person whose request this turn answers.
-        if (withDetail) {
-          const details = turns.details(record.id);
-          for (const step of panel.steps) {
-            const detail = details.get(step.span_id);
-            if (detail) step.detail = detail;
-          }
-        }
-      }
+      if (!hasWebWork) panel.technical_detail = { ref: technicalRef };
     }
-    return panel;
+    return { panel, record };
   }
 
   async stopTurn(id: string, viewer: ConnectorViewer, revision: number) {

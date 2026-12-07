@@ -38,6 +38,14 @@ export async function runPanelRoute(request: Request, env: Env, agent: string, i
   const ref = detailOn
     ? prefix + "/agents/" + encodeURIComponent(agent) + "/runs/" + encodeURIComponent(id) + "/technical?scope=" + encodeURIComponent(scope)
     : undefined;
+  const params = new URL(request.url).searchParams, span = params.get("span"), part = params.get("part");
+  if (technical && (span !== null || part !== null)) {
+    // One piece of one step's input or output, read as its sources stand now.
+    const offset = Number(params.get("offset") ?? "0");
+    if (!ref || !span || span.length > 64 || (part !== "input" && part !== "output") || !Number.isSafeInteger(offset) || offset < 0) return missing();
+    const piece = await brain.readStepPart(id,viewer,ref,span,part,offset);
+    return piece ? apiJson(piece) : missing();
+  }
   const panel = await brain.readTurnPanel(id,viewer,ref,technical);
   if (technical) {
     if (!panel?.technical_detail) return apiJson({error:"unavailable"},404);

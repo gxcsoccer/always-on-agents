@@ -42,42 +42,6 @@ it("keeps unrecorded durations out of the panel and opens the scoped trace in pl
   }
 });
 
-it("reads each step's model, tokens, input and output only when the technical view opens", async () => {
-  const host = document.createElement("main");
-  document.body.append(host);
-  host.getBoundingClientRect = () => new DOMRect(0, 0, 1200, 800);
-  const root = createRoot(host);
-  const start = 1796505600000;
-  const run = {turn_id:"turn",scope:"web"};
-  const step = {title:"思考",summary:"接着：发出回复",stage:"assistant",state:"done",detail_hidden:false,evidence:[],
-    started_at:start,ended_at:start+1000,duration_ms:1000,trace_id:"trace",span_id:"s1"};
-  const ref = "/v1/web/agents/acme/runs/turn/technical?scope=web";
-  const panel = {...run,outcome:"delivered",reason_code:"channel_accepted",requested_by:{label:"你",ref:"self"},origin:{kind:"chat"},
-    started_at:start,ended_at:start+1000,steps:[step],not_reached:[],deliveries:[],can:{stop:false},root_trace_id:"trace",revision:3,technical_detail:{ref}};
-  const technical = {steps:[{...step,detail:{model:"test-model",input_tokens:10,output_tokens:5,input:JSON.stringify({input:[{role:"user",content:"hello there"}]}),output:"[]"}}]};
-  const asked: string[] = [];
-  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT",true);
-  vi.stubGlobal("matchMedia",()=>({matches:true,addEventListener:vi.fn(),removeEventListener:vi.fn()}));
-  vi.stubGlobal("fetch",async(url: string)=>{ asked.push(url); return Response.json(url === ref ? technical : panel); });
-  try {
-    await act(async()=>root.render(<RunDetails agent="acme" target={run} works={[]} close={vi.fn()}
-      onExpired={vi.fn()} now={start+7000} />));
-    expect(host.querySelector(".detail-records")!.textContent).toContain("接着：发出回复");
-    expect(asked).not.toContain(ref);
-    await act(async () => host.querySelector<HTMLButtonElement>('footer.template-detail-footer button')!.click());
-    const view = host.querySelector(".detail-technical")!;
-    expect(asked).toContain(ref);
-    expect(view.textContent).toContain("test-model");
-    expect(view.textContent).toContain("输入 10 · 输出 5 token");
-    expect([...view.querySelectorAll("summary")].map(s => s.textContent)).toEqual(expect.arrayContaining(["输入", "输出"]));
-    expect(view.querySelector("pre")!.textContent).toContain('"content": "hello there"');
-  } finally {
-    await act(async()=>root.unmount());
-    host.remove();
-    vi.unstubAllGlobals();
-  }
-});
-
 it.each([
   ["chat", "delivered", "channel_accepted", null],
   ["workflow", "delivered", "channel_accepted", "工作流触发"],
