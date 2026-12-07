@@ -35,6 +35,14 @@
       {
         "component": "ListRow",
         "gallery": "controls"
+      },
+      {
+        "component": "TraceLayout",
+        "gallery": "trace-page"
+      },
+      {
+        "component": "StatusBar",
+        "gallery": "trace-page"
       }
     ],
     "ui/moon-ui.css": [
@@ -78,6 +86,12 @@
         "component": "ListRow",
         "gallery": "controls"
       }
+    ],
+    "ui/status.css": [
+      {
+        "component": "StatusBar",
+        "gallery": "trace-page"
+      }
     ]
   },
   "selectorCounts": {
@@ -87,8 +101,8 @@
     "preview/preview.css": 15,
     "style.css": 460,
     "ui/moon-ui.css": 281,
-    "ui/status.css": 11,
-    "ui/templates.css": 50
+    "ui/status.css": 13,
+    "ui/templates.css": 125
   },
   "routeChrome": {
     "Dialog.Portal": "Hosts the mobile navigation drawer outside the route content.",

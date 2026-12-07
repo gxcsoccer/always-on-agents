@@ -49,6 +49,8 @@ export class TurnStops {
       for (const run of sources("run")) {
         store.sql.exec("UPDATE inbox SET status='done' WHERE run_id=? AND status='claimed'",run);
         if (store.sql.exec("UPDATE runs SET status='done',ended_at=?,closed='settled',retry_at=NULL WHERE id=? AND status='running'",now,run).rowsWritten) {
+          // Stopped before its own cleanup: what its steps kept is not shown from the trace.
+          store.turns?.withhold(run,"unsettled");
           store.sql.exec("DELETE FROM items WHERE run_id=? AND is_user=0",run);
           store.sql.exec("DELETE FROM meta WHERE key='active_run' AND value=?",run);
           store.sql.exec("DELETE FROM meta WHERE key=?", "parked:"+run);

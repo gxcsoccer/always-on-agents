@@ -10,12 +10,15 @@ export const GEN_AI = {
   executeTool: "execute_tool",
   model: "gen_ai.request.model",
   inputTokens: "gen_ai.usage.input_tokens",
+  cachedInputTokens: "gen_ai.usage.cache_read.input_tokens",
   outputTokens: "gen_ai.usage.output_tokens",
   tool: "gen_ai.tool.name",
 } as const;
 
 /** How a step ended, in words a tool's answer supports: never the answer itself. */
 export const AOA_DISPOSITION = "aoa.disposition";
+/** What a model call chose to do next: the declared tools it called, in order; empty when it ended the turn. */
+export const AOA_NEXT = "aoa.next";
 export type Disposition = "done" | "refused" | "deferred" | "failed" | "discarded" | "interrupted";
 export const UNKNOWN_TOOL = "unknown";
 
@@ -95,4 +98,12 @@ export function stepWords(operation: string, attributes: Record<string, unknown>
   if (operation === GEN_AI.executeTool && typeof attributes[GEN_AI.tool] === "string") return toolWords(attributes[GEN_AI.tool] as string);
   if (operation === "send") return "发出回复";
   return null;
+}
+
+/** The words for what a model call chose: "接着：查看记忆、发出回复", or "结束" when it called nothing. */
+export function nextWords(next: unknown): string | null {
+  if (!Array.isArray(next)) return null;
+  if (!next.length) return "结束";
+  const words = [...new Set(next.map((tool) => tool === "send_message" ? "发出回复" : toolWords(String(tool))))];
+  return "接着：" + words.join("、");
 }

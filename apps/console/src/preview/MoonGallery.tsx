@@ -44,6 +44,10 @@ import {
   WorkRows,
   type Step,
   type WorkRow,
+  StatusBar,
+  TraceLayout,
+  StatusMark,
+  StatusWord,
 } from "../ui";
 import "./gallery.css";
 
@@ -557,6 +561,34 @@ function StepsExample() {
     />
   );
 }
+function TraceExample() {
+  const [pane, setPane] = useState<"list" | "step">("list");
+  const rows = [
+    { name: "这一轮", sub: "3 步 · 自身 0.20s", kind: "round", left: "0%", width: "100%", dur: "7.60s", pct: "" },
+    { name: "思考", sub: "模型 · 决定发出回复", kind: "model", left: "2%", width: "70%", dur: "5.30s", pct: "69%" },
+    { name: "发出回复", sub: "渠道已接收", kind: "tool", left: "74%", width: "8%", dur: "0.60s", pct: "8%" },
+    { name: "查 PR 评审", sub: "没有成功", kind: "tool", left: "84%", width: "14%", dur: "1.10s", pct: "14%", failed: true },
+  ];
+  return (
+    <div style={{ display: "flex", height: 420 }}>
+      <TraceLayout data-control-case="trace-page" pane={pane} onPane={setPane} listLabel="链路" inspectorLabel="这一步"
+        bar={<><span className="trace-bar-title">详情</span><span className="trace-bar-fill" /><Button>复制链接</Button></>}
+        headline={<StatusWord level="unsure">部分完成</StatusWord>}
+        summary={<>一步没有成功，其余照常完成。<span className="trace-totals">共 7.60s</span></>}
+        meta={<div className="trace-id"><span>trace</span><code>4bf92f3577b34da6a3ce929d0e0e4736</code></div>}
+        list={<div role="listbox" aria-label="步骤" className="trace-steps">
+          {rows.map((row, i) => (
+            <Action key={row.name + i} role="option" aria-selected={i === 3} className="trace-grid trace-row" data-level={i ? 1 : 0} onClick={() => setPane("step")}>
+              <span className="trace-step-name"><span className="trace-title"><span>{row.name}</span>{row.failed && <StatusMark level="fail" />}</span><small>{row.sub}</small></span>
+              <span className="trace-lane"><StatusBar data-control-case="trace-page" className="trace-fill" kind={row.kind} level={row.failed ? "fail" : undefined} style={{ left: row.left, width: row.width }} /></span>
+              <span className="trace-num">{row.dur}</span><span className="trace-num trace-share">{row.pct}</span>
+            </Action>
+          ))}
+        </div>}
+        inspector={<div className="trace-inspector-head"><div className="trace-inspector-title"><h2>查 PR 评审</h2><StatusWord level="fail">失败</StatusWord></div></div>} />
+    </div>
+  );
+}
 function DetailPanelExample() {
   const [open, setOpen] = useState(false);
   return (
@@ -642,6 +674,7 @@ const examples: { id: string; label: string; render: () => ReactNode }[] = [
   },
   { id: "panel", label: "设置面板", render: () => <SettingsSample /> },
   { id: "detail-panel", label: "详情栏", render: () => <DetailPanelExample /> },
+  { id: "trace-page", label: "链路页", render: () => <TraceExample /> },
   { id: "dialog", label: "确认弹窗", render: () => <DialogExample /> },
   { id: "feedback", label: "横幅、菜单与提示", render: () => <FeedbackExample /> },
   {

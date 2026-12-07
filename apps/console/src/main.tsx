@@ -20,7 +20,7 @@ import { ChatIdentityPanel } from "./ChatIdentityPanel";
 import { useCallback, useContext, useEffect, useRef, useState } from "react";
 import { Dialog } from "radix-ui";
 import { flushSync } from "react-dom";
-import { ConversationPage, FormPage, ListPage } from "./ui/templates";
+import { ConversationPage, FormPage, ListPage, TracePage } from "./ui/templates";
 import { WorkbenchIcon } from "./components/WorkbenchIcon";
 import avatar from "../../../brand/avatars-blob/png/manbo.png";
 import "../../../brand/spec/moon.css";
@@ -32,6 +32,7 @@ import { Chat, type Message } from "./Chat";
 import { GroupRoom, useGroupList, GroupListRows } from "./GroupRoom";
 import { WorkspaceChannels } from "./workspace";
 import { RunDetails, WorkReceipt } from "./RunDetails";
+import { RunTrace } from "./RunTrace";
 import {
   awaitingHistory,
   type AcceptedInput,
@@ -366,6 +367,7 @@ export function App() {
   const pane = view === "trace" ? "链路" : view === "bench" ? "工作台" : "过程";
   const listPage = Number.isSafeInteger(requestedPage) && requestedPage > 0 ? requestedPage : 0;
   const [collapsed, collapse] = useState(false);
+  const collapsedBefore = useRef<boolean | null>(null);
   const [drawer, openDrawer] = useState(false);
   const [searchSurface, setSearchSurface] = useState<"desktop" | "drawer" | null>(null);
   const [openPlace, setOpenPlace] = useState<Place | null>(null);
@@ -444,6 +446,19 @@ export function App() {
     window.addEventListener("keydown", shortcut);
     return () => window.removeEventListener("keydown", shortcut);
   }, [agent?.id, viewer?.email]);
+  const traceOpen = route?.page === "runs";
+  useEffect(() => {
+    // The trace needs the width between 901 and 1280: the sidebar folds on entering and comes back on leaving.
+    if (!traceOpen || !matchMedia("(min-width: 901px) and (max-width: 1280px)").matches) return;
+    collapse((now) => {
+      collapsedBefore.current = now;
+      return true;
+    });
+    return () => {
+      if (collapsedBefore.current !== null) collapse(collapsedBefore.current);
+      collapsedBefore.current = null;
+    };
+  }, [traceOpen]);
   const membersPage = route?.page === "members";
   const settingsHome = route?.page === "settings";
   const channelSettings = route?.page === "channel-settings";
@@ -468,6 +483,7 @@ export function App() {
     accountSettings
   );
   const workflowsPage = route?.page === "workflows";
+  const tracePage = route?.page === "runs";
   const worksPage = route?.page === "works";
   const base = agent ? "/a/" + agent.id : "";
   const scopedList = !route?.id && params.has("place") && (worksPage || workflowsPage);
@@ -516,7 +532,7 @@ export function App() {
     navigate(placePath(base, cursor, undefined, directoryChannel) + (searchTerm ? "&" + new URLSearchParams({ q: searchTerm }) : ""));
   const { badge: badgeCapability, directory: workDirectory } = useMissingWorkCapabilities(viewer?.email, agent?.id);
   const workBadge = useWorkBadge(agent?.id, viewer?.email, refreshIdentity, badgeCapability, !inSettings);
-  const privateChat = !!agent && !missingAgent && !inSettings && !worksPage && !workflowsPage && !directoryRoute;
+  const privateChat = !!agent && !missingAgent && !inSettings && !worksPage && !workflowsPage && !directoryRoute && !tracePage;
   const workId = worksPage ? route.id : undefined;
   const globalWorkList = !!agent && !missingAgent && worksPage && !workId && !scopedList;
   const foregroundWorks = privateChat || globalWorkList || workflowReadsWorks;
@@ -747,7 +763,7 @@ export function App() {
           </Dialog.Content>
         </Dialog.Portal>
         <main className="workspace" data-private-chat={privateChat || undefined}>
-          {!(agent && workId) && !globalWorkList && !(agent && workflowsPage && !scopedList) && placeId === null && !privateChat && (
+          {!(agent && tracePage) && !(agent && workId) && !globalWorkList && !(agent && workflowsPage && !scopedList) && placeId === null && !privateChat && (
             <WorkspaceToolbar
               navigation={navigation}
               title={missingAgent ? agent?.name ?? "工作台" : pageTitle}
@@ -843,6 +859,12 @@ export function App() {
                 />
               </ListPage>
             )
+          ) : agent && tracePage ? (
+            <TracePage>
+              <RunTrace key={viewer.email + "/" + route.id + "/" + (params.get("scope") ?? "")} agent={agent.id} turn={route.id!}
+                scope={params.get("scope") ?? ""} onExpired={refreshIdentity}
+                back={() => (history.state?.trace ? history.back() : navigate("/a/" + agent.id))} />
+            </TracePage>
           ) : agent && workflowsPage ? (
             <Workflows
               key={viewer.email + "/" + agent.id}
