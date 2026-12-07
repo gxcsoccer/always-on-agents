@@ -227,7 +227,7 @@ it("renders All Works as a clean single row with accent waiting badge, folds omi
   expect(allWorks.getAttribute("aria-current")).toBe("page");
   expect(host.querySelector('[aria-label="哨兵测试"]')).toBeNull();
   expect(host.querySelector(".directory-notice")).toBeNull();
-  const allRooms = host.querySelector<HTMLButtonElement>('[aria-label="全部 2 个会话 ›"]')!;
+  const allRooms = host.querySelector<HTMLButtonElement>('[aria-label="全部会话 ›"]')!;
   expect(allRooms.getAttribute("aria-description")).toBe("部分大群暂不在这里显示");
   expect(allRooms.querySelector(".sidebar-info-mark")).not.toBeNull();
   expect(host.querySelector(".sidebar-subtree")).not.toBeNull();
@@ -255,4 +255,56 @@ it("hides redundant all-channel links when every item is shown and highlights th
   ));
   expect(host.querySelector('[aria-label="全部 4 个仓库 ›"]')?.getAttribute("aria-current")).toBe("page");
   expect(host.querySelector('[aria-label="GitHub"]')?.getAttribute("aria-current")).toBeNull();
+});
+
+it("keeps the Feishu all-conversations row and its ⓘ while large groups are left out, even when every listed room is shown", async () => {
+  const base = "/a/acme";
+  const group = { channel: "feishu_group" as const, name: "测试 aoa", id: "group" };
+  const rooms = workspaceRooms(agent, [group], id => base + "?place=" + id);
+  const render = (notices: ["large_groups_omitted"] | undefined) => act(() => root.render(
+    <WorkspaceSidebar viewer={{ email: "member@example.invalid", agents: [agent] }} agent={agent} area="chat"
+      returnAddress={base} path={base} compact={false} rooms={rooms}
+      recentChannels={[{ channel: "feishu_group", items: [group], total: 1 }]}
+      waitingCount={0} works={[]} directory={{ data: { items: [], ...(notices && { notices }) }, retry: vi.fn() }}
+      openDirectory={vi.fn()} expand={vi.fn()} navigate={vi.fn()} />,
+  ));
+  await render(undefined);
+  expect(host.querySelector('[aria-label="全部 1 个会话 ›"]')).toBeNull();
+  await render(["large_groups_omitted"]);
+  expect(host.querySelector('[aria-label="全部 1 个会话 ›"]')).toBeNull();
+  const all = host.querySelector<HTMLButtonElement>('[aria-label="全部会话 ›"]')!;
+  expect(all).not.toBeNull();
+  expect(all.getAttribute("aria-description")).toBe("部分大群暂不在这里显示");
+  expect(all.querySelector(".sidebar-info-mark")).not.toBeNull();
+  // Opening it: the Feishu directory page says the line itself, so the row stays current without its ⓘ.
+  await act(() => root.render(
+    <WorkspaceSidebar viewer={{ email: "member@example.invalid", agents: [agent] }} agent={agent} area="chat"
+      returnAddress={base} path={base + "?places=1&channel=feishu_group"} compact={false} activeChannel="feishu" rooms={rooms}
+      recentChannels={[{ channel: "feishu_group", items: [group], total: 1 }]} showDirectoryNotices={false}
+      waitingCount={0} works={[]} directory={{ data: { items: [], notices: ["large_groups_omitted"] }, retry: vi.fn() }}
+      openDirectory={vi.fn()} expand={vi.fn()} navigate={vi.fn()} />,
+  ));
+  const open = host.querySelector<HTMLButtonElement>('[aria-label="全部会话 ›"]')!;
+  expect(open).not.toBeNull();
+  expect(open.getAttribute("aria-current")).toBe("page");
+  expect(host.querySelector(".sidebar-info-mark")).toBeNull();
+  expect([...host.querySelectorAll('[aria-current="page"]')]).toEqual([open]);
+});
+
+it("marks the web all-conversations row, not 对话, as current on the web directory page", async () => {
+  const base = "/a/acme";
+  const web = [{ channel: "web" as const, name: "我的网页私聊", id: "w1" }, { channel: "web" as const, name: "发布交接", id: "w2" }];
+  const render = (path: string, activeChannel?: string) => act(() => root.render(
+    <WorkspaceSidebar viewer={{ email: "member@example.invalid", agents: [agent] }} agent={agent} area="chat"
+      returnAddress={base} path={path} compact={false} activeChannel={activeChannel}
+      rooms={workspaceRooms(agent, web, id => base + "?place=" + id)}
+      recentChannels={[{ channel: "web", items: web, total: 3 }]}
+      waitingCount={0} works={[]} directory={{ retry: vi.fn() }} openDirectory={vi.fn()} expand={vi.fn()} navigate={vi.fn()} />,
+  ));
+  await render(base + "?places=1&channel=web", "web");
+  expect(host.querySelector('[aria-label="全部 3 个会话 ›"]')?.getAttribute("aria-current")).toBe("page");
+  expect(host.querySelector('[aria-label="对话"]')?.getAttribute("aria-current")).toBeNull();
+  await render(base);
+  expect(host.querySelector('[aria-label="对话"]')?.getAttribute("aria-current")).toBe("page");
+  expect(host.querySelector('[aria-label="全部 3 个会话 ›"]')?.getAttribute("aria-current")).toBeNull();
 });
