@@ -49,10 +49,18 @@ export function traceRows(technical: Technical, now: number) {
     const a = Math.max(from, reach);
     if (to > a) { covered += to - a; reach = to; }
   }
+  // 占全程 shares the round's wall-clock time: each moment is split equally among the steps running then,
+  // so the shares add up to the time steps cover over the whole, never more than 100%. 耗时 stays each step's own.
+  const owned = steps.map(() => 0);
+  const bounds = [...new Set(steps.flatMap((s, i) => [s.started_at, ends[i]]))].sort((a, b) => a - b);
+  for (let k = 0; k + 1 < bounds.length; k++) {
+    const [from, to] = [bounds[k], bounds[k + 1]];
+    const running = steps.flatMap((s, i) => (s.started_at <= from && ends[i] >= to ? [i] : []));
+    for (const i of running) owned[i] += (to - from) / running.length;
+  }
   let thought = 0;
   const leaves: TraceRow[] = steps.map((step, i) => {
-    const length = ends[i] - step.started_at;
-    const share = (length / total) * 100;
+    const share = (owned[i] / total) * 100;
     const ordinal = step.kind === "model" ? ++thought : undefined;
     // A subline is for people: a model's name and fixed Chinese words only. Raw operation names stay in the inspector's span field.
     const words = step.summary && han.test(step.summary) ? step.summary : null;
@@ -91,13 +99,21 @@ export function RunTrace({ agent, turn, scope, back, onExpired }: {
   const current = order.find((row) => row.id === selected) ?? fallback;
   const at = current ? order.indexOf(current) : -1;
   useEffect(() => { if (technical) root.current?.focus({ preventScroll: true }); }, [!!technical]);
+  // A step is always shown where it is chosen: choosing one inside the folded round opens the round.
+  const choose = (id: string) => {
+    if (id !== ROOT) fold(false);
+    select(id);
+  };
+  useEffect(() => {
+    if (folded && current && current.id !== ROOT) fold(false);
+  }, [folded, current?.id]);
   useEffect(() => {
     document.querySelector('[data-trace-row="' + current?.id + '"]')?.scrollIntoView?.({ block: "nearest" });
-  }, [current?.id]);
+  }, [current?.id, folded]);
 
   const go = (step: number) => {
     const next = order[Math.min(order.length - 1, Math.max(0, at + step))];
-    if (next) select(next.id);
+    if (next) choose(next.id);
   };
   const keys = (event: KeyboardEvent<HTMLDivElement>) => {
     if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || event.nativeEvent.isComposing) return;
@@ -116,7 +132,7 @@ export function RunTrace({ agent, turn, scope, back, onExpired }: {
   }
   const pick = (row: TraceRow) => {
     if (row.id === ROOT && current?.id === ROOT) fold((value) => !value);
-    select(row.id);
+    else choose(row.id);
     setPane("step");
   };
 
@@ -126,7 +142,7 @@ export function RunTrace({ agent, turn, scope, back, onExpired }: {
     <span className="trace-bar-title">详情</span>
     {panel?.title && <span className="trace-bar-context">{panel.title}</span>}
     <span className="trace-bar-fill" />
-    {firstFailed && <Button onClick={() => { select(firstFailed.id); setPane("step"); }}>跳到出错的一步</Button>}
+    {firstFailed && <Button onClick={() => { choose(firstFailed.id); setPane("step"); }}>跳到出错的一步</Button>}
     <Button onClick={() => void copy(location.href, "链接已复制。")}>复制链接</Button>
   </>;
   if (error || unavailable || technicalError || !panel || !technical || !rows) {

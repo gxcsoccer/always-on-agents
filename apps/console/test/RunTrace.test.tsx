@@ -34,6 +34,18 @@ it("places the round and its steps on one scale; leaves share the whole and the 
   expect(rows.leaves.map((r) => r.ordinal)).toEqual([1, undefined, 2, undefined]);
 });
 
+it("shares overlapping time between the steps running then, so 占全程 never adds up past 100%", () => {
+  const overlapping = [step("a", "思考", "model", 0, 8000), step("b", "查看记忆", "tool", 5000, 10000)];
+  const rows = traceRows({ ...technical, ended_at: start + 10000, steps: overlapping } as never, start + 20000);
+  expect(rows.total).toBe(10000);
+  // 0–5s is a's alone, 5–8s is split, 8–10s is b's alone: 6.5s and 3.5s of the 10s.
+  expect(rows.leaves.map((r) => r.pct)).toEqual(["65%", "35%"]);
+  expect(rows.leaves.reduce((sum, r) => sum + parseInt(r.pct), 0)).toBeLessThanOrEqual(100);
+  // Each step keeps its own full duration.
+  expect(rows.leaves.map((r) => r.end - r.start)).toEqual([8000, 5000]);
+  expect(rows.own).toBe(0);
+});
+
 it("never shows a raw operation name as a step's subline", () => {
   const hidden = [
     step("r1", "receive", "io", 0, 50, { stage: "inbound", detail_hidden: true }),
@@ -90,6 +102,32 @@ it("opens on the first failed step, moves with J and K, and leaves keys typed in
     // 跳到出错的一步 goes back to the failed step.
     await act(async () => [...host.querySelectorAll("button")].find((b) => b.textContent === "跳到出错的一步")!.click());
     expect(title(host)).toBe("查 PR 评审");
+  } finally {
+    await done();
+  }
+});
+
+it("opens the folded round when a step inside it is chosen, and shows the chosen row", async () => {
+  const { host, done } = await render({ panel, technical });
+  try {
+    const layout = host.querySelector(".trace-layout")!;
+    const roundRow = () => host.querySelector<HTMLButtonElement>(".trace-row[data-trace-row='round']")!;
+    await act(async () => roundRow().click());
+    await act(async () => roundRow().click());
+    expect(host.querySelectorAll(".trace-row").length).toBe(1);
+    await act(async () => void key(layout, "j"));
+    expect(title(host)).toBe("思考 · 第 1 次");
+    const shown = host.querySelectorAll(".trace-row[aria-selected='true']");
+    expect(shown.length).toBe(1);
+    expect(shown[0].getAttribute("data-trace-row")).toBe("m1");
+    expect(host.querySelectorAll(".trace-row").length).toBe(5);
+    // 跳到出错的一步 from the folded round does the same.
+    await act(async () => roundRow().click());
+    await act(async () => roundRow().click());
+    expect(host.querySelectorAll(".trace-row").length).toBe(1);
+    await act(async () => [...host.querySelectorAll("button")].find((b) => b.textContent === "跳到出错的一步")!.click());
+    expect(title(host)).toBe("查 PR 评审");
+    expect(host.querySelector(".trace-row[aria-selected='true']")?.getAttribute("data-trace-row")).toBe("t1");
   } finally {
     await done();
   }
