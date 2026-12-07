@@ -99,4 +99,4 @@ export function Glyph({ icon: Icon, inline = false, className = "", name }: {
 }
 
 export type { TablerIcon } from "@tabler/icons-react";
-export { IconCopy, IconArrowLeft, IconBrandGithub, IconCheck, IconChecklist, IconChevronDown, IconChevronRight, IconDots, IconFileText, IconFolder, IconGitBranch, IconLayoutSidebar, IconLock, IconMessageCircle, IconMessages, IconSearch, IconSettings, IconUser, IconUsers, IconWebhook, IconWorld } from "@tabler/icons-react";
+export { IconCopy, IconArrowLeft, IconBrandGithub, IconCheck, IconChecklist, IconChevronDown, IconChevronRight, IconDots, IconFileText, IconFilter2, IconFolder, IconGitBranch, IconInfoCircle, IconLayoutSidebar, IconLock, IconMessageCircle, IconMessages, IconSearch, IconSettings, IconUser, IconUsers, IconWebhook, IconWorld } from "@tabler/icons-react";

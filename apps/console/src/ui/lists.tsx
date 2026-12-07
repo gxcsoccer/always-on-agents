@@ -130,12 +130,14 @@ export function TabList({
   label,
   items,
   disabled,
+  end,
 }: {
   label: string;
   items: { value: string; label?: string; count?: number | string; unavailable?: string }[];
   disabled?: boolean;
+  end?: ReactNode;
 }) {
-  return (
+  const list = (
     <RadixTabs.List className="aoa-tabs" aria-label={label}>
       {items.map((item) => (
         <RadixTabs.Trigger
@@ -148,6 +150,13 @@ export function TabList({
         </RadixTabs.Trigger>
       ))}
     </RadixTabs.List>
+  );
+  if (!end) return list;
+  return (
+    <div className="aoa-tabs-bar">
+      {list}
+      {end}
+    </div>
   );
 }
 

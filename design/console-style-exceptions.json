@@ -5,7 +5,6 @@
     "components/components.css | .work-state[data-level=\"fail\"] | color: var(--aoa-diff-del) | reserved paint",
     "components/components.css | .trace-entry[data-state=\"error\"] .trace-track i | background: var(--aoa-diff-del) | reserved paint",
     "components/components.css | .trace-entry[data-state=\"error\"] .trace-state | color: var(--aoa-diff-del) | reserved paint",
-    "style.css | .side-work svg.attention | color: var(--aoa-accent) | reserved paint",
     "style.css | .attention | color: var(--aoa-accent) | reserved paint",
     "style.css | .slider:focus-within | outline: 2px solid var(--aoa-accent) | reserved paint",
     "style.css | .decision button[aria-pressed=\"true\"] | border-color: var(--aoa-accent) | reserved paint",

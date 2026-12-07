@@ -9,7 +9,6 @@ export function SidebarRow({
   description,
   hint,
   icon,
-  dot,
   compact,
   sub,
   muted,
@@ -22,7 +21,6 @@ export function SidebarRow({
   description?: string;
   hint?: string;
   icon?: TablerIcon;
-  dot?: boolean;
   compact?: boolean;
   sub?: boolean;
   muted?: boolean;
@@ -45,7 +43,6 @@ export function SidebarRow({
       onClick={onClick}
     >
       {icon && <Glyph icon={icon} />}
-      {!icon && dot && <span className="aoa-dot" aria-hidden="true" />}
       <span className="aoa-nav__label">{label}</span>
       {end}
     </Action>

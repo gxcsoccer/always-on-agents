@@ -508,12 +508,21 @@ it("leads with a calm conclusion on a verified healthy page and filters sources 
   fetcher.mockResolvedValue(Response.json({ items: [calmGroup, calmRepo] }));
   await show();
   expect(host.querySelector("h1")?.textContent).toBe("当前没有需排查的工作");
-  const radios = [...host.querySelectorAll<HTMLButtonElement>('[aria-label="按来源筛选"] [role="radio"]')];
-  expect(radios.map(el => el.textContent)).toEqual(["全部来源", "工作消息", "GitHub"]);
-  await act(() => radios[2]!.click());
+  const trigger = host.querySelector<HTMLButtonElement>('.aoa-tabs-bar button[aria-label="按来源筛选"]')!;
+  expect(trigger.textContent).toContain("全部来源");
+  await act(async () => {
+    trigger.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, ctrlKey: false }));
+  });
+  const menu = document.querySelector('[role="menu"][aria-label="按来源筛选"]')!;
+  const items = [...menu.querySelectorAll<HTMLElement>('[role="menuitemradio"]')];
+  expect(items.map(el => el.textContent?.trim())).toEqual(["全部来源", "工作消息", "GitHub"]);
+  await act(async () => items[2]!.click());
   expect(navigate).toHaveBeenCalledWith("/a/acme/works?source=github");
   await show("source=github");
   expect(host.querySelector("h1")?.textContent).toBe("GitHub 的工作");
+  const activeTrigger = host.querySelector<HTMLButtonElement>('.aoa-tabs-bar button[aria-label="按来源筛选"]')!;
+  expect(activeTrigger.textContent).toContain("来源：GitHub");
+  expect(activeTrigger.dataset.filtered).toBe("true");
   expect(host.querySelectorAll(".template-list-row")).toHaveLength(1);
   expect(host.querySelector(".template-list-row")?.textContent).toContain("检查依赖升级");
   expect(fetcher).toHaveBeenCalledTimes(1);
@@ -521,52 +530,4 @@ it("leads with a calm conclusion on a verified healthy page and filters sources 
   await show("source=github", "empty-viewer");
   expect(host.querySelector("h1")?.textContent).toBe("查看最近的工作");
   expect(host.textContent).not.toContain("本页其他来源仍有记录");
-});
-
-it("exposes top cross-place sidebarWorks with needsMe items prioritized first", async () => {
-  const waitingRepo = {
-    ...groupWork,
-    id: "e".repeat(32),
-    place: { id: "repo", channel: "github", name: "acme/click" },
-    source: "github",
-    title: "待你批准发布 PR",
-    outcome: "waiting_confirmation",
-    status: "waiting",
-    needsMe: true,
-    run: { scope: "repo", turn_id: "e".repeat(32) },
-  };
-  fetcher.mockResolvedValue(Response.json({ items: [groupWork, waitingRepo] }));
-  let captured: ReturnType<typeof useWorkList>["sidebarWorks"];
-  function Probe() {
-    const { directory: workDirectory } = useMissingWorkCapabilities("sidebar-probe", "acme");
-    const list = useWorkList({
-      workDirectory,
-      agent: "acme",
-      capability: "available",
-      viewer: "sidebar-probe",
-      channels: [],
-      params: new URLSearchParams(),
-      page: 0,
-      legacy,
-      navigate,
-      expired,
-    });
-    captured = list.sidebarWorks;
-    return <>{list.content}</>;
-  }
-  await act(() => root.render(<Probe />));
-  expect(captured).toEqual([
-    {
-      id: JSON.stringify(["repo", "e".repeat(32)]),
-      title: "待你批准发布 PR",
-      href: "/a/acme/works?scope=repo&turn=" + "e".repeat(32),
-      needsMe: true,
-    },
-    {
-      id: JSON.stringify(["group", "c".repeat(32)]),
-      title: "发布通知",
-      href: "/a/acme/works?scope=test-group&turn=" + "c".repeat(32),
-      needsMe: false,
-    },
-  ]);
 });

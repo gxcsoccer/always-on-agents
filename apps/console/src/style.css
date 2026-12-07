@@ -203,11 +203,19 @@ small,
   height: 22px;
   flex: none;
   border-radius: var(--aoa-radius-pill);
-  background: color-mix(in srgb, var(--aoa-ink) 9%, transparent);
+  background: var(--aoa-panel);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--aoa-ink) 12%, transparent);
   color: var(--aoa-ink);
   font: var(--aoa-type-count);
   display: grid;
   place-items: center;
+}
+.account-email {
+  font: var(--aoa-type-body-strong);
+}
+.account-email small {
+  color: var(--aoa-secondary);
+  font: var(--aoa-type-body);
 }
 .workspace-badge {
   width: var(--aoa-space-5);
@@ -725,15 +733,10 @@ blockquote {
 .member-link {
   margin-left: auto;
 }
-@media (max-width: 900px) {
-}
 @media (max-width: 599px) {
   .member-table th:first-child {
     width: 120px;
   }
-}
-.side-work svg.attention {
-  color: var(--aoa-accent);
 }
 .work-page {
   flex: 1;
@@ -1162,20 +1165,9 @@ blockquote {
   justify-content: space-between;
   margin-top: 8px;
 }
-.list-scope {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  margin: 0 0 10px;
-  font: var(--aoa-type-label);
-  color: var(--aoa-secondary);
-}
-.list-scope span,
 .member-count {
   font: var(--aoa-type-caption);
   color: var(--aoa-secondary);
-}
-.member-count {
   margin-left: 8px;
 }
 .field-error {
@@ -1217,6 +1209,8 @@ blockquote {
 }
 
 @media (max-width: 599px) {
+  .aoa-tabs-bar { border-bottom: 0; }
+  .aoa-tabs-bar > .aoa-tabs { flex-basis: 100%; border-bottom: 1px solid color-mix(in srgb, var(--aoa-line) 65%, transparent); }
   .work-head {
     padding: 0 14px;
   }
@@ -1353,7 +1347,9 @@ blockquote {
   display: flex;
   flex-direction: column;
   gap: var(--aoa-space-0-5);
-  padding-top: var(--aoa-space-1);
+  margin-top: var(--aoa-space-0-5);
+  padding-top: var(--aoa-space-2);
+  border-top: 1px solid color-mix(in srgb, var(--aoa-line) 58%, transparent);
 }
 .aoa-sidebar[data-compact="true"] .aoa-sidebar__foot {
   align-items: center;
@@ -1468,7 +1464,7 @@ blockquote {
   inset-inline-start: auto;
   inset-inline-end: calc(100% + var(--aoa-space-2));
 }
-.aoa .settings-group-label { padding:var(--aoa-space-3) var(--aoa-space-2) var(--aoa-space-1); color:var(--aoa-secondary); font:var(--aoa-type-caption); }
+.aoa .settings-group-label { padding:var(--aoa-space-3) var(--aoa-space-2) var(--aoa-space-1); color:var(--aoa-secondary); font:var(--aoa-type-count); }
 .access-page { display: grid; align-content: start; gap: var(--aoa-space-5); }
 :is(.workspace-settings-page, .access-page) > .template-head { margin-block-end: 0; }
 .access-page .access-back { width:fit-content; color:var(--aoa-secondary); font:var(--aoa-type-note); }
@@ -1528,8 +1524,6 @@ blockquote {
 }
 .work-list-rows-open { --list-columns: minmax(0, 1fr) auto auto; --list-gap: var(--aoa-space-4); }
 .workflow-index .template-time { white-space: nowrap; }
-.workflow-index .aoa-tabs small { margin-inline-start:var(--aoa-space-1); color:var(--aoa-secondary); font:var(--aoa-type-count); }
-@media (pointer: coarse) { .workflow-index .aoa-tabs button { min-width:44px; min-height:44px; } }
 .workflow-page small { display:block; margin-top:0; font:var(--aoa-type-caption); color:var(--aoa-secondary); }
 .workflow-page .workflow-note { color:var(--aoa-secondary); font:var(--aoa-type-note); }
 .workflow-page .workflow-no-runs { padding:var(--aoa-space-4); }
@@ -1539,6 +1533,8 @@ blockquote {
 .workflow-rules h2 { margin:0; font:var(--aoa-type-body-strong); }
 .workflow-rules .fact-disclosure { color:var(--aoa-secondary); font:var(--aoa-type-caption); margin-block-start:var(--aoa-space-3); }
 .aoa .directory-group { display: flex; flex-direction: column; gap: var(--aoa-space-0-5); }
+.sidebar-subtree { position: relative; display: flex; flex-direction: column; gap: var(--aoa-space-0-5); }
+.sidebar-subtree::before { content: ""; position: absolute; left: var(--aoa-space-4); top: 3px; bottom: 5px; width: 1px; background: color-mix(in srgb, var(--aoa-line) 88%, transparent); pointer-events: none; }
 .aoa-sidebar[data-compact="false"] .directory-group:has(.aoa-nav--sub, .directory-notice) + * { margin-top: var(--aoa-space-1); }
 .aoa .directory-group .aoa-nav { text-align: start; }
 .directory-notice { margin: var(--aoa-space-3) var(--aoa-space-2); font: var(--aoa-type-caption); color: var(--aoa-secondary); }

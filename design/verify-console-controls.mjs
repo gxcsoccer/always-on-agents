@@ -504,8 +504,18 @@ async function walk(origin, captures, baseline, names) {
         const current=".aoa-nav[aria-current]", picker=".workspace-picker", toggle=".aoa-sidebar__head .sidebar-toggle", account=".account-trigger";
         const resting=await style(current);
         await pointer(current); assert((await style(current)).bg===resting.bg,"selected row must keep its paint on hover");
-        assert(await page.evaluate(() => document.querySelectorAll("aside.sidebar .aoa-nav--sub .aoa-dot").length >= 1),
-          "Waiting work shortcut must show an accent dot");
+        if (!baseline) {
+          const sidebarStructure = await page.evaluate(() => ({
+            topLabels: [...document.querySelectorAll("aside.sidebar .aoa-sidebar__items .aoa-nav:not(.aoa-nav--sub)")].map(el => el.getAttribute("aria-label")),
+            groupLabels: [...document.querySelectorAll("aside.sidebar .settings-group-label")].map(el => el.textContent),
+            allWorksSiblingSub: !!document.querySelector('aside.sidebar button[aria-label="全部工作"]')?.nextElementSibling?.classList.contains("sidebar-subtree"),
+            hasSubtree: !!document.querySelector("aside.sidebar .sidebar-subtree"),
+          }));
+          assert(!sidebarStructure.allWorksSiblingSub && sidebarStructure.hasSubtree &&
+            sidebarStructure.topLabels.slice(0, 3).join(",") === "对话,全部工作,工作流" &&
+            sidebarStructure.groupLabels.includes("渠道"),
+            "Sidebar splits core nav from channels with subtree guide and clean All Works row: " + JSON.stringify(sidebarStructure));
+        }
         await snapshot("selected",width,theme);
         await page.focus(toggle);
         await page.keyboard.press("Enter");
@@ -533,15 +543,19 @@ async function walk(origin, captures, baseline, names) {
             "Footer account menu must offer Settings, My Authorizations, and Sign out: " + JSON.stringify(accountItems));
           await page.keyboard.press("Escape");
           const navGaps = await page.evaluate(() => {
-            const groups = [...document.querySelectorAll('aside.sidebar .aoa-sidebar__items > .directory-group')];
+            const core = [
+              document.querySelector('aside.sidebar button[aria-label="对话"]'),
+              document.querySelector('aside.sidebar button[aria-label="全部工作"]'),
+              document.querySelector('aside.sidebar button[aria-label="工作流"]'),
+            ].filter(Boolean);
             const collapsedGaps = [];
-            for (let i = 0; i < groups.length - 1; i++) {
-              if (groups[i].querySelector('.aoa-nav--sub, .directory-notice')) continue;
-              collapsedGaps.push(Math.round(groups[i + 1].getBoundingClientRect().top - groups[i].getBoundingClientRect().bottom));
+            for (let i = 0; i < core.length - 1; i++) {
+              if (core[i].nextElementSibling?.classList.contains("sidebar-subtree")) continue;
+              collapsedGaps.push(Math.round(core[i + 1].getBoundingClientRect().top - core[i].getBoundingClientRect().bottom));
             }
             return collapsedGaps;
           });
-          assert(navGaps.every(gap => gap >= 0 && gap <= 4), "Collapsed top-level nav rows must keep tight uniform spacing: " + JSON.stringify(navGaps));
+          assert(navGaps.length > 0 && navGaps.every(gap => gap >= 0 && gap <= 4), "Collapsed top-level nav rows must keep tight uniform spacing: " + JSON.stringify(navGaps));
         }
       }
       await page.goto(origin + "/a/acme?review=invite#invite=" + "f".repeat(64));
@@ -594,20 +608,21 @@ async function walk(origin, captures, baseline, names) {
         assert(await page.evaluate(() => !document.querySelector("main .aoa-rows__head") && !document.querySelector("main").textContent.includes("当前网页私聊 ·")), "Work scope must follow the data");
         if (!phone) {
           await page.waitForSelector('.aoa-sidebar [data-nav-count]');
-          const badge = await page.evaluate(() => {
+          const worksChrome = await page.evaluate(() => {
             const el = document.querySelector(".aoa-sidebar [data-nav-count]");
             const style = getComputedStyle(el);
-            const shortcuts = [...document.querySelectorAll(".aoa-sidebar .directory-group:nth-of-type(2) .aoa-nav--sub")]
-              .map(node => node.textContent.trim());
+            const tabs = document.querySelector('main [aria-label="工作筛选"]')?.getBoundingClientRect();
+            const source = document.querySelector('main .aoa-tabs-bar button[aria-label="按来源筛选"]')?.getBoundingClientRect();
             return {
               text: el.textContent,
               accent: style.backgroundColor !== "rgba(0, 0, 0, 0)",
               needs: el.classList.contains("aoa-badge--needs"),
-              shortcuts,
+              inlineSource: Boolean(tabs && source && Math.abs((tabs.top + tabs.height / 2) - (source.top + source.height / 2)) <= 6 && source.left >= tabs.right),
+              hasStackedSegment: !!document.querySelector('main .aoa-seg'),
             };
           });
-          assert(badge.text === "3" && badge.accent && badge.needs && badge.shortcuts.includes("把结果同步到发布协作群"),
-            "Use the viewer's verified accent waiting badge and real cross-place sidebar shortcuts: " + JSON.stringify(badge));
+          assert(worksChrome.text === "3" && worksChrome.accent && worksChrome.needs && worksChrome.inlineSource && !worksChrome.hasStackedSegment,
+            "Use the viewer's verified accent waiting badge and inline source filter on the tab row: " + JSON.stringify(worksChrome));
           const row = "main a.template-list-row:first-of-type";
           const rest = await style(row);
           await pointer(row);

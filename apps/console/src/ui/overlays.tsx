@@ -46,10 +46,12 @@ export function Dialog({
   );
 }
 export function Menu({
+  label,
   trigger,
   items,
   selected,
 }: {
+  label?: string;
   selected?: string;
   trigger: ReactElement;
   items: { label: string; onSelect: () => void }[];
@@ -59,7 +61,7 @@ export function Menu({
       <DropdownMenu.Trigger asChild>{trigger}</DropdownMenu.Trigger>
       <DropdownMenu.Portal>
         <OverlaySurface>
-          <DropdownMenu.Content align="end" sideOffset={4} className="aoa-menu">
+          <DropdownMenu.Content align="end" sideOffset={4} aria-label={label} className="aoa-menu">
             {selected !== undefined ? (
               <DropdownMenu.RadioGroup value={selected}>
                 {items.map((item) => (
