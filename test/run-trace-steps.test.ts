@@ -63,11 +63,12 @@ it.runIf(env.RUN_OUTCOMES === "record")("keeps refused, failed and undeclared ca
   expect(stored).not.toMatch(/not_a_declared_tool|secretish/);
 });
 
-it.runIf(env.RUN_OUTCOMES === "record")("ends a model step left open by a vanished attempt when the run goes on and delivers", async () => {
+/** A turn whose Worker went away while its first model request was open, as a fresh object finds it. */
+async function vanished(tenant: string) {
   installFakeModel();
-  const tenant = "trace-resume", email = "trace-resume@gmail.com";
+  const email = tenant + "@gmail.com";
   const grant = await invite(tenant, email);
-  const owner = await member("trace-resume-owner", email);
+  const owner = await member(tenant + "-owner", email);
   await request("web/invitations/accept", { invite: grant }, owner);
   const root = "web/agents/" + tenant;
   const post = await request(root + "/messages", { id: crypto.randomUUID(), text: "Hello?" }, owner);
@@ -95,6 +96,11 @@ it.runIf(env.RUN_OUTCOMES === "record")("ends a model step left open by a vanish
   const left = await runInDurableObject(again, (_b, state) =>
     state.storage.sql.exec("SELECT count(*) AS n FROM spans WHERE stage='assistant' AND status='active'").one().n);
   expect(left).toBe(1);
+  return { root, turn, owner, again };
+}
+
+it.runIf(env.RUN_OUTCOMES === "record")("ends a model step left open by a vanished attempt when the run goes on and delivers", async () => {
+  const { root, turn, owner, again } = await vanished("trace-resume");
   await runInDurableObject(again, (_b, state) => void state.storage.sql.exec("UPDATE runs SET retry_at=0 WHERE status='running'"));
   await wake(again);
   vi.unstubAllGlobals();
@@ -108,4 +114,18 @@ it.runIf(env.RUN_OUTCOMES === "record")("ends a model step left open by a vanish
     ["思考", "done", null],
     ["发出回复", "done", "渠道已接收"],
   ]);
+});
+
+it.runIf(env.RUN_OUTCOMES === "record")("ends a model step left open by a vanished attempt when the turn is stopped before the run goes on", async () => {
+  const { root, turn, owner, again } = await vanished("trace-stopped");
+  vi.unstubAllGlobals();
+  const query = "?" + new URLSearchParams({ scope: turn.scope });
+  const open = (await (await request(root + "/runs/" + turn.turn_id + query, undefined, owner)).json()) as Panel & { revision: number };
+  expect((await request(root + "/runs/" + turn.turn_id + "/stop" + query, { expected_revision: open.revision }, owner)).status).toBe(200);
+  await wake(again);
+  const panel = (await (await request(root + "/runs/" + turn.turn_id + query, undefined, owner)).json()) as Panel & { outcome: string };
+  expect(panel.outcome).toBe("stopped");
+  const readable = panel.steps.filter((s) => !s.detail_hidden);
+  expect(readable.filter((s) => s.state === "active")).toEqual([]);
+  expect(readable.map((s) => [s.title, s.summary])).toEqual([["思考", "中断了，结果不明"]]);
 });

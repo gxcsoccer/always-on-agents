@@ -33,6 +33,9 @@ const schema = [
     PRIMARY KEY(trace_id,span_id), UNIQUE(turn_id,attempt_key))`,
   `CREATE INDEX IF NOT EXISTS spans_turn ON spans(turn_id,started_at)`,
 ];
+/** Steps opened by this object and not yet closed: per storage handle, so a fresh object after a
+ * restart starts with none, and anything still open in storage then belongs to a vanished attempt. */
+const liveSteps = new WeakMap<SqlStorage, Set<string>>();
 const hexId = () => crypto.randomUUID().replaceAll("-", "");
 
 const webSession = privateSessionKey("web", {});
@@ -105,7 +108,9 @@ export function purgeTurnRecords(db: SqlStorage, before: number, now: number) {
 export class TurnRuns {
   constructor(private db: SqlStorage) {
     for (const sql of schema) db.exec(sql);
+    if (!liveSteps.has(db)) liveSteps.set(db, new Set());
   }
+  private get live() { return liveSteps.get(this.db)!; }
   get(id: string) { return this.db.exec<Turn>("SELECT * FROM turn_runs WHERE id=?", id).toArray()[0]; }
   authority(row: Pick<Turn,"authority"|"input_ref">, scope: Scope): TurnAuthority {
     const stored: TurnAuthority = JSON.parse(row.authority);
@@ -143,6 +148,7 @@ export class TurnRuns {
     if (!updatedWait && !canTransition(row.outcome,to,row.checkpoint ?? undefined,reason)) return false;
     this.db.exec("UPDATE turn_runs SET outcome=?,reason=?,subject=?,revision=revision+1,decided=?,checkpoint=?,deadline=?,ended=? WHERE id=? AND revision=?",
       to,reason,storedSubject,Date.now(),to === "paused" || to === "unknown" ? row.outcome : null,deadline,openOutcome(to) ? null : Date.now(),id,row.revision);
+    if (!openOutcome(to)) this.endVanished(id, Date.now());
     return true;
   }
   merge(member: string, canonical: string) {
@@ -191,6 +197,7 @@ export class TurnRuns {
     if (!row.root_trace) this.db.exec("UPDATE turn_runs SET root_trace=? WHERE id=?",trace,id);
     this.db.exec(`INSERT OR IGNORE INTO spans(trace_id,span_id,turn_id,attempt_key,stage,name,kind,operation,started_at,status,attributes)
       VALUES(?,?,?,?,'assistant',?,?,?,?,'active',?)`,trace,hexId().slice(0,16),id,key,step.name,step.kind,step.operation,step.started,JSON.stringify(step.attributes));
+    this.live.add(key);
   }
   /** Steps this run left open when its Worker went away: their result is not known, and they end here. */
   abandon(run: string, at: number) {
@@ -200,13 +207,23 @@ export class TurnRuns {
       WHERE turn_id=? AND stage='assistant' AND status='active' AND (attempt_key LIKE ? OR attempt_key LIKE ?)`,
       at,JSON.stringify({"aoa.disposition":"interrupted"}),id,"model:"+run+":%","tool:"+run+":%");
   }
+  /** When a turn ends, its steps still open in storage that no attempt here is waiting on end as
+   * interrupted; a step a live attempt is waiting on is closed by that attempt, as observed. */
+  private endVanished(turn: string, at: number) {
+    const open = this.db.exec<{attempt_key:string}>("SELECT attempt_key FROM spans WHERE turn_id=? AND stage='assistant' AND status='active'",turn).toArray();
+    for (const {attempt_key} of open) if (!this.live.has(attempt_key))
+      this.db.exec(`UPDATE spans SET duration_ms=MAX(0,?-started_at),status='done',attributes=json_patch(attributes,?)
+        WHERE turn_id=? AND attempt_key=? AND status='active'`,at,JSON.stringify({"aoa.disposition":"interrupted"}),turn,attempt_key);
+  }
   /** Removes a step that another record already shows (a reply shown by its delivery). */
   drop(run: string, key: string) {
+    this.live.delete(key);
     const id = this.from("run",run);
     if (id) this.db.exec("DELETE FROM spans WHERE turn_id=? AND attempt_key=? AND stage='assistant'",id,key);
   }
   /** Closes a step opened by begin(), once: a later close of the same attempt changes nothing. */
   close(run: string, key: string, at: number, outcome: {problem?: boolean; error?: string; attributes?: Record<string, string | number>} = {}) {
+    this.live.delete(key);
     const id = this.from("run",run);
     if (!id) return;
     this.db.exec(`UPDATE spans SET duration_ms=MAX(0,?-started_at),status=?,error_type=?,attributes=json_patch(attributes,?)
