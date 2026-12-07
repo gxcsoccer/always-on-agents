@@ -1,8 +1,8 @@
 import { ownedBy, type ViewerIdentity } from "../person-identity";
 import type { Entry } from "../connectors/declarations";
 import { privateSessionKey, type InboundEvent, type Scope } from "../events";
-import { AOA_DISPOSITION, stepWords } from "../trace-names";
-import { canTransition, openOutcome, outcomeReasons, type ReasonCode, type AttemptReceipt, type PanelStep, type RunOutcome, type RunPanel, type Stage, type TurnAuthority } from "../run-panel";
+import { AOA_DISPOSITION, AOA_NEXT, GEN_AI, nextWords, stepWords } from "../trace-names";
+import { canTransition, openOutcome, outcomeReasons, type ReasonCode, type AttemptReceipt, type PanelStep, type StepDetail, type RunOutcome, type RunPanel, type Stage, type TurnAuthority } from "../run-panel";
 
 type Turn = {
   id: string; outcome: RunOutcome; reason: ReasonCode; revision: number; started: number; decided: number;
@@ -32,7 +32,14 @@ const schema = [
     object_refs TEXT NOT NULL DEFAULT '[]', receipt TEXT, channel TEXT,
     PRIMARY KEY(trace_id,span_id), UNIQUE(turn_id,attempt_key))`,
   `CREATE INDEX IF NOT EXISTS spans_turn ON spans(turn_id,started_at)`,
+  // What went into and came out of a step, for its technical view. Kept as long as the turn.
+  `CREATE TABLE IF NOT EXISTS span_content (
+    turn_id TEXT NOT NULL REFERENCES turn_runs(id) ON DELETE CASCADE, attempt_key TEXT NOT NULL,
+    part TEXT NOT NULL, body TEXT NOT NULL, truncated INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(turn_id,attempt_key,part))`,
 ];
+/** One part of one step is kept up to this many characters: a whole conversation sent to the model fits. */
+const CONTENT_LIMIT = 400_000;
 /** Steps opened by this object and not yet closed: per storage handle, so a fresh object after a
  * restart starts with none, and anything still open in storage then belongs to a vanished attempt. */
 const liveSteps = new WeakMap<SqlStorage, Set<string>>();
@@ -207,6 +214,35 @@ export class TurnRuns {
       WHERE turn_id=? AND stage='assistant' AND status='active' AND (attempt_key LIKE ? OR attempt_key LIKE ?)`,
       at,JSON.stringify({"aoa.disposition":"interrupted"}),id,"model:"+run+":%","tool:"+run+":%");
   }
+  /** Keeps what went into ("input") or came out of ("output") a step of this run. */
+  keep(run: string, key: string, part: "input" | "output", value: unknown) {
+    const id = this.from("run",run);
+    if (!id) return;
+    const text = typeof value === "string" ? value : JSON.stringify(value) ?? "";
+    this.db.exec("INSERT OR REPLACE INTO span_content(turn_id,attempt_key,part,body,truncated) VALUES(?,?,?,?,?)",
+      id,key,part,text.slice(0,CONTENT_LIMIT),Number(text.length > CONTENT_LIMIT));
+  }
+  /** Each step's technical detail, by span: model and tokens from its attributes, and its kept content. */
+  details(turn: string): Map<string, StepDetail> {
+    const result = new Map<string, StepDetail>();
+    const rows = this.db.exec<{span_id:string;attributes:string;part:string|null;body:string|null;truncated:number|null}>(
+      `SELECT s.span_id,s.attributes,c.part,c.body,c.truncated FROM spans s
+       LEFT JOIN span_content c ON c.turn_id=s.turn_id AND c.attempt_key=s.attempt_key
+       WHERE s.turn_id=? AND s.stage='assistant'`,turn).toArray();
+    for (const row of rows) {
+      const detail = result.get(row.span_id) ?? (() => {
+        const a = JSON.parse(row.attributes || "{}") as Record<string, unknown>, d: StepDetail = {};
+        if (typeof a[GEN_AI.model] === "string") d.model = a[GEN_AI.model] as string;
+        if (typeof a[GEN_AI.inputTokens] === "number") d.input_tokens = a[GEN_AI.inputTokens] as number;
+        if (typeof a[GEN_AI.outputTokens] === "number") d.output_tokens = a[GEN_AI.outputTokens] as number;
+        return d;
+      })();
+      if (row.part === "input" || row.part === "output") detail[row.part] = row.body ?? "";
+      if (row.truncated) detail.truncated = true;
+      result.set(row.span_id, detail);
+    }
+    return result;
+  }
   /** When a turn ends, its steps still open in storage that no attempt here is waiting on end as
    * interrupted; a step a live attempt is waiting on is closed by that attempt, as observed. */
   private endVanished(turn: string, at: number) {
@@ -219,7 +255,10 @@ export class TurnRuns {
   drop(run: string, key: string) {
     this.live.delete(key);
     const id = this.from("run",run);
-    if (id) this.db.exec("DELETE FROM spans WHERE turn_id=? AND attempt_key=? AND stage='assistant'",id,key);
+    if (id) {
+      this.db.exec("DELETE FROM spans WHERE turn_id=? AND attempt_key=? AND stage='assistant'",id,key);
+      this.db.exec("DELETE FROM span_content WHERE turn_id=? AND attempt_key=?",id,key);
+    }
   }
   /** Closes a step opened by begin(), once: a later close of the same attempt changes nothing. */
   close(run: string, key: string, at: number, outcome: {problem?: boolean; error?: string; attributes?: Record<string, string | number>} = {}) {
@@ -390,6 +429,10 @@ const DISPOSITION_WORDS: Record<string,string> = {refused:"没有照做",failed:
 function stepSummary(s: Span): string | null {
   if (s.operation === "send") return s.receipt ? RECEIPT_WORDS[s.receipt] ?? null : s.status === "active" ? "正在发送" : null;
   if (s.status === "active") return "进行中";
+  const attributes = JSON.parse(s.attributes || "{}") as Record<string,unknown>;
+  if (s.operation === GEN_AI.chat && attributes[AOA_DISPOSITION] === "done") {
+    try { return nextWords(JSON.parse(String(attributes[AOA_NEXT]))); } catch { return null; }
+  }
   const disposition = (JSON.parse(s.attributes || "{}") as Record<string,unknown>)[AOA_DISPOSITION];
   if (typeof disposition === "string" && DISPOSITION_WORDS[disposition]) return DISPOSITION_WORDS[disposition];
   return s.status === "problem" ? "没有成功" : null;

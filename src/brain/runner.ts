@@ -1,4 +1,4 @@
-import { AOA_DISPOSITION, GEN_AI, UNKNOWN_TOOL, chatSpanName, toolAttempt, toolDisposition, toolSpanName } from "../trace-names";
+import { AOA_DISPOSITION, AOA_NEXT, GEN_AI, UNKNOWN_TOOL, chatSpanName, toolAttempt, toolDisposition, toolSpanName } from "../trace-names";
 import { githubChangeProbe, prepareGithubTriggers, skipGithubProbe, triggerMode } from "../connectors/github-trigger-dispatch";
 import { driveBrainRun, danglingCalls } from "./run-loop";
 import { compareTrigger, probeTurn, turnBudget } from "../connector-triggers";
@@ -723,8 +723,10 @@ export class Runner {
         const declared = turns ? (this.#toolsFor(runId).some((each) => each.name === call.name) ? call.name : UNKNOWN_TOOL) : UNKNOWN_TOOL;
         const attempt = turns ? toolAttempt(runId, String(call.call_id)) : "";
         turns?.begin(runId, attempt, { name: toolSpanName(declared), operation: GEN_AI.executeTool, kind: "internal", started: Date.now(), attributes: { [GEN_AI.tool]: declared } });
+        turns?.keep(runId, attempt, "input", { tool: call.name, arguments: call.arguments });
         const output = this.mayUse(runId, call.name) ? await executeTool(this.#b.tools.for(run), call) : JSON.stringify({ error: READ_OUTSIDE });
         if (turns) {
+          turns.keep(runId, attempt, "output", output);
           const disposition = toolDisposition(output);
           turns.close(runId, attempt, Date.now(), { problem: disposition === "failed" || disposition === "refused", attributes: { [AOA_DISPOSITION]: disposition } });
           // A reply that went out is shown by its delivery; one that did not keeps its own step.
@@ -883,6 +885,7 @@ export class Runner {
       // A step a previous attempt of this run left open ended without an answer that was seen.
       this.#s.turns?.abandon(runId, modelStarted);
       this.#s.turns?.begin(runId, modelAttempt, { name: chatSpanName(model), operation: GEN_AI.chat, kind: "client", started: modelStarted, attributes: { [GEN_AI.model]: model } });
+      this.#s.turns?.keep(runId, modelAttempt, "input", { instructions, input, tools: offered.map((tool) => tool.name) });
       try {
         response = await this.#b.respond({
           baseUrl: this.#b.env.OPENAI_BASE_URL,
@@ -894,12 +897,14 @@ export class Runner {
         });
       } catch (err) {
         this.#s.turns?.close(runId, modelAttempt, Date.now(), { problem: true, error: err instanceof Error ? err.name : "error", attributes: { [AOA_DISPOSITION]: "failed" } });
+        this.#s.turns?.keep(runId, modelAttempt, "output", { error: err instanceof Error ? err.message.slice(0, 2_000) : String(err).slice(0, 2_000) });
         await release();
         return this.#retryLater(runId, err);
       }
       // The call was made: what it spent is counted, here and for the tenant, even if the run is no longer this object's.
       const trueUp = () => this.#b.registry().adjustUsage(this.#s.scope().tenant, response.usage.total_tokens - MODEL_CALL_RESERVE, reservedOn).catch(() => undefined);
       const used = { [GEN_AI.inputTokens]: response.usage.input_tokens, [GEN_AI.outputTokens]: response.usage.output_tokens };
+      this.#s.turns?.keep(runId, modelAttempt, "output", response.output);
       if (!this.#stillActive(runId)) {
         // The call reached the provider: its step stays, marked as not used.
         this.#s.turns?.close(runId, modelAttempt, Date.now(), { attributes: { ...used, [AOA_DISPOSITION]: "discarded" } });
@@ -916,7 +921,10 @@ export class Runner {
           runId,
         );
         this.#s.setMeta(`tokens:${today()}`, String(this.tokensToday() + response.usage.total_tokens));
-        this.#s.turns?.close(runId, modelAttempt, Date.now(), { attributes: { ...used, [AOA_DISPOSITION]: "done" } });
+        // What the call chose next, by declared tool names only, for the step's one-line summary.
+        const declared = new Set(offered.map((tool) => tool.name));
+        const next = response.output.flatMap((item) => item.type === "function_call" ? [declared.has(item.name) ? item.name : UNKNOWN_TOOL] : []);
+        this.#s.turns?.close(runId, modelAttempt, Date.now(), { attributes: { ...used, [AOA_DISPOSITION]: "done", [AOA_NEXT]: JSON.stringify(next) } });
       });
       // After the commit: if this is lost the tenant is under-counted by one call, never blocked.
       await trueUp();

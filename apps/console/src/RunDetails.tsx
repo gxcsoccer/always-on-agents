@@ -1,5 +1,5 @@
 import { useContext, useEffect, useRef, useState } from "react";
-import type { AttemptReceipt, PanelStep, Stage } from "../../../src/run-panel";
+import type { AttemptReceipt, PanelStep, Stage, StepDetail } from "../../../src/run-panel";
 import { api, ApiError } from "./api";
 import { useWorkDetail, useWorkFeed } from "./WorkFeed";
 import { Action, Button, DetailPanel, Dialog, Disclosure, RecordRow, StatusWord } from "./ui";
@@ -72,6 +72,7 @@ export function RunDetails({
   const scope = "?scope=" + encodeURIComponent(target.scope);
   const { data: panel, error, refresh } = useWorkFeed<RunPanel>(url + scope, onExpired);
   const [technical, setTechnical] = useState(false);
+  const details = useStepDetails(technical ? panel?.technical_detail?.ref : undefined, panel?.revision, onExpired);
   const [stopping, setStopping] = useState(false);
   const [submitted, setSubmitted] = useState<RunPanel>();
   const [notice, setNotice] = useState("");
@@ -175,10 +176,12 @@ export function RunDetails({
           <RecordRow time={visible.ended_at === visible.started_at ? undefined : elapsed(visible, now)}>处理记录</RecordRow>
           {visible.repository && <RecordRow><code>{visible.repository}</code></RecordRow>}
           {visible.root_trace_id && <RecordRow>Trace ID · <code>{visible.root_trace_id}</code></RecordRow>}
-          {visible.steps.map(step => <RecordRow key={step.trace_id + "/" + step.span_id}
-            time={step.duration_ms !== null && step.duration_ms > 0 ? duration(step.duration_ms) : undefined}>
-            {stepLabel(step)} {step.title !== stepLabel(step) && <code>{step.title}</code>} · <code>{step.span_id}</code>
-          </RecordRow>)}
+          {visible.steps.map(step => <div key={step.trace_id + "/" + step.span_id}>
+            <RecordRow time={step.duration_ms !== null && step.duration_ms > 0 ? duration(step.duration_ms) : undefined}>
+              {stepLabel(step)} {step.title !== stepLabel(step) && <code>{step.title}</code>} · <code>{step.span_id}</code>
+            </RecordRow>
+            {details?.[step.span_id] && <StepContent detail={details[step.span_id]} />}
+          </div>)}
           {visible.deliveries.map((d, i) => <div key={d.outbound_ref}>
             <RecordRow>{visible.deliveries.length > 1 && "回复 " + (i + 1) + " · "}{receiptText(d.receipt, channels)}</RecordRow>
             {d.attempts.length > 1 && <Disclosure label={d.attempts.length + " 次投递"}>
@@ -225,4 +228,33 @@ export function WorkReceipt({ agent, id, close, openWork, onExpired, returnTarge
       {technical && <section ref={revealTechnical} className="detail-technical" aria-label="技术细节"><TraceView spans={work.trace ?? []} /></section>}
     </>}
   </DetailPanel>;
+}
+
+/** The technical view's per-step detail: read only while the view is open, and again when the turn changes. */
+function useStepDetails(ref: string | undefined, revision: number | undefined, onExpired: () => void) {
+  const [details, setDetails] = useState<Record<string, StepDetail>>();
+  useEffect(() => {
+    if (!ref || !ref.startsWith("/v1/web/")) return setDetails(undefined);
+    const controller = new AbortController();
+    api<{ steps: PanelStep[] }>(ref.slice("/v1/web/".length), undefined, controller.signal)
+      .then(read => setDetails(Object.fromEntries(read.steps.flatMap(step => step.detail ? [[step.span_id, step.detail]] : []))))
+      .catch(e => { if (!controller.signal.aborted && e instanceof ApiError && e.status === 401) onExpired(); });
+    return () => controller.abort();
+  }, [ref, revision, onExpired]);
+  return details;
+}
+
+function pretty(body: string) {
+  try { return JSON.stringify(JSON.parse(body), null, 2); } catch { return body; }
+}
+
+function StepContent({ detail }: { detail: StepDetail }) {
+  const tokens = detail.input_tokens !== undefined || detail.output_tokens !== undefined
+    ? "输入 " + (detail.input_tokens ?? 0) + " · 输出 " + (detail.output_tokens ?? 0) + " token" : undefined;
+  return <div className="evidence">
+    {(detail.model || tokens) && <p className="detail-note">{[detail.model && <code key="m">{detail.model}</code>, tokens].filter(Boolean).flatMap((part, i) => i ? [" · ", part] : [part])}</p>}
+    {detail.input !== undefined && <Disclosure label="输入"><pre>{pretty(detail.input)}</pre></Disclosure>}
+    {detail.output !== undefined && <Disclosure label="输出"><pre>{pretty(detail.output)}</pre></Disclosure>}
+    {detail.truncated && <p className="detail-note">内容过长，只保留了前一部分。</p>}
+  </div>;
 }

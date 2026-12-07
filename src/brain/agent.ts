@@ -1052,7 +1052,8 @@ export class BrainAgent extends DurableObject<Env> {
     return { audience:member ? audience : {entry:viewer.entry}, detailed:member && owner, canControl:ownStop || (admin && inputs.length>0), ownStop, attribution, inputs };
   }
 
-  async readTurnPanel(id: string, viewer: ConnectorViewer, technicalRef?: string) {
+  /** `withDetail`: for the technical view, each step also carries what went into and came out of it. */
+  async readTurnPanel(id: string, viewer: ConnectorViewer, technicalRef?: string, withDetail = false) {
     const access = await this.#turnAccess(id, viewer);
     const turns = this.#store.turns;
     const record = turns?.get(id);
@@ -1075,7 +1076,17 @@ export class BrainAgent extends DurableObject<Env> {
           webSessionKey,
           webSessionKey,
         ).length > 0;
-      if (!hasWebWork) panel.technical_detail = { ref: technicalRef };
+      if (!hasWebWork) {
+        panel.technical_detail = { ref: technicalRef };
+        // Only where the technical view is offered: to the person whose request this turn answers.
+        if (withDetail) {
+          const details = turns.details(record.id);
+          for (const step of panel.steps) {
+            const detail = details.get(step.span_id);
+            if (detail) step.detail = detail;
+          }
+        }
+      }
     }
     return panel;
   }

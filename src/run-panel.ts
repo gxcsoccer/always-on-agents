@@ -32,7 +32,10 @@ export type PanelStep = {
   trace_id: string; span_id: string; stage: Stage; state: "done" | "active" | "problem";
   duration_ms: number | null; detail_hidden: boolean; evidence: Evidence[];
   title: string; summary: string | null; started_at: number; ended_at: number | null; output_ref?: string;
+  /** Technical view only: the model, its token counts, and what went into and came out of the step. */
+  detail?: StepDetail;
 };
+export type StepDetail = { model?: string; input_tokens?: number; output_tokens?: number; input?: string; output?: string; truncated?: boolean };
 /** Viewer-scoped display fields can be absent or hidden: subject, title, origin.label,
  * requested_by, repository, stopped_by and wait.on. A trimmed step may expose only its
  * operation title and an empty evidence list. Neither implies the underlying fact is absent. */

@@ -749,18 +749,33 @@ it.runIf(env.RUN_OUTCOMES === "record")(
       );
       turns.start(id, "accepted", "inbound", "receive", now);
       turns.end(id, "accepted", now);
+      // One model call, with what went into it and what came out.
+      turns.link("run", "run-1", id);
+      turns.begin("run-1", "model:run-1:0:1", { name: "chat test-model", operation: "chat", kind: "client", started: now, attributes: { "gen_ai.request.model": "test-model" } });
+      turns.keep("run-1", "model:run-1:0:1", "input", { input: [{ role: "user", content: "the asker's words" }] });
+      turns.keep("run-1", "model:run-1:0:1", "output", [{ type: "function_call", name: "send_message" }]);
+      turns.close("run-1", "model:run-1:0:1", now + 5, { attributes: { "gen_ai.usage.input_tokens": 10, "gen_ai.usage.output_tokens": 5, "aoa.disposition": "done", "aoa.next": JSON.stringify(["send_message"]) } });
       return id;
     });
     const path = "runs/" + id + "?scope=" + encodeURIComponent(scope);
     const summary = await request(path, webSeat);
     expect(summary.status, await summary.clone().text()).toBe(200);
-    const panel = await summary.json<{ technical_detail: { ref: string } }>();
+    const panel = await summary.clone().json<{ technical_detail: { ref: string }; steps: { title: string; summary: string | null }[] }>();
+    // The summary view names what the model chose, and carries none of the content.
+    expect(panel.steps.find((step) => step.title === "思考")).toMatchObject({ summary: "接着：发出回复" });
+    expect(await summary.text()).not.toContain("the asker's words");
     const ref = panel.technical_detail.ref.split("/agents/" + pilotTenant + "/")[1];
     const detail = await request(ref, webSeat);
     expect(detail.status).toBe(200);
     expect(await detail.json()).toMatchObject({
       turn_id: id,
-      steps: [expect.objectContaining({ stage: "inbound" })],
+      steps: [
+        expect.objectContaining({ stage: "inbound" }),
+        expect.objectContaining({ title: "思考", detail: {
+          model: "test-model", input_tokens: 10, output_tokens: 5,
+          input: expect.stringContaining("the asker's words"), output: expect.stringContaining("send_message"),
+        } }),
+      ],
     });
     expect((await request(ref, pilotPerson)).status).toBe(404);
     await runInDurableObject(brain, (_i, s) => {

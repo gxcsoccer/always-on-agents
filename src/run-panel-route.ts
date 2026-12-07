@@ -38,7 +38,7 @@ export async function runPanelRoute(request: Request, env: Env, agent: string, i
   const ref = detailOn
     ? prefix + "/agents/" + encodeURIComponent(agent) + "/runs/" + encodeURIComponent(id) + "/technical?scope=" + encodeURIComponent(scope)
     : undefined;
-  const panel = await brain.readTurnPanel(id,viewer,ref);
+  const panel = await brain.readTurnPanel(id,viewer,ref,technical);
   if (technical) {
     if (!panel?.technical_detail) return apiJson({error:"unavailable"},404);
     return apiJson({turn_id:panel.turn_id,scope,outcome:panel.outcome,reason_code:panel.reason_code,
