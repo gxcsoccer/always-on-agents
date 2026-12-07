@@ -77,6 +77,21 @@ it.runIf(env.RUN_OUTCOMES === "record")("exposes the admitted run id and scope i
   });
 });
 
+it.runIf(env.RUN_OUTCOMES === "record")("keeps the model step of a turn stopped while its model request was open", async () => {
+  const fixture = await webStopSession();
+  const id = fixture.accepted.run!.turn_id;
+  const path = fixture.root + "/runs/" + id + "?" + new URLSearchParams({ scope: fixture.scope });
+  const panel = async () => (await (await request(path, undefined, fixture.owner)).json()) as RunPanel;
+  await holdWebModel(fixture, async () => {
+    expect((await panel()).steps.filter(s => !s.detail_hidden)).toMatchObject([{ title: "思考", state: "active", summary: "进行中" }]);
+    const open = await panel();
+    expect((await request(fixture.root + "/runs/" + id + "/stop?" + new URLSearchParams({ scope: fixture.scope }), { expected_revision: open.revision }, fixture.owner)).status).toBe(200);
+  });
+  const final = await panel();
+  expect(final.outcome).toBe("stopped");
+  expect(final.steps.filter(s => !s.detail_hidden)).toMatchObject([{ title: "思考", state: "done", summary: "已停止，结果没有使用", duration_ms: expect.any(Number) }]);
+});
+
 it.runIf(env.RUN_OUTCOMES === "record").each(["originator", "agent admin"] as const)(
   "stops a live web turn as its %s and discards the late model output",
   async role => {

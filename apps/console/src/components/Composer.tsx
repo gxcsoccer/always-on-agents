@@ -5,6 +5,7 @@ import { IconButton } from "./IconButton";
 
 export function Composer({
   name,
+  context,
   inputId,
   quote,
   quoteId,
@@ -16,6 +17,7 @@ export function Composer({
   appearance,
 }: {
   name: string;
+  context?: string;
   inputId?: string;
   quote?: string;
   quoteId?: string;
@@ -125,7 +127,7 @@ export function Composer({
           }}
         />
         <div className={moon ? "aoa-composer__foot" : "send-row"}>
-          <small>{small ? "补充到这件工作" : `发给 ${name}`}</small>
+          <small>{small ? "补充到这件工作" : context ? `发给 ${name} · ${context}` : `发给 ${name}`}</small>
           <IconButton className="aoa-send" type="submit" label="发送" disabled={!draft.trim() || busy}>
             <WorkbenchIcon name="send" />
           </IconButton>

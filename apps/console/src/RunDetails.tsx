@@ -72,6 +72,19 @@ export function RunDetails({
   const scope = "?scope=" + encodeURIComponent(target.scope);
   const { data: panel, error, refresh } = useWorkFeed<RunPanel>(url + scope, onExpired);
   const [technical, setTechnical] = useState(false);
+  const [copiedTrace, setCopiedTrace] = useState(false);
+  const copyTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(copyTimer.current), []);
+  async function copyTrace(traceId: string) {
+    try {
+      await navigator.clipboard.writeText(traceId);
+      setCopiedTrace(true);
+      clearTimeout(copyTimer.current);
+      copyTimer.current = setTimeout(() => setCopiedTrace(false), 2000);
+    } catch {
+      setNotice("无法自动复制，请手动选择 Trace ID。");
+    }
+  }
   const [stopping, setStopping] = useState(false);
   const [submitted, setSubmitted] = useState<RunPanel>();
   const [notice, setNotice] = useState("");
@@ -123,7 +136,36 @@ export function RunDetails({
   const title = waiting && who ? "等" + who + (visible?.outcome === "waiting_grant" ? "授权" : "确认") : conclusion?.label;
   const attention = waiting ? (wait?.ref === "self" ? "wait" : undefined) :
     visible?.outcome === "partial" || visible?.outcome === "incomplete" ? "unsure" : conclusion?.level;
-  const steps = visible?.steps.filter(step => !["receive", "send", "process work"].includes(step.title) || (!step.detail_hidden && step.summary));
+  const steps = visible?.steps.filter(
+    step =>
+      step.title !== "receive" &&
+      (step.title !== "send" ||
+        (step.state === "problem" && !step.detail_hidden && Boolean(step.summary))) &&
+      (step.title !== "process work" ||
+        step.state !== "done" ||
+        (step.duration_ms !== null && step.duration_ms > 0) ||
+        (!step.detail_hidden && Boolean(step.summary))),
+  );
+  const deliveries = visible?.deliveries.filter(
+    delivery => delivery.receipt && delivery.receipt.state !== "refused",
+  ) ?? [];
+  const directAnswer = Boolean(
+    visible &&
+      !steps?.length &&
+      deliveries.length &&
+      visible.ended_at !== null &&
+      visible.ended_at > visible.started_at,
+  );
+  const footerMeta = visible
+    ? [
+        visible.repository,
+        visible.ended_at !== null && visible.ended_at > visible.started_at
+          ? "耗时 " + duration(visible.ended_at - visible.started_at)
+          : undefined,
+      ]
+        .filter(Boolean)
+        .join(" · ")
+    : "";
   const actor = displayName(visible?.requested_by ?? null);
   const origin = visible?.origin?.kind;
   const requester = actor ?? (askedHere && origin === "chat" ? "你" : undefined);
@@ -135,7 +177,12 @@ export function RunDetails({
     <DetailPanel onClose={close} context={context} returnTarget={returnTarget} escapeScope={escapeScope}
       headline={error ? "暂时无法读取详情" : visible ? <StatusWord level={attention}>{title}</StatusWord> : "正在读取详情…"}
       summary={failedSend && visible?.reason_code === "channel_refused" ? "这一轮结束时，回复仍未送达。" : visible && conclusion?.outcome}
-      footer={visible && <Action aria-expanded={technical} onClick={() => setTechnical(value => !value)}>技术细节</Action>}
+      footer={visible && <>
+        {footerMeta && <span>{footerMeta}</span>}
+        <Action aria-expanded={technical} onClick={() => setTechnical(value => !value)}>
+          {technical ? "收起技术细节" : "技术细节"}
+        </Action>
+      </>}
     >
       {error && <Button onClick={refresh}>重试</Button>}
       {notice && <p role="status">{notice}</p>}
@@ -157,8 +204,8 @@ export function RunDetails({
             <Button onClick={() => openMerged({turn_id:visible.merged_into!, scope:target.scope})}>查看合并后的处理</Button>}
         </div>
         <div className="detail-records">
-          {first && <RecordRow time={dateTime(visible.started_at)}>{first}</RecordRow>}
-          {steps?.map(step => <RecordRow key={step.trace_id + "/" + step.span_id}
+          {first && <RecordRow fitTime time={dateTime(visible.started_at)}>{first}</RecordRow>}
+          {steps?.map(step => <RecordRow fitTime key={step.trace_id + "/" + step.span_id}
             level={step.state === "problem" ? "fail" : step.state === "active" && waiting && wait?.ref === "self" ? "wait" : undefined}
             time={step.duration_ms !== null && step.duration_ms > 0 ? duration(step.duration_ms) : undefined}>
             {stepLabel(step)}
@@ -166,6 +213,26 @@ export function RunDetails({
             {!step.detail_hidden && step.evidence.map((e, index) =>
               <small key={index} className="detail-evidence">{e.kind === "repository" ? <code>{e.label}</code> : e.label}{e.kind === "count" && " " + e.value + (e.total === undefined ? "" : "/" + e.total)}</small>)}
           </RecordRow>)}
+          {directAnswer && visible.ended_at !== null && (
+            <RecordRow fitTime time={duration(visible.ended_at - visible.started_at)}>处理请求</RecordRow>
+          )}
+          {deliveries.map((delivery, index) => {
+            const receipt = delivery.receipt!;
+            const channel = receipt.channel === "unknown" ? null : channels[receipt.channel];
+            return (
+              <RecordRow
+                fitTime
+                key={delivery.outbound_ref}
+                level={receipt.state === "unconfirmed" ? "unsure" : undefined}
+                time={dateTime(receipt.at)}
+              >
+                {deliveries.length > 1 ? "发出回复 " + (index + 1) : "发出回复"}
+                <small className="detail-reason">
+                  {[channel, receiptWords[receipt.state]].filter(Boolean).join(" · ")}
+                </small>
+              </RecordRow>
+            );
+          })}
           {failedSend && <RecordRow level="fail">{failedChannel ? "向" + failedChannel + "发送回复" : "发送本轮回复"}
             {visible.reason_code === "channel_refused" && <small className="detail-reason">渠道拒绝接收</small>}
           </RecordRow>}
@@ -174,13 +241,28 @@ export function RunDetails({
         {technical && <section ref={revealTechnical} className="detail-technical" aria-label="技术细节">
           <RecordRow time={visible.ended_at === visible.started_at ? undefined : elapsed(visible, now)}>处理记录</RecordRow>
           {visible.repository && <RecordRow><code>{visible.repository}</code></RecordRow>}
-          {visible.root_trace_id && <RecordRow>Trace ID · <code>{visible.root_trace_id}</code></RecordRow>}
+          {visible.root_trace_id && (
+            <RecordRow
+              fitTime
+              time={
+                <Action
+                  type="button"
+                  aria-label="复制 Trace ID"
+                  onClick={() => void copyTrace(visible.root_trace_id!)}
+                >
+                  {copiedTrace ? "已复制" : "复制"}
+                </Action>
+              }
+            >
+              Trace ID · <code>{visible.root_trace_id}</code>
+            </RecordRow>
+          )}
           {visible.steps.map(step => <RecordRow key={step.trace_id + "/" + step.span_id}
             time={step.duration_ms !== null && step.duration_ms > 0 ? duration(step.duration_ms) : undefined}>
             {stepLabel(step)} {step.title !== stepLabel(step) && <code>{step.title}</code>} · <code>{step.span_id}</code>
           </RecordRow>)}
           {visible.deliveries.map((d, i) => <div key={d.outbound_ref}>
-            <RecordRow>{visible.deliveries.length > 1 && "回复 " + (i + 1) + " · "}{receiptText(d.receipt, channels)}</RecordRow>
+            <RecordRow>{visible.deliveries.length > 1 && "发出回复 " + (i + 1) + " · "}{receiptText(d.receipt, channels)}</RecordRow>
             {d.attempts.length > 1 && <Disclosure label={d.attempts.length + " 次投递"}>
               {d.attempts.map((a, j) => <p key={a.attempt_ref}>第 {j + 1} 次 · {receiptText(a.receipt, channels)}</p>)}
             </Disclosure>}
@@ -212,15 +294,19 @@ export function WorkReceipt({ agent, id, close, openWork, onExpired, returnTarge
   return <DetailPanel returnTarget={returnTarget} escapeScope={escapeScope} context={work?.title} onClose={close}
     headline={status === 404 ? "找不到这件工作" : error ? "暂时无法读取详情" : work ? <StatusWord level={attentionFor(work)}>{work.state}</StatusWord> : "正在读取详情…"}
     summary={work?.decision?.question}
-    footer={work && <Action aria-expanded={technical} onClick={() => setTechnical(value => !value)}>技术细节</Action>}>
+    footer={work && (
+      <Action aria-expanded={technical} onClick={() => setTechnical(value => !value)}>
+        {technical ? "收起技术细节" : "技术细节"}
+      </Action>
+    )}>
     {error && status !== 404 && <Button onClick={refresh}>重试</Button>}
     {work && <>
       {work.needsMe && <Button onClick={() => openWork(id)}>去确认</Button>}
       <div className="detail-records">
-        {work.request && <RecordRow time={work.createdAt === undefined ? undefined : dateTime(work.createdAt)}>
+        {work.request && <RecordRow fitTime time={work.createdAt === undefined ? undefined : dateTime(work.createdAt)}>
           {work.author && work.author + " · "}{work.request}
         </RecordRow>}
-        {work.steps.map(step => <RecordRow key={step.id} time={dateTime(step.at)}>{step.summary || step.text || step.label}</RecordRow>)}
+        {work.steps.map(step => <RecordRow fitTime key={step.id} time={dateTime(step.at)}>{step.summary || step.text || step.label}</RecordRow>)}
       </div>
       {technical && <section ref={revealTechnical} className="detail-technical" aria-label="技术细节"><TraceView spans={work.trace ?? []} /></section>}
     </>}

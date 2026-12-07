@@ -238,7 +238,9 @@ export async function groupConversation(
 
 function reference(s: BrainStore, key: string | null, realm: string): WebRunReference | null {
   if (!key || !s.turns) return null;
-  const id = s.turns.from("outbox", key);
+  // A run's own reply is kept with the run that wrote it; only a message sent outside a run is linked by its key.
+  const run = s.rows<{ run_id: string | null }>("SELECT run_id FROM outbox WHERE idem=?", key)[0]?.run_id;
+  const id = s.turns.from("outbox", key) ?? (run ? s.turns.from("run", run) : undefined);
   const turn = id && s.turns.get(id);
   if (!turn) return null;
   const authority = s.turns.authority(turn, s.scope());

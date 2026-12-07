@@ -31,7 +31,14 @@ export function WorkspaceToolbar({
         {navigation}
         {leading}
       </div>
-      <Title id="workspace-title">
+      <Title
+        id="workspace-title"
+        style={
+          locationOnly
+            ? { color: "var(--aoa-secondary)", font: "var(--aoa-type-label)" }
+            : undefined
+        }
+      >
         {title}
       </Title>
       {context && <span className="toolbar-context">{context}</span>}

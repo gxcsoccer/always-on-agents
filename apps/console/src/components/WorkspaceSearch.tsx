@@ -2,9 +2,9 @@ import { useEffect, useState } from "react";
 import type { Page, PlaceSearch, WorkSummary as DirectoryWork } from "../../../../src/channel-directory-types";
 import { api, ApiError } from "../api";
 import { placePath, useDirectoryPage } from "../PlaceDirectory";
-import { CommandPalette, IconButton, TextLink, type CommandGroup } from "../ui";
-import { IconBrandGithub, IconFolder, IconMessages, IconSearch, IconWebhook, IconWorld } from "../ui/icons";
-import { usesCommandKey, workspaceRooms, type Agent, type WorkspaceRoom } from "../workspace";
+import { Action, CommandPalette, Glyph, IconButton, TextLink, type CommandGroup } from "../ui";
+import { IconBrandGithub, IconFolder, IconLock, IconMessages, IconSearch, IconSettings, IconUser, IconUsers, IconWebhook, IconWorld } from "../ui/icons";
+import { canManageAgent, usesCommandKey, workspaceRooms, type Agent, type WorkspaceRoom } from "../workspace";
 import type { WorkCapability } from "../use-missing-work-capability";
 import type { WorkSummary } from "../work";
 
@@ -111,6 +111,27 @@ export function WorkspaceSearch({ agent, viewer, rooms, works, open, change, rea
       (item.title + " " + item.detail).normalize("NFC").toLocaleLowerCase().includes(typed));
     resultNote = hit ? "只找了最近的工作，更早的可以去全部工作里找。" : "最近的工作里没有找到，可以去全部工作里继续找。";
   } else if (typed && (places.status || places.data?.incomplete)) resultNote = "部分会话暂时无法加载。";
+  const settingsItems: CommandGroup["items"] = typed
+    ? [
+        { id: base + "/settings", title: "工作台设置", detail: "设置", icon: IconSettings },
+        { id: base + "/settings/github", title: "GitHub 渠道设置", detail: "设置", icon: IconBrandGithub },
+        ...(canManageAgent(agent)
+          ? agent.chat_channels
+              .filter(channel => channel.linking === "oauth")
+              .map(channel => ({
+                id: base + "/settings/channels/" + encodeURIComponent(channel.id),
+                title: channel.display_name + "渠道设置",
+                detail: "设置",
+                icon: IconMessages,
+              }))
+          : []),
+        ...(canManageAgent(agent)
+          ? [{ id: base + "/settings/members", title: "成员管理", detail: "设置", icon: IconUsers }]
+          : []),
+        { id: base + "/settings/authorizations", title: "我的授权", detail: "设置", icon: IconLock },
+        { id: base + "/settings/account", title: "账号设置", detail: "设置", icon: IconUser },
+      ]
+    : [];
   const status = pending ? "正在查找…" : readStatus;
   const commandKey = usesCommandKey();
   return (
@@ -118,11 +139,21 @@ export function WorkspaceSearch({ agent, viewer, rooms, works, open, change, rea
       if (!value) setQuery("");
       change?.(value);
     }} onQueryChange={setQuery} readStatus={status} resultNote={resultNote}
-      trigger={<IconButton label="搜索会话和工作" icon={IconSearch} aria-keyshortcuts={commandKey ? "Meta+K" : "Control+K"}
-        side={compact ? "right" : "bottom"} shortcut={commandKey ? "⌘K" : "Ctrl+K"} />}
+      trigger={compact ? (
+        <IconButton label="搜索会话和工作" icon={IconSearch} aria-keyshortcuts={commandKey ? "Meta+K" : "Control+K"}
+          side="right" shortcut={commandKey ? "⌘K" : "Ctrl+K"} />
+      ) : (
+        <Action type="button" className="sidebar-search-bar" aria-label="搜索会话和工作"
+          aria-keyshortcuts={commandKey ? "Meta+K" : "Control+K"}>
+          <Glyph icon={IconSearch} />
+          <span>搜索</span>
+          <kbd>{commandKey ? "⌘K" : "Ctrl+K"}</kbd>
+        </Action>
+      )}
       groups={[
         {label:"会话", recentLabel:"最近会话", items:unique(candidates)},
         {label:"工作", recentLabel:"最近工作", items:typed ? unique([...privateWorks, ...directoryWorks]) : privateWorks.slice(0, 3)},
+        {label:"设置", recentLabel:"设置", items:settingsItems},
       ]} empty="暂无最近会话或工作。" noMatch="没有匹配的会话或工作。" onSelect={navigate}
       footer={text => {
         const q = new URLSearchParams({ q: text.trim() });

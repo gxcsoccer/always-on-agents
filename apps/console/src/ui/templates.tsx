@@ -19,13 +19,13 @@ type PageProps = {
   contentClassName?: string;
 };
 
-function PageContent({ children, headline, summary, actions, tabs, beforeHead, contentClassName }: PageProps) {
+function PageContent({ children, headline, headingId, summary, actions, tabs, beforeHead, contentClassName }: PageProps & { headingId?: string }) {
   return (
     <div className={["template-content", contentClassName].filter(Boolean).join(" ")}>
       {beforeHead}
       {(headline || summary || actions) && (
         <header className="template-head">
-          {headline && <h1>{headline}</h1>}
+          {headline && <h1 id={headingId}>{headline}</h1>}
           {summary && <p>{summary}</p>}
           {actions}
         </header>
@@ -37,10 +37,13 @@ function PageContent({ children, headline, summary, actions, tabs, beforeHead, c
 }
 
 export function ListPage({ detail, toolbar, workspaceToolbar, ...props }: PageProps & { detail?: ReactNode; workspaceToolbar?: ReactNode; toolbar?: Omit<ComponentProps<typeof WorkspaceToolbar>, "title" | "list"> }) {
+  const headingId = useId();
   const shellHeader = toolbar && typeof props.headline === "string" ? <WorkspaceToolbar {...toolbar} list title={props.headline} /> : null;
+  const pageHeadline = shellHeader ? null : props.headline;
+  const labelledBy = shellHeader ? "workspace-title" : props["aria-labelledby"] ?? (pageHeadline ? headingId : undefined);
   const page = (
-    <section className="aoa template-page" data-template="list" aria-labelledby={shellHeader ? "workspace-title" : props["aria-labelledby"]}>
-      <PageContent {...props} headline={shellHeader ? null : props.headline} />
+    <section className="aoa template-page" data-template="list" aria-labelledby={labelledBy}>
+      <PageContent {...props} headline={pageHeadline} headingId={pageHeadline ? headingId : undefined} />
     </section>
   );
   if (workspaceToolbar) return (
@@ -53,9 +56,11 @@ export function ListPage({ detail, toolbar, workspaceToolbar, ...props }: PagePr
 }
 
 export function FormPage(props: PageProps) {
+  const headingId = useId();
+  const labelledBy = props["aria-labelledby"] ?? (props.headline ? headingId : undefined);
   return (
-    <section className="aoa template-page" data-template="form" aria-labelledby={props["aria-labelledby"]}>
-      <PageContent {...props} />
+    <section className="aoa template-page" data-template="form" aria-labelledby={labelledBy}>
+      <PageContent {...props} headingId={props.headline ? headingId : undefined} />
     </section>
   );
 }
@@ -171,7 +176,7 @@ export function DetailPanel({
   const content = (
     <>
       <div className="template-detail-bar">
-        <span id={id + "-label"} ref={titleElement} tabIndex={focusTitle ? -1 : undefined}>
+        <span id={id + "-label"} ref={titleElement} tabIndex={focusTitle ? -1 : undefined} data-focus-target="">
           详情
           {context && <small className="detail-context">{context}</small>}
         </span>
@@ -185,7 +190,7 @@ export function DetailPanel({
           <WorkbenchIcon name="close" />
         </IconButton>
       </div>
-      <div className="template-detail-body" ref={panelBody} tabIndex={-1} aria-labelledby={headline ? id : undefined}>
+      <div className="template-detail-body" ref={panelBody} tabIndex={-1} data-focus-target="" aria-labelledby={headline ? id : undefined}>
         {headline && (
           <header className="template-head">
             <h2 id={id}>{headline}</h2>

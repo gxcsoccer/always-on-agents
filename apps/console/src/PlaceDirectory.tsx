@@ -5,7 +5,7 @@ import type { BindingsPage, Place, PlacesPage } from "../../../src/channel-direc
 import { WorkspaceToolbar } from "./components/WorkspaceToolbar";
 import { api, ApiError } from "./api";
 import { workflowListStatus } from "./workflow-display";
-import { Button, ListRow, Panel } from "./ui";
+import { Button, ListRow } from "./ui";
 
 export const placeKinds: Record<Place["channel"], string> = {
   feishu_group: "飞书群",
@@ -320,42 +320,54 @@ export function PlaceView({
           </>
         ) : (
           <>
-            <p className="place-history">这里暂未展示这个会话的历史消息。</p>
-            {empty ? <section aria-label="此处的工作流">
+            <p className="place-history">
+              {place?.channel === "github"
+                ? "这里暂未展示这个仓库的动态记录。"
+                : place?.channel === "webhook"
+                  ? "这里暂未展示这个来源的事件记录。"
+                  : "这里暂未展示这个会话的历史消息。"}
+            </p>
+            <section aria-label="此处的工作流">
               <div className="aoa-section"><h2>此处的工作流</h2></div>
-              <p className="place-history">{cursor ? "本页没有可见的工作流。" : "这里还没有可见的工作流。"}</p>
-              {cursor && <Action onClick={() => setCursor("")}>返回第一页</Action>}
-            </section> : <Panel title="此处的工作流">
-              {read.status ? (
-                <p>
-                  <span role="alert">{read.status === 404 ? "此页已不可用。" : "暂时无法读取工作流。"}</span>
-                  {read.status !== 404 && <> <DirectoryRetry read={read} /></>}
-                </p>
-              ) : !data ? (
-                <p role="status">正在读取工作流…</p>
+              {empty ? (
+                <>
+                  <p className="place-history">{cursor ? "本页没有可见的工作流。" : "这里还没有可见的工作流。"}</p>
+                  {cursor && <Action onClick={() => setCursor("")}>返回第一页</Action>}
+                </>
               ) : (
                 <>
-                  {data.items.map(item => {
-                    const ref = item.kind === "timer" ? item.detailRef : item.id;
-                    const href = ref ? "/a/" + encodeURIComponent(agent) + "/workflows/" + encodeURIComponent(ref) : undefined;
-                    const status = workflowListStatus(item);
-                    return <ListRow key={JSON.stringify([item.kind, item.id])}
-                      title={item.name} note={item.kind === "timer" ? "定时" : "事件触发"}
-                      status={status.text} attention={status.attention} href={href}
-                      onOpen={href && navigate ? () => navigate(href) : undefined} />;
-                  })}
-                  {data.incomplete && (
+                  {read.status ? (
                     <p>
-                      部分工作流暂时无法确认。 <DirectoryRetry read={read} />
+                      <span role="alert">{read.status === 404 ? "此页已不可用。" : "暂时无法读取工作流。"}</span>
+                      {read.status !== 404 && <> <DirectoryRetry read={read} /></>}
                     </p>
+                  ) : !data ? (
+                    <p role="status">正在读取工作流…</p>
+                  ) : (
+                    <div className="work-list-rows">
+                      {data.items.map(item => {
+                        const ref = item.kind === "timer" ? item.detailRef : item.id;
+                        const href = ref ? "/a/" + encodeURIComponent(agent) + "/workflows/" + encodeURIComponent(ref) : undefined;
+                        const status = workflowListStatus(item);
+                        return <ListRow key={JSON.stringify([item.kind, item.id])}
+                          title={item.name} note={item.kind === "timer" ? "定时" : "事件触发"}
+                          status={status.text} attention={status.attention} href={href}
+                          onOpen={href && navigate ? () => navigate(href) : undefined} />;
+                      })}
+                      {data.incomplete && (
+                        <p>
+                          部分工作流暂时无法确认。 <DirectoryRetry read={read} />
+                        </p>
+                      )}
+                    </div>
+                  )}
+                  {cursor && <Action onClick={() => setCursor("")}>返回第一页</Action>}
+                  {data?.nextCursor && (
+                    <Action onClick={() => setCursor(data.nextCursor!)}>下一页工作流 ›</Action>
                   )}
                 </>
               )}
-              {cursor && <Action onClick={() => setCursor("")}>返回第一页</Action>}
-              {data?.nextCursor && (
-                <Action onClick={() => setCursor(data.nextCursor!)}>下一页工作流 ›</Action>
-              )}
-            </Panel>}
+            </section>
           </>
         )}
       </section>
