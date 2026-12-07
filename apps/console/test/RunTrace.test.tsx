@@ -170,6 +170,9 @@ it("says there are no technical details when the round offers none", async () =>
     expect(host.querySelector(".trace-empty")?.textContent).toBe("这一轮没有可看的技术细节。");
     expect(host.querySelector(".trace-row")).toBeNull();
     expect(host.querySelector(".trace-panes, .trace-pane, .trace-tabs, [role='tab'], .trace-status")).toBeNull();
+    // Copying the link still says so, in the bar.
+    await act(async () => [...host.querySelectorAll("button")].find((b) => b.textContent === "复制链接")!.click());
+    expect(host.querySelector(".trace-bar-top [role='status']")?.textContent).toBe("链接已复制。");
   } finally {
     await done();
   }

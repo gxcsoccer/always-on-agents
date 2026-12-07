@@ -83,3 +83,41 @@ it.runIf(env.RUN_OUTCOMES === "record")("keeps a group turn's technical view beh
   if (panel.status === 200) expect(await panel.json()).not.toHaveProperty("technical_detail");
   expect((await request("runs/" + id + "/technical?scope=" + encodeURIComponent(scope), owner)).status).toBe(404);
 });
+
+it.runIf(env.RUN_OUTCOMES === "record")("gives a removed former owner no technical view of their old private turn", async () => {
+  const request = await setup();
+  const scope = tenant + ":user:" + owner.subject;
+  const id = await turn(scope, owner);
+  const ref = "runs/" + id + "/technical?scope=" + encodeURIComponent(scope);
+  const detail = await (await request(ref, owner)).json<{ steps: { span_id: string; title: string }[] }>();
+  const span = detail.steps.find((step) => step.title === "思考")!.span_id;
+  const part = () => request(ref + "&" + new URLSearchParams({ span, part: "input", offset: "0" }), owner);
+  expect((await part()).status).toBe(200);
+  // Removed from the tenant: the conversation is still theirs by name, but they are no longer a member here.
+  await runInDurableObject(reg, (_i, s) => s.storage.sql.exec("DELETE FROM web_members WHERE tenant=? AND sub='s-owner'", tenant));
+  expect((await request(ref, owner)).status).toBe(404);
+  expect((await part()).status).toBe(404);
+});
+
+it.runIf(env.RUN_OUTCOMES === "record")("does not open a Feishu private turn to a web viewer through a linked Feishu identity", async () => {
+  // Through the route, a server credential's viewer carries no link; a web session's can. So this is asked of the Brain directly,
+  // with the link a web session would carry. In a private conversation the Brain does not take a link as ownership at all
+  // (links extend group views only), so neither the DM's own person nor anyone else reaches its technical view from the web.
+  const realm = JSON.stringify(["cli_own_trace", "org"]);
+  const person = { issuer: "feishu", realm, subject: "ou_dm_person" };
+  const stranger = { issuer: "feishu", realm, subject: "ou_someone_else" };
+  const scope = tenant + ":user:" + person.subject;
+  const id = await turn(scope, person);
+  const brain = env.BRAIN.getByName(scope);
+  const ref = "/v1/agents/" + tenant + "/runs/" + id + "/technical?scope=" + encodeURIComponent(scope);
+  const span = await runInDurableObject(brain, (_i, s) =>
+    s.storage.sql.exec<{ id: string }>("SELECT span_id AS id FROM spans WHERE turn_id=? AND operation='chat' LIMIT 1", id).one().id);
+  // The step and its kept input are there to be read.
+  expect(await runInDurableObject(brain, (_i, s) => new TurnRuns(s.storage.sql).part(id, span, "input", 0))).toMatchObject({ text: expect.stringContaining("my own words") });
+  for (const linked of [person, stranger]) {
+    const viewer = { tenant, entry: owner, linked: { entry: linked, generation: 1 }, role: "member" as const };
+    const panel = await brain.readTurnPanel(id, viewer, ref, true);
+    expect(panel?.technical_detail).toBeUndefined();
+    expect(await brain.readStepPart(id, viewer, ref, span, "input", 0)).toBeNull();
+  }
+});
