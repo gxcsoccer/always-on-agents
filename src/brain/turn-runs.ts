@@ -1,6 +1,7 @@
 import { ownedBy, type ViewerIdentity } from "../person-identity";
 import type { Entry } from "../connectors/declarations";
 import { privateSessionKey, type InboundEvent, type Scope } from "../events";
+import { AOA_DISPOSITION, stepWords } from "../trace-names";
 import { canTransition, openOutcome, outcomeReasons, type ReasonCode, type AttemptReceipt, type PanelStep, type RunOutcome, type RunPanel, type Stage, type TurnAuthority } from "../run-panel";
 
 type Turn = {
@@ -11,7 +12,7 @@ type Turn = {
 type Span = {
   trace_id: string; span_id: string; stage: Stage; operation: string; started_at: number;
   duration_ms: number | null; status: "active" | "done" | "problem"; outbound_id: string | null;
-  receipt: AttemptReceipt["state"] | null; channel: string | null;
+  receipt: AttemptReceipt["state"] | null; channel: string | null; name: string; attributes: string;
 };
 const schema = [
   `CREATE TABLE IF NOT EXISTS turn_runs (
@@ -32,6 +33,9 @@ const schema = [
     PRIMARY KEY(trace_id,span_id), UNIQUE(turn_id,attempt_key))`,
   `CREATE INDEX IF NOT EXISTS spans_turn ON spans(turn_id,started_at)`,
 ];
+/** Steps opened by this object and not yet closed: per storage handle, so a fresh object after a
+ * restart starts with none, and anything still open in storage then belongs to a vanished attempt. */
+const liveSteps = new WeakMap<SqlStorage, Set<string>>();
 const hexId = () => crypto.randomUUID().replaceAll("-", "");
 
 const webSession = privateSessionKey("web", {});
@@ -104,7 +108,9 @@ export function purgeTurnRecords(db: SqlStorage, before: number, now: number) {
 export class TurnRuns {
   constructor(private db: SqlStorage) {
     for (const sql of schema) db.exec(sql);
+    if (!liveSteps.has(db)) liveSteps.set(db, new Set());
   }
+  private get live() { return liveSteps.get(this.db)!; }
   get(id: string) { return this.db.exec<Turn>("SELECT * FROM turn_runs WHERE id=?", id).toArray()[0]; }
   authority(row: Pick<Turn,"authority"|"input_ref">, scope: Scope): TurnAuthority {
     const stored: TurnAuthority = JSON.parse(row.authority);
@@ -142,6 +148,7 @@ export class TurnRuns {
     if (!updatedWait && !canTransition(row.outcome,to,row.checkpoint ?? undefined,reason)) return false;
     this.db.exec("UPDATE turn_runs SET outcome=?,reason=?,subject=?,revision=revision+1,decided=?,checkpoint=?,deadline=?,ended=? WHERE id=? AND revision=?",
       to,reason,storedSubject,Date.now(),to === "paused" || to === "unknown" ? row.outcome : null,deadline,openOutcome(to) ? null : Date.now(),id,row.revision);
+    if (!openOutcome(to)) this.endVanished(id, Date.now());
     return true;
   }
   merge(member: string, canonical: string) {
@@ -178,6 +185,50 @@ export class TurnRuns {
     this.db.exec(`INSERT OR IGNORE INTO spans(trace_id,span_id,turn_id,attempt_key,stage,name,kind,operation,started_at,status,outbound_id)
       VALUES(?,?,?,?,?,?,?,?,?,'active',?)`,trace,hexId().slice(0,16),id,key,stage,operation,
       stage === "receipt" ? "producer" : stage === "inbound" ? "consumer" : "internal",operation,at,outbound ?? null);
+  }
+  /** A step inside the assistant's work: a model call or a tool call, opened before it starts so that a
+   * step cut short still leaves its evidence. Only names, counts and dispositions are kept here; what was
+   * said and returned stays in the transcript under its own rules. */
+  begin(run: string, key: string, step: {name: string; operation: string; kind: "client" | "internal"; started: number; attributes: Record<string, string | number>}) {
+    const id = this.from("run",run);
+    const row = id ? this.get(id) : undefined;
+    if (!id || !row) return;
+    const trace = row.root_trace ?? hexId();
+    if (!row.root_trace) this.db.exec("UPDATE turn_runs SET root_trace=? WHERE id=?",trace,id);
+    this.db.exec(`INSERT OR IGNORE INTO spans(trace_id,span_id,turn_id,attempt_key,stage,name,kind,operation,started_at,status,attributes)
+      VALUES(?,?,?,?,'assistant',?,?,?,?,'active',?)`,trace,hexId().slice(0,16),id,key,step.name,step.kind,step.operation,step.started,JSON.stringify(step.attributes));
+    this.live.add(key);
+  }
+  /** Steps this run left open when its Worker went away: their result is not known, and they end here. */
+  abandon(run: string, at: number) {
+    const id = this.from("run",run);
+    if (!id) return;
+    this.db.exec(`UPDATE spans SET duration_ms=MAX(0,?-started_at),status='done',attributes=json_patch(attributes,?)
+      WHERE turn_id=? AND stage='assistant' AND status='active' AND (attempt_key LIKE ? OR attempt_key LIKE ?)`,
+      at,JSON.stringify({"aoa.disposition":"interrupted"}),id,"model:"+run+":%","tool:"+run+":%");
+  }
+  /** When a turn ends, its steps still open in storage that no attempt here is waiting on end as
+   * interrupted; a step a live attempt is waiting on is closed by that attempt, as observed. */
+  private endVanished(turn: string, at: number) {
+    const open = this.db.exec<{attempt_key:string}>("SELECT attempt_key FROM spans WHERE turn_id=? AND stage='assistant' AND status='active'",turn).toArray();
+    for (const {attempt_key} of open) if (!this.live.has(attempt_key))
+      this.db.exec(`UPDATE spans SET duration_ms=MAX(0,?-started_at),status='done',attributes=json_patch(attributes,?)
+        WHERE turn_id=? AND attempt_key=? AND status='active'`,at,JSON.stringify({"aoa.disposition":"interrupted"}),turn,attempt_key);
+  }
+  /** Removes a step that another record already shows (a reply shown by its delivery). */
+  drop(run: string, key: string) {
+    this.live.delete(key);
+    const id = this.from("run",run);
+    if (id) this.db.exec("DELETE FROM spans WHERE turn_id=? AND attempt_key=? AND stage='assistant'",id,key);
+  }
+  /** Closes a step opened by begin(), once: a later close of the same attempt changes nothing. */
+  close(run: string, key: string, at: number, outcome: {problem?: boolean; error?: string; attributes?: Record<string, string | number>} = {}) {
+    this.live.delete(key);
+    const id = this.from("run",run);
+    if (!id) return;
+    this.db.exec(`UPDATE spans SET duration_ms=MAX(0,?-started_at),status=?,error_type=?,attributes=json_patch(attributes,?)
+      WHERE turn_id=? AND attempt_key=? AND status='active'`,at,outcome.problem ? "problem" : "done",outcome.error ?? null,
+      JSON.stringify(outcome.attributes ?? {}),id,key);
   }
   end(id: string, key: string, at: number, problem = false, receipt: AttemptReceipt["state"] | null = null) {
     this.db.exec(`UPDATE spans SET duration_ms=MAX(0,?-started_at),status=?,receipt=? WHERE turn_id=? AND attempt_key=?
@@ -293,6 +344,8 @@ export class TurnRuns {
     }
   }
   panel(turn: Turn, detailed: boolean, canStop: boolean, viewer: ViewerIdentity, repository: string | null = null): RunPanel {
+    // A finished turn's step whose attempt went away with its object, after the turn ended, ends here: as of the end.
+    if (!openOutcome(turn.outcome)) this.endVanished(turn.id, turn.decided);
     const spans = this.db.exec<Span>("SELECT * FROM spans WHERE turn_id=? ORDER BY started_at,rowid",turn.id).toArray();
     const deliveries = new Map<string,RunPanel["deliveries"][number]>();
     const steps: PanelStep[] = [];
@@ -307,9 +360,10 @@ export class TurnRuns {
         if (receipt) delivery.receipt = receipt;
         deliveries.set(s.outbound_id,delivery);
       }
-      // v1 operations are fixed vocabulary. No source text, resource labels or provider receipt is exposed.
+      // Titles and summaries are fixed vocabulary. No source text, resource labels or provider receipt is exposed.
+      const words = stepWords(s.operation, JSON.parse(s.attributes || "{}"));
       if (detailed) steps.push({trace_id:s.trace_id,span_id:s.span_id,stage:s.stage,state:s.status,
-        title:s.operation,summary:null,detail_hidden:true,evidence:[],started_at:s.started_at,
+        title:words ?? s.operation,summary:words ? stepSummary(s) : null,detail_hidden:!words,evidence:[],started_at:s.started_at,
         ended_at:s.duration_ms === null ? null : s.started_at+s.duration_ms,duration_ms:s.duration_ms});
     }
     const who: Entry | null = turn.subject ? JSON.parse(turn.subject) : null;
@@ -329,4 +383,14 @@ export class TurnRuns {
       not_reached:turn.outcome === "no_change" ? ["assistant","executor","receipt"] : [],can:{stop:canStop && openOutcome(turn.outcome)},
       deliveries:[...deliveries.values()],steps};
   }
+}
+
+const RECEIPT_WORDS: Record<string,string> = {accepted:"渠道已接收",refused:"渠道拒绝了这条回复",unconfirmed:"还不确定渠道是否收到"};
+const DISPOSITION_WORDS: Record<string,string> = {refused:"没有照做",failed:"没有成功",deferred:"推迟到稍后",discarded:"已停止，结果没有使用",interrupted:"中断了，结果不明"};
+function stepSummary(s: Span): string | null {
+  if (s.operation === "send") return s.receipt ? RECEIPT_WORDS[s.receipt] ?? null : s.status === "active" ? "正在发送" : null;
+  if (s.status === "active") return "进行中";
+  const disposition = (JSON.parse(s.attributes || "{}") as Record<string,unknown>)[AOA_DISPOSITION];
+  if (typeof disposition === "string" && DISPOSITION_WORDS[disposition]) return DISPOSITION_WORDS[disposition];
+  return s.status === "problem" ? "没有成功" : null;
 }
