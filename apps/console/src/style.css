@@ -198,12 +198,6 @@ small,
 :root[data-pointer-input] :is(.menu-trigger, .menu [role="menuitem"], .sidebar-toggle):focus-visible {
   outline: none;
 }
-.nav-count {
-  margin-inline-start: auto;
-  color: var(--aoa-secondary);
-  font: var(--aoa-type-count);
-  font-variant-numeric: tabular-nums;
-}
 .account-avatar {
   width: 22px;
   height: 22px;

@@ -522,3 +522,51 @@ it("leads with a calm conclusion on a verified healthy page and filters sources 
   expect(host.querySelector("h1")?.textContent).toBe("查看最近的工作");
   expect(host.textContent).not.toContain("本页其他来源仍有记录");
 });
+
+it("exposes top cross-place sidebarWorks with needsMe items prioritized first", async () => {
+  const waitingRepo = {
+    ...groupWork,
+    id: "e".repeat(32),
+    place: { id: "repo", channel: "github", name: "acme/click" },
+    source: "github",
+    title: "待你批准发布 PR",
+    outcome: "waiting_confirmation",
+    status: "waiting",
+    needsMe: true,
+    run: { scope: "repo", turn_id: "e".repeat(32) },
+  };
+  fetcher.mockResolvedValue(Response.json({ items: [groupWork, waitingRepo] }));
+  let captured: ReturnType<typeof useWorkList>["sidebarWorks"];
+  function Probe() {
+    const { directory: workDirectory } = useMissingWorkCapabilities("sidebar-probe", "acme");
+    const list = useWorkList({
+      workDirectory,
+      agent: "acme",
+      capability: "available",
+      viewer: "sidebar-probe",
+      channels: [],
+      params: new URLSearchParams(),
+      page: 0,
+      legacy,
+      navigate,
+      expired,
+    });
+    captured = list.sidebarWorks;
+    return <>{list.content}</>;
+  }
+  await act(() => root.render(<Probe />));
+  expect(captured).toEqual([
+    {
+      id: JSON.stringify(["repo", "e".repeat(32)]),
+      title: "待你批准发布 PR",
+      href: "/a/acme/works?scope=repo&turn=" + "e".repeat(32),
+      needsMe: true,
+    },
+    {
+      id: JSON.stringify(["group", "c".repeat(32)]),
+      title: "发布通知",
+      href: "/a/acme/works?scope=test-group&turn=" + "c".repeat(32),
+      needsMe: false,
+    },
+  ]);
+});

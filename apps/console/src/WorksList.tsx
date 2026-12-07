@@ -31,6 +31,12 @@ type ListItem = {
   updatedAt: number;
   href?: string;
 };
+export type SidebarWork = {
+  id: string;
+  title: string;
+  href: string;
+  needsMe: boolean;
+};
 
 function legacyMatches(work: WorkSummary, filter: Filter) {
   if (filter === "all") return true;
@@ -316,7 +322,29 @@ export function useWorkList({
       ),
     };
   }
+  const sidebarWorks: SidebarWork[] | undefined =
+    !fallback && enabled && !loadingFilter && filter === "all" && !cursor && !term
+      ? visible
+          .filter((work) => !(checkingPrivate && work.place.channel === "web"))
+          .map((work) => {
+            const personal = work.place.channel === "web" && rows.find((row) => row.id === work.id);
+            const href = personal
+              ? base + "/" + encodeURIComponent(personal.id)
+              : work.run
+                ? listUrl(base, "all", 0, undefined, work.run)
+                : base;
+            return {
+              id: JSON.stringify([work.place.id, work.id]),
+              title: work.title,
+              href,
+              needsMe: personal ? personal.needsMe : Boolean(work.needsMe),
+            };
+          })
+          .sort((a, b) => Number(b.needsMe) - Number(a.needsMe))
+          .slice(0, 3)
+      : undefined;
   return {
+    sidebarWorks,
     headline: !enabled && !fallback ? null : term ? "查找工作 · " + searchText : headline,
     summary: "这里显示你有权查看的会话和运行记录。",
     detail: selectedRun && agent && (

@@ -52,7 +52,7 @@ import { useSidebarMenuFocus } from "./components/useSidebarMenuFocus";
 import { WorkspaceNavigation, WorkspaceToolbar } from "./components/WorkspaceToolbar";
 import { SidebarToggle } from "./components/SidebarToggle";
 import { IconButton } from "./components/IconButton";
-import { useWorkList } from "./WorksList";
+import { useWorkList, type SidebarWork } from "./WorksList";
 import { WorkView, useWorkFeed } from "./WorkFeed";
 import { type WorkSummary } from "./work";
 
@@ -532,7 +532,21 @@ export function App() {
   const workList = useWorkList({ workDirectory, agent: globalWorkList ? agent.id : undefined,
     capability: !workBadge ? "pending" : workBadge.unavailable ? "missing" : "available",
     viewer: viewer?.email, channels: agent?.chat_channels ?? [], params, page: listPage, legacy: feed, navigate, expired: refreshIdentity });
+  const workspaceIdentity = JSON.stringify([viewer?.email ?? "", agent?.id ?? ""]);
+  const [recentCrossWorks, setRecentCrossWorks] = useState<{ key: string; digest: string; items: SidebarWork[] }>();
+  const crossWorksDigest = workList.sidebarWorks ? JSON.stringify(workList.sidebarWorks) : "";
+  useEffect(() => {
+    if (!workList.sidebarWorks) return;
+    setRecentCrossWorks((prev) =>
+      prev?.key === workspaceIdentity && prev.digest === crossWorksDigest
+        ? prev
+        : { key: workspaceIdentity, digest: crossWorksDigest, items: workList.sidebarWorks! },
+    );
+  }, [workspaceIdentity, crossWorksDigest]);
   const works = feed.data?.works ?? [];
+  const sidebarWorks = recentCrossWorks?.key === workspaceIdentity && !workBadge?.unavailable
+    ? recentCrossWorks.items
+    : undefined;
   const badge = workBadge?.data;
   const waitingCount = badge && "count" in badge ? badge.count : badge && "atLeast" in badge ? "100+"
     : workBadge?.unavailable && !listPage && !feed.error ? works.filter(work => work.needsMe).length : 0;
@@ -637,10 +651,12 @@ export function App() {
       membersPage={membersPage}
       key={viewer.email + "/" + base}
       path={placeId ? placePath(base, undefined, placeId) : directoryRoute ? address : path.replace(/\/$/, "")}
+      activeHref={address}
       activeChannel={activeChannel}
       workDirectory={workDirectory}
       rooms={recentRooms}
       works={works}
+      sidebarWorks={sidebarWorks}
       recentChannels={recentChannels}
       directory={{ ...recent, data: recent.data && {
         items: [], incomplete: recent.data.incomplete, notices: recent.data.notices,

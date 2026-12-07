@@ -203,3 +203,31 @@ it("renders the footer personal account menu with Settings, My Authorizations, a
   await act(async () => items[2]!.click());
   expect(onLogout).toHaveBeenCalledTimes(1);
 });
+
+it("highlights waiting works with an accent badge and matching shortcut dot, prioritizing needsMe items", async () => {
+  const navigate = vi.fn();
+  const base = "/a/acme";
+  const sidebarWorks = [
+    { id: "w2", title: "只读检查 PR 影响", href: base + "/works?scope=feishu&turn=t2", needsMe: true },
+    { id: "w1", title: "哨兵测试", href: base + "/works/w1", needsMe: false },
+  ];
+  await act(async () => root.render(
+    <WorkspaceSidebar viewer={{ email: "owner@example.invalid", agents: [agent] }} agent={agent} area="works"
+      returnAddress={base} path={base + "/works"} activeHref={base + "/works?scope=feishu&turn=t2"} compact={false}
+      rooms={[]} waitingCount={1} works={[]} sidebarWorks={sidebarWorks}
+      directory={{ retry: vi.fn() }} openDirectory={vi.fn()} expand={vi.fn()} navigate={navigate} />,
+  ));
+  const badge = host.querySelector<HTMLElement>('[data-nav-count]')!;
+  expect(badge.textContent).toBe("1");
+  expect(badge.className).toContain("aoa-badge--needs");
+  const allWorks = host.querySelector<HTMLButtonElement>('[aria-label="全部工作"]')!;
+  expect(allWorks.getAttribute("aria-description")).toBe("有 1 件待你处理");
+  expect(allWorks.getAttribute("aria-current")).toBeNull();
+  const waitingRow = host.querySelector<HTMLButtonElement>('[aria-label="只读检查 PR 影响 · 待你处理"]')!;
+  expect(waitingRow.querySelector(".aoa-dot")).not.toBeNull();
+  expect(waitingRow.getAttribute("aria-current")).toBe("page");
+  const calmRow = host.querySelector<HTMLButtonElement>('[aria-label="哨兵测试"]')!;
+  expect(calmRow.querySelector(".aoa-dot")).toBeNull();
+  await act(async () => waitingRow.click());
+  expect(navigate).toHaveBeenCalledWith(base + "/works?scope=feishu&turn=t2");
+});

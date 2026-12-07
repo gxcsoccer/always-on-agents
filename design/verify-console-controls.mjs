@@ -504,6 +504,8 @@ async function walk(origin, captures, baseline, names) {
         const current=".aoa-nav[aria-current]", picker=".workspace-picker", toggle=".aoa-sidebar__head .sidebar-toggle", account=".account-trigger";
         const resting=await style(current);
         await pointer(current); assert((await style(current)).bg===resting.bg,"selected row must keep its paint on hover");
+        assert(await page.evaluate(() => document.querySelectorAll("aside.sidebar .aoa-nav--sub .aoa-dot").length >= 1),
+          "Waiting work shortcut must show an accent dot");
         await snapshot("selected",width,theme);
         await page.focus(toggle);
         await page.keyboard.press("Enter");
@@ -591,12 +593,21 @@ async function walk(origin, captures, baseline, names) {
         await page.waitForSelector('main h1:text-is("3 件事出了问题")');
         assert(await page.evaluate(() => !document.querySelector("main .aoa-rows__head") && !document.querySelector("main").textContent.includes("当前网页私聊 ·")), "Work scope must follow the data");
         if (!phone) {
-          await page.waitForSelector('.aoa-sidebar .nav-count');
+          await page.waitForSelector('.aoa-sidebar [data-nav-count]');
           const badge = await page.evaluate(() => {
-            const el = document.querySelector(".aoa-sidebar .nav-count");
-            return { text: el.textContent, neutral: getComputedStyle(el).backgroundColor === "rgba(0, 0, 0, 0)" };
+            const el = document.querySelector(".aoa-sidebar [data-nav-count]");
+            const style = getComputedStyle(el);
+            const shortcuts = [...document.querySelectorAll(".aoa-sidebar .directory-group:nth-of-type(2) .aoa-nav--sub")]
+              .map(node => node.textContent.trim());
+            return {
+              text: el.textContent,
+              accent: style.backgroundColor !== "rgba(0, 0, 0, 0)",
+              needs: el.classList.contains("aoa-badge--needs"),
+              shortcuts,
+            };
           });
-          assert(badge.text === "3" && badge.neutral, "Use the viewer's verified neutral decision count");
+          assert(badge.text === "3" && badge.accent && badge.needs && badge.shortcuts.includes("把结果同步到发布协作群"),
+            "Use the viewer's verified accent waiting badge and real cross-place sidebar shortcuts: " + JSON.stringify(badge));
           const row = "main a.template-list-row:first-of-type";
           const rest = await style(row);
           await pointer(row);

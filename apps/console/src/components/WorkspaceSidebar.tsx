@@ -33,6 +33,7 @@ import {
 import type { RecentPlaces } from "../../../../src/channel-directory-types";
 import type { WorkCapability } from "../use-missing-work-capability";
 import type { WorkSummary } from "../work";
+import type { SidebarWork } from "../WorksList";
 import { DirectoryNotice, DirectoryScope, type DirectoryRead } from "../PlaceDirectory";
 
 const ignoreExpiry = () => {};
@@ -47,8 +48,10 @@ export function WorkspaceSidebar({
   membersPage,
   rooms,
   path,
+  activeHref,
   waitingCount,
   works,
+  sidebarWorks,
   directory,
   recentChannels = [],
   activeChannel,
@@ -75,9 +78,11 @@ export function WorkspaceSidebar({
   membersPage?: boolean;
   rooms: WorkspaceRoom[];
   path: string;
+  activeHref?: string;
   waitingCount: number | "100+";
   localBadge?: boolean;
   works: WorkSummary[];
+  sidebarWorks?: SidebarWork[];
   directory: DirectoryRead;
   recentChannels?: RecentPlaces["channels"];
   activeChannel?: string;
@@ -324,36 +329,53 @@ export function WorkspaceSidebar({
           )}
         </div>
       )}
-      {agent && (
-        <div className="directory-group">
-          <SidebarRow
-            label="全部工作"
-            icon={IconFolder}
-            compact={compact}
-            current={path === base + "/works"}
-            onClick={() => navigate(base + "/works")}
-            hint={!!waitingCount ? badgeLabel : undefined}
-            end={
-              !!waitingCount && (
-                <span className="nav-count" data-nav-count aria-hidden="true">{waitingCount}</span>
-              )
-            }
-          />
-          {works.slice(0, 3).map((work) => {
-            const href = base + "/works/" + encodeURIComponent(work.id);
-            return (
+      {agent && (() => {
+        const shortcuts: SidebarWork[] = sidebarWorks ?? [...works]
+          .sort((a, b) => Number(b.needsMe) - Number(a.needsMe))
+          .slice(0, 3)
+          .map((work) => ({
+            id: work.id,
+            title: work.title,
+            href: base + "/works/" + encodeURIComponent(work.id),
+            needsMe: work.needsMe,
+          }));
+        const isShortcutCurrent = (href: string) =>
+          href.includes("?") ? activeHref === href : path === href;
+        const shortcutActive = shortcuts.some((work) => isShortcutCurrent(work.href));
+        return (
+          <div className="directory-group">
+            <SidebarRow
+              label="全部工作"
+              icon={IconFolder}
+              compact={compact}
+              current={path === base + "/works" && !shortcutActive}
+              onClick={() => navigate(base + "/works")}
+              hint={!!waitingCount ? badgeLabel : undefined}
+              end={
+                !!waitingCount && (
+                  <Tooltip side="right" disabled={compact} label={badgeLabel}>
+                    <span className="aoa-badge aoa-badge--needs" data-nav-count aria-hidden="true">
+                      {waitingCount}
+                    </span>
+                  </Tooltip>
+                )
+              }
+            />
+            {shortcuts.map((work) => (
               <SidebarRow
                 sub
                 compact={compact}
                 key={work.id}
+                dot={work.needsMe}
                 label={work.title}
-                current={path === href}
-                onClick={() => navigate(href)}
+                description={work.needsMe ? work.title + " · 待你处理" : undefined}
+                current={isShortcutCurrent(work.href)}
+                onClick={() => navigate(work.href)}
               />
-            );
-          })}
-        </div>
-      )}
+            ))}
+          </div>
+        );
+      })()}
       {channels.filter((c) => c.id === "feishu").map(renderChannel)}
       {!compact &&
         showDirectoryNotices &&
