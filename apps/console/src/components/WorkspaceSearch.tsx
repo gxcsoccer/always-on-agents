@@ -13,8 +13,9 @@ type WorkSearch = { term: string; hits: WorkHit[]; partial?: "cutoff" | "unavail
 
 const channelIcons = { github: IconBrandGithub, webhook: IconWebhook, web: IconWorld };
 
-export function WorkspaceSearch({ agent, viewer, rooms, works, open, change, readStatus, workDirectory, expired, compact, navigate }: {
+export function WorkspaceSearch({ agent, viewer, rooms, works, open, change, readStatus, workDirectory, expired, compact, showTrigger = true, navigate }: {
   agent: Agent; viewer: string; rooms: WorkspaceRoom[]; works: WorkSummary[]; compact: boolean;
+  showTrigger?: boolean;
   workDirectory?: WorkCapability;
   open?: boolean; change?: (value: boolean) => void; readStatus?: string;
   expired: () => void; navigate: (path: string) => void;
@@ -139,7 +140,7 @@ export function WorkspaceSearch({ agent, viewer, rooms, works, open, change, rea
       if (!value) setQuery("");
       change?.(value);
     }} onQueryChange={setQuery} readStatus={status} resultNote={resultNote}
-      trigger={compact ? (
+      trigger={showTrigger ? (compact ? (
         <IconButton label="搜索会话和工作" icon={IconSearch} aria-keyshortcuts={commandKey ? "Meta+K" : "Control+K"}
           side="right" shortcut={commandKey ? "⌘K" : "Ctrl+K"} />
       ) : (
@@ -149,7 +150,7 @@ export function WorkspaceSearch({ agent, viewer, rooms, works, open, change, rea
           <span>搜索</span>
           <kbd>{commandKey ? "⌘K" : "Ctrl+K"}</kbd>
         </Action>
-      )}
+      )) : null}
       groups={[
         {label:"会话", recentLabel:"最近会话", items:unique(candidates)},
         {label:"工作", recentLabel:"最近工作", items:typed ? unique([...privateWorks, ...directoryWorks]) : privateWorks.slice(0, 3)},

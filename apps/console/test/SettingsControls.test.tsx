@@ -89,15 +89,19 @@ it.each([
   expect(navigate).toHaveBeenCalledWith(base);
 });
 
-it("opens an empty search from Settings without listing navigation entries as results", async () => {
+it("omits the visible search button in Settings while keeping keyboard palette search functional", async () => {
   await act(async () => root.render(<WorkspaceSidebar viewer={{ email: "review@example.invalid", agents: [agent] }}
-    agent={agent} compact area="settings" returnAddress="/a/acme" rooms={[]} path="/a/acme/settings"
+    agent={agent} compact={false} area="settings" returnAddress="/a/acme" rooms={[]} path="/a/acme/settings"
     searchOpen waitingCount={0} works={[]} directory={{ retry: vi.fn() }} openDirectory={vi.fn()} expand={vi.fn()} navigate={vi.fn()} />));
-  expect(host.querySelector('[aria-label="搜索会话和工作"]')).not.toBeNull();
+  expect(host.querySelector('[aria-label="搜索会话和工作"]')).toBeNull();
   const dialog = document.querySelector('[role="dialog"]')!;
   expect(dialog.querySelector('[role="status"]')?.textContent).toBe("暂无最近会话或工作。");
   expect(dialog.querySelector('[role="option"]')).toBeNull();
   expect(host.querySelector("nav input")).toBeNull();
+  await act(async () => root.render(<WorkspaceSidebar viewer={{ email: "review@example.invalid", agents: [agent] }}
+    agent={agent} compact area="settings" returnAddress="/a/acme" rooms={[]} path="/a/acme/settings"
+    waitingCount={0} works={[]} directory={{ retry: vi.fn() }} openDirectory={vi.fn()} expand={vi.fn()} navigate={vi.fn()} />));
+  expect(host.querySelector('[aria-label="搜索会话和工作"]')).toBeNull();
 });
 
 it("selects the verified source in the compact rail, including rooms outside the recent page", async () => {
@@ -165,7 +169,7 @@ it("only promotes an API-verified repository into the GitHub heading and wires F
 
 it("keeps the same button element and keyboard focus across SidebarToggle collapse and expand", async () => {
   const render = (expanded: boolean) =>
-    act(() => root.render(<SidebarToggle row controls="workspace-sidebar" expanded={expanded} onToggle={vi.fn()} />));
+    act(() => root.render(<SidebarToggle controls="workspace-sidebar" expanded={expanded} onToggle={vi.fn()} />));
   await render(true);
   const button = host.querySelector<HTMLButtonElement>("button.sidebar-toggle")!;
   button.focus();
@@ -176,4 +180,26 @@ it("keeps the same button element and keyboard focus across SidebarToggle collap
   await render(true);
   expect(host.querySelector("button.sidebar-toggle")).toBe(button);
   expect(document.activeElement).toBe(button);
+});
+
+it("renders the footer personal account menu with Settings, My Authorizations, and Sign out", async () => {
+  const navigate = vi.fn();
+  const onLogout = vi.fn();
+  await act(async () => root.render(
+    <WorkspaceSidebar viewer={{ email: "owner@example.invalid", agents: [agent] }} agent={agent} area="chat"
+      returnAddress="/a/acme" path="/a/acme" compact={false} rooms={[]} waitingCount={0} works={[]}
+      directory={{ retry: vi.fn() }} openDirectory={vi.fn()} expand={vi.fn()} navigate={navigate} onLogout={onLogout} />,
+  ));
+  const trigger = host.querySelector<HTMLButtonElement>('.account-trigger[aria-label="账号与设置，owner@example.invalid"]')!;
+  expect(trigger).not.toBeNull();
+  expect(trigger.textContent).toContain("owner@example.invalid");
+  await act(async () => {
+    trigger.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, ctrlKey: false }));
+  });
+  const menu = document.querySelector('[role="menu"][aria-label="账号与设置"]')!;
+  expect(menu).not.toBeNull();
+  const items = [...menu.querySelectorAll<HTMLElement>('[role="menuitem"]')];
+  expect(items.map(el => el.textContent?.trim())).toEqual(["设置", "我的授权", "退出登录"]);
+  await act(async () => items[2]!.click());
+  expect(onLogout).toHaveBeenCalledTimes(1);
 });

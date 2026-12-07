@@ -119,6 +119,8 @@ async function walk(origin, captures, baseline, names) {
     if (!baseline) {
       await page.goto(root + "/settings");
       await title("设置", "工作台概览");
+      assert(!(await page.evaluate(() => !!document.querySelector('nav.aoa-sidebar button[aria-label="搜索会话和工作"]'))),
+        "Settings sidebar must not render a visible search trigger");
       assert(!(await directoryRequests()).some(url => url.includes("view=recent")), "Cold Settings keeps its idle request budget");
       const mac = await page.evaluate(() => /Mac|iPhone|iPad|iPod/.test(navigator.platform));
       const shortcut = mac ? "Meta+k" : "Control+k";
@@ -465,11 +467,10 @@ async function walk(origin, captures, baseline, names) {
             search: sr ? { label: searchEl.ariaLabel, y: sr.y, width: sr.width, height: sr.height } : null,
           };
         }, [scope, trigger]);
-        const [picker, close] = geometry.buttons;
+        const [picker, sideControl] = geometry.buttons;
         assert(!geometry.inlineFields && geometry.search?.label === "搜索会话和工作" &&
           geometry.search.y >= geometry.headBottom - 1 && geometry.search.width >= 180 &&
-          (phone ? geometry.buttons.length === 2 && picker.mid === close.mid && picker.end <= close.x
-            : geometry.buttons.length === 1),
+          geometry.buttons.length === 2 && Math.abs(picker.mid - sideControl.mid) <= 1 && picker.end <= sideControl.x,
           "Workspace header and search bar stay clean and nonoverlapping: " + JSON.stringify(geometry));
         await page.click(trigger);
         await page.waitForFunction(s => document.activeElement?.matches(s), input);
@@ -500,7 +501,7 @@ async function walk(origin, captures, baseline, names) {
         if (phone) await page.keyboard.press("Escape");
       }
       if(!phone) {
-        const current=".aoa-nav[aria-current]", picker=".workspace-picker", toggle=".aoa-sidebar__foot .sidebar-toggle";
+        const current=".aoa-nav[aria-current]", picker=".workspace-picker", toggle=".aoa-sidebar__head .sidebar-toggle", account=".account-trigger";
         const resting=await style(current);
         await pointer(current); assert((await style(current)).bg===resting.bg,"selected row must keep its paint on hover");
         await snapshot("selected",width,theme);
@@ -520,6 +521,26 @@ async function walk(origin, captures, baseline, names) {
         const opened=await style(picker);
         assert(opened.bg!==hover.bg, "opened picker must keep pressed paint "+JSON.stringify({quiet,hover,opened}));
         await snapshot("picker-open",width,theme); await page.keyboard.press("Escape");
+        if (!baseline) {
+          await page.click(account);
+          await page.waitForSelector('[role="menu"][aria-label="账号与设置"]');
+          const accountItems = await page.evaluate(() =>
+            [...document.querySelectorAll('[role="menu"][aria-label="账号与设置"] [role="menuitem"]')].map(el => el.textContent.trim()),
+          );
+          assert(JSON.stringify(accountItems) === JSON.stringify(["设置", "我的授权", "退出登录"]),
+            "Footer account menu must offer Settings, My Authorizations, and Sign out: " + JSON.stringify(accountItems));
+          await page.keyboard.press("Escape");
+          const navGaps = await page.evaluate(() => {
+            const groups = [...document.querySelectorAll('aside.sidebar .aoa-sidebar__items > .directory-group')];
+            const collapsedGaps = [];
+            for (let i = 0; i < groups.length - 1; i++) {
+              if (groups[i].querySelector('.aoa-nav--sub, .directory-notice')) continue;
+              collapsedGaps.push(Math.round(groups[i + 1].getBoundingClientRect().top - groups[i].getBoundingClientRect().bottom));
+            }
+            return collapsedGaps;
+          });
+          assert(navGaps.every(gap => gap >= 0 && gap <= 4), "Collapsed top-level nav rows must keep tight uniform spacing: " + JSON.stringify(navGaps));
+        }
       }
       await page.goto(origin + "/a/acme?review=invite#invite=" + "f".repeat(64));
       const primary = '.single button.primary, [data-template="form"] button.aoa-btn--primary';

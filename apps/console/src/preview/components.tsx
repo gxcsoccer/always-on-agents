@@ -68,6 +68,7 @@ function ShellExample() {
           area={area}
           compact={compact}
           waitingCount={id === "acme" ? 1 : 0}
+          onLogout={() => {}}
           navigate={navigate}
         />
       </aside>
