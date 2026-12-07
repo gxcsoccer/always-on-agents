@@ -1,6 +1,7 @@
 /** Browser navigation and the Worker's HTML fallback must recognize the same pages. */
 const agentPages = [
   ["chat", /^$/],
+  ["private-chat", /^\/channels\/feishu\/private$/],
   ["members", /^\/(?:settings\/)?members$/],
   ["settings", /^\/settings$/],
   ["channel-settings", /^\/settings\/channels\/([a-z0-9_-]+)$/],
@@ -28,6 +29,7 @@ export function workspacePageAgent(path: string): string | undefined {
 // Pages that expose both an index and a detail may use either template at that route.
 export const consoleRouteTemplates = {
   chat: ["ConversationPage", "ListPage"],
+  "private-chat": ["ConversationPage", "ListPage"],
   members: ["FormPage"],
   settings: ["FormPage"],
   github: ["FormPage"],

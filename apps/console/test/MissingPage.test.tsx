@@ -53,3 +53,38 @@ it.each(["member", "other", "anonymous"])("resolves missing pages after retry fo
     vi.unstubAllGlobals();
   }
 });
+
+it.each(["off", "unlinked", "consented"])("opens the channel private chat for a %s workspace member", async state => {
+  history.replaceState(null, "", "/a/acme/channels/feishu/private");
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.spyOn(crypto.subtle, "digest").mockResolvedValue(new ArrayBuffer(32));
+  const allowed = state === "consented";
+  const http = vi.fn(async (url: string) => {
+    if (url.endsWith("/session")) return Response.json({
+      email: "member@example.invalid",
+      agents: [{ id: "acme", name: "示例工作台", role: "member", private_history_available: state !== "off",
+        chat_channels: [{ id: "feishu", display_name: "团队聊天" }] }],
+    });
+    if (url.endsWith("/channels/feishu/private"))
+      return allowed ? Response.json({available:true}) : Response.json({error:"not_found"}, {status:404});
+    return Response.json({ channels:[], works:[], items:[], messages:[], more:false });
+  });
+  vi.stubGlobal("fetch", http);
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(<App />));
+    const nav = host.querySelector('aside [aria-label="私聊"]');
+    expect(!!nav).toBe(allowed);
+    expect(!!host.querySelector(".missing-return")).toBe(!allowed);
+    expect(host.querySelector("textarea")).toBeNull();
+    expect(http.mock.calls.some(([url]) => url.endsWith("/private/messages"))).toBe(allowed);
+    expect(http.mock.calls.some(([url]) => url.endsWith("/acme/messages"))).toBe(false);
+    if (allowed) expect(host.querySelector("footer")?.textContent).toContain("请在团队聊天中回复。");
+  } finally {
+    await act(async () => root.unmount());
+    history.replaceState(null, "", "/");
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  }
+});

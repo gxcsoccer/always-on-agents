@@ -87,3 +87,23 @@ it("opens the run panel once even when the reply also has a work result, and pre
     vi.unstubAllGlobals();
   }
 });
+
+it("keeps the private channel status and offers a channel-specific read-only footer", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  const message: Message = {
+    id: "feishu:a:1", seq: 1, at: 2, text: "已发出。", author: "agent",
+    run: { scope:"chat", turn_id:"original", outcome:"delivered", reason_code:"channel_accepted", started_at:1, ended_at:2 },
+  };
+  try {
+    await act(async () => root.render(<Chat active={false} name="工作伙伴" avatar="" messages={[message]}
+      pending={[]} works={[]} openWork={vi.fn()} openRun={vi.fn()} channelName="团队聊天" />));
+    expect(host.querySelector("footer")?.textContent).toBe("请在团队聊天中回复。");
+    expect(host.querySelector(".aoa-statusline button")).toBeTruthy();
+    expect(host.querySelector("textarea, .composer-skip, [aria-label='引用回复']")).toBeNull();
+  } finally {
+    await act(async () => root.unmount());
+    vi.unstubAllGlobals();
+  }
+});

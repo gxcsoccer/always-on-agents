@@ -33,6 +33,7 @@ export interface Env {
   CONSOLE_TIMER_STOP?: string;
   /** Comma-separated tenant IDs enabled for self-service web/Feishu identity linking. */
   PERSON_IDENTITY_LINKING?: string;
+  PERSON_IDENTITY_HISTORY?: string;
   /** Versioned AES keys for the identity module, supplied as a Worker secret. */
   PERSON_LINK_TOKEN_KEYS?: string;
   BRAIN_MODEL: string;

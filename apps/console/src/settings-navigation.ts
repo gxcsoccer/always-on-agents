@@ -15,7 +15,7 @@ type Origin = { viewer: string; address: string };
 
 function workspaceAgent(address: string) {
   const route = matchConsoleRoute(address.split("?")[0]);
-  if (route && ["chat", "works", "workflows"].includes(route.page)) return route.agent;
+  if (route && ["chat", "private-chat", "works", "workflows"].includes(route.page)) return route.agent;
 }
 
 export function settingsAgent(address: string) {

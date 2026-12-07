@@ -14,7 +14,8 @@ export type BrowserAction =
   | { kind: "status" | "issue" }
   | { kind: "list"; after: number }
   | { kind: "challenge"; attempt?: string }
-  | { kind: "confirm" | "cancel"; attempt: string }
+  | { kind: "confirm" | "cancel"; attempt: string; history?: boolean }
+  | { kind: "history"; generation: number; enabled: boolean }
   | { kind: "unlink"; generation: number }
   | { kind: "remove"; link: string; generation: number };
 export type ChatAction =

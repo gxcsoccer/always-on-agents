@@ -33,7 +33,7 @@ function reply(body: object, status = 200) {
   fetchMock.mockResolvedValueOnce(new Response(JSON.stringify(body), { status }));
 }
 async function mount(attempt: string | null = "sample") {
-  await act(async () => root.render(<OAuthIdentity agent="w" attempt={attempt} channel={channel} navigate={navigate} />));
+  await act(async () => root.render(<OAuthIdentity agent="w" name="示例工作台" attempt={attempt} channel={channel} navigate={navigate} />));
 }
 async function click(label: string) {
   const button = [...host.querySelectorAll("button")].find(el => el.textContent === label);
@@ -120,7 +120,7 @@ it.each([{}, { display_name: "上次关联的姓名", linked_at: 1 }])("shows st
   vi.useFakeTimers();
   try {
     reply({ linking: "available", link: { state: "temporarily_unconfirmed", ...stored }, linked_entry_kinds: [] });
-    await act(async () => root.render(<OAuthIdentity agent="w" attempt={null}
+    await act(async () => root.render(<OAuthIdentity agent="w" name="示例工作台" attempt={null}
       channel={{ ...channel, display_name: "团队聊天" }} navigate={navigate} />));
     expect(host.textContent).toContain("暂时无法确认你的团队聊天账号，系统会自动重试，无需操作。");
     expect(host.querySelector("button")).toBeNull();
@@ -312,4 +312,17 @@ it("recovers the channel settings action on the overview and uses the configured
     await click("查看渠道设置");
     expect(location.pathname).toBe("/a/acme/settings/channels/feishu");
   } finally { history.replaceState(null, "", "/"); }
+});
+
+it.each([false,true])("asks for a separate unchecked history choice and submits the selection (%s)",async enabled=>{
+  reply({...record,history_available:true});
+  await act(async()=>root.render(<OAuthIdentity agent="w" name="示例工作台" attempt="sample"
+    channel={{...channel,display_name:"团队聊天"}} navigate={navigate} />));
+  const checkbox=host.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+  expect(checkbox.checked).toBe(false);
+  expect(checkbox.closest("label")?.textContent).toContain("开启后，可以在网页里查看你在团队聊天私聊中的消息，示例工作台在两边都能参考最近的对话。");
+  if (enabled) await act(async()=>checkbox.click());
+  reply({ok:true,state:"linked"});
+  await click("确认关联");
+  expect(JSON.parse(String(fetchMock.mock.calls.at(-1)?.[1]?.body))).toEqual({attempt:"sample",...(enabled && {private_history:true})});
 });

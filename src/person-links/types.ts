@@ -6,6 +6,10 @@ export function linkingEnabled(env: Pick<Env, "PERSON_IDENTITY_LINKING">, tenant
   return !!tenant && (env.PERSON_IDENTITY_LINKING ?? "").split(/[\s,]+/).includes(tenant);
 }
 
+export function historyEnabled(env: Env, tenant: string): boolean {
+  return linkingEnabled(env, tenant) && (env.PERSON_IDENTITY_HISTORY ?? "").split(/[\s,]+/).includes(tenant);
+}
+
 export type ChatPerson = { app: string; org: string; subject: string };
 export function chatEntry(who: ChatPerson): Entry {
   return { issuer: "feishu", realm: JSON.stringify([who.app, who.org]), subject: who.subject };

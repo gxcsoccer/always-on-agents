@@ -6,6 +6,7 @@ export type Agent = {
   id: string;
   name: string;
   role: MemberRole;
+  private_history_available?: boolean;
   chat_channels: { id: string; display_name: string; linking?: "oauth" | "code" }[];
 };
 export interface Viewer {

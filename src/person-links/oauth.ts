@@ -1,3 +1,4 @@
+import { historyEnabled } from "./types";
 import type { Env } from "../env";
 import { isOn } from "../connectors/off";
 import { expireOAuthAttempts, IdentityOAuthState } from "./oauth-state";
@@ -245,7 +246,7 @@ export class IdentityOAuth {
     return { ok: true as const, state: "cancelled" as const };
   }
 
-  async confirm(tenant: string, id: string, session: string, commit: boolean) {
+  async confirm(tenant: string, id: string, session: string, commit: boolean, history = false) {
     if (!this.live(tenant) || !this.links.webUser(tenant, session)) return refuse("session");
     if (
       !this.sql
@@ -281,6 +282,7 @@ export class IdentityOAuth {
         channel: "feishu",
         scope: ["authorizations", "workflows"] as const,
         private_history: false as const,
+        ...(historyEnabled(this.env,tenant) && {history_available:true}),
       };
     return this.storage.transactionSync(() => {
       if (!valid(read())) return refuse("expired");
@@ -297,6 +299,7 @@ export class IdentityOAuth {
         proof.name,
         proof.generation,
       );
+      if (history && historyEnabled(this.env,tenant)) this.links.setHistory(tenant,proof.web,proof.generation,true);
       return { ok: true as const, state: "linked" as const };
     });
   }

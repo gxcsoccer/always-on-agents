@@ -8,7 +8,8 @@ import { registry } from "../registry";
 import { digest, randomToken, SESSION_SECONDS } from "./accounts";
 import { linkCodes, parseLinkCommand } from "../person-links/flow-types";
 import { webLinkRoute } from "../person-links/web";
-import { linkingEnabled } from "../person-links/types";
+import { privateChatPage } from "../person-links/history-page";
+import { historyEnabled, linkingEnabled } from "../person-links/types";
 import { SESSION_COOKIE, WEB_TOKEN, validWebMutation, webCookie, webOriginConfigured } from "./session";
 
 import { workSpan } from "../work-trace";
@@ -142,7 +143,7 @@ export async function handleWeb(request: Request, env: Env, path: string[]): Pro
     const id=post ? data.attempt : url.searchParams.get("attempt");
     if (post && action==="cancel" && typeof id==="string" && /^[0-9a-f-]{36}$/.test(id)) return oauthResult(await reg.identityOAuthCancel(path[1],id,token), path[1]);
     if (typeof id==="string" && /^[0-9a-f-]{36}$/.test(id) && action===(post?"confirm":"confirmation"))
-      return oauthResult(await reg.identityOAuthConfirm(path[1],id,token,post), path[1]);
+      return oauthResult(await reg.identityOAuthConfirm(path[1],id,token,post,post && data.private_history === true), path[1]);
     return json({error:"invalid_link_request"},400);
   }
   if (path[2] === "identity") return webLinkRoute(env,path[1],token,request,path.slice(3),data);
@@ -200,6 +201,12 @@ export async function handleWeb(request: Request, env: Env, path: string[]): Pro
           );
     }
     return error("找不到这个页面。", 404);
+  }
+  if (!post && path[2] === "channels" && path[3] === "feishu" && path[4] === "private" &&
+      (path.length === 5 || (path.length === 6 && path[5] === "messages")) && historyEnabled(env,path[1])) {
+    const direction = url.searchParams.has("after") ? "after" : "before";
+    const page = await privateChatPage(env,path[1],member.person,token,direction,url.searchParams.get(direction),path.length === 5);
+    return json(page.body,page.status);
   }
   if (path.length !== 3 || path[2] !== "messages") return error("找不到这个页面。", 404);
   if (post) {

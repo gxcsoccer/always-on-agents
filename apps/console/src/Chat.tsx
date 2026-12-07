@@ -24,6 +24,7 @@ export interface Message {
   text: string;
   at: number;
   seq: number;
+  expires_at?: number;
   quote?: string | null;
   quote_author?: "person" | "agent" | null;
   run?: WebRunReference | null;
@@ -33,6 +34,7 @@ export function Chat({
   name,
   avatar,
   messages,
+  channelName,
   pending,
   active,
   send,
@@ -50,13 +52,14 @@ export function Chat({
   name: string;
   avatar: string;
   messages: Message[];
+  channelName?: string;
   pending: AcceptedInput[];
   active: boolean;
   older?: { loading: boolean; load: (beforePrepend: () => void) => void };
   works: WorkSummary[];
   openWork: (id: string) => void;
   selectedWork?: string;
-  send: (text: string, id: string, replyTo?: string) => Promise<void>;
+  send?: (text: string, id: string, replyTo?: string) => Promise<void>;
 }) {
   const [quote, setQuote] = useState<Message>();
   const [initial, prefill] = useState<{ text: string }>();
@@ -142,11 +145,11 @@ export function Chat({
     pinned.current = scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop < 1;
   }, [active, selectedKey]);
   return (
-    <section className="aoa chat">
-      <TextLink standalone className="composer-skip" href={"#" + inputId} onClick={event => {
+    <section className="aoa chat direct-chat">
+      {send && <TextLink standalone className="composer-skip" href={"#" + inputId} onClick={event => {
         event.preventDefault();
         document.getElementById(inputId)?.focus();
-      }}>跳到输入框</TextLink>
+      }}>跳到输入框</TextLink>}
       <div
         ref={viewport}
         className="chat-scroll"
@@ -159,7 +162,7 @@ export function Chat({
         }}
       >
         {messages.length === 0 && pending.length === 0 ? (
-          <div className="greeting">
+          send ? <div className="greeting">
             <img src={avatar} alt="" />
             <h2>我是「{name}」</h2>
             <p>把第一件事交给我，做完会在这里告诉你。</p>
@@ -170,7 +173,7 @@ export function Chat({
                 </Button>
               ))}
             </div>
-          </div>
+          </div> : <p className="loading">还没有可查看的私聊消息。</p>
         ) : (
           <div ref={transcript} className="transcript">
             {older && <Action className="older" disabled={older.loading} onClick={() => older.load(() => {
@@ -211,7 +214,7 @@ export function Chat({
                         }
                       : undefined
                   }
-                  onQuoteReply={() => setQuote(m)}
+                  onQuoteReply={send ? () => setQuote(m) : undefined}
                   actions={
                     (!m.run || !openRun) &&
                     links.get(m.id)?.map(({ work, label }, _, siblings) => (
@@ -265,7 +268,7 @@ export function Chat({
           </div>
         )}
       </div>
-      <Composer inputId={inputId}
+      {send ? <Composer inputId={inputId}
         name={name}
         initial={initial}
         quote={quote?.text}
@@ -277,7 +280,7 @@ export function Chat({
           await send(text, id, quote?.id);
           prefill(undefined);
         }}
-      />
+      /> : <footer className="group-readonly">请在{channelName}中回复。</footer>}
     </section>
   );
 }
