@@ -50,4 +50,6 @@ it.each([false, true])("shows the selected evidence tab with its own empty state
   await openTab("工作台", "步骤");
   await act(async () => root.render(<Page detail={{ ...work, steps: [{ ...work.steps[0], actor: "你", text: "" }] }} />));
   expect(panel()).toContain("这一步没有详细记录。");
+  expect(host.querySelector(".step-link")?.textContent).toContain("正在查看");
+  expect(host.querySelector(".work-ended button")).toBeNull();
 });

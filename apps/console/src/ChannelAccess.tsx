@@ -14,6 +14,8 @@ import {
   missingRequirements,
   myAuthorizations,
   readinessGroups,
+  readinessHint,
+  readinessLabel,
   reasonText,
   safeFixLink,
   type AuthorizationList,
@@ -81,8 +83,27 @@ export function MyAuthorizations({
         navigate={navigate}
       />
     );
+  const authHeadline =
+    identity.status === 503 ||
+    (list.status === 503 &&
+      (list.error === "chat_verification_unavailable" || identity.data?.link?.state === "linked"))
+      ? "暂时无法确认你的" + account
+      : list.data?.length
+        ? list.data.every((row) => row.authorization.state === "active")
+          ? "你的 GitHub 授权有效"
+          : "你的 GitHub 授权需要重新授权"
+        : list.data && identity.data?.link?.state === "linked"
+          ? "还没有 GitHub 个人授权"
+          : list.data &&
+              !identity.error &&
+              identity.data?.linking === "available" &&
+              (identity.data.link?.state === "none" || identity.data.link?.state === "pending")
+            ? identity.data.link.state === "pending"
+              ? account + "正在关联"
+              : "先关联你的" + account
+            : "我的授权";
   return (
-    <FormPage aria-labelledby="workspace-title" summary={zhText(name, "以你的名义使用 GitHub 时，会用到这里的授权。")} contentClassName="access-page">
+    <FormPage headline={authHeadline} summary={zhText(name, "以你的名义使用 GitHub 时，会用到这里的授权。")} contentClassName="access-page">
       {identity.status === 503 ||
       (list.status === 503 &&
         (list.error === "chat_verification_unavailable" || identity.data?.link?.state === "linked")) ? (
@@ -370,8 +391,17 @@ export function GitHubSettings({
     />
   );
   const canView = first.data?.can?.viewMembers === true;
+  const activeTab = canView && params.get("tab") === "members" ? "members" : "ready";
+  const selectedRepo = params.get("repository") ?? "";
+  const githubHeadline =
+    activeTab === "members"
+      ? "成员的 GitHub 授权"
+      : selectedRepo
+        ? selectedRepo + " 的仓库能力"
+        : "GitHub 仓库能力";
   return (
-    <FormPage aria-labelledby="workspace-title"
+    <FormPage
+      headline={githubHeadline}
       summary={zhText("查看", name, "在仓库里可以做哪些事。")}
       contentClassName="access-page"
       beforeHead={params.has("turn") && params.has("scope") && (
@@ -490,8 +520,7 @@ function Readiness({ agent, onExpired, navigate, params }: Props & { params: URL
             <Input
               insideLabel
               aria-label="仓库"
-              className="aoa-input"
-              placeholder="owner/name"
+              placeholder="例如 owner/repo"
               value={input}
               onChange={(e) => setInput(e.target.value)}
             />
@@ -505,42 +534,54 @@ function Readiness({ agent, onExpired, navigate, params }: Props & { params: URL
         ) : !selected ? (
           <p>输入仓库名，查看这里可用的操作和触发条件。</p>
         ) : (
-          <p>{rows.filter((row) => row.state === "ready").length} 项已就绪，共 {rows.length} 项。</p>
+          <p className="access-summary">{rows.filter((row) => row.state === "ready").length} / {rows.length} 项已就绪</p>
         )}
       </div>
       {selected && feed.data && !feed.error && readinessGroups.map((title) => {
         const group = rows.filter((row) => groupFor(row) === title);
         if (!group.length) return null;
+        const observed = new Set(group.map((row) => (row.observedAt !== null ? dateTime(row.observedAt) : null)));
+        const sharedObserved = observed.size === 1 ? [...observed][0] : null;
         return (
-          <Panel key={title} title={title + " · " + group.length}>
+          <Panel
+            key={title}
+            title={
+              sharedObserved
+                ? `${title} · ${group.length} 项 · 核对于 ${sharedObserved}`
+                : `${title} · ${group.length} 项`
+            }
+          >
             {group.map((row) => {
               const link = safeFixLink(row.fixLink);
               const missing = missingRequirements(row);
               return (
                 <PanelRow
                   key={row.action}
-                  title={row.label["zh-CN"] ?? row.label.en}
+                  title={readinessLabel(row)}
                   description={[
-                    reasonText[row.reason] ?? "暂时无法确认。",
+                    readinessHint(row),
                     missing.length ? "仍需 " + missing.join("、") : null,
-                    row.observedAt !== null ? "核对于 " + dateTime(row.observedAt) : null,
+                    !sharedObserved && row.observedAt !== null ? "核对于 " + dateTime(row.observedAt) : null,
                   ]
                     .filter(Boolean)
-                    .join(" ")}
+                    .join(" · ")}
                   action={
-                    link ? (
-                      <TextLink standalone href={link} target="_blank" rel="noreferrer">
-                        去 GitHub 设置 ↗
-                      </TextLink>
-                    ) : (
-                      row.reason === "personal_authorization_not_checked" && (
-                        <Button
-                          onClick={() => navigate("/a/" + agent + "/settings/authorizations")}
-                        >
-                          我的授权
-                        </Button>
-                      )
-                    )
+                    <span className="access-row-meta">
+                      <span className="access-kind">{row.kind === "trigger" ? "事件触发" : "工具操作"}</span>
+                      {link ? (
+                        <TextLink standalone href={link} target="_blank" rel="noreferrer">
+                          去 GitHub 设置 ↗
+                        </TextLink>
+                      ) : (
+                        row.reason === "personal_authorization_not_checked" && (
+                          <Button
+                            onClick={() => navigate("/a/" + agent + "/settings/authorizations")}
+                          >
+                            我的授权
+                          </Button>
+                        )
+                      )}
+                    </span>
                   }
                 />
               );

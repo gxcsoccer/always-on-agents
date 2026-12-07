@@ -6,7 +6,7 @@ import { RunDetails } from "./RunDetails";
 import { isFinishedWork, useWorkFeed } from "./WorkFeed";
 import type { WorkCapability } from "./use-missing-work-capability";
 import { runStatus, sameRun, type RunTarget } from "./run-status";
-import { Action, Button, EmptyState, ListRow, TabList, type Attention } from "./ui";
+import { Action, Button, EmptyState, ListRow, Segment, TabList, type Attention } from "./ui";
 import { attentionFor, timeOf, WORK_PAGE_SIZE, type WorkSummary } from "./work";
 import type { Agent } from "./workspace";
 import { calendarDay } from "./workflow-date";
@@ -23,6 +23,8 @@ type ListItem = {
   key: string;
   title: string;
   note: string;
+  sourceKey?: string;
+  sourceLabel?: string;
   status: string;
   level?: Attention;
   updatedAt: number;
@@ -36,10 +38,11 @@ function legacyMatches(work: WorkSummary, filter: Filter) {
   return ["排队中", "正在启动", "等待启动回执", "进行中"].includes(work.state);
 }
 
-function listUrl(base: string, filter: Filter, page = 0, cursor?: string, run?: RunTarget, term?: string) {
+function listUrl(base: string, filter: Filter, page = 0, cursor?: string, run?: RunTarget, term?: string, source?: string) {
   const query = new URLSearchParams();
   if (term) query.set("q", term);
   if (filter !== "all") query.set("status", filter);
+  if (source && source !== "all") query.set("source", source);
   if (page) query.set("page", String(page));
   if (cursor) query.set("cursor", cursor);
   if (run) {
@@ -114,11 +117,12 @@ export function useWorkList({
   const base = "/a/" + encodeURIComponent(agent ?? "") + "/works";
   const endpoint = "agents/" + encodeURIComponent(agent ?? "") + "/works?view=all";
   const filter = filters.find((tab) => tab.value === params.get("status"))?.value ?? "all";
+  const sourceParam = params.get("source") || "all";
   const searchText = params.get("q")?.trim() ?? "";
   const term = searchText.normalize("NFC").toLocaleLowerCase();
   const matchesTerm = (title: string, place: string) => (title + " " + place).normalize("NFC").toLocaleLowerCase().includes(term);
-  const resultUrl = (category: Filter, page?: number, pageCursor?: string, run?: RunTarget) =>
-    listUrl(base, category, page, pageCursor, run, searchText);
+  const resultUrl = (category: Filter, page?: number, pageCursor?: string, run?: RunTarget, source = sourceParam) =>
+    listUrl(base, category, page, pageCursor, run, searchText, source);
   const cursor = params.get("cursor") || undefined;
   const identity = JSON.stringify([viewer, agent]);
   const [verifiedDirectory, setVerifiedDirectory] = useState<string>();
@@ -212,9 +216,19 @@ export function useWorkList({
         : issueCount === 0
           ? "当前没有需排查的工作"
           : "需要排查的工作";
-  const headline = { all: "查看最近的工作", issues: issuesHeadline, open: "正在进行的工作", finished: "已经结束的工作" }[filter];
+  const hasVisibleWork = fallback ? rows.length > 0 : visible.length > 0;
+  // Lead the default tab with a verified conclusion; fall back to a neutral title when paged or unproven.
+  const allHeadline =
+    typeof issueCount === "number" && issueCount > 0
+      ? issueCount + " 件事出了问题"
+      : typeof issueCount === "string"
+        ? "至少 " + issueCount.slice(0, -1) + " 件事出了问题"
+        : issueCount === 0 && !cursor && hasVisibleWork
+          ? "当前没有需排查的工作"
+          : "查看最近的工作";
+  const headline = { all: allHeadline, issues: issuesHeadline, open: "正在进行的工作", finished: "已经结束的工作" }[filter];
   const checkingPrivate = !fallback && !legacy.data && legacy.status !== 403 && legacy.status !== 404 && visible.some(work => work.place.channel === "web");
-  const items: ListItem[] = fallback
+  const unfilteredItems: ListItem[] = fallback
     ? legacyFiltered.slice(current * WORK_PAGE_SIZE, (current + 1) * WORK_PAGE_SIZE).map((work) => ({
         key: work.id,
         title: work.title,
@@ -225,7 +239,8 @@ export function useWorkList({
         href: base + "/" + encodeURIComponent(work.id),
       }))
     : visible.filter(work => matchesTerm(work.title, work.place.name) && !(checkingPrivate && work.place.channel === "web")).map((work) => {
-        const channelId = work.source.startsWith("feishu_") ? "feishu" : work.source;
+        const rawSource = work.source ?? work.place.channel;
+        const channelId = rawSource.startsWith("feishu_") ? "feishu" : rawSource;
         const source =
           channels.find((channel) => channel.id === channelId)?.display_name ??
           {
@@ -235,7 +250,7 @@ export function useWorkList({
             web: "网页",
             feishu_group: "群聊",
             feishu_dm: "私聊",
-          }[work.source];
+          }[rawSource];
         const personal = work.place.channel === "web" && rows.find((row) => row.id === work.id);
         const note = [source, work.place.name, personal && personal.author]
           .filter((part, index, parts) => part && parts.indexOf(part) === index)
@@ -247,6 +262,8 @@ export function useWorkList({
           key: JSON.stringify([work.place.id, work.id]),
           title: work.title,
           note,
+          sourceKey: channelId,
+          sourceLabel: source ?? channelId,
           status: status.label,
           level: status.level,
           updatedAt: work.updatedAt,
@@ -257,6 +274,18 @@ export function useWorkList({
               : undefined,
         };
       });
+  const loadingFilter = !fallback && ((!read.data && !read.status) || (probe && enabled));
+  const sourceMap = new Map<string, string>();
+  for (const item of unfilteredItems) {
+    if (item.sourceKey && item.sourceLabel && !sourceMap.has(item.sourceKey)) {
+      sourceMap.set(item.sourceKey, item.sourceLabel);
+    }
+  }
+  const sourceOptions = Array.from(sourceMap, ([value, label]) => ({ value, label }));
+  const sourceFilter = sourceParam !== "all" && (sourceMap.has(sourceParam) || !loadingFilter) ? sourceParam : "all";
+  const items = sourceFilter === "all"
+    ? unfilteredItems
+    : unfilteredItems.filter((item) => item.sourceKey === sourceFilter);
   if (fallback && !legacy.data)
     return {
       headline: null,
@@ -266,7 +295,6 @@ export function useWorkList({
         </div>
       ),
     };
-  const loadingFilter = !fallback && ((!read.data && !read.status) || (probe && enabled));
   const limited = read.status === 429;
   if (!fallback && !loadingFilter && !limited && (!read.data || !Array.isArray(read.data.items) || read.status)) {
     return {
@@ -304,8 +332,18 @@ export function useWorkList({
             {legacy.error} <Action onClick={legacy.refresh}>重试</Action>
           </p>
         )}
-        <Tabs.Root value={filter} onValueChange={(value) => navigate(resultUrl(value as Filter))}>
+        <Tabs.Root value={filter} onValueChange={(value) => navigate(resultUrl(value as Filter, 0, undefined, undefined, "all"))}>
           <TabList label="工作筛选" items={tabs} />
+          {!fallback && !loadingFilter && (sourceOptions.length > 1 || sourceFilter !== "all") && (
+            <div className="aoa-filters" style={{ marginBlock: "var(--aoa-space-3) var(--aoa-space-1)" }}>
+              <Segment
+                label="按来源筛选"
+                value={sourceFilter}
+                options={[{ value: "all", label: "全部来源" }, ...sourceOptions]}
+                onChange={(value) => navigate(resultUrl(filter, 0, cursor, undefined, value))}
+              />
+            </div>
+          )}
           <Tabs.Content ref={listRef} className={selectedRun ? "works-results work-list-rows work-list-rows-open" : "works-results work-list-rows"} value={filter}>
             {(loadingFilter || (checkingPrivate && !legacy.error)) && <p role="status">正在读取工作…</p>}
             {checkingPrivate && legacy.error && <p role="alert">暂时无法读取网页交办的工作。 <Action onClick={legacy.refresh}>重试</Action></p>}
@@ -333,15 +371,21 @@ export function useWorkList({
             )}
             {!limited && !loadingFilter && !checkingPrivate && !items.length && !(enabled && read.data?.incomplete) && (term ? <p>这一页没有匹配的工作。</p> : (
               <EmptyState
-                title={filter === "all" ? "还没有工作" : "当前筛选下没有工作"}
-                reason={filter === "all" ? "在对话里，把第一件事交给它。" : "可以查看其他状态的工作。"}
+                title={filter === "all" && sourceFilter === "all" ? "还没有工作" : "当前筛选下没有工作"}
+                reason={filter === "all" && sourceFilter === "all" ? "在对话里，把第一件事交给它。" : sourceFilter !== "all" ? "本页其他来源仍有记录，或可切换状态查看。" : "可以查看其他状态的工作。"}
                 action={
                   <Button
                     onClick={() =>
-                      navigate(filter === "all" ? "/a/" + encodeURIComponent(agent ?? "") : base)
+                      navigate(
+                        sourceFilter !== "all"
+                          ? resultUrl(filter, 0, cursor, undefined, "all")
+                          : filter === "all"
+                            ? "/a/" + encodeURIComponent(agent ?? "")
+                            : base,
+                      )
                     }
                   >
-                    {filter === "all" ? "去对话" : "查看全部工作"}
+                    {sourceFilter !== "all" ? "查看全部来源" : filter === "all" ? "去对话" : "查看全部工作"}
                   </Button>
                 }
               />

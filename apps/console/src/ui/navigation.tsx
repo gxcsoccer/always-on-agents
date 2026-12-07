@@ -54,6 +54,8 @@ export function Sidebar({
   name,
   compact,
   header,
+  subheader,
+  footerEnd,
   onToggle,
   onSearch,
   onSettings,
@@ -63,6 +65,8 @@ export function Sidebar({
   name: string;
   compact: boolean;
   header?: ReactNode;
+  subheader?: ReactNode;
+  footerEnd?: ReactNode;
   onToggle?: () => void;
   onSearch?: () => void;
   onSettings?: () => void;
@@ -83,15 +87,21 @@ export function Sidebar({
           />
         )}
       </div>
+      {subheader}
       <div className="aoa-sidebar__items">{children}</div>
-      {onSettings && (
-        <SidebarRow
-          label="设置"
-          icon={IconSettings}
-          compact={compact}
-          current={settingsCurrent}
-          onClick={onSettings}
-        />
+      {(onSettings || footerEnd) && (
+        <div className="aoa-sidebar__foot">
+          {footerEnd}
+          {onSettings && (
+            <SidebarRow
+              label="设置"
+              icon={IconSettings}
+              compact={compact}
+              current={settingsCurrent}
+              onClick={onSettings}
+            />
+          )}
+        </div>
       )}
     </nav>
   );

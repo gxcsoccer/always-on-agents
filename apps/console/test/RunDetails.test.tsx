@@ -91,8 +91,10 @@ it("opens the legacy work receipt with the same status and technical disclosure"
     expect(read.mock.calls[0]?.[0]).toBe("/v1/web/agents/acme/works/legacy");
     expect(host.querySelector('h2 [data-attention="wait"]')?.textContent).toBe("待确认");
     const button = host.querySelector<HTMLButtonElement>("footer.template-detail-footer button")!;
+    expect(button.textContent).toBe("技术细节");
     await act(async () => button.click());
     expect(button.getAttribute("aria-expanded")).toBe("true");
+    expect(button.textContent).toBe("收起技术细节");
     expect(host.querySelector(".detail-technical")).not.toBeNull();
   } finally { await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
 });
@@ -107,4 +109,59 @@ it("formats run times with local calendar days, including days in earlier years"
     expect(dateTime(new Date(2026, 11, 4, 11).getTime())).toBe("12 月 4 日 11:00");
     expect(dateTime(new Date(2025, 11, 6, 11).getTime())).toBe("2025 年 12 月 6 日 11:00");
   } finally { vi.useRealTimers(); }
+});
+
+it("renders recorded processing duration and delivery receipts without inventing hidden steps", async () => {
+  const host = document.createElement("main");
+  host.getBoundingClientRect = () => new DOMRect(0, 0, 1200, 800);
+  document.body.append(host);
+  const root = createRoot(host);
+  const start = 1796505600000;
+  const run = { turn_id: "direct", scope: "web" };
+  const panel = {
+    ...run,
+    outcome: "delivered",
+    reason_code: "channel_accepted",
+    requested_by: { label: "你", ref: "self" },
+    origin: { kind: "chat" },
+    repository: "acme/aoa",
+    started_at: start,
+    ended_at: start + 7000,
+    steps: [
+      { title: "receive", stage: "inbound", state: "done", duration_ms: 0, detail_hidden: true, summary: null, evidence: [], started_at: start, ended_at: start, trace_id: "t", span_id: "s1" },
+      { title: "send", stage: "receipt", state: "done", duration_ms: 100, detail_hidden: true, summary: null, evidence: [], started_at: start + 6900, ended_at: start + 7000, trace_id: "t", span_id: "s2" },
+    ],
+    not_reached: [],
+    deliveries: [{ outbound_ref: "out-1", receipt: { channel: "web", state: "accepted", at: start + 7000 }, attempts: [] }],
+    can: { stop: false },
+    root_trace_id: "t",
+  };
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("matchMedia", () => ({ matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn() }));
+  vi.stubGlobal("fetch", async () => Response.json(panel));
+  try {
+    await act(async () => root.render(<RunDetails agent="acme" target={run} works={[]} close={vi.fn()} onExpired={vi.fn()} now={start + 9000} />));
+    const rows = Array.from(host.querySelectorAll(".detail-records .template-record"), el => el.textContent);
+    expect(rows).toHaveLength(3);
+    expect(rows[0]).toContain("你发起请求");
+    expect(rows[1]).toContain("处理请求7 秒");
+    expect(rows[2]).toContain("发出回复");
+    expect(rows[2]).toContain("网页 · 渠道已接收");
+    expect(host.querySelector("footer.template-detail-footer")?.textContent).toContain("acme/aoa · 耗时 7 秒");
+    const writeText = vi.fn(async () => {});
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    const toggle = host.querySelector<HTMLButtonElement>("footer.template-detail-footer button")!;
+    expect(toggle.textContent).toBe("技术细节");
+    await act(async () => toggle.click());
+    expect(toggle.textContent).toBe("收起技术细节");
+    const copy = host.querySelector<HTMLButtonElement>('[aria-label="复制 Trace ID"]')!;
+    expect(copy.textContent).toBe("复制");
+    await act(async () => copy.click());
+    expect(writeText).toHaveBeenCalledWith("t");
+    expect(copy.textContent).toBe("已复制");
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
 });

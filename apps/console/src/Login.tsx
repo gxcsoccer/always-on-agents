@@ -86,9 +86,10 @@ export function Login({ signedIn }: { signedIn: () => Promise<void> }) {
       <div className="horizon" aria-hidden="true" />
       <section>
         <img className="brand-mark" src={mark} alt="aoa" />
-        <h1>登录 aoa</h1>
-        <p>使用受邀的 Google 账号进入工作台。</p>
+        <h1>交给它，然后去忙你的</h1>
+        <p>在网页和飞书里接活，在云端做完，结果回到原处。</p>
         <div className="google-button" ref={host} hidden={!!error || busy} />
+        {!error && !busy && <small>注册需要邀请。在飞书群里用 agent 不需要账号。</small>}
         {busy && <p role="status">正在登录…</p>}
         {error && (
           <div role="alert">

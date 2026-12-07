@@ -11,7 +11,9 @@ export function timerTitle(note: string, summary?: unknown): string {
     .replace(/`?\b(?:(?:github|gitlab|feishu|memory)_[a-z][a-z_]*|set_timer|list_timers|cancel_timer|send_message)\b`?/gi, " ")
     .replace(/[（(]\s*[）)]/gu, " ")
     .replace(/^用户\s*(?:要求|请求|希望)\s*/u, "")
-    .replace(/[^\S\r\n]+/gu, " ").trim();
+    .replace(/[^\S\r\n]+/gu, " ")
+    .replace(/\s+([：:，,、。！？；])/gu, "$1")
+    .trim();
   const first = clean.split(/[。！？；\r\n]|[.!?;](?:\s|$)/u, 1)[0].trim();
   if (!first) return "定时任务";
   let title = "";

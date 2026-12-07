@@ -267,6 +267,7 @@ export function Chat({
       </div>
       <Composer inputId={inputId}
         name={name}
+        context="网页私聊"
         initial={initial}
         quote={quote?.text}
         quoteMarkdown={quote?.author === "agent"}

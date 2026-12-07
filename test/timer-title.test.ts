@@ -7,6 +7,7 @@ it("prefers a stored summary and derives an uncluttered heading from the first i
   expect(timerTitle("提醒开会")).toBe("提醒开会");
   expect(timerTitle("Check release progress\nUse github_read on the repository.")).toBe("Check release progress…");
   expect(timerTitle("ou_example（oc_group） m33")).toBe("定时任务");
+  expect(timerTitle("一次性请求（m62）：提醒我回复测试群")).toBe("一次性请求：提醒我回复测试群…");
 });
 
 it("finishes long headings at a word or grapheme boundary", () => {

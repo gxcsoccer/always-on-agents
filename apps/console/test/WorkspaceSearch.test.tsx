@@ -72,3 +72,23 @@ it.each(["MacIntel", "Linux x86_64"])("opens search only with the platform short
     digest.mockRestore();
   }
 });
+
+it.each([
+  ["owner", true],
+  ["member", false],
+] as const)("searches role-permitted settings destinations when typing as %s and shows keyboard hints", async (role, seesMembers) => {
+  vi.stubGlobal("fetch", async () => Response.json({ items: [] }));
+  const navigate = vi.fn();
+  await act(() => root.render(<WorkspaceSearch open agent={{ ...agent, role }} viewer={role} rooms={[]} works={[]}
+    compact={false} expired={vi.fn()} navigate={navigate} />));
+  const dialog = document.querySelector('[role="dialog"]')!;
+  expect(dialog.querySelector("footer")?.textContent).toContain("↑↓ 选择 · ↵ 打开 · Esc 关闭");
+  expect(dialog.querySelector('[aria-label="设置"]')).toBeNull();
+  const input = document.querySelector<HTMLInputElement>('[role="combobox"]')!;
+  await act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "成员");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  const options = [...dialog.querySelectorAll('[aria-label="设置"] [role="option"]')].map(el => el.textContent);
+  expect(options.some(text => text?.includes("成员管理"))).toBe(seesMembers);
+});

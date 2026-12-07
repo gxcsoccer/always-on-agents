@@ -12,7 +12,7 @@ export interface CommandGroup {
 
 interface PaletteProps {
   label: string;
-  trigger: ReactElement;
+  trigger?: ReactElement | null;
   groups: CommandGroup[];
   empty: string;
   noMatch: string;
@@ -38,7 +38,7 @@ export function CommandPalette({ trigger, open, onOpenChange, ...props }: Palett
   };
   return (
     <Dialog.Root open={open ?? localOpen} onOpenChange={change}>
-      <Dialog.Trigger asChild>{trigger}</Dialog.Trigger>
+      {trigger && <Dialog.Trigger asChild>{trigger}</Dialog.Trigger>}
       <Dialog.Portal>
         <OverlaySurface>
           <Dialog.Overlay className="aoa-command-overlay" />
@@ -104,7 +104,21 @@ function PaletteContents({ label, groups, empty, noMatch, readStatus, resultNote
         ))}
       </div>
       {(resultNote || !items.length) && <p className="aoa-command-empty" role="status">{resultNote ?? readStatus ?? (term ? noMatch : empty)}</p>}
-      {footer && <footer>{footer(query)}</footer>}
+      {footer && (
+        <footer>
+          {footer(query)}
+          <small
+            aria-hidden="true"
+            style={{
+              marginInlineStart: "auto",
+              color: "var(--aoa-secondary)",
+              font: "var(--aoa-type-caption)",
+            }}
+          >
+            ↑↓ 选择 · ↵ 打开 · Esc 关闭
+          </small>
+        </footer>
+      )}
     </Dialog.Content>
   );
 }

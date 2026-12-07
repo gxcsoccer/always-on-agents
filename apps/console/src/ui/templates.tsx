@@ -171,7 +171,7 @@ export function DetailPanel({
   const content = (
     <>
       <div className="template-detail-bar">
-        <span id={id + "-label"} ref={titleElement} tabIndex={focusTitle ? -1 : undefined}>
+        <span id={id + "-label"} ref={titleElement} tabIndex={focusTitle ? -1 : undefined} data-focus-target="">
           详情
           {context && <small className="detail-context">{context}</small>}
         </span>
@@ -185,7 +185,7 @@ export function DetailPanel({
           <WorkbenchIcon name="close" />
         </IconButton>
       </div>
-      <div className="template-detail-body" ref={panelBody} tabIndex={-1} aria-labelledby={headline ? id : undefined}>
+      <div className="template-detail-body" ref={panelBody} tabIndex={-1} data-focus-target="" aria-labelledby={headline ? id : undefined}>
         {headline && (
           <header className="template-head">
             <h2 id={id}>{headline}</h2>

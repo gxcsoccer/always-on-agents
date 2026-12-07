@@ -133,7 +133,7 @@ export function WorkTimeline({
                 aria-pressed={active === start}
                 onClick={() => select(start)}
               >
-                {result ? "查看完整结果" : "查看步骤"}
+                {active === start ? "正在查看" : result ? "查看完整结果" : "查看步骤"}
                 <WorkbenchIcon name="disclosure" />
               </Action>
             </div>
