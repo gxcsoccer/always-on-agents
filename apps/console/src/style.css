@@ -1537,7 +1537,7 @@ blockquote {
 .sidebar-subtree::before { content: ""; position: absolute; left: var(--aoa-space-4); top: 3px; bottom: 5px; width: 1px; background: color-mix(in srgb, var(--aoa-line) 88%, transparent); pointer-events: none; }
 .aoa-sidebar[data-compact="false"] .directory-group:has(.aoa-nav--sub, .directory-notice) + * { margin-top: var(--aoa-space-1); }
 .aoa .directory-group .aoa-nav { text-align: start; }
-.directory-notice { margin: var(--aoa-space-3) var(--aoa-space-2); font: var(--aoa-type-caption); color: var(--aoa-secondary); }
+.directory-notice { margin-block: var(--aoa-space-3); margin-inline: 0; font: var(--aoa-type-caption); color: var(--aoa-secondary); }
 .directory-notice p { margin-block: var(--aoa-space-1); }
 .directory-notice button { text-decoration: underline; }
 .aoa-nav[data-muted]:not([aria-current]) .aoa-nav__label { color: var(--aoa-secondary); font: var(--aoa-type-caption); }
