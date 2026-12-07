@@ -3,7 +3,7 @@ import type { Target } from "../events";
 import { publicAuthEnabled, publicAuthWords as words } from "../public-authorization";
 
 import { feishuPublicNames } from "../connectors/feishu-api";
-import type { BrainStore } from "./store";
+import type { BrainStore, InboxRow } from "./store";
 import type { Continuation, RequestsHost } from "./requests";
 
 type InstallResult = "installed" | "another" | "revoked" | "installed_then_revoked" | "obsolete";
@@ -73,7 +73,7 @@ export class PublicAuthorization {
   ) {}
 
   /** Called only for the unambiguous original message of a still-waiting private invitation. */
-  offer(wait: Continuation, origins: { app_id?: string; tenant_key?: string }[]): boolean {
+  offer(wait: Continuation, basis: InboxRow[]): boolean {
     const env = this.host.env;
     if (!publicAuthEnabled(env) || !this.provider.configured(env) || !wait.person || wait.until <= Date.now() || wait.direct !== 1) return false;
     const scope = this.store.scope(),
@@ -95,6 +95,7 @@ export class PublicAuthorization {
       wait.person,
     );
     if (!anchor.length) return false;
+    const origins = basis.map((event) => JSON.parse(event.data ?? "{}").origin ?? {});
     const org = origins[0]?.tenant_key,
       app = target.address.app_id;
     if (!org || !app || !origins.length || origins.some((o) => o.app_id !== app || o.tenant_key !== org)) return false;

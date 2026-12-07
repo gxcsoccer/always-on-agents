@@ -11,6 +11,7 @@ import { chatWebhookRequest } from "./chat-webhook-request";
 import {
   APP,
   ORG,
+  PRIVATE,
   PUBLIC,
   TENANT,
   authorised,
@@ -26,7 +27,9 @@ import {
   someone,
   world,
 } from "./github-world";
-import { model, say } from "./helpers";
+import { useAuthorizationWait } from "./github-issue-fixtures";
+import { githubPublicAuthorization } from "../src/connectors/github-public-authorization";
+import { call, model, say } from "./helpers";
 
 const endpoint = (url: URL | string, init?: RequestInit) => exports.default.fetch(new Request(url, { redirect: "manual", ...init }));
 let room: string;
@@ -365,6 +368,48 @@ describe("public authorization fallback", () => {
     expect(revoked).toBe(true);
     expect(world.writes).toHaveLength(0);
     expect(await rowsOf(here.stub, "SELECT id FROM outbox WHERE text=?", words.stopped)).toHaveLength(1);
+  });
+
+  it("abandoning one OAuth callback leaves the other browser and the original request open", async () => {
+    const { url, here, person } = await fallback();
+    const lost = await visit(url);
+    const other = await browser(url, person.account);
+    const denied = new URL(lost.searchParams.get("redirect_uri")!);
+    denied.searchParams.set("state", lost.searchParams.get("state")!);
+    denied.searchParams.set("error", "access_denied");
+    expect(await (await endpoint(denied)).text()).toContain("没有授权");
+    expect((await endpoint(denied)).status).toBe(400);
+    expect(await other.issue()).toMatch(/^[0-9]{6}$/);
+    expect((await rowsOf(here.stub, "SELECT status FROM continuations"))[0].status).toBe("waiting");
+    expect((await person.stored()).grant).toBeUndefined();
+  });
+
+  it("does not offer this entry for another provider or an operation approval", async () => {
+    const { here } = await fallback();
+    const [request] = await rowsOf(here.stub, "SELECT * FROM continuations");
+    expect(githubPublicAuthorization.accepts(request)).toBe(true);
+    expect(githubPublicAuthorization.accepts({ ...request, condition: "another-provider|auth|new" })).toBe(false);
+    expect(githubPublicAuthorization.accepts({ ...request, events: JSON.stringify({ githubOperation: {} }) })).toBe(false);
+  });
+
+  it("opens the public authorization card for a personal repository read", async () => {
+    const person = someone(),
+      here = person.at(room);
+    model.replies([call("github_read", { repo: PRIVATE, what: "issue", number: 7 })], [say("")]);
+    await here.says(`帮我读一下 ${PRIVATE} 的 7 号 issue`);
+    expect(await rowsOf(here.stub, "SELECT receipt FROM public_auth_cards")).toEqual([{ receipt: expect.stringMatching(/^feishu:message:/) }]);
+    expect((await visit(linkOn(here.cards()[0]))).searchParams.has("code_challenge")).toBe(true);
+  });
+
+  describe("personal GitHub lending", () => {
+    const { keptOnAuthorisation } = useAuthorizationWait(() => room);
+    it("offers the same entry for a worker waiting for the asker's GitHub access", async () => {
+      const { hers, request } = await keptOnAuthorisation(someone());
+      expect(await rowsOf(hers.stub, "SELECT request,receipt FROM public_auth_cards")).toEqual([
+        { request, receipt: expect.stringMatching(/^feishu:message:/) },
+      ]);
+      expect((await visit(linkOn(hers.cards()[0]))).searchParams.has("code_challenge")).toBe(true);
+    });
   });
 
   it("requires the bot mention and an exact six-digit reply", () => {

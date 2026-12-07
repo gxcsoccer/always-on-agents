@@ -699,7 +699,7 @@ export class Requests implements Wakes {
     const on = JSON.parse(waiting.events) as { said: number[]; bound?: number[] };
     const said = on.said.length === 0 ? [] : this.#s.rows<InboxRow>(`SELECT * FROM inbox WHERE id IN (${on.said.map(() => "?").join(",")}) ORDER BY id`, ...on.said);
     if (!this.#anchor(said, on.bound ?? []).sure) return;
-    if (how === "failed" && this.publicAuth.offer(waiting, said.map(event => JSON.parse(event.data ?? "{}").origin ?? {}))) return;
+    if (how === "failed" && this.publicAuth.offer(waiting, said)) return;
     // Shown where they asked: it is in front of them, and there is nothing to add.
     const here = waiting.direct === 2;
     if (here && how === "reached") return;
@@ -1047,6 +1047,12 @@ export class Requests implements Wakes {
     const ended = this.#s.rows("UPDATE continuations SET status = ?, ended_at = ?, why = ? WHERE id = ? AND status IN ('waiting', 'resuming', 'answering') RETURNING id", status, Date.now(), why, id);
     if (ended.length && status === "expired") this.#s.turns?.decide(this.#s.turns.from("request",id),"expired","wait_deadline");
     if (ended.length && ["void","failed","cancelled","unverified"].includes(status)) this.#s.turns?.childClosed("request",id);
+    if (ended.length && status === "cancelled") {
+      const card = this.#s.rows<{entry:string; session_id:string; target:string}>(
+        "SELECT p.entry,c.session_id,c.target FROM public_auth_cards p JOIN continuations c ON p.request=c.id AND p.interaction=c.interaction WHERE p.request=? AND p.installed=1", id,
+      )[0];
+      if (card) this.#b.enqueueMessage("public-auth-notice:" + card.entry + ":settled",card.session_id,null,publicAuthWords.cancelled,undefined,undefined,{target:card.target});
+    }
     if (ended.length > 0) this.publicAuth.close(id);
     if (ended.length > 0) this.#s.audit("(system)", "request.ended", { request: id, as: status, why });
     // If whoever carried the work out has not said how it ended, the request's end says it only
