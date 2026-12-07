@@ -133,7 +133,7 @@ export async function postApprovalQuestion(token: string, t: Pick<CiTask, "repo"
   try {
     const response = await githubFetch(
       questionPlace(t) + "/comments",
-      { method: "POST", headers: headers(token), body: JSON.stringify({ body }), redirect: "error", signal: AbortSignal.timeout(15_000) },
+      { method: "POST", headers: headers(token), body: JSON.stringify({ body }), redirect: "manual", signal: AbortSignal.timeout(15_000) },
       { entry: "event", credential: "installation" },
     );
     const limited = response.headers.has("retry-after") || response.headers.get("x-ratelimit-remaining") === "0";
@@ -176,8 +176,9 @@ export async function commentIntegrity(token: string, t: Pick<CiTask, "repo" | "
   if (got === "unreachable") return null;
   if (got.status !== 200) return got.status === 404 || got.status === 410 ? false : null;
   const live = ciComment(got.body);
+  // A body that did not arrive or cannot be read says nothing about the comment: wait, as for an unreachable read.
+  if (!live) return null;
   if (
-    !live ||
     live.id !== c.id ||
     live.node !== c.node ||
     live.url.toLowerCase() !== questionPlace(t).toLowerCase() ||
@@ -194,7 +195,7 @@ export async function commentIntegrity(token: string, t: Pick<CiTask, "repo" | "
       method: "POST",
       headers: headers(token),
       body: JSON.stringify({ query, variables: { id: c.node } }),
-      redirect: "error",
+      redirect: "manual",
       signal: AbortSignal.timeout(10_000),
     },
     { entry: "event", credential: "installation" },
@@ -284,7 +285,10 @@ export async function syncCiReplies(
   created: { [id: string]: CiComment },
   resumedAt = 0,
 ) {
-  if (!(await pristine(token, q.target, q.comment))) return { state: "invalid" } as const;
+  // The question's own integrity: unknown for now leaves it open for another read; only a verified edit or deletion ends it.
+  const integrity = await commentIntegrity(token, q.target, q.comment);
+  if (integrity === null) return { state: "pending" } as const;
+  if (!integrity) return { state: "invalid" } as const;
   const all = await pullComments(token, q.target);
   if (!all) return { state: "pending" } as const;
   const pos = all.findIndex((c) => c.id === q.comment.id);
