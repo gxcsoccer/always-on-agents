@@ -63,7 +63,10 @@ export async function liveChatName(env: Env, who: ChatPerson, budget?: Membershi
     )
       return null;
     const name = user.name?.trim();
-    if (!user.open_id || status?.is_activated !== true || !name) throw new LinkLookupUnavailable("permission");
+    // Some tenants withhold employment status from apps. Then a readable name stands in for it: a departed
+    // member is no longer returned, and a linked person's authorisation stops renewing once they leave.
+    if (!user.open_id || (status && status.is_activated !== true) || !name)
+      throw new LinkLookupUnavailable("permission");
     if (
       name.length > 120 ||
       /[\u0000-\u001f\u007f@]/.test(name) ||

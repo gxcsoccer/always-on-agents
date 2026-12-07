@@ -62,3 +62,17 @@ it("returns null for a positively ineligible member or an absent live link", asy
     await viewerLinkLookup(fixture({ viewerLinkResult: async () => ({ link: null }) }))("demo", entry),
   ).toBeNull();
 });
+it("accepts a readable name when the tenant does not expose employment status", async () => {
+  vi.stubGlobal("fetch", async () =>
+    Response.json({ code: 0, data: { user: { open_id: who.subject, union_id: "on_test", name: "测试成员" } } }),
+  );
+  expect(await liveChatName(fixture(), who)).toBe("测试成员");
+});
+it("still requires activation when the status is exposed, and a name either way", async () => {
+  vi.stubGlobal("fetch", async () =>
+    Response.json({ code: 0, data: { user: { open_id: who.subject, name: "测试成员", status: {} } } }),
+  );
+  await expect(liveChatName(fixture(), who)).rejects.toMatchObject({ reason: "permission" });
+  vi.stubGlobal("fetch", async () => Response.json({ code: 0, data: { user: { open_id: who.subject } } }));
+  await expect(liveChatName(fixture(), who)).rejects.toMatchObject({ reason: "permission" });
+});
