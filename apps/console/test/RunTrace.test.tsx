@@ -174,8 +174,13 @@ it("brings the chosen row into view when the step list comes back after a jump m
 it("says there are no technical details when the round offers none", async () => {
   const { host, done } = await render({ panel: { ...panel, technical_detail: undefined }, technical });
   try {
-    expect(host.querySelector(".trace-status h1")?.textContent).toBe("这一轮没有可看的技术细节。");
+    // One centred line, and no empty step list, inspector or 链路 / 这一步 tabs around it.
+    expect(host.querySelector(".trace-empty")?.textContent).toBe("这一轮没有可看的技术细节。");
     expect(host.querySelector(".trace-row")).toBeNull();
+    expect(host.querySelector(".trace-panes, .trace-pane, .trace-tabs, [role='tab'], .trace-status")).toBeNull();
+    // Copying the link still says so, in the bar.
+    await act(async () => [...host.querySelectorAll("button")].find((b) => b.textContent === "复制链接")!.click());
+    expect(host.querySelector(".trace-bar-top [role='status']")?.textContent).toBe("链接已复制。");
   } finally {
     await done();
   }

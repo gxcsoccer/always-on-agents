@@ -3,7 +3,7 @@ import type { PanelStep, Stage, WithheldReason } from "../../../src/run-panel";
 import { api, ApiError } from "./api";
 import { partKey, StepContent, type PartName, type Parts } from "./TraceContent";
 import { useWorkFeed } from "./WorkFeed";
-import { Action, Button, IconButton, StatusBar, StatusMark, StatusWord, TraceLayout, type TracePane } from "./ui";
+import { Action, Button, IconButton, StatusBar, StatusMark, StatusWord, TraceEmpty, TraceLayout, type TracePane } from "./ui";
 import { WorkbenchIcon } from "./components/WorkbenchIcon";
 import { runStatus, verdict, type RunPanel } from "./run-status";
 
@@ -241,17 +241,19 @@ export function RunTrace({ agent, turn, scope, back, onExpired }: {
   };
 
   const unavailable = status === 404 || (panel && !panel.technical_detail);
-  const bar = <>
+  // The full layout says what was copied beside its other copy actions; with nothing laid out, it is said in the bar.
+  const bar = (empty: boolean) => <>
     <Action className="trace-back" onClick={back}><WorkbenchIcon name="back" />返回</Action>
     <span className="trace-bar-title">详情</span>
     {panel?.title && <span className="trace-bar-context">{panel.title}</span>}
     <span className="trace-bar-fill" />
+    {empty && <span role="status" className="trace-notice">{notice}</span>}
     {firstFailed && <Button onClick={() => { choose(firstFailed.id); setPane("step"); }}>跳到出错的一步</Button>}
     <Button onClick={() => void copy(location.href, "链接已复制。")}>复制链接</Button>
   </>;
   if (error || unavailable || technicalError || !panel || !technical || !rows) {
     const text = unavailable ? "这一轮没有可看的技术细节。" : error || technicalError ? "暂时无法读取技术细节。" : "正在读取技术细节…";
-    return <TraceLayout bar={bar} headline={text} list={null} inspector={null} listLabel="链路" inspectorLabel="这一步" pane={pane} onPane={setPane} />;
+    return <TraceEmpty bar={bar(true)} text={text} />;
   }
 
   const conclusion = verdict(panel);
@@ -345,7 +347,7 @@ export function RunTrace({ agent, turn, scope, back, onExpired }: {
   </>;
 
   return (
-    <TraceLayout rootRef={root} onKeyDown={keys} bar={bar} pane={pane} onPane={setPane} listLabel="链路" inspectorLabel="这一步"
+    <TraceLayout rootRef={root} onKeyDown={keys} bar={bar(false)} pane={pane} onPane={setPane} listLabel="链路" inspectorLabel="这一步"
       headline={<StatusWord level={level}>{conclusion.label}</StatusWord>}
       summary={<>{conclusion.outcome}{totals && <span className="trace-totals">{totals}</span>}</>}
       meta={<div className="trace-id">

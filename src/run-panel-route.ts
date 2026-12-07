@@ -8,19 +8,20 @@ import { ownedBy } from "./person-identity";
 export async function runPanelRoute(request: Request, env: Env, agent: string, id: string, stop = false, technical = false): Promise<Response> {
   const missing=technical?()=>apiJson({error:"unavailable"},404):invisible;
   if (env.RUN_OUTCOMES !== "record") return missing();
-  if (technical) {
-    const pilot=directoryPilot(env,agent);
-    if (pilot?.mode!=="read" || !pilot.groupMessages) return missing();
-  }
   const method = stop ? "POST" : "GET";
   if (request.method !== method) return apiError(405,"method_not_allowed",`Use ${method}.`);
   const viewer = await connectorViewer(request,env,agent,false);
   if (viewer instanceof Response) return viewer;
   const scope = new URL(request.url).searchParams.get("scope");
   if (!scope || id.length > 256) return missing();
+  let own: boolean;
   try {
     const address = parseScope(scope);
     if (address.tenant !== agent || scopeName(address) !== scope) return missing();
+    // A person's own private conversation: its technical view is offered to that person whatever the group pilot says.
+    // The Brain still decides who that is (the conversation's person, whose every input the turn answers); an admin, or
+    // anyone else, gets no technical view of it from here.
+    own = address.kind === "user";
   } catch { return missing(); }
   const brain = env.BRAIN.getByName(scope);
   if (stop) {
@@ -32,7 +33,7 @@ export async function runPanelRoute(request: Request, env: Env, agent: string, i
     return apiJson(result.panel,result.result === "stale" ? 409 : 200);
   }
   const pilot = directoryPilot(env,agent);
-  const detailOn = pilot?.mode === "read" && pilot.groupMessages && pilot.viewers.some(seat => ownedBy(viewer,seat));
+  const detailOn = own || (pilot?.mode === "read" && !!pilot.groupMessages && pilot.viewers.some(seat => ownedBy(viewer,seat)));
   if (technical && !detailOn) return missing();
   const prefix = new URL(request.url).pathname.startsWith("/v1/web/") ? "/v1/web" : "/v1";
   const ref = detailOn

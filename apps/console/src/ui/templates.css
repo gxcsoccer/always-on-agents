@@ -277,6 +277,12 @@ a.template-record:hover {
 .trace-bar-fill {
   flex: 1;
 }
+.trace-empty {
+  display: grid;
+  flex: 1;
+  place-items: center;
+  text-align: center;
+}
 .trace-status {
   display: flex;
   flex-direction: column;
