@@ -17,7 +17,7 @@ import {
 } from "./PlaceDirectory";
 import { OAuthChannelSettings, OAuthIdentity, type ChannelConfig } from "./OAuthIdentity";
 import { ChatIdentityPanel } from "./ChatIdentityPanel";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useRef, useState } from "react";
 import { Dialog } from "radix-ui";
 import { flushSync } from "react-dom";
 import { ConversationPage, FormPage, ListPage } from "./ui/templates";
@@ -26,7 +26,8 @@ import avatar from "../../../brand/avatars-blob/png/manbo.png";
 import "../../../brand/spec/moon.css";
 import "./style.css";
 import "./components/components.css";
-import { Button, Panel, PanelRow } from "./ui";
+import { Button, Glyph, ListRow, Panel, PanelRow } from "./ui";
+import { IconChevronRight } from "./ui/icons";
 import { Chat, type Message } from "./Chat";
 import { GroupRoom, useGroupList, GroupListRows } from "./GroupRoom";
 import { WorkspaceChannels } from "./workspace";
@@ -42,7 +43,7 @@ import { GitHubSettings, MyAuthorizations } from "./ChannelAccess";
 import { LinkedWorkPolling, Workflows } from "./Workflows";
 import { workflowPageTitle } from "./workflow-display";
 import { Members } from "./Members";
-import { canManageAgent, roleName, sessionViewer, usesCommandKey, workspaceRooms, type SessionResponse, type Agent, type Viewer } from "./workspace";
+import { canManageAgent, roleName, sessionViewer, usesCommandKey, workspaceChannelName, workspaceRooms, type SessionResponse, type Agent, type Viewer } from "./workspace";
 import { Login } from "./Login";
 import { api, ApiError } from "./api";
 
@@ -87,6 +88,7 @@ function Conversation({
   works: WorkSummary[];
   openWork: (id: string) => void;
 }) {
+  const navigation = useContext(WorkspaceNavigation);
   const [messages, setMessages] = useState<Message[]>([]);
   const [receipts, setReceipts] = useState<AcceptedInput[]>([]);
   const pending = awaitingHistory(receipts, messages);
@@ -256,53 +258,63 @@ function Conversation({
         </div>
       )}
       <div ref={rounds} className="run-layout" data-open={panelOpen || undefined}>
-        {loaded ? (
-          <Chat
-            now={now}
-            target={target}
-            openRun={(run, source) => {
-              returnTo.current =
-                source
-                  .closest("article")
-                  ?.querySelector<HTMLButtonElement>(".aoa-statusline button") ?? null;
-              openRun(run);
-            }}
-            active={active}
-            works={works}
-            openWork={openReceipt}
-            selectedWork={workReceipt}
-            name={agent.name}
-            avatar={avatar}
-            pending={pending}
-            messages={messages}
-            older={older ? { loading: loadingOlder, load: earlier } : undefined}
-            send={async (text, id, replyTo) => {
-              try {
-                const receipt = await api<{ accepted: true; run?: RunTarget | null }>(url, {
-                  text,
-                  id,
-                  replyTo,
-                });
-                setRetry((i) => i + 1);
-                if (receipt.run) {
-                  const run = receipt.run,
-                    messageId = "p:" + id;
-                  setReceipts((old) => [
-                    ...old.filter((r) => r.id !== messageId),
-                    { id: messageId, text, run },
-                  ]);
+        <div className="workspace">
+          {active && (
+            <WorkspaceToolbar
+              conversation
+              navigation={navigation}
+              title={agent.name}
+              context="网页私聊"
+            />
+          )}
+          {loaded ? (
+            <Chat
+              now={now}
+              target={target}
+              openRun={(run, source) => {
+                returnTo.current =
+                  source
+                    .closest("article")
+                    ?.querySelector<HTMLButtonElement>(".aoa-statusline button") ?? null;
+                openRun(run);
+              }}
+              active={active}
+              works={works}
+              openWork={openReceipt}
+              selectedWork={workReceipt}
+              name={agent.name}
+              avatar={avatar}
+              pending={pending}
+              messages={messages}
+              older={older ? { loading: loadingOlder, load: earlier } : undefined}
+              send={async (text, id, replyTo) => {
+                try {
+                  const receipt = await api<{ accepted: true; run?: RunTarget | null }>(url, {
+                    text,
+                    id,
+                    replyTo,
+                  });
+                  setRetry((i) => i + 1);
+                  if (receipt.run) {
+                    const run = receipt.run,
+                      messageId = "p:" + id;
+                    setReceipts((old) => [
+                      ...old.filter((r) => r.id !== messageId),
+                      { id: messageId, text, run },
+                    ]);
+                  }
+                } catch (e) {
+                  if (e instanceof ApiError && [401, 404].includes(e.status)) onExpired();
+                  throw e;
                 }
-              } catch (e) {
-                if (e instanceof ApiError && [401, 404].includes(e.status)) onExpired();
-                throw e;
-              }
-            }}
-          />
-        ) : (
-          <p className="loading" role="status">
-            正在读取对话…
-          </p>
-        )}
+              }}
+            />
+          ) : (
+            <p className="loading" role="status">
+              正在读取对话…
+            </p>
+          )}
+        </div>
         {active && !target && workReceipt && <WorkReceipt returnTarget={returnTarget} escapeScope={selectedRound} key={workReceipt} agent={agent.id} id={workReceipt} close={closeRun} openWork={openWork} onExpired={onExpired} />}
         {active && target && (
           <RunDetails
@@ -642,13 +654,17 @@ export function App() {
       searchOpen={searchSurface === (mobile ? "drawer" : "desktop")}
       onSearchOpenChange={value => setSearchSurface(value ? mobile ? "drawer" : "desktop" : null)}
       toggle={
-        mobile ? <Dialog.Close asChild><IconButton label="关闭导航"><WorkbenchIcon name="sidebar" /></IconButton></Dialog.Close> : (
+        mobile ? <Dialog.Close asChild><IconButton label="关闭导航"><WorkbenchIcon name="sidebar" /></IconButton></Dialog.Close> : undefined
+      }
+      footerToggle={
+        !mobile ? (
           <SidebarToggle
+            row
             controls="workspace-sidebar"
-            expanded={!collapsed}
-            onToggle={() => collapse((v) => !v)}
+            expanded={!compact}
+            onToggle={() => collapse((value) => !value)}
           />
-        )
+        ) : undefined
       }
       expand={() => collapse(false)}
       waitingCount={waitingCount}
@@ -665,9 +681,30 @@ export function App() {
   const validChannel = !!(canManage && oauthChannel && oauthChannel.id === route?.id);
   const channelMissing = channelSettings && (!validChannel || configuration.status === 403 || configuration.status === 404 ||
     (!configuration.error && !!configuration.data && !managedChannel));
-  const pageHasHeading = Boolean(channelMissing || workflowsPage || (worksPage && (workId || workList.headline)) || (route?.id && authorizations));
+  const pageHasHeading = Boolean(directoryIndex || channelMissing || workflowsPage || githubSettings || authorizations || settingsHome || accountSettings || (membersPage && canManage) || (worksPage && (workId || workList.headline)));
+  const directoryHeadline = searchTerm
+    ? "查找会话 · " + searchTerm
+    : directoryChannel === "github"
+      ? "全部 GitHub 仓库"
+      : directoryChannel === "feishu_group"
+        ? workspaceChannelName(agent, "feishu") + "会话"
+        : directoryChannel === "webhook"
+          ? "全部 Webhook 来源"
+          : directoryChannel === "web"
+            ? "网页会话"
+            : "全部会话";
+  const directorySummary =
+    directoryChannel === "github"
+      ? "这里显示你有权查看的 GitHub 仓库。"
+      : directoryChannel === "webhook"
+        ? "这里显示你有权查看的 Webhook 来源。"
+        : directoryChannel
+          ? "这里显示当前渠道下你有权查看的会话。"
+          : "这里显示你有权查看的会话和仓库。";
   const pageTitle = directoryRoute
-    ? "会话目录"
+    ? directoryChannel === "github"
+      ? "仓库目录"
+      : "会话目录"
     : workflowsPage
       ? workflowPageTitle
       : area === "chat"
@@ -710,7 +747,7 @@ export function App() {
           </Dialog.Content>
         </Dialog.Portal>
         <main className="workspace" data-private-chat={privateChat || undefined}>
-          {!(agent && workId) && !globalWorkList && !(agent && workflowsPage && !scopedList) && placeId === null && (
+          {!(agent && workId) && !globalWorkList && !(agent && workflowsPage && !scopedList) && placeId === null && !privateChat && (
             <WorkspaceToolbar
               navigation={navigation}
               title={missingAgent ? agent?.name ?? "工作台" : pageTitle}
@@ -765,19 +802,34 @@ export function App() {
                 />
               </ConversationPage>
             ) : (
-              <ListPage aria-labelledby="workspace-title">
-                <Panel title={searchTerm ? "查找会话 · " + searchTerm : "会话"}>
-                  {searchTerm && directory.data && !rooms.length && <p>本页没有匹配的会话。</p>}
-                  {rooms.map((room) => (
-                    <PanelRow
-                      key={room.path}
-                      title={room.name}
-                      description={room.channelName}
-                      action={<Button onClick={() => navigate(room.path)}>打开</Button>}
-                    />
-                  ))}
-                  {!directory.data && !directory.status && <p role="status">正在读取会话…</p>}
-                </Panel>
+              <ListPage
+                aria-labelledby="workspace-title"
+                headline={directoryHeadline}
+                summary={directorySummary}
+                contentClassName="work-list-rows"
+              >
+                {searchTerm && directory.data && !rooms.length && (
+                  <p className="detail-note">本页没有匹配的会话。</p>
+                )}
+                {!searchTerm && directory.data && !rooms.length && !directory.status && !directory.data.incomplete && (
+                  <p className="detail-note">
+                    {directoryChannel === "github"
+                      ? "这里还没有可查看的仓库。"
+                      : directoryChannel === "webhook"
+                        ? "这里还没有可查看的来源。"
+                        : "这里还没有可查看的会话。"}
+                  </p>
+                )}
+                {rooms.map((room) => (
+                  <ListRow
+                    key={room.path}
+                    title={room.name}
+                    note={room.channelName}
+                    href={room.path}
+                    onOpen={() => navigate(room.path)}
+                  />
+                ))}
+                {!directory.data && !directory.status && <p role="status">正在读取会话…</p>}
                 {directory.data?.canContinue && !directory.data.nextCursor && (
                   <Action onClick={() => params.has("continue") && !directoryCursor ? directory.retry()
                     : navigate(placePath(base, undefined, undefined, directoryChannel) + "&continue=1" + (searchTerm ? "&" + new URLSearchParams({q:searchTerm}) : ""))}>继续查找</Action>
@@ -828,48 +880,60 @@ export function App() {
               id={route.id}
             />
           ) : settingsHome || accountSettings ? (
-            <FormPage aria-labelledby="workspace-title" contentClassName="workspace-settings-page">
+            <FormPage
+              headline={accountSettings ? "账号" : agent ? "工作台概览" : "我的账号"}
+              summary={
+                accountSettings
+                  ? "管理聊天账号关联与当前登录状态。"
+                  : agent
+                    ? `管理 ${agent.name} 的渠道能力、成员与个人账号。`
+                    : "管理当前登录账号与工作台入口。"
+              }
+              contentClassName="workspace-settings-page"
+            >
               {agent && !accountSettings && (
-                <Panel title="渠道与授权">
+                <Panel title="工作台">
                   <PanelRow
                     title="GitHub"
                     description="查看仓库里可用的操作"
                     action={
-                      <Button onClick={() => navigate("/a/" + agent.id + "/settings/github")}>
-                        能用什么
+                      <Button variant="quiet" onClick={() => navigate("/a/" + agent.id + "/settings/github")}>
+                        能用什么<Glyph inline icon={IconChevronRight} />
                       </Button>
                     }
                   />
-                  {managedChannel && <PanelRow title={managedChannel.display_name}
-                    description={`查看${managedChannel.display_name}账号授权与应用配置。`}
-                    action={<Button onClick={() => navigate("/a/" + agent.id + "/settings/channels/" + managedChannel.id)}>查看渠道设置</Button>} />}
-                  {canManage && oauthChannel && configuration.error && configuration.status !== 403 && configuration.status !== 404 &&
-                    <PanelRow title={oauthChannel.display_name} description="暂时无法读取渠道设置。"
-                      action={<Button onClick={configuration.refresh}>再查一次</Button>} />}
-                  <PanelRow
-                    title="我的授权"
-                    description="查看和撤销个人授权"
-                    action={
-                      <Button
-                        onClick={() => navigate("/a/" + agent.id + "/settings/authorizations")}
-                      >
-                        查看授权
-                      </Button>
-                    }
-                  />
-                </Panel>
-              )}
-              {canManage && agent && !accountSettings && (
-                <Panel title="工作台">
-                  <PanelRow
-                    title="成员"
-                    description="管理成员及邀请"
-                    action={
-                      <Button onClick={() => navigate("/a/" + agent.id + "/settings/members")}>
-                        管理成员
-                      </Button>
-                    }
-                  />
+                  {managedChannel && (
+                    <PanelRow
+                      title={managedChannel.display_name}
+                      description={`查看${managedChannel.display_name}账号授权与应用配置。`}
+                      action={
+                        <Button
+                          variant="quiet"
+                          onClick={() => navigate("/a/" + agent.id + "/settings/channels/" + managedChannel.id)}
+                        >
+                          查看渠道设置<Glyph inline icon={IconChevronRight} />
+                        </Button>
+                      }
+                    />
+                  )}
+                  {canManage && oauthChannel && configuration.error && configuration.status !== 403 && configuration.status !== 404 && (
+                    <PanelRow
+                      title={oauthChannel.display_name}
+                      description="暂时无法读取渠道设置。"
+                      action={<Button onClick={configuration.refresh}>再查一次</Button>}
+                    />
+                  )}
+                  {canManage && (
+                    <PanelRow
+                      title="成员"
+                      description="管理成员及邀请"
+                      action={
+                        <Button variant="quiet" onClick={() => navigate("/a/" + agent.id + "/settings/members")}>
+                          管理成员<Glyph inline icon={IconChevronRight} />
+                        </Button>
+                      }
+                    />
+                  )}
                 </Panel>
               )}
               {accountSettings && agent && oauthChannel && !validCallback && <Panel inset title="账号关联"><PanelRow title="这次关联请求已过期。" action={<Button onClick={() => navigate(base + "/settings/account", true)}>重新开始关联</Button>} /></Panel>}
@@ -886,13 +950,36 @@ export function App() {
                   onExpired={refreshIdentity}
                 />
               )}
-              <Panel inset={!!(accountSettings && oauthChannel)} title={accountSettings && oauthChannel ? "登录" : "账号"}>
+              <Panel
+                inset={!!(accountSettings && oauthChannel)}
+                title={accountSettings ? (oauthChannel ? "登录" : "账号") : "个人与账号"}
+              >
+                {agent && !accountSettings && (
+                  <PanelRow
+                    title="我的授权"
+                    description="查看和撤销个人授权"
+                    action={
+                      <Button
+                        variant="quiet"
+                        onClick={() => navigate("/a/" + agent.id + "/settings/authorizations")}
+                      >
+                        查看授权<Glyph inline icon={IconChevronRight} />
+                      </Button>
+                    }
+                  />
+                )}
                 <PanelRow
                   title={viewer.email}
-                  action={<Button onClick={() => navigate("/account/agents")}>我的 agent</Button>}
+                  description="当前登录账号"
+                  action={
+                    <Button variant="quiet" onClick={() => navigate("/account/agents")}>
+                      我的 agent<Glyph inline icon={IconChevronRight} />
+                    </Button>
+                  }
                 />
                 <PanelRow
                   title="退出当前账号"
+                  description="退出后需要重新使用 Google 账号登录。"
                   action={
                     <Button disabled={busy} onClick={logout}>
                       退出登录

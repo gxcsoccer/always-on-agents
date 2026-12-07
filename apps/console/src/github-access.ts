@@ -105,6 +105,74 @@ const eventNames: Record<string, string> = {
   check_suite: "检查套件",
   workflow_run: "工作流运行",
 };
+const capabilityNames: Record<string, string> = {
+  review: "提交代码评审",
+  push: "推送代码",
+  draft: "创建草稿拉取请求",
+  "ci.check_run": "CI 检查运行通知",
+  "ci.check_suite": "CI 检查套件通知",
+  "ci.workflow_run": "GitHub Actions 运行通知",
+  "ci.status": "提交状态变更通知",
+  "mention.issue": "议题中被 @ 提及",
+  "mention.pr": "拉取请求中被 @ 提及",
+  "mention.comment": "评论中被 @ 提及",
+  "mention.line": "代码评审行内被 @ 提及",
+  "watch.issue": "监听新议题",
+  "watch.pr": "监听新拉取请求",
+  "watch.issue.comment": "监听议题评论",
+  "watch.issue.state": "监听议题状态变更",
+  "watch.pr.comment": "监听拉取请求评论",
+  "watch.pr.state": "监听拉取请求状态变更",
+  "watch.pr.line": "监听代码评审行内评论",
+  "watch.pr.request": "监听请求代码评审",
+  "watch.pr.review": "监听代码评审意见",
+};
+
+const capabilityHints: Record<string, string> = {
+  review: "向拉取请求提交代码评审意见",
+  push: "向允许的分支推送代码改动",
+  draft: "基于工作产出创建草稿拉取请求",
+  "ci.check_run": "Check Run 状态变更时触发跟进",
+  "ci.check_suite": "Check Suite 结束或失败时触发通知",
+  "ci.workflow_run": "GitHub Actions 运行结束时触发跟进",
+  "ci.status": "提交状态变更时触发跟进",
+  "mention.issue": "议题中 @ GitHub App 账号时响应",
+  "mention.pr": "拉取请求中 @ GitHub App 账号时响应",
+  "mention.comment": "评论中 @ GitHub App 账号时响应",
+  "mention.line": "评审行内评论中 @ GitHub App 账号时响应",
+  "watch.issue": "新议题创建时按规则触发",
+  "watch.pr": "新拉取请求创建时按规则触发",
+  "watch.issue.comment": "议题有新评论时按规则触发",
+  "watch.issue.state": "议题关闭或重开时按规则触发",
+  "watch.pr.comment": "拉取请求有新评论时按规则触发",
+  "watch.pr.state": "拉取请求合并或关闭时按规则触发",
+  "watch.pr.line": "评审行内有新评论时按规则触发",
+  "watch.pr.request": "请求代码评审时按规则触发",
+  "watch.pr.review": "收到新的评审意见时按规则触发",
+};
+
+export function readinessLabel(row: ReadinessRow) {
+  const direct = capabilityNames[row.action];
+  if (direct) return direct;
+  const raw = row.label["zh-CN"] ?? row.label.en;
+  const capability = raw.match(/^仓库能力 · ([a-z0-9._-]+)$/i);
+  if (capability && capabilityNames[capability[1]]) return capabilityNames[capability[1]];
+  const watch = raw.match(/^订阅 · ([a-z0-9._-]+)$/i);
+  if (watch && capabilityNames["watch." + watch[1]]) return capabilityNames["watch." + watch[1]];
+  return raw;
+}
+
+export function readinessHint(row: ReadinessRow) {
+  if (row.state !== "ready") return reasonText[row.reason] ?? "暂时无法确认。";
+  if (capabilityHints[row.action]) return capabilityHints[row.action];
+  const raw = row.label["zh-CN"] ?? row.label.en;
+  const capability = raw.match(/^仓库能力 · ([a-z0-9._-]+)$/i);
+  if (capability && capabilityHints[capability[1]]) return capabilityHints[capability[1]];
+  const watch = raw.match(/^订阅 · ([a-z0-9._-]+)$/i);
+  if (watch && capabilityHints["watch." + watch[1]]) return capabilityHints["watch." + watch[1]];
+  return reasonText[row.reason] ?? "所需权限和事件已就绪。";
+}
+
 export function missingRequirements(row: ReadinessRow) {
   if (!row.granted) return [];
   const missing = row.required.events

@@ -109,16 +109,16 @@ async function walk(origin, captures, baseline, names) {
       }
     }
     for (const [path, name, headline] of [
-      ["works", "全部工作", "查看最近的工作"],
+      ["works", "全部工作", "3 件事出了问题"],
       ["workflows", "工作流", "1 个定时在等你确认"],
-      ["settings", "设置", "设置"],
+      ["settings", "设置", "工作台概览"],
     ]) {
       await page.goto(root+"/"+path);
       await title(name, headline);
     }
     if (!baseline) {
       await page.goto(root + "/settings");
-      await title("设置");
+      await title("设置", "工作台概览");
       assert(!(await directoryRequests()).some(url => url.includes("view=recent")), "Cold Settings keeps its idle request budget");
       const mac = await page.evaluate(() => /Mac|iPhone|iPad|iPod/.test(navigator.platform));
       const shortcut = mac ? "Meta+k" : "Control+k";
@@ -135,11 +135,11 @@ async function walk(origin, captures, baseline, names) {
       await page.keyboard.press("Enter");
       await page.waitForFunction(() => new URLSearchParams(location.search).get("scope") === "repo" && !document.querySelector(".aoa-command"));
       await page.goto(root + "/settings");
-      await title("设置");
+      await title("设置", "工作台概览");
       await page.keyboard.press(shortcut);
       await page.fill(input, "回归讨论");
       await page.click('.aoa-command a:has-text("在全部会话中查找")');
-      await page.waitForSelector('main .aoa-panel__row:has-text("回归讨论")');
+      await page.waitForSelector('main a.template-list-row:has-text("回归讨论")');
       assert(new URLSearchParams(new URL(await page.url()).search).get("q") === "回归讨论", "Full session search preserves the query");
       await page.keyboard.press(shortcut);
       await page.fill(input, "周报");
@@ -149,10 +149,10 @@ async function walk(origin, captures, baseline, names) {
       const sidebar = phone ? '[role="dialog"]' : "aside.sidebar";
       if (phone) await page.click('main button[aria-label="打开导航"]');
       await page.click(sidebar + ' button[aria-label="全部 3 个会话 ›"]');
-      await page.waitForSelector('main .aoa-panel__row:has-text("回归讨论")');
+      await page.waitForSelector('main a.template-list-row:has-text("回归讨论")');
       assert(!new URL(await page.url()).searchParams.has("q"), "Opening the channel directory drops the work search");
       await page.goto(root + "/settings");
-      await title("设置");
+      await title("设置", "工作台概览");
       await page.keyboard.press(shortcut);
       await page.fill(input, "发布协作");
       await page.waitForSelector('.aoa-command [aria-label="会话"] [role=option]:has-text("发布协作")');
@@ -173,8 +173,8 @@ async function walk(origin, captures, baseline, names) {
       assert(!(await page.evaluate(sel => !!document.querySelector(sel + ' button[aria-label="网页"]'), nav)),
         "Web place deep links select Chat as their only sidebar section");
       await page.click(nav + ' button[aria-label="全部 3 个会话 ›"]');
-      await page.waitForSelector('main .aoa-panel__row:has-text("回归讨论")');
-      await page.click('main .aoa-panel__row button >> nth=2');
+      await page.waitForSelector('main a.template-list-row:has-text("回归讨论")');
+      await page.click('main a.template-list-row >> nth=2');
       await page.waitForSelector('main #workspace-title:has-text("回归讨论")');
     }
     await page.goto(root+"?place=removed");
@@ -224,7 +224,7 @@ async function walk(origin, captures, baseline, names) {
     }, side);
     assert(!scope.next && scope.rows.some(row=>row.includes("发布协作")), "Keep recent rooms and browse inside the channel");
     await page.click(side+' button:has-text("全部会话")');
-    await page.waitForSelector('main .aoa-panel__row:has-text("发布协作")');
+    await page.waitForSelector('main a.template-list-row:has-text("发布协作")');
     assert((await page.url()).includes("channel=feishu_group"), "The browse action should filter the directory to this channel");
   }
   async function checkLongGroupRows(width, theme) {
@@ -301,12 +301,13 @@ async function walk(origin, captures, baseline, names) {
       }
     }
     await page.goto(root + "?places=1&channel=github");
-    await page.waitForSelector('main .aoa-panel__row:has-text("acme/click")');
-    assert(await page.evaluate(() => [...document.querySelectorAll("main .aoa-panel__row")].every(row => {
+    await page.waitForSelector('main h1:text-is("全部 GitHub 仓库")');
+    await page.waitForSelector('main a.template-list-row:has-text("acme/click")');
+    assert(await page.evaluate(() => [...document.querySelectorAll("main a.template-list-row")].every(row => {
       const box = row.getBoundingClientRect();
       return box.left >= 0 && box.right <= innerWidth && row.scrollWidth <= row.clientWidth + 1;
     })), "Conversation directory rows fit the phone");
-    await page.click('main .aoa-panel__row button:text-is("打开")');
+    await page.click('main a.template-list-row:has-text("acme/click")');
     await page.waitForSelector('main .template-list-row:has-text("部分状态待核实")');
     assert((await page.url()).includes("place=repo"), "Open the repository from the conversation directory");
   }
@@ -347,6 +348,15 @@ async function walk(origin, captures, baseline, names) {
       }, selector);
       assert(metrics.fits && metrics.lines >= (width === 390 ? 2 : 1),
         "Detail title clipped at " + width + " on " + route + ": " + JSON.stringify(metrics));
+      if (route === "?place=header-group" && width >= 901) {
+        const clearance = await page.evaluate(() => {
+          const bar = document.querySelector(".workspace-toolbar").getBoundingClientRect();
+          const first = document.querySelector(".group-column > :first-child")?.getBoundingClientRect();
+          return first ? { barBottom: Math.round(bar.bottom), firstTop: Math.round(first.top) } : null;
+        });
+        assert(clearance && clearance.firstTop >= clearance.barBottom,
+          "Group conversation top sits under the faded bar: " + JSON.stringify(clearance));
+      }
       if (route.startsWith("/workflows")) await snapshot("timer-detail-full-title", width, theme);
     }
   }
@@ -439,21 +449,28 @@ async function walk(origin, captures, baseline, names) {
         const scope = phone ? '[role="dialog"]' : 'aside';
         const trigger = scope + ' button[aria-label="搜索会话和工作"]';
         const input = '.aoa-command input[role="combobox"]';
-        const geometry = await page.evaluate(s => {
-          const head = document.querySelector(s + " .aoa-sidebar__head");
+        const geometry = await page.evaluate(([s, triggerSel]) => {
+          const nav = document.querySelector(s + " nav.aoa-sidebar");
+          const head = nav.querySelector(".aoa-sidebar__head");
+          const searchEl = document.querySelector(triggerSel);
+          const sr = searchEl?.getBoundingClientRect();
+          const hr = head.getBoundingClientRect();
           return {
-            inlineFields: head.querySelectorAll("input").length,
+            inlineFields: nav.querySelectorAll("input").length,
+            headBottom: hr.bottom,
             buttons: [...head.querySelectorAll("button")].map(el => {
               const r = el.getBoundingClientRect();
               return { label: el.ariaLabel, mid: r.top + r.height / 2, x:r.x, end:r.right, width:r.width };
-            })
+            }),
+            search: sr ? { label: searchEl.ariaLabel, y: sr.y, width: sr.width, height: sr.height } : null,
           };
-        }, scope);
-        const [picker, search, toggle] = geometry.buttons;
-        assert(!geometry.inlineFields && geometry.buttons.length === 3 && search.label === "搜索会话和工作" &&
-          picker.mid === search.mid && toggle.mid === search.mid && picker.end <= search.x && search.end <= toggle.x,
-          "Workspace, search and sidebar controls share one nonoverlapping row: " + JSON.stringify(geometry));
-        assert(search.width === (phone ? 44 : 28), "Search button hit area matches its viewport");
+        }, [scope, trigger]);
+        const [picker, close] = geometry.buttons;
+        assert(!geometry.inlineFields && geometry.search?.label === "搜索会话和工作" &&
+          geometry.search.y >= geometry.headBottom - 1 && geometry.search.width >= 180 &&
+          (phone ? geometry.buttons.length === 2 && picker.mid === close.mid && picker.end <= close.x
+            : geometry.buttons.length === 1),
+          "Workspace header and search bar stay clean and nonoverlapping: " + JSON.stringify(geometry));
         await page.click(trigger);
         await page.waitForFunction(s => document.activeElement?.matches(s), input);
         await page.waitForSelector('.aoa-command [role="group"][aria-label="最近会话"]');
@@ -483,13 +500,18 @@ async function walk(origin, captures, baseline, names) {
         if (phone) await page.keyboard.press("Escape");
       }
       if(!phone) {
-        const current=".aoa-nav[aria-current]", picker=".workspace-picker", toggle=".aoa-sidebar__head .sidebar-toggle";
+        const current=".aoa-nav[aria-current]", picker=".workspace-picker", toggle=".aoa-sidebar__foot .sidebar-toggle";
         const resting=await style(current);
         await pointer(current); assert((await style(current)).bg===resting.bg,"selected row must keep its paint on hover");
         await snapshot("selected",width,theme);
+        await page.focus(toggle);
+        await page.keyboard.press("Enter");
+        assert(await page.evaluate(s => document.activeElement?.matches(s), toggle), "collapse must keep keyboard focus on toggle");
         await pointer(toggle); await page.waitForSelector('[role="tooltip"]'); await pointer(current);
         if (!baseline) await page.waitForFunction(()=>!document.querySelector('[role="tooltip"]'));
-        await page.focus(toggle); await page.keyboard.press("Tab"); await page.keyboard.press("Shift+Tab");
+        await page.keyboard.press("Enter");
+        assert(await page.evaluate(s => document.activeElement?.matches(s), toggle), "expand must keep keyboard focus on toggle");
+        await page.keyboard.press("Tab"); await page.keyboard.press("Shift+Tab");
         const focus=await style(toggle); assert(focus.outline!=="none"&&focus.stroke!=="0px", "keyboard focus ring");
         const quiet=await style(picker);
         await pointer(picker); const hover=await style(picker); assert(quiet.bg!==hover.bg, "picker hover");
@@ -545,7 +567,7 @@ async function walk(origin, captures, baseline, names) {
         await checkWorkRows(5);
         const afterAll = await directoryRequests();
         assert(afterAll.length === cold.length + 1 && afterAll.at(-1) === "works?view=all", "The all tab needs one fresh list read");
-        await page.waitForSelector('main h1:text-is("查看最近的工作")');
+        await page.waitForSelector('main h1:text-is("3 件事出了问题")');
         assert(await page.evaluate(() => !document.querySelector("main .aoa-rows__head") && !document.querySelector("main").textContent.includes("当前网页私聊 ·")), "Work scope must follow the data");
         if (!phone) {
           await page.waitForSelector('.aoa-sidebar .nav-count');
@@ -576,7 +598,8 @@ async function walk(origin, captures, baseline, names) {
         assert(await page.evaluate(() => {
           const panel = document.querySelector('[data-template="detail"]');
           const box = panel.getBoundingClientRect();
-          return box.top === 0 && Math.abs(box.bottom - innerHeight) <= 1 && getComputedStyle(panel).boxShadow === "none";
+          const host = panel.closest("main.workspace")?.getBoundingClientRect() ?? { top: 0, bottom: innerHeight };
+          return Math.abs(box.top - host.top) <= 2 && Math.abs(box.bottom - host.bottom) <= 2 && getComputedStyle(panel).boxShadow === "none";
         }), "The work panel occupies the full height without a shadow");
         await page.click('button:text-is("技术细节")');
         await page.waitForSelector(".detail-technical");

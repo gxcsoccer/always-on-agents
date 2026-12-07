@@ -193,7 +193,7 @@ it("reads only the requested filter or cursor and reuses only a proven issue cou
   expect(requests).toEqual(["view=all&status=open"]);
   expect(host.querySelector("h1")?.textContent).toBe("正在进行的工作");
   await show();
-  expect(host.querySelector("h1")?.textContent).toBe("查看最近的工作");
+  expect(host.querySelector("h1")?.textContent).toBe("1 件事出了问题");
   await show("status=issues");
   expect(host.querySelector("h1")?.textContent).toBe("至少 1 件事出了问题");
   await show("status=issues&cursor=another");
@@ -492,4 +492,33 @@ it("keeps the typed case and offers the next page when a filtered page has no ma
   expect(next.searchParams.get("q")).toBe("PuLl");
   await show(next.search);
   expect(host.querySelector(".template-list-row")?.textContent).toContain("Check pull request");
+});
+
+it("leads with a calm conclusion on a verified healthy page and filters sources client-side", async () => {
+  const calmGroup = { ...groupWork, outcome: "delivered" };
+  const calmRepo = {
+    ...groupWork,
+    id: "d".repeat(32),
+    place: { id: "repo", channel: "github", name: "acme/click" },
+    source: "github",
+    title: "检查依赖升级",
+    outcome: "delivered",
+    run: { scope: "repo", turn_id: "d".repeat(32) },
+  };
+  fetcher.mockResolvedValue(Response.json({ items: [calmGroup, calmRepo] }));
+  await show();
+  expect(host.querySelector("h1")?.textContent).toBe("当前没有需排查的工作");
+  const radios = [...host.querySelectorAll<HTMLButtonElement>('[aria-label="按来源筛选"] [role="radio"]')];
+  expect(radios.map(el => el.textContent)).toEqual(["全部来源", "工作消息", "GitHub"]);
+  await act(() => radios[2]!.click());
+  expect(navigate).toHaveBeenCalledWith("/a/acme/works?source=github");
+  await show("source=github");
+  expect(host.querySelector("h1")?.textContent).toBe("GitHub 的工作");
+  expect(host.querySelectorAll(".template-list-row")).toHaveLength(1);
+  expect(host.querySelector(".template-list-row")?.textContent).toContain("检查依赖升级");
+  expect(fetcher).toHaveBeenCalledTimes(1);
+  fetcher.mockResolvedValueOnce(Response.json({ items: [] }));
+  await show("source=github", "empty-viewer");
+  expect(host.querySelector("h1")?.textContent).toBe("查看最近的工作");
+  expect(host.textContent).not.toContain("本页其他来源仍有记录");
 });

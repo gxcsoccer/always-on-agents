@@ -5,6 +5,7 @@ import {
   IconArrowUp,
   IconBan,
   IconCheck,
+  IconChevronDown,
   IconChevronLeft,
   IconChevronRight,
   IconChevronUp,
@@ -22,7 +23,6 @@ import {
   IconLoader2,
   IconLogout,
   IconMessageCircle,
-  IconSelector,
   IconSettings,
   IconUnlink,
   IconUser,
@@ -33,7 +33,7 @@ import {
 
 type IconSize = 14 | 16;
 export const workbenchIcons = {
-  switchWorkspace: { glyph: IconSelector, size: 14, label: "切换工作台", group: "导航" },
+  switchWorkspace: { glyph: IconChevronDown, size: 14, label: "切换工作台", group: "导航" },
   accountMenu: { glyph: IconChevronUp, size: 14, label: "账号菜单", group: "导航" },
   chat: { glyph: IconMessageCircle, size: 16, label: "对话", group: "导航" },
   works: { glyph: IconFolder, size: 16, label: "全部工作", group: "导航" },

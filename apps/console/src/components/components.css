@@ -35,8 +35,10 @@
   outline-offset: -2px;
   border-radius: var(--aoa-radius-tag);
 }
+:root[data-pointer-input] .section-tabs > button:focus-visible {
+  outline: none;
+}
 .section-tabs > button:disabled {
-  color: var(--aoa-secondary);
   color: var(--aoa-secondary);
 }
 svg[data-icon] {
@@ -56,9 +58,9 @@ svg[data-icon] {
 .work-state[data-variant="badge"] { flex: none; font: var(--aoa-type-caption); }
 
 .trace-view {
-  margin: 0 auto;
+  margin: 0;
   width: 100%;
-  max-width: 1120px;
+  max-width: var(--aoa-layout-container);
   container-type: inline-size;
 }
 .trace-heading {
@@ -265,7 +267,7 @@ svg[data-icon] {
   flex: none;
   gap: 10px;
   padding: 4px 18px 4px 12px;
-  border-bottom: 1px solid var(--aoa-line);
+  border-bottom: 1px solid color-mix(in srgb, var(--aoa-line) 65%, transparent);
 }
 .workspace-toolbar[data-detail] {
   border-bottom-color: transparent;
@@ -282,12 +284,13 @@ svg[data-icon] {
   align-items: center;
   gap: 4px;
   flex: none;
+  pointer-events: auto;
 }
 .toolbar-actions {
   margin-left: auto;
 }
 .toolbar-context {
-  display: none;
+  display: block;
   flex: none;
   max-width: 45%;
   min-width: 0;
@@ -336,21 +339,16 @@ svg[data-icon] {
   display: none;
 }
 @media (min-width: 901px) {
-  :is(.workspace[data-private-chat] > .workspace-toolbar, .workspace-toolbar[data-conversation]) {
+  .workspace-toolbar[data-conversation] {
     position: absolute;
-    min-height: 0;
-    padding: 0;
-    border: 0;
-    width: 1px;
-    height: 1px;
-    clip-path: inset(50%);
-    overflow: hidden;
+    inset: 0 0 auto;
+    z-index: var(--aoa-z-sticky);
+    border-bottom: 0;
+    background: linear-gradient(to bottom, color-mix(in srgb, var(--aoa-canvas) 22%, var(--aoa-panel)) 62%, transparent);
+    pointer-events: none;
   }
 }
 @media (max-width: 900px) {
-  .workspace-toolbar .desktop-toggle {
-    display: none;
-  }
   .workspace-toolbar .mobile-toggle {
     display: inline-grid;
   }
@@ -395,8 +393,22 @@ svg[data-icon] {
   }
 }
 
-.workspace-toolbar .toolbar-context { display: block; }
 @media (min-width: 901px) {
-  .workspace-toolbar:not([data-detail]) { min-height: var(--aoa-layout-toolbar); padding-inline: var(--aoa-space-6); }
+  .workspace-toolbar:not([data-detail]) { min-height: 44px; padding-inline: var(--aoa-space-6); }
   .workspace-toolbar:not([data-detail]) .toolbar-leading { display: none; }
+}
+.aoa .sidebar-search-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--aoa-space-2);
+  width: 100%;
+  height: 28px;
+  padding: 0 var(--aoa-space-2);
+  margin-bottom: var(--aoa-space-1);
+  border-radius: var(--aoa-radius-row);
+  color: var(--aoa-secondary);
+  font: var(--aoa-type-body);
+}
+.aoa .sidebar-search-bar:hover {
+  color: var(--aoa-ink);
 }
