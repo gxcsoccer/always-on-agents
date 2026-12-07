@@ -404,11 +404,11 @@ svg[data-icon] {
   width: 100%;
   height: 28px;
   padding: 0 var(--aoa-space-2);
-  margin-bottom: var(--aoa-space-1);
+  margin-bottom: var(--aoa-space-0-5);
   border-radius: var(--aoa-radius-row);
-  color: var(--aoa-secondary);
+  color: var(--aoa-ink);
   font: var(--aoa-type-body);
 }
-.aoa .sidebar-search-bar:hover {
-  color: var(--aoa-ink);
+.aoa .sidebar-search-bar > .aoa-icon {
+  color: var(--aoa-secondary);
 }
