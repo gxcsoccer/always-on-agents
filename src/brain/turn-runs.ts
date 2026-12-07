@@ -1,6 +1,7 @@
 import { ownedBy, type ViewerIdentity } from "../person-identity";
 import type { Entry } from "../connectors/declarations";
 import { privateSessionKey, type InboundEvent, type Scope } from "../events";
+import { stepWords } from "../trace-names";
 import { canTransition, openOutcome, outcomeReasons, type ReasonCode, type AttemptReceipt, type PanelStep, type RunOutcome, type RunPanel, type Stage, type TurnAuthority } from "../run-panel";
 
 type Turn = {
@@ -11,7 +12,7 @@ type Turn = {
 type Span = {
   trace_id: string; span_id: string; stage: Stage; operation: string; started_at: number;
   duration_ms: number | null; status: "active" | "done" | "problem"; outbound_id: string | null;
-  receipt: AttemptReceipt["state"] | null; channel: string | null;
+  receipt: AttemptReceipt["state"] | null; channel: string | null; name: string; attributes: string;
 };
 const schema = [
   `CREATE TABLE IF NOT EXISTS turn_runs (
@@ -179,6 +180,19 @@ export class TurnRuns {
       VALUES(?,?,?,?,?,?,?,?,?,'active',?)`,trace,hexId().slice(0,16),id,key,stage,operation,
       stage === "receipt" ? "producer" : stage === "inbound" ? "consumer" : "internal",operation,at,outbound ?? null);
   }
+  /** A finished step inside the assistant's work: a model call or a tool call. Only names, counts and
+   * outcomes are kept here; what was said and returned stays in the transcript under its own rules. */
+  record(run: string, key: string, step: {name: string; operation: string; kind: "client" | "internal";
+    started: number; ended: number; problem?: boolean; error?: string; attributes: Record<string, string | number>}) {
+    const id = this.from("run",run);
+    const row = id ? this.get(id) : undefined;
+    if (!id || !row) return;
+    const trace = row.root_trace ?? hexId();
+    if (!row.root_trace) this.db.exec("UPDATE turn_runs SET root_trace=? WHERE id=?",trace,id);
+    this.db.exec(`INSERT OR IGNORE INTO spans(trace_id,span_id,turn_id,attempt_key,stage,name,kind,operation,started_at,duration_ms,status,error_type,attributes)
+      VALUES(?,?,?,?,'assistant',?,?,?,?,?,?,?,?)`,trace,hexId().slice(0,16),id,key,step.name,step.kind,step.operation,step.started,
+      Math.max(0,step.ended-step.started),step.problem ? "problem" : "done",step.error ?? null,JSON.stringify(step.attributes));
+  }
   end(id: string, key: string, at: number, problem = false, receipt: AttemptReceipt["state"] | null = null) {
     this.db.exec(`UPDATE spans SET duration_ms=MAX(0,?-started_at),status=?,receipt=? WHERE turn_id=? AND attempt_key=?
       AND (duration_ms IS NULL OR receipt='unconfirmed')`,at,problem ? "problem" : "done",receipt,id,key);
@@ -307,9 +321,10 @@ export class TurnRuns {
         if (receipt) delivery.receipt = receipt;
         deliveries.set(s.outbound_id,delivery);
       }
-      // v1 operations are fixed vocabulary. No source text, resource labels or provider receipt is exposed.
+      // Titles and summaries are fixed vocabulary. No source text, resource labels or provider receipt is exposed.
+      const words = stepWords(s.operation, JSON.parse(s.attributes || "{}"));
       if (detailed) steps.push({trace_id:s.trace_id,span_id:s.span_id,stage:s.stage,state:s.status,
-        title:s.operation,summary:null,detail_hidden:true,evidence:[],started_at:s.started_at,
+        title:words ?? s.operation,summary:words ? stepSummary(s) : null,detail_hidden:!words,evidence:[],started_at:s.started_at,
         ended_at:s.duration_ms === null ? null : s.started_at+s.duration_ms,duration_ms:s.duration_ms});
     }
     const who: Entry | null = turn.subject ? JSON.parse(turn.subject) : null;
@@ -329,4 +344,11 @@ export class TurnRuns {
       not_reached:turn.outcome === "no_change" ? ["assistant","executor","receipt"] : [],can:{stop:canStop && openOutcome(turn.outcome)},
       deliveries:[...deliveries.values()],steps};
   }
+}
+
+const RECEIPT_WORDS: Record<string,string> = {accepted:"渠道已接收",refused:"渠道拒绝了这条回复",unconfirmed:"还不确定渠道是否收到"};
+function stepSummary(s: Span): string | null {
+  if (s.operation === "send") return s.receipt ? RECEIPT_WORDS[s.receipt] ?? null : s.status === "active" ? "正在发送" : null;
+  if (s.status === "problem") return s.operation === "chat" ? "这一步没有成功" : "工具没有成功";
+  return null;
 }

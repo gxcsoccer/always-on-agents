@@ -1,3 +1,4 @@
+import { GEN_AI, chatSpanName, toolSpanName } from "../trace-names";
 import { githubChangeProbe, prepareGithubTriggers, skipGithubProbe, triggerMode } from "../connectors/github-trigger-dispatch";
 import { driveBrainRun, danglingCalls } from "./run-loop";
 import { compareTrigger, probeTurn, turnBudget } from "../connector-triggers";
@@ -717,7 +718,11 @@ export class Runner {
           continue;
         }
         // Decided at the moment of use, a repeat after an interruption included.
+        const toolStarted = Date.now();
         const output = this.mayUse(runId, call.name) ? await executeTool(this.#b.tools.for(run), call) : JSON.stringify({ error: READ_OUTSIDE });
+        // The reply itself is traced by its delivery; every other call is a step of its own.
+        if (call.name !== "send_message") this.#s.turns?.record(runId, "tool:" + call.call_id, { name: toolSpanName(call.name), operation: GEN_AI.executeTool, kind: "internal",
+          started: toolStarted, ended: Date.now(), problem: toolFailed(output), attributes: { [GEN_AI.tool]: call.name } });
         const outside = this.#b.outside.delete(call.call_id);
         if (!this.#stillActive(runId)) return;
         this.append(run.session_id, runId, { type: "function_call_output", call_id: call.call_id, output }, outside);
@@ -867,6 +872,7 @@ export class Runner {
         input.push({ role: "user", content: "Timer change probe fingerprints " + JSON.stringify({ previous: observation.previous, current: observation.current }) });
       this.#noteShape(runId, input, offered);
       let response;
+      const modelStarted = Date.now(), model = this.#b.env.BRAIN_MODEL ?? "default";
       try {
         response = await this.#b.respond({
           baseUrl: this.#b.env.OPENAI_BASE_URL,
@@ -877,6 +883,8 @@ export class Runner {
           tools: offered,
         });
       } catch (err) {
+        if (this.#stillActive(runId)) this.#s.turns?.record(runId, `model:${run.steps}:${modelStarted}`, { name: chatSpanName(model), operation: GEN_AI.chat, kind: "client",
+          started: modelStarted, ended: Date.now(), problem: true, error: err instanceof Error ? err.name : "error", attributes: { [GEN_AI.model]: model } });
         await release();
         return this.#retryLater(runId, err);
       }
@@ -896,6 +904,8 @@ export class Runner {
           runId,
         );
         this.#s.setMeta(`tokens:${today()}`, String(this.tokensToday() + response.usage.total_tokens));
+        this.#s.turns?.record(runId, `model:${run.steps}:${modelStarted}`, { name: chatSpanName(model), operation: GEN_AI.chat, kind: "client",
+          started: modelStarted, ended: Date.now(), attributes: { [GEN_AI.model]: model, [GEN_AI.inputTokens]: response.usage.input_tokens, [GEN_AI.outputTokens]: response.usage.output_tokens } });
       });
       // After the commit: if this is lost the tenant is under-counted by one call, never blocked.
       await trueUp();
@@ -2391,4 +2401,9 @@ function renderEvent(event: InboxRow): string {
   const where = event.data ? (JSON.parse(event.data) as { where?: unknown }).where : undefined;
   const place = typeof where === "string" && where ? `, in ${where.replace(/\s+/g, " ").slice(0, 200)}` : "";
   return `[${new Date(event.received_at).toISOString()}] ${event.kind} from ${who}${place}: ${event.text ?? ""}`.trim();
+}
+
+/** A tool reports a failure as a JSON object with an error field. */
+function toolFailed(output: string): boolean {
+  try { const v = JSON.parse(output); return !!v && typeof v === "object" && !Array.isArray(v) && "error" in v; } catch { return false; }
 }
