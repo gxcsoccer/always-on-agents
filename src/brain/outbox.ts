@@ -120,6 +120,7 @@ const MAX_UNASKED = 8;
 
 /** What the outbox needs from the Brain it is part of. */
 export interface OutboxHost {
+  publicAuthorizationEnabled(): boolean;
   /** Hands a message to the channel it is addressed to. Throws as a connector's `deliver` does. */
   deliver(target: Target, message: OutboundMessage): Promise<Receipt | void>;
   /** Whether this run has been given text from outside by a connector's tool. */
@@ -129,7 +130,7 @@ export interface OutboxHost {
   /** The one person this run acted for, with their own tools, in the conversation it answered, if it did. */
   actedFor(runId: string): string | undefined;
   /** Requests that wait: whether a message may go out, and how the request it answers ended. */
-  readonly requests: Pick<Requests, "stampGuards" | "gate" | "endRequest" | "sessionKeyOf" | "readsOf" | "shown">;
+  readonly requests: Pick<Requests, "stampGuards" | "gate" | "endRequest" | "sessionKeyOf" | "readsOf" | "shown" | "publicCardSent" | "publicCardFailed">;
   /** Questions' cards may have left the queue undelivered: what is owed of them is made out from what is kept (see Tasks.questionsEnded). */
   questionsEnded(): void;
   /** The system's words of a repository a chat watches (see Watch.gate): written afresh just before each attempt, or not sent. */
@@ -631,6 +632,7 @@ export class Outbox implements Wakes {
           }
           this.#s.turns.delivery(row,"accepted",sentAt);
         }
+        if (sent && String(row.idem).startsWith("public-auth:") && receipt?.subject) this.#b.requests.publicCardSent(String(row.idem).slice(12),receipt.subject);
         if (sent && isWatchWords(row.idem)) this.#b.watchSent(row, receipt ?? undefined);
         // (A notice waiting to be answered: answerable from now, by the message as it was delivered.)
         if (sent && (String(row.idem).startsWith("reminder_confirm:") || String(row.idem).startsWith("workflow:") || String(row.idem).startsWith("workflow-grant:"))) this.#b.noticeSent(String(row.idem), receipt?.subject, sentAt);
@@ -697,7 +699,7 @@ export class Outbox implements Wakes {
       const window = row.ask ? undefined : dedupeWindow(JSON.parse(row.target) as Target);
       // (Where the place is gone, trying again cannot help: given up at once.)
       const gone = err instanceof DeliveryGone && !uncertain;
-      const dead = gone || tooFar || attempts > OUTBOX_RETRY_DELAYS_MS.length || (uncertain && window === 0) || (Boolean(row.interaction) && (err instanceof DeliveryRejected || attempts >= MAX_INVITE_ATTEMPTS));
+      const dead = gone || tooFar || attempts > OUTBOX_RETRY_DELAYS_MS.length || (uncertain && window === 0) || ((Boolean(row.interaction) || String(row.idem).startsWith("public-auth:")) && (err instanceof DeliveryRejected || attempts >= MAX_INVITE_ATTEMPTS));
       const nextAt = Math.max(Date.now() + (OUTBOX_RETRY_DELAYS_MS[attempts - 1] ?? 0), notBefore);
       // An error can quote what was being sent. For a message from a run that read outside text, only the fact is kept.
       const isPrivate = this.#s.rows<{ private: number }>("SELECT private FROM outbox WHERE id = ?", row.id)[0]?.private === 1;
@@ -705,9 +707,14 @@ export class Outbox implements Wakes {
       // Given up on: where the system has a horizon for repeats and an attempt may have arrived,
       // that is what is recorded, not that it failed. Approval questions keep their own reckoning.
       const gaveUp = uncertain && window !== undefined ? "unverified" : "dead";
+      const publicInvitation = dead && row.interaction && this.#b.publicAuthorizationEnabled();
       this.#s.transaction(() => {
-        this.#s.sql.exec("UPDATE outbox SET status = ?, attempts = ?, next_at = ?, error = ?, uncertain = ? WHERE id = ? AND status = ?", dead ? gaveUp : status, attempts, nextAt, why, uncertain ? 1 : 0, row.id, status);
+        const privateRefusal = publicInvitation && !uncertain && target.connector === "feishu" && err instanceof DeliveryRejected && !gone;
+        this.#s.sql.exec("UPDATE outbox SET status = ?, attempts = ?, next_at = ?, error = ?, uncertain = ?, public_refusal = ? WHERE id = ? AND status = ?", dead ? gaveUp : status, attempts, nextAt, why, uncertain ? 1 : 0, privateRefusal ? (err.reason === "unavailable" ? "outside" : "refused") : null, row.id, status);
+        // Keep the fallback decision with its delivery evidence across a restart.
+        if (publicInvitation) this.#b.requests.shown(row, gaveUp === "dead" ? "failed" : "unknown");
         // (The system's words of a watched repository given up on: what they were to tell is settled in this same step.)
+        if (dead && String(row.idem).startsWith("public-auth:")) this.#b.requests.publicCardFailed(String(row.idem).slice(12), !uncertain && err instanceof DeliveryRejected, err instanceof DeliveryRejected && err.reason === "unavailable");
         if (dead && isWatchWords(row.idem)) this.#b.watchFailed(row, gone ? "gone" : gaveUp);
         // (A reminder's notice given up on: never delivered, to be asked again.)
         if (dead && String(row.idem).startsWith("reminder_confirm:")) this.#b.noticeEnded(String(row.idem), gaveUp === "unverified" ? "unverified" : "dead");
@@ -716,7 +723,7 @@ export class Outbox implements Wakes {
       if (dead && row.continuation) this.#b.requests.endRequest(row.continuation, gaveUp === "dead" ? "failed" : "unverified", "its answer could not be delivered");
       // A way in given up on: where it was put somewhere else than the request was made, that place is told it did not get there.
       if (dead) this.#s.turns?.delivery(row,!uncertain && err instanceof DeliveryRejected ? "refused" : "unconfirmed",Date.now());
-      if (dead && row.interaction) this.#b.requests.shown(row, gaveUp === "dead" ? "failed" : "unknown");
+      if (dead && row.interaction && !publicInvitation) this.#b.requests.shown(row, gaveUp === "dead" ? "failed" : "unknown");
       if (gone) {
         // (Kept, with nothing of the answer: whoever may ask how the thing stands is told that an answer to it was lost.)
         if (row.run_id) this.#s.sql.exec("INSERT OR IGNORE INTO answers_lost (run_id, at) VALUES (?, ?)", row.run_id, Date.now());

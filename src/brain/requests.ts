@@ -1,3 +1,6 @@
+import { githubPublicAuthorization } from "../connectors/github-public-authorization";
+import { PublicAuthorization } from "./public-authorization";
+import { publicAuthWords } from "../public-authorization";
 import { queueLowQuestion, sameLowScope } from "./github-low-approvals";
 /**
  * Requests that wait and are carried on, and what a run read under (guards). One part of the Brain, in a file of its own: it works on the same database, in the
@@ -188,12 +191,14 @@ const unshownAt = (value: string): { next: number; until: number } => {
 export class Requests implements Wakes {
   readonly #s: BrainStore;
   readonly #b: RequestsHost;
+  readonly publicAuth: PublicAuthorization;
   /** Looks under way at whether a delivered invitation is over, by its outbox row. */
   readonly #closing = new Map<number, Promise<void>>();
 
   constructor(store: BrainStore, host: RequestsHost) {
     this.#s = store;
     this.#b = host;
+    this.publicAuth = new PublicAuthorization(store, host, githubPublicAuthorization);
   }
 
   // ------------------------------------------------------------------ requests that wait
@@ -204,9 +209,43 @@ export class Requests implements Wakes {
   // the connector the tool belongs to, asked afresh each time; a report that it may hold is only
   // ever a reason to ask. See docs/design/agent-core-step0.md.
 
+  publicCardFailed(entry: string, rejected: boolean, outside: boolean) {
+    const row = this.#s.rows<{ request: string; interaction: string }>(
+      "SELECT request,interaction FROM public_auth_cards WHERE entry=? AND receipt IS NULL",
+      entry,
+    )[0];
+    const wait = row && this.record(row.request);
+    if (!wait || wait.status !== "waiting" || wait.interaction !== row.interaction) return;
+    this.endRequest(wait.id, rejected ? "failed" : "unverified", "public authorization card delivery unconfirmed");
+    const text = rejected ? (outside ? publicAuthWords.outside : publicAuthWords.refused) : this.#b.notice("inviteUnknownHere", wait.session_id);
+    this.#b.enqueueMessage("public-auth-notice:" + entry + ":delivery", wait.session_id, null, text, undefined, undefined, { target: wait.target });
+  }
+
+  publicCardSent(entry: string, subject: string) {
+    const row = this.#s.rows<{ request: string }>(
+      "UPDATE public_auth_cards SET receipt=? WHERE entry=? AND receipt IS NULL RETURNING request",
+      subject,
+      entry,
+    )[0];
+    const wait = row && this.record(row.request);
+    if (wait?.status === "waiting") {
+      this.#s.sql.exec("UPDATE continuations SET events=json_set(events,'$.told',1) WHERE id=?", wait.id);
+      this.#recordShownWait(wait);
+    }
+  }
+
+  async settlePublicClaims() {
+    await this.publicAuth.settle((card, result, reason) => {
+      this.#s.sql.exec("UPDATE continuations SET status='waiting',until=MAX(until,?) WHERE id=? AND status='granting'", Date.now() + 60_000, card.id);
+      if (result === "resume") this.hint(this.record(card.id)!, "public-grant:" + card.id);
+      else this.endRequest(card.id, result === "cancel" ? "cancelled" : "void", reason);
+    });
+  }
+
   /** The earliest of the waits' deadlines and next checks. */
   nextWakeAt(now: number): number | null {
-    const candidates: number[] = [];
+    const nextClaim = this.publicAuth.nextWakeAt();
+    const candidates: number[] = nextClaim === null ? [] : [nextClaim];
     // Each wait by itself, without holding back the others: at its deadline and at its scheduled
     // re-ask, whichever comes first. One with a look whose time has passed is looked at again in a
     // minute (until its owner has been asked), but not after a look still to come.
@@ -518,6 +557,7 @@ export class Requests implements Wakes {
    */
   #beforeNobody(interaction: string): boolean {
     const on = this.#s.rows<Continuation>("SELECT * FROM continuations WHERE interaction = ? AND status IN ('waiting', 'resuming', 'answering', 'done')", interaction);
+    if (this.#s.rows("SELECT 1 FROM public_auth_cards p JOIN continuations c ON p.request=c.id AND p.interaction=c.interaction WHERE p.interaction=? AND c.status IN ('waiting','granting') LIMIT 1", interaction).length) return false;
     if (on.length === 0) return true;
     if (on.some((each) => each.status !== "waiting")) return false;
     if (this.#s.rows("SELECT 1 FROM outbox WHERE interaction = ? AND (status NOT IN ('dead', 'void') OR uncertain != 0) LIMIT 1", interaction).length > 0) return false;
@@ -659,13 +699,15 @@ export class Requests implements Wakes {
     const on = JSON.parse(waiting.events) as { said: number[]; bound?: number[] };
     const said = on.said.length === 0 ? [] : this.#s.rows<InboxRow>(`SELECT * FROM inbox WHERE id IN (${on.said.map(() => "?").join(",")}) ORDER BY id`, ...on.said);
     if (!this.#anchor(said, on.bound ?? []).sure) return;
+    if (how === "failed" && this.publicAuth.offer(waiting, said)) return;
     // Shown where they asked: it is in front of them, and there is nothing to add.
     const here = waiting.direct === 2;
     if (here && how === "reached") return;
     try {
       const which = here ? (how === "failed" ? "inviteNotShown" : "inviteUnknownHere") : how === "reached" ? "invitedElsewhere" : how === "failed" ? "inviteNotSent" : "inviteUnknown";
       // Sent to them somewhere else: with the mark that is on it there, so that they can tell which it is.
-      const text = `${this.#b.notice(this.#line(waiting, which), waiting.session_id)}${which === "invitedElsewhere" ? ` (${markOf(waiting.interaction)})` : ""}`;
+      const refusal = how === "failed" && this.#b.env.PUBLIC_AUTH_CARD === "on" && this.#s.rows<{public_refusal:string|null}>("SELECT public_refusal FROM outbox WHERE interaction=? AND target=? AND status='dead' ORDER BY id DESC LIMIT 1",waiting.interaction,target)[0]?.public_refusal;
+      const text = refusal ? (refusal === "outside" ? publicAuthWords.outside : publicAuthWords.refused) : `${this.#b.notice(this.#line(waiting, which), waiting.session_id)}${which === "invitedElsewhere" ? ` (${markOf(waiting.interaction)})` : ""}`;
       this.#b.enqueueMessage(told(waiting), waiting.session_id, null, text, undefined, undefined, { target: waiting.target });
       // One line per request. While it has certainly not reached anyone, it says how things
       // stand now; once it has gone out, or may have, it is not said again in other words.
@@ -730,6 +772,13 @@ export class Requests implements Wakes {
    */
   async conditionReported(connector: string, subject: string, event: string): Promise<{ ok: true }> {
     const waiting = this.#s.rows<Continuation>("SELECT * FROM continuations WHERE status = 'waiting' AND connector = ? AND subject = ?", connector, subject);
+    if (connector === "feishu" && event.startsWith("dropped:")) {
+      const resumed = this.#s.rows<Continuation & {entry:string}>(`SELECT c.*,p.entry FROM continuations c JOIN public_auth_cards p ON p.request=c.id AND p.interaction=c.interaction WHERE c.subject=? AND c.status IN ('resuming','answering') AND p.installed=1`,subject);
+      for (const card of resumed) if (!await this.publicAuth.generationStands(card)) {
+        this.#b.enqueueMessage("public-auth-notice:" + card.entry + ":revoked",card.session_id,null,publicAuthWords.stopped(this.publicAuth.service),undefined,undefined,{target:card.target});
+        await this.#b.wakeBy(Date.now());
+      }
+    }
     // A connector can notify several conversations. A scope with no matching wait owes no work.
     if (!waiting.length) return { ok: true };
     for (const request of waiting) this.hint(request, `reported:${event}`);
@@ -783,6 +832,11 @@ export class Requests implements Wakes {
     const id = String((JSON.parse(event.data ?? "{}") as { request?: string }).request ?? "");
     const before = this.#s.rows<Continuation>("SELECT * FROM continuations WHERE id = ?", id)[0];
     if (!before || before.status !== "waiting") return drop();
+    const card = this.#s.rows<{entry:string; installed:number}>("SELECT entry,installed FROM public_auth_cards WHERE request=? AND interaction=?",before.id,before.interaction)[0];
+    if (card && !card.installed) {
+      if (before.until <= Date.now()) this.endRequest(id,"expired","public authorization expired");
+      return drop();
+    }
     const operation = before.tool === "github_api" && !!JSON.parse(before.events).githubOperation;
     if (operation && before.until <= Date.now()) {
       return this.#s.transaction(() => {
@@ -809,9 +863,11 @@ export class Requests implements Wakes {
     const acting = basis.length > 0 ? this.#b.actingOn(basis, kept.recent, kept.anchors) : undefined;
     const looked = acting && (before.person == null || acting.person === before.person) ? await this.#b.prepareAgain(before, acting, basis).catch(() => undefined) : undefined;
     const changed = looked !== undefined && !("waits" in looked && looked.waits === before.subject);
+    if (card && !await this.publicAuth.generationStands(before)) answer = {state:"gone"};
     return this.#s.transaction(() => {
       const now = this.#s.rows<Continuation>("SELECT * FROM continuations WHERE id = ?", id)[0];
       // The answer was about the request as it stood when asked. If that has changed, it is not used.
+      if (!card && this.#s.rows("SELECT 1 FROM public_auth_cards WHERE request=? AND interaction=?", id,before.interaction).length) return drop();
       if (!now || now.status !== "waiting" || now.condition !== before.condition || now.generation !== before.generation || now.until !== before.until) return drop();
       // Someone who was told that a thing was under way hears once that it is no longer waited for: whatever it was waiting on last.
       const promised = () => this.promised(id);
@@ -819,6 +875,11 @@ export class Requests implements Wakes {
       const tell = (which: "underWayOver" | "underWayGone" | "underWayRefused") => void (promised() && say(which));
       if (operation && now.until <= Date.now()) {
         this.#expireOperation(now);
+        return drop();
+      }
+      if (card && answer.state === "gone") {
+        this.endRequest(id,"void","authorization revoked before continuing");
+        this.#b.enqueueMessage("public-auth-notice:" + card.entry + ":revoked",now.session_id,null,publicAuthWords.revoked,undefined,undefined,{target:now.target});
         return drop();
       }
       if (answer.state === "gone") {
@@ -860,6 +921,7 @@ export class Requests implements Wakes {
         this.endRequest(id, "void", "what the person asked is no longer on record, or no longer theirs to ask here");
         return drop();
       }
+      if (card) this.#b.enqueueMessage("public-auth-notice:" + card.entry + ":resumed",now.session_id,null,publicAuthWords.success,undefined,undefined,{target:now.target});
       this.#s.sql.exec("UPDATE inbox SET status = 'claimed', run_id = ? WHERE id = ?", runId, event.id);
       this.#s.sql.exec("INSERT INTO runs (id, session_id, status, started_at) VALUES (?, ?, 'running', ?)", runId, now.session_id, Date.now());
       if (this.#s.turns) {
@@ -980,16 +1042,24 @@ export class Requests implements Wakes {
 
   /** Ends a request, once. What ended it is kept; nothing ended is ever reopened. */
   endRequest(id: string, status: "done" | "failed" | "cancelled" | "expired" | "void" | "unverified", why: string): void {
-    const shown = this.#s.rows<{ interaction: string }>("SELECT interaction FROM continuations WHERE id = ?", id)[0]?.interaction;
+    if (status === "cancelled" && this.#s.rows("UPDATE public_auth_cards SET cancel_after=1 WHERE request=? AND claim IS NOT NULL AND retry_at IS NOT NULL RETURNING entry",id).length) return;
+    const before = this.#s.rows<{ interaction: string; status: string }>("SELECT interaction,status FROM continuations WHERE id = ?", id)[0];
     const ended = this.#s.rows("UPDATE continuations SET status = ?, ended_at = ?, why = ? WHERE id = ? AND status IN ('waiting', 'resuming', 'answering') RETURNING id", status, Date.now(), why, id);
     if (ended.length && status === "expired") this.#s.turns?.decide(this.#s.turns.from("request",id),"expired","wait_deadline");
     if (ended.length && ["void","failed","cancelled","unverified"].includes(status)) this.#s.turns?.childClosed("request",id);
+    if (ended.length && status === "cancelled" && before?.status === "waiting") {
+      const card = this.#s.rows<{entry:string; session_id:string; target:string}>(
+        "SELECT p.entry,c.session_id,c.target FROM public_auth_cards p JOIN continuations c ON p.request=c.id AND p.interaction=c.interaction WHERE p.request=? AND p.installed=1", id,
+      )[0];
+      if (card) this.#b.enqueueMessage("public-auth-notice:" + card.entry + ":settled",card.session_id,null,publicAuthWords.cancelled,undefined,undefined,{target:card.target});
+    }
+    if (ended.length > 0) this.publicAuth.close(id);
     if (ended.length > 0) this.#s.audit("(system)", "request.ended", { request: id, as: status, why });
     // If whoever carried the work out has not said how it ended, the request's end says it only
     // where that is about the work itself: called off, out of time, no longer standing. That its
     // answer was sent, or could not be, says nothing of what the worker made of it: not known.
     if (ended.length > 0) this.#work(id, status === "cancelled" || status === "expired" || status === "void" ? status : "unknown");
-    if (ended.length > 0 && shown) this.#wayInOver(shown);
+    if (ended.length > 0 && before?.interaction) this.#wayInOver(before.interaction);
   }
 
   /**
@@ -1115,7 +1185,7 @@ export class Requests implements Wakes {
   cancellable(sessionId: string, person?: string): Continuation[] {
     // One kept before its person was recorded is taken as theirs only in a private conversation, which has one person.
     const legacy = isPrivateSession(this.#s.rows<{ session_key: string }>("SELECT session_key FROM sessions WHERE id = ?", sessionId)[0]?.session_key ?? "") ? 1 : 0;
-    return this.#s.rows<Continuation>("SELECT * FROM continuations WHERE session_id = ? AND status IN ('waiting', 'resuming', 'answering') AND (? IS NULL OR person = ? OR (? = 1 AND person IS NULL)) ORDER BY created_at", sessionId, person ?? null, person ?? null, legacy).filter(
+    return this.#s.rows<Continuation>("SELECT * FROM continuations WHERE session_id = ? AND status IN ('waiting', 'granting', 'resuming', 'answering') AND (? IS NULL OR person = ? OR (? = 1 AND person IS NULL)) ORDER BY created_at", sessionId, person ?? null, person ?? null, legacy).filter(
       (each) => each.status !== "answering" || this.#s.rows("SELECT 1 FROM outbox WHERE idem = ? AND status = 'pending' AND started = 0", `answer:${each.id}`).length > 0,
     );
   }
@@ -1224,6 +1294,7 @@ export class Requests implements Wakes {
 
   /** Whether a message someone replied to belongs to this request: its answer, its way in, or what asked for it. */
   #belongsTo(record: Continuation, subject: string): boolean {
+    if (this.#s.rows("SELECT 1 FROM public_auth_cards WHERE request=? AND interaction=? AND receipt=?",record.id,record.interaction,subject).length) return true;
     if (this.#s.rows("SELECT 1 FROM outbox WHERE json_extract(receipt, '$.subject') = ? AND (continuation = ? OR interaction = ? OR idem = ?) LIMIT 1", subject, record.id, record.interaction, told(record)).length > 0) return true;
     // Only the messages the request was tied to by the tool that took it. Where none were named,
     // no message is taken to be about it: a reply then says nothing about which request is meant.

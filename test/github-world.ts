@@ -116,6 +116,8 @@ export const world = {
   /** The chat service holds every message off for now (429). */
   messagesHeld: false,
   cardsRefused: false,
+  privateCardsRefused: false,
+  uncertainCardHop: undefined as "aside" | "direct" | undefined,
   /** Who has left which chat, as "chat:open_id". */
   gone: new Set<string>(),
   /** Whether the chat service lists a chat's members one to a page. */
@@ -238,6 +240,8 @@ export function installWorld() {
   world.messagesHeld = false;
   world.chatsDown = false;
   world.cardsRefused = false;
+  world.privateCardsRefused = false;
+  world.uncertainCardHop = undefined;
   world.people.clear();
   world.gone.clear();
   world.membersDown = false;
@@ -323,12 +327,15 @@ export function installWorld() {
         const size = world.membersPaged ? 1 : everyone.length + 1;
         const page = everyone.slice(at, at + size);
         const more = at + size < everyone.length;
-        return Response.json({ code: 0, data: { items: page.map((each) => ({ member_id: each })), has_more: more, page_token: more ? String(at + size) : "" } });
+        return Response.json({ code: 0, data: { items: page.map((each) => ({ member_id: each, name: "测试成员", tenant_key: ORG })), has_more: more, page_token: more ? String(at + size) : "" } });
       }
       const chat = /\/im\/v1\/chats\/([^/]+)(\/members\/is_in_chat)?$/.exec(url.pathname);
       if (chat && world.chatsDown) throw new Error("the chat service is down");
       if (chat && (init?.method ?? "GET") === "GET") return Response.json({ code: 0, data: chat[2] ? { is_in_chat: !world.left.has(chat[1]) } : { external: bearer.startsWith("t-cli_says_") ? bearer.includes("outside") : world.external.has(chat[1]), tenant_key: ORG, chat_mode: "group", chat_status: "normal", name: "team" } });
       // (The chat service refusing to show any card, outright.)
+      const cardHop = url.pathname.endsWith("/ephemeral/v1/send") ? "aside" : body.msg_type === "interactive" && world.people.has(body.receive_id) ? "direct" : undefined;
+      if (cardHop && cardHop === world.uncertainCardHop) throw new Error("simulated lost delivery receipt");
+      if (cardHop && world.privateCardsRefused) return Response.json({code:230013}, {status:400});
       if (world.cardsRefused && (url.pathname.endsWith("/ephemeral/v1/send") || body.msg_type === "interactive")) return Response.json({ code: 230099, msg: "refused" }, { status: 400 });
       if (world.messagesHeld && (url.pathname.endsWith("/im/v1/messages") || /\/im\/v1\/messages\/[^/]+\/reply$/.test(url.pathname))) return Response.json({ code: 99991400, msg: "busy" }, { status: 429 });
       if (url.pathname.endsWith("/im/v1/messages") || /\/im\/v1\/messages\/[^/]+\/reply$/.test(url.pathname)) {

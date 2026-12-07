@@ -694,6 +694,17 @@ export const MIGRATIONS: string[] = [
    WHEN NEW.idem GLOB 'timer-read-paused:*' AND NEW.status IN ('void','sent','dead','unverified','withdrawn')
    BEGIN DELETE FROM meta WHERE key='timer_status_notice:' || NEW.idem; END;`,
   "SELECT 1;", // The column is added conditionally by githubThrottleCount.
+  `CREATE TABLE IF NOT EXISTS public_auth_cards (
+     entry TEXT PRIMARY KEY, request TEXT NOT NULL REFERENCES continuations(id) ON DELETE CASCADE,
+     interaction TEXT NOT NULL, owner TEXT NOT NULL, person TEXT NOT NULL, app TEXT NOT NULL, org TEXT NOT NULL,
+     receipt TEXT UNIQUE, url TEXT, errors INTEGER NOT NULL DEFAULT 0, claim TEXT, attempt TEXT, matched TEXT,
+     cancel_after INTEGER NOT NULL DEFAULT 0, retry_at INTEGER, close_at INTEGER, installed INTEGER NOT NULL DEFAULT 0,
+     UNIQUE(request,interaction));
+   CREATE INDEX IF NOT EXISTS public_auth_retry ON public_auth_cards(retry_at) WHERE retry_at IS NOT NULL;
+   CREATE INDEX IF NOT EXISTS public_auth_close ON public_auth_cards(close_at) WHERE close_at IS NOT NULL;
+   CREATE TABLE IF NOT EXISTS public_auth_returns (
+     entry TEXT NOT NULL REFERENCES public_auth_cards(entry) ON DELETE CASCADE, event TEXT NOT NULL,
+     PRIMARY KEY(entry,event));`,
 ];
 
 /** What a timer's kept place says of when it was set (timer_where.before): before places were kept (its place is made out as it first fires), or that none could be made out then, and it is to be set anew. */
@@ -772,7 +783,10 @@ function githubThrottleCount(sql: SqlStorage): void {
     sql.exec("ALTER TABLE github_operation_jobs ADD COLUMN throttle_count INTEGER NOT NULL DEFAULT 0");
 }
 
-const BEFORE: Record<number, (sql: SqlStorage) => void> = { 48: repairAnswers, 51: memberLeftAt, 52: memberLeftAt, 56: timerDelegation, 59: (sql) => { sql.exec(legacyReminderNotice); }, 67: sideChatReceiptOrder, 71: workerReplyCalls, 73: githubThrottleCount };
+const BEFORE: Record<number, (sql: SqlStorage) => void> = { 48: repairAnswers, 51: memberLeftAt, 52: memberLeftAt, 56: timerDelegation, 59: (sql) => { sql.exec(legacyReminderNotice); }, 67: sideChatReceiptOrder, 71: workerReplyCalls, 73: githubThrottleCount, 74: sql => {
+  if (!sql.exec("SELECT 1 FROM pragma_table_info('outbox') WHERE name='public_refusal'").toArray().length)
+    sql.exec("ALTER TABLE outbox ADD COLUMN public_refusal TEXT");
+} };
 
 export function migrate(storage: DurableObjectStorage): void {
   const sql = storage.sql;
