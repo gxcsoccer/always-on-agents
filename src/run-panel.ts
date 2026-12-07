@@ -32,9 +32,12 @@ export type PanelStep = {
   trace_id: string; span_id: string; stage: Stage; state: "done" | "active" | "problem";
   duration_ms: number | null; detail_hidden: boolean; evidence: Evidence[];
   title: string; summary: string | null; started_at: number; ended_at: number | null; output_ref?: string;
+  /** What the step is, for the trace's colours: a model call, a tool call, or receiving and sending. */
+  kind: StepKind;
   /** Technical view only: the model, its token counts, and what went into and came out of the step. */
   detail?: StepDetail;
 };
+export type StepKind = "model" | "tool" | "io";
 /** Why a step's content is not shown: it held what is not to be read again from here. "outside": text a
  * connector gave (a document, a repository); "history": the conversation's record, read back; "personal": work
  * done in one person's name where several people talk; "recalled": a message in it was taken back since;

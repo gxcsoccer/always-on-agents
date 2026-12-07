@@ -512,10 +512,11 @@ export class TurnRuns {
         deliveries.set(s.outbound_id,delivery);
       }
       // Titles and summaries are fixed vocabulary. No source text, resource labels or provider receipt is exposed.
-      const words = stepWords(s.operation, JSON.parse(s.attributes || "{}"));
+      const attributes = JSON.parse(s.attributes || "{}") as Record<string, unknown>;
+      const words = stepWords(s.operation, attributes);
       if (detailed) steps.push({trace_id:s.trace_id,span_id:s.span_id,stage:s.stage,state:s.status,
         title:words ?? s.operation,summary:words ? stepSummary(s) : null,detail_hidden:!words,evidence:[],started_at:s.started_at,
-        ended_at:s.duration_ms === null ? null : s.started_at+s.duration_ms,duration_ms:s.duration_ms});
+        ended_at:s.duration_ms === null ? null : s.started_at+s.duration_ms,duration_ms:s.duration_ms,...stepFacts(s.operation)});
     }
     const who: Entry | null = turn.subject ? JSON.parse(turn.subject) : null;
     const viewerRef = { label: "你", ref: "self" };
@@ -536,6 +537,10 @@ export class TurnRuns {
   }
 }
 
+/** The kind of a step, for the trace's colours. Its model and token counts are technical detail (see `details`). */
+function stepFacts(operation: string): Pick<PanelStep, "kind"> {
+  return {kind: operation === GEN_AI.executeTool ? "tool" : operation === GEN_AI.chat ? "model" : "io"};
+}
 const RECEIPT_WORDS: Record<string,string> = {accepted:"渠道已接收",refused:"渠道拒绝了这条回复",unconfirmed:"还不确定渠道是否收到"};
 const DISPOSITION_WORDS: Record<string,string> = {refused:"没有照做",failed:"没有成功",deferred:"推迟到稍后",discarded:"已停止，结果没有使用",interrupted:"中断了，结果不明"};
 function stepSummary(s: Span): string | null {

@@ -39,3 +39,13 @@
     background: Canvas;
   }
 }
+/* A failed step's bar in a trace, and its key in the legend. */
+.status-bar[data-attention="fail"] {
+  background: var(--aoa-diff-del);
+}
+@media (forced-colors: active) {
+  .status-bar[data-attention="fail"] {
+    forced-color-adjust: none;
+    background: CanvasText;
+  }
+}

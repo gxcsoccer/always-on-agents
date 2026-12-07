@@ -5,7 +5,7 @@ import type { Env } from "../src/env";
 import { reg, request, member, invite } from "./web-session";
 import { call, installFakeModel, model, say, wake } from "./helpers";
 
-type Panel = { steps: { title: string; stage: string; state: string; summary: string | null; detail_hidden: boolean; duration_ms: number | null }[] };
+type Panel = { steps: { title: string; stage: string; state: string; summary: string | null; detail_hidden: boolean; duration_ms: number | null; kind: string; model?: string; usage?: { input: number; output: number } }[] };
 
 it.runIf(env.RUN_OUTCOMES === "record")("shows each model call, tool call and the delivered reply as a readable step", async () => {
   installFakeModel();
@@ -30,6 +30,9 @@ it.runIf(env.RUN_OUTCOMES === "record")("shows each model call, tool call and th
   expect(readable.filter((s) => s.title === "思考").every((s) => s.stage === "assistant")).toBe(true);
   // Nothing the person or the model wrote reaches the summary view; it is kept for the technical view.
   expect(JSON.stringify(panel.steps)).not.toMatch(/remember|Nothing stored/);
+  // Each step says what it is. Its model and token counts are on the technical view only (see the detail tests).
+  expect(readable.map((s) => s.kind)).toEqual(["model", "tool", "model", "model", "io"]);
+  expect(readable.every((s) => !("model" in s) && !("usage" in s) && !("detail" in s))).toBe(true);
   const kept = await runInDurableObject((env as unknown as Env).BRAIN.getByName(tenant + ":user:" + person), (_b, state) =>
     state.storage.sql.exec<{ attempt_key: string; part: string; body: string }>("SELECT attempt_key,part,body FROM span_content ORDER BY rowid").toArray());
   const calls = kept.filter((row) => row.attempt_key.startsWith("model:"));

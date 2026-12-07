@@ -2,7 +2,8 @@ import { useContext, useEffect, useRef, useState } from "react";
 import type { AttemptReceipt, PanelStep, Stage } from "../../../src/run-panel";
 import { api, ApiError } from "./api";
 import { useWorkDetail, useWorkFeed } from "./WorkFeed";
-import { Action, Button, DetailPanel, Dialog, Disclosure, RecordRow, StatusWord } from "./ui";
+import { Action, Button, DetailPanel, Dialog, Disclosure, RecordRow, StatusWord, TextLink } from "./ui";
+import { tracePath } from "./RunTrace";
 import { TraceView } from "./components/TraceView";
 import { dateTime, displayName, duration, elapsed, runStatus, verdict, type RunPanel, type RunTarget } from "./run-status";
 import { WorkspaceChannels } from "./workspace";
@@ -179,9 +180,19 @@ export function RunDetails({
       summary={failedSend && visible?.reason_code === "channel_refused" ? "这一轮结束时，回复仍未送达。" : visible && conclusion?.outcome}
       footer={visible && <>
         {footerMeta && <span>{footerMeta}</span>}
-        <Action aria-expanded={technical} onClick={() => setTechnical(value => !value)}>
-          {technical ? "收起技术细节" : "技术细节"}
-        </Action>
+        {visible.technical_detail ? (
+          <TextLink href={tracePath(agent, target.turn_id, target.scope)} onClick={(event) => {
+            if (event.metaKey || event.ctrlKey || event.shiftKey || event.button !== 0) return;
+            // The console follows history: open the trace page in place, and come back here with Back.
+            event.preventDefault();
+            history.pushState({ trace: true }, "", event.currentTarget.getAttribute("href")!);
+            dispatchEvent(new PopStateEvent("popstate"));
+          }}>技术细节 ↗</TextLink>
+        ) : (
+          <Action aria-expanded={technical} onClick={() => setTechnical(value => !value)}>
+            {technical ? "收起技术细节" : "技术细节"}
+          </Action>
+        )}
       </>}
     >
       {error && <Button onClick={refresh}>重试</Button>}
