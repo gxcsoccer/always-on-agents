@@ -12,7 +12,7 @@ export function timerTitle(note: string, summary?: unknown): string {
     .replace(/[（(]\s*[）)]/gu, " ")
     .replace(/^用户\s*(?:要求|请求|希望)\s*/u, "")
     .replace(/[^\S\r\n]+/gu, " ")
-    .replace(/\s+([：:，,、。！？；])/gu, "$1")
+    .replace(/[^\S\r\n]+([：:，,、。！？；])/gu, "$1")
     .trim();
   const first = clean.split(/[。！？；\r\n]|[.!?;](?:\s|$)/u, 1)[0].trim();
   if (!first) return "定时任务";

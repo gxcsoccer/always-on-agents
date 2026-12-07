@@ -513,7 +513,12 @@ it("leads with a calm conclusion on a verified healthy page and filters sources 
   await act(() => radios[2]!.click());
   expect(navigate).toHaveBeenCalledWith("/a/acme/works?source=github");
   await show("source=github");
+  expect(host.querySelector("h1")?.textContent).toBe("GitHub 的工作");
   expect(host.querySelectorAll(".template-list-row")).toHaveLength(1);
   expect(host.querySelector(".template-list-row")?.textContent).toContain("检查依赖升级");
   expect(fetcher).toHaveBeenCalledTimes(1);
+  fetcher.mockResolvedValueOnce(Response.json({ items: [] }));
+  await show("source=github", "empty-viewer");
+  expect(host.querySelector("h1")?.textContent).toBe("查看最近的工作");
+  expect(host.textContent).not.toContain("本页其他来源仍有记录");
 });

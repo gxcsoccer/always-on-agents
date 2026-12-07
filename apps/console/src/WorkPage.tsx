@@ -236,6 +236,7 @@ function Decision({
 
 export function WorkPage({
   work,
+  chat,
   submit,
   composer,
   pane,
@@ -339,7 +340,7 @@ export function WorkPage({
             {composer}
             {work.state === "已完成" && (
               <footer className="work-ended">
-                这件工作已完成。如需继续，可在对话中补充。
+                做完了。要接着做，<Action onClick={chat}>回到对话</Action>。
               </footer>
             )}
           </section>

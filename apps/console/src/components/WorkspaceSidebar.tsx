@@ -171,7 +171,7 @@ export function WorkspaceSidebar({
   );
   const search = agent && (
     <WorkspaceSearch key={JSON.stringify([viewer.email, agent.id])} workDirectory={workDirectory} agent={agent} viewer={viewer.email} rooms={rooms} works={works} compact={compact}
-      hiddenTrigger={managing} open={searchOpen} change={onSearchOpenChange} readStatus={searchReadStatus} expired={expired} navigate={navigate} />
+      open={searchOpen} change={onSearchOpenChange} readStatus={searchReadStatus} expired={expired} navigate={navigate} />
   );
   const header = (
     <>
@@ -181,8 +181,8 @@ export function WorkspaceSidebar({
   );
   if (managing) {
     return (
-      <Sidebar name="设置" compact={compact} header={header} footerEnd={footerToggle}>
-        {search}
+      <Sidebar name="设置" compact={compact} header={header} subheader={!compact && search} footerEnd={footerToggle}>
+        {compact && search}
         <SidebarRow label="回到工作" icon={IconArrowLeft} compact={compact} onClick={() => navigate(returnAddress)} />
         {agent && (
           <div className="settings-channels">

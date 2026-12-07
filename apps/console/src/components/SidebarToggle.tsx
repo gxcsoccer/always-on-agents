@@ -73,8 +73,11 @@ export function SidebarToggle({
         {expanded && <kbd>{keyHint}</kbd>}
       </Action>
     );
-    return expanded ? control : (
-      <Tooltip side="right" label={<>{label}<kbd>{keyHint}</kbd></>}>{control}</Tooltip>
+    // Keep one stable trigger element across expanded/collapsed states so keyboard focus never drops to body.
+    return (
+      <Tooltip side="right" disabled={expanded} label={<>{label}<kbd>{keyHint}</kbd></>}>
+        {control}
+      </Tooltip>
     );
   }
   return (

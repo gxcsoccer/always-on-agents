@@ -256,14 +256,14 @@ export function GroupRoom(props: Props) {
   if (!available) return <PlaceReadState navigation={navigation} read={history} message="暂时无法读取群内记录。" />;
 
   return (
-    <>
-      <WorkspaceToolbar
-        navigation={navigation}
-        title={place.name}
-        context={[channel || "群聊", "只读"].join(" · ")}
-        list
-      />
-      <div className="run-layout group-layout" data-open={target ? true : undefined}>
+    <div className="run-layout group-layout" data-open={target ? true : undefined}>
+      <div className="workspace">
+        <WorkspaceToolbar
+          navigation={navigation}
+          title={place.name}
+          context={[channel || "群聊", "只读"].join(" · ")}
+          conversation
+        />
         <section className="aoa chat group-body">
           <div
             className="chat-scroll"
@@ -360,26 +360,26 @@ export function GroupRoom(props: Props) {
             </nav>
           </footer>
         </section>
-        {target && (
-          <RunDetails
-            key={JSON.stringify([target.scope, target.turn_id])}
-            agent={agent}
-            target={target}
-            returnTarget={() =>
-              opener.current ??
-              selectedRound()?.querySelector<HTMLElement>(".aoa-statusline button") ??
-              null
-            }
-            escapeScope={selectedRound}
-            works={[]}
-            context={source ? zhText(name, "的回复 · ") + dateTime(source.at) : undefined}
-            close={() => navigate(path("messages", undefined, cursor))}
-            onExpired={expired}
-            now={Date.now()}
-          />
-        )}
       </div>
-    </>
+      {target && (
+        <RunDetails
+          key={JSON.stringify([target.scope, target.turn_id])}
+          agent={agent}
+          target={target}
+          returnTarget={() =>
+            opener.current ??
+            selectedRound()?.querySelector<HTMLElement>(".aoa-statusline button") ??
+            null
+          }
+          escapeScope={selectedRound}
+          works={[]}
+          context={source ? zhText(name, "的回复 · ") + dateTime(source.at) : undefined}
+          close={() => navigate(path("messages", undefined, cursor))}
+          onExpired={expired}
+          now={Date.now()}
+        />
+      )}
+    </div>
   );
 }
 

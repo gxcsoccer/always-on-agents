@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { GitHubSettings } from "../src/ChannelAccess";
 import { workspaceRooms } from "../src/workspace";
+import { SidebarToggle } from "../src/components/SidebarToggle";
 import { WorkspaceSidebar } from "../src/components/WorkspaceSidebar";
 
 const agent = { id: "acme", name: "Acme", role: "member", chat_channels: [] } satisfies import("../src/workspace").Agent;
@@ -92,7 +93,7 @@ it("opens an empty search from Settings without listing navigation entries as re
   await act(async () => root.render(<WorkspaceSidebar viewer={{ email: "review@example.invalid", agents: [agent] }}
     agent={agent} compact area="settings" returnAddress="/a/acme" rooms={[]} path="/a/acme/settings"
     searchOpen waitingCount={0} works={[]} directory={{ retry: vi.fn() }} openDirectory={vi.fn()} expand={vi.fn()} navigate={vi.fn()} />));
-  expect(host.querySelector('[aria-label="搜索会话和工作"]')).toBeNull();
+  expect(host.querySelector('[aria-label="搜索会话和工作"]')).not.toBeNull();
   const dialog = document.querySelector('[role="dialog"]')!;
   expect(dialog.querySelector('[role="status"]')?.textContent).toBe("暂无最近会话或工作。");
   expect(dialog.querySelector('[role="option"]')).toBeNull();
@@ -144,4 +145,35 @@ it("groups settings navigation into workspace and personal sections and marks ov
   ));
   expect([...host.querySelectorAll(".settings-group-label")].map(el => el.textContent)).toEqual(["工作台", "个人"]);
   expect(host.querySelector('[aria-current="page"]')?.getAttribute("aria-label")).toBe("概览");
+});
+
+it("only promotes an API-verified repository into the GitHub heading and wires FormPage aria-labelledby", async () => {
+  vi.stubGlobal("fetch", async (url: string) => {
+    if (url.includes("/authorizations")) return Response.json({ authorizations: [], can: { viewMembers: false } });
+    if (url.includes("repository=bad%2Frepo")) return new Response(null, { status: 400 });
+    return Response.json({ resource: { repository: "acme/click", id: 1 }, actions: [] });
+  });
+  await act(async () => root.render(<GitHubSettings name="Acme" agent="acme"
+    params={new URLSearchParams({ repository: "bad/repo" })} onExpired={vi.fn()} navigate={vi.fn()} />));
+  const heading = host.querySelector("h1")!;
+  expect(heading.textContent).toBe("GitHub 仓库能力");
+  expect(host.querySelector('[data-template="form"]')?.getAttribute("aria-labelledby")).toBe(heading.id);
+  await act(async () => root.render(<GitHubSettings name="Acme" agent="acme"
+    params={new URLSearchParams({ repository: "acme/click" })} onExpired={vi.fn()} navigate={vi.fn()} />));
+  expect(host.querySelector("h1")?.textContent).toBe("acme/click 的仓库能力");
+});
+
+it("keeps the same button element and keyboard focus across SidebarToggle collapse and expand", async () => {
+  const render = (expanded: boolean) =>
+    act(() => root.render(<SidebarToggle row controls="workspace-sidebar" expanded={expanded} onToggle={vi.fn()} />));
+  await render(true);
+  const button = host.querySelector<HTMLButtonElement>("button.sidebar-toggle")!;
+  button.focus();
+  expect(document.activeElement).toBe(button);
+  await render(false);
+  expect(host.querySelector("button.sidebar-toggle")).toBe(button);
+  expect(document.activeElement).toBe(button);
+  await render(true);
+  expect(host.querySelector("button.sidebar-toggle")).toBe(button);
+  expect(document.activeElement).toBe(button);
 });

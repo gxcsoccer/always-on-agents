@@ -165,3 +165,50 @@ it("renders recorded processing duration and delivery receipts without inventing
     vi.unstubAllGlobals();
   }
 });
+
+it("keeps a failed send step with summary visible in partial runs and aligns multi-reply numbering", async () => {
+  const host = document.createElement("main");
+  host.getBoundingClientRect = () => new DOMRect(0, 0, 1200, 800);
+  document.body.append(host);
+  const root = createRoot(host);
+  const start = 1796505600000;
+  const run = { turn_id: "partial-send", scope: "web" };
+  const panel = {
+    ...run,
+    outcome: "partial",
+    reason_code: "partial_delivery",
+    requested_by: { label: "你", ref: "self" },
+    origin: { kind: "chat" },
+    repository: null,
+    started_at: start,
+    ended_at: start + 5000,
+    steps: [
+      { title: "send", stage: "receipt", state: "problem", duration_ms: 400, detail_hidden: false, summary: "第二条回复未能送达", evidence: [], started_at: start + 4600, ended_at: start + 5000, trace_id: "t", span_id: "s2" },
+    ],
+    not_reached: [],
+    deliveries: [
+      { outbound_ref: "out-1", receipt: { channel: "web", state: "accepted", at: start + 3000 }, attempts: [] },
+      { outbound_ref: "out-2", receipt: { channel: "web", state: "unconfirmed", at: start + 5000 }, attempts: [] },
+    ],
+    can: { stop: false },
+    root_trace_id: "t",
+  };
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("matchMedia", () => ({ matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn() }));
+  vi.stubGlobal("fetch", async () => Response.json(panel));
+  try {
+    await act(async () => root.render(<RunDetails agent="acme" target={run} works={[]} close={vi.fn()} onExpired={vi.fn()} now={start + 6000} />));
+    const timeline = host.querySelector(".detail-records")!.textContent!;
+    expect(timeline).toContain("第二条回复未能送达");
+    expect(timeline).toContain("发出回复 1");
+    expect(timeline).toContain("发出回复 2");
+    await act(async () => host.querySelector<HTMLButtonElement>("footer.template-detail-footer button")!.click());
+    const technical = host.querySelector(".detail-technical")!.textContent!;
+    expect(technical).toContain("发出回复 1 ·");
+    expect(technical).toContain("发出回复 2 ·");
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
+});

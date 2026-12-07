@@ -495,11 +495,14 @@ async function walk(origin, captures, baseline, names) {
         const resting=await style(current);
         await pointer(current); assert((await style(current)).bg===resting.bg,"selected row must keep its paint on hover");
         await snapshot("selected",width,theme);
-        await page.click(toggle);
+        await page.focus(toggle);
+        await page.keyboard.press("Enter");
+        assert(await page.evaluate(s => document.activeElement?.matches(s), toggle), "collapse must keep keyboard focus on toggle");
         await pointer(toggle); await page.waitForSelector('[role="tooltip"]'); await pointer(current);
         if (!baseline) await page.waitForFunction(()=>!document.querySelector('[role="tooltip"]'));
-        await page.click(toggle);
-        await page.focus(toggle); await page.keyboard.press("Tab"); await page.keyboard.press("Shift+Tab");
+        await page.keyboard.press("Enter");
+        assert(await page.evaluate(s => document.activeElement?.matches(s), toggle), "expand must keep keyboard focus on toggle");
+        await page.keyboard.press("Tab"); await page.keyboard.press("Shift+Tab");
         const focus=await style(toggle); assert(focus.outline!=="none"&&focus.stroke!=="0px", "keyboard focus ring");
         const quiet=await style(picker);
         await pointer(picker); const hover=await style(picker); assert(quiet.bg!==hover.bg, "picker hover");

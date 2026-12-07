@@ -375,6 +375,7 @@ export function GitHubSettings({
   params,
 }: Props & { params: URLSearchParams }) {
   const [page, setPage] = useState(1);
+  const [verifiedResource, setVerifiedResource] = useState<string | null>(null);
   const first = useWorkFeed<AuthorizationList>(grants(agent), onExpired);
   const rest = useWorkFeed<AuthorizationList>(
     page > 1 ? grants(agent) + "?page=" + page : null,
@@ -388,16 +389,17 @@ export function GitHubSettings({
       onExpired={onExpired}
       params={params}
       navigate={navigate}
+      onResource={setVerifiedResource}
     />
   );
   const canView = first.data?.can?.viewMembers === true;
   const activeTab = canView && params.get("tab") === "members" ? "members" : "ready";
-  const selectedRepo = params.get("repository") ?? "";
+  // Only promote a repository name into the page heading after the readiness API confirms it.
   const githubHeadline =
     activeTab === "members"
       ? "成员的 GitHub 授权"
-      : selectedRepo
-        ? selectedRepo + " 的仓库能力"
+      : verifiedResource
+        ? verifiedResource + " 的仓库能力"
         : "GitHub 仓库能力";
   return (
     <FormPage
@@ -491,7 +493,13 @@ export function GitHubSettings({
     </FormPage>
   );
 }
-function Readiness({ agent, onExpired, navigate, params }: Props & { params: URLSearchParams }) {
+function Readiness({
+  agent,
+  onExpired,
+  navigate,
+  params,
+  onResource,
+}: Props & { params: URLSearchParams; onResource?: (resource: string | null) => void }) {
   const selected = params.get("repository") ?? "";
   const [input, setInput] = useState(selected);
   useEffect(() => setInput(selected), [selected]);
@@ -501,6 +509,10 @@ function Readiness({ agent, onExpired, navigate, params }: Props & { params: URL
       (selected ? "?" + new URLSearchParams({ repository: selected }) : ""),
     onExpired,
   );
+  const resource = selected && !feed.error && feed.data?.resource?.repository ? feed.data.resource.repository : null;
+  useEffect(() => {
+    onResource?.(resource);
+  }, [onResource, resource]);
   const rows = feed.data?.actions ?? [];
   return (
     <div className="access-ready">

@@ -19,13 +19,13 @@ type PageProps = {
   contentClassName?: string;
 };
 
-function PageContent({ children, headline, summary, actions, tabs, beforeHead, contentClassName }: PageProps) {
+function PageContent({ children, headline, headingId, summary, actions, tabs, beforeHead, contentClassName }: PageProps & { headingId?: string }) {
   return (
     <div className={["template-content", contentClassName].filter(Boolean).join(" ")}>
       {beforeHead}
       {(headline || summary || actions) && (
         <header className="template-head">
-          {headline && <h1>{headline}</h1>}
+          {headline && <h1 id={headingId}>{headline}</h1>}
           {summary && <p>{summary}</p>}
           {actions}
         </header>
@@ -37,10 +37,13 @@ function PageContent({ children, headline, summary, actions, tabs, beforeHead, c
 }
 
 export function ListPage({ detail, toolbar, workspaceToolbar, ...props }: PageProps & { detail?: ReactNode; workspaceToolbar?: ReactNode; toolbar?: Omit<ComponentProps<typeof WorkspaceToolbar>, "title" | "list"> }) {
+  const headingId = useId();
   const shellHeader = toolbar && typeof props.headline === "string" ? <WorkspaceToolbar {...toolbar} list title={props.headline} /> : null;
+  const pageHeadline = shellHeader ? null : props.headline;
+  const labelledBy = shellHeader ? "workspace-title" : props["aria-labelledby"] ?? (pageHeadline ? headingId : undefined);
   const page = (
-    <section className="aoa template-page" data-template="list" aria-labelledby={shellHeader ? "workspace-title" : props["aria-labelledby"]}>
-      <PageContent {...props} headline={shellHeader ? null : props.headline} />
+    <section className="aoa template-page" data-template="list" aria-labelledby={labelledBy}>
+      <PageContent {...props} headline={pageHeadline} headingId={pageHeadline ? headingId : undefined} />
     </section>
   );
   if (workspaceToolbar) return (
@@ -53,9 +56,11 @@ export function ListPage({ detail, toolbar, workspaceToolbar, ...props }: PagePr
 }
 
 export function FormPage(props: PageProps) {
+  const headingId = useId();
+  const labelledBy = props["aria-labelledby"] ?? (props.headline ? headingId : undefined);
   return (
-    <section className="aoa template-page" data-template="form" aria-labelledby={props["aria-labelledby"]}>
-      <PageContent {...props} />
+    <section className="aoa template-page" data-template="form" aria-labelledby={labelledBy}>
+      <PageContent {...props} headingId={props.headline ? headingId : undefined} />
     </section>
   );
 }

@@ -939,6 +939,13 @@ blockquote {
 .work-meta span {
   font: var(--aoa-type-code);
 }
+.work-ended button {
+  color: var(--aoa-ink);
+  padding: 0 2px;
+  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
 .evidence-heading {
   min-height: 24px;
   color: var(--aoa-secondary);
@@ -1371,12 +1378,15 @@ blockquote {
   column-gap: 6px;
 }
 @media (min-width: 901px) {
-  .workspace-toolbar[data-conversation] #workspace-title {
+  [data-private-chat] .workspace-toolbar[data-conversation] #workspace-title {
     position: absolute;
     width: 1px;
     height: 1px;
     clip-path: inset(50%);
     overflow: hidden;
+  }
+  .group-body .group-column {
+    padding-top: var(--aoa-space-14);
   }
 }
 .workspace-settings-page {
@@ -1440,7 +1450,7 @@ blockquote {
 .detail-reason { display:block; color:var(--aoa-secondary); font:var(--aoa-type-caption); }
 .detail-actions { display:flex; gap:var(--aoa-space-2); flex-wrap:wrap; }
 .detail-records { margin-block:var(--aoa-space-6); }
-.detail-records .template-record { position:relative; padding-inline-start:var(--aoa-space-4); border:0; min-height:36px; }
+.detail-records .template-record { position:relative; align-items:start; padding-block:var(--aoa-space-2); padding-inline-start:var(--aoa-space-4); border:0; min-height:36px; }
 .detail-records .template-record::before { content:""; position:absolute; inset:0 auto 0 3px; width:1px; background:var(--aoa-line); }
 .detail-records .template-record:first-child::before { top:18px; }
 .detail-records .template-record:last-of-type::before { bottom:calc(100% - 18px); }

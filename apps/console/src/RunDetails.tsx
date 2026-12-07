@@ -138,7 +138,9 @@ export function RunDetails({
     visible?.outcome === "partial" || visible?.outcome === "incomplete" ? "unsure" : conclusion?.level;
   const steps = visible?.steps.filter(
     step =>
-      !["receive", "send"].includes(step.title) &&
+      step.title !== "receive" &&
+      (step.title !== "send" ||
+        (step.state === "problem" && !step.detail_hidden && Boolean(step.summary))) &&
       (step.title !== "process work" ||
         step.state !== "done" ||
         (step.duration_ms !== null && step.duration_ms > 0) ||
@@ -260,7 +262,7 @@ export function RunDetails({
             {stepLabel(step)} {step.title !== stepLabel(step) && <code>{step.title}</code>} · <code>{step.span_id}</code>
           </RecordRow>)}
           {visible.deliveries.map((d, i) => <div key={d.outbound_ref}>
-            <RecordRow>{visible.deliveries.length > 1 && "回复 " + (i + 1) + " · "}{receiptText(d.receipt, channels)}</RecordRow>
+            <RecordRow>{visible.deliveries.length > 1 && "发出回复 " + (i + 1) + " · "}{receiptText(d.receipt, channels)}</RecordRow>
             {d.attempts.length > 1 && <Disclosure label={d.attempts.length + " 次投递"}>
               {d.attempts.map((a, j) => <p key={a.attempt_ref}>第 {j + 1} 次 · {receiptText(a.receipt, channels)}</p>)}
             </Disclosure>}

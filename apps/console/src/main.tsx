@@ -979,7 +979,7 @@ export function App() {
                 />
                 <PanelRow
                   title="退出当前账号"
-                  description="退出后需要重新验证邮箱登录。"
+                  description="退出后需要重新使用 Google 账号登录。"
                   action={
                     <Button disabled={busy} onClick={logout}>
                       退出登录

@@ -23,9 +23,9 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-function Page({ detail }: { detail: WorkDetail }) {
+function Page({ detail, chat = vi.fn() }: { detail: WorkDetail; chat?: () => void }) {
   const [pane, setPane] = useState("过程");
-  return <WorkPage work={detail} pane={pane} selectPane={setPane} chat={vi.fn()} submit={vi.fn()} />;
+  return <WorkPage work={detail} pane={pane} selectPane={setPane} chat={chat} submit={vi.fn()} />;
 }
 
 async function openTab(group: string, label: string) {
@@ -47,9 +47,15 @@ it.each([false, true])("shows the selected evidence tab with its own empty state
   }
   await act(async () => root.render(<Page detail={{ ...work, steps: [{ ...work.steps[0], outputs: ["核对摘要"] }] }} />));
   expect(panel()).toBe("核对摘要");
+  const chat = vi.fn();
   await openTab("工作台", "步骤");
-  await act(async () => root.render(<Page detail={{ ...work, steps: [{ ...work.steps[0], actor: "你", text: "" }] }} />));
+  await act(async () => root.render(<Page chat={chat} detail={{ ...work, steps: [{ ...work.steps[0], actor: "你", text: "" }] }} />));
   expect(panel()).toContain("这一步没有详细记录。");
-  expect(host.querySelector(".step-link")?.textContent).toContain("正在查看");
-  expect(host.querySelector(".work-ended button")).toBeNull();
+  const stepLink = host.querySelector<HTMLButtonElement>(".step-link")!;
+  expect(stepLink.textContent).toContain("查看完整结果");
+  expect(stepLink.getAttribute("aria-pressed")).toBe("true");
+  const backToChat = host.querySelector<HTMLButtonElement>(".work-ended button")!;
+  expect(backToChat.textContent).toBe("回到对话");
+  await act(async () => backToChat.click());
+  expect(chat).toHaveBeenCalledOnce();
 });

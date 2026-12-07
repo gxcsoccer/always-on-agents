@@ -9,6 +9,7 @@ import { runStatus, sameRun, type RunTarget } from "./run-status";
 import { Action, Button, EmptyState, ListRow, Segment, TabList, type Attention } from "./ui";
 import { attentionFor, timeOf, WORK_PAGE_SIZE, type WorkSummary } from "./work";
 import type { Agent } from "./workspace";
+import { zhText } from "./zh-text";
 import { calendarDay } from "./workflow-date";
 
 const filters = [
@@ -208,25 +209,6 @@ export function useWorkList({
     Date.now() < lastCount.at + 60_000 ? lastCount.value : undefined;
   const issueCount = fallback ? rows.filter(row => legacyMatches(row, "issues")).length : measured ?? cachedCount;
   const tabs = filters.map((tab) => ({ ...tab, count: tab.value === "issues" ? issueCount : undefined }));
-  const issuesHeadline =
-    typeof issueCount === "number" && issueCount > 0
-      ? issueCount + " 件事出了问题"
-      : typeof issueCount === "string"
-        ? "至少 " + issueCount.slice(0, -1) + " 件事出了问题"
-        : issueCount === 0
-          ? "当前没有需排查的工作"
-          : "需要排查的工作";
-  const hasVisibleWork = fallback ? rows.length > 0 : visible.length > 0;
-  // Lead the default tab with a verified conclusion; fall back to a neutral title when paged or unproven.
-  const allHeadline =
-    typeof issueCount === "number" && issueCount > 0
-      ? issueCount + " 件事出了问题"
-      : typeof issueCount === "string"
-        ? "至少 " + issueCount.slice(0, -1) + " 件事出了问题"
-        : issueCount === 0 && !cursor && hasVisibleWork
-          ? "当前没有需排查的工作"
-          : "查看最近的工作";
-  const headline = { all: allHeadline, issues: issuesHeadline, open: "正在进行的工作", finished: "已经结束的工作" }[filter];
   const checkingPrivate = !fallback && !legacy.data && legacy.status !== 403 && legacy.status !== 404 && visible.some(work => work.place.channel === "web");
   const unfilteredItems: ListItem[] = fallback
     ? legacyFiltered.slice(current * WORK_PAGE_SIZE, (current + 1) * WORK_PAGE_SIZE).map((work) => ({
@@ -286,6 +268,32 @@ export function useWorkList({
   const items = sourceFilter === "all"
     ? unfilteredItems
     : unfilteredItems.filter((item) => item.sourceKey === sourceFilter);
+  const selectedSourceLabel = sourceFilter !== "all" ? sourceMap.get(sourceFilter) : undefined;
+  const issuesHeadline =
+    sourceFilter !== "all"
+      ? (selectedSourceLabel ? zhText(selectedSourceLabel, "里") : "") + "需要排查的工作"
+      : typeof issueCount === "number" && issueCount > 0
+        ? issueCount + " 件事出了问题"
+        : typeof issueCount === "string"
+          ? "至少 " + issueCount.slice(0, -1) + " 件事出了问题"
+          : issueCount === 0
+            ? "当前没有需排查的工作"
+            : "需要排查的工作";
+  const hasVisibleWork = fallback ? rows.length > 0 : visible.length > 0;
+  // Lead the default tab with a verified conclusion only when unfiltered; never apply global counts to a narrowed slice.
+  const allHeadline =
+    sourceFilter !== "all"
+      ? selectedSourceLabel
+        ? zhText(selectedSourceLabel, "的工作")
+        : "查看最近的工作"
+      : typeof issueCount === "number" && issueCount > 0
+        ? issueCount + " 件事出了问题"
+        : typeof issueCount === "string"
+          ? "至少 " + issueCount.slice(0, -1) + " 件事出了问题"
+          : issueCount === 0 && !cursor && hasVisibleWork
+            ? "当前没有需排查的工作"
+            : "查看最近的工作";
+  const headline = { all: allHeadline, issues: issuesHeadline, open: "正在进行的工作", finished: "已经结束的工作" }[filter];
   if (fallback && !legacy.data)
     return {
       headline: null,
@@ -372,7 +380,15 @@ export function useWorkList({
             {!limited && !loadingFilter && !checkingPrivate && !items.length && !(enabled && read.data?.incomplete) && (term ? <p>这一页没有匹配的工作。</p> : (
               <EmptyState
                 title={filter === "all" && sourceFilter === "all" ? "还没有工作" : "当前筛选下没有工作"}
-                reason={filter === "all" && sourceFilter === "all" ? "在对话里，把第一件事交给它。" : sourceFilter !== "all" ? "本页其他来源仍有记录，或可切换状态查看。" : "可以查看其他状态的工作。"}
+                reason={
+                  filter === "all" && sourceFilter === "all"
+                    ? "在对话里，把第一件事交给它。"
+                    : sourceFilter !== "all"
+                      ? unfilteredItems.length > 0
+                        ? "本页其他来源仍有记录，或可切换状态查看。"
+                        : "可以查看其他来源或状态的工作。"
+                      : "可以查看其他状态的工作。"
+                }
                 action={
                   <Button
                     onClick={() =>

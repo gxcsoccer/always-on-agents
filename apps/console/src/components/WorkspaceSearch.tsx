@@ -13,9 +13,8 @@ type WorkSearch = { term: string; hits: WorkHit[]; partial?: "cutoff" | "unavail
 
 const channelIcons = { github: IconBrandGithub, webhook: IconWebhook, web: IconWorld };
 
-export function WorkspaceSearch({ agent, viewer, rooms, works, open, change, readStatus, workDirectory, expired, compact, hiddenTrigger = false, navigate }: {
+export function WorkspaceSearch({ agent, viewer, rooms, works, open, change, readStatus, workDirectory, expired, compact, navigate }: {
   agent: Agent; viewer: string; rooms: WorkspaceRoom[]; works: WorkSummary[]; compact: boolean;
-  hiddenTrigger?: boolean;
   workDirectory?: WorkCapability;
   open?: boolean; change?: (value: boolean) => void; readStatus?: string;
   expired: () => void; navigate: (path: string) => void;
@@ -140,7 +139,7 @@ export function WorkspaceSearch({ agent, viewer, rooms, works, open, change, rea
       if (!value) setQuery("");
       change?.(value);
     }} onQueryChange={setQuery} readStatus={status} resultNote={resultNote}
-      trigger={hiddenTrigger ? null : compact ? (
+      trigger={compact ? (
         <IconButton label="搜索会话和工作" icon={IconSearch} aria-keyshortcuts={commandKey ? "Meta+K" : "Control+K"}
           side="right" shortcut={commandKey ? "⌘K" : "Ctrl+K"} />
       ) : (
