@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
-import type { PanelStep, Stage } from "../../../src/run-panel";
+import type { PanelStep, Stage, WithheldReason } from "../../../src/run-panel";
+import { api, ApiError } from "./api";
+import { partKey, StepContent, type PartName, type Parts } from "./TraceContent";
 import { useWorkFeed } from "./WorkFeed";
 import { Action, Button, IconButton, StatusBar, StatusMark, StatusWord, TraceLayout, type TracePane } from "./ui";
 import { WorkbenchIcon } from "./components/WorkbenchIcon";
@@ -78,18 +80,93 @@ export function traceRows(technical: Technical, now: number) {
   return { start, end, total, round, leaves, own: Math.max(0, total - covered) };
 }
 
+/** Parts read through before they are shown; a larger one is read on request. */
+const AUTO_READ = 160_000;
+
+/** A step as the round's JSON carries it: with whatever of its words this viewer has read, and none that are withheld. */
+export function withContent(step: PanelStep, parts: Parts) {
+  if (!step.detail || step.detail.withheld) return step;
+  const content: Partial<Record<PartName, { text: string; complete: boolean }>> = {};
+  for (const part of ["input", "output"] as const) {
+    const state = parts[partKey(step.span_id, part)];
+    if (state?.status === "withheld" || state?.status === "gone") return step;
+    // Only what the newest summary still offers: a part it no longer lists is not carried, whatever was read.
+    if (state?.status === "ready" && step.detail[part]) content[part] = { text: state.text, complete: state.next === null && !state.truncated };
+  }
+  return Object.keys(content).length ? { ...step, content } : step;
+}
+
 export function RunTrace({ agent, turn, scope, back, onExpired }: {
   agent: string; turn: string; scope: string; back: () => void; onExpired: () => void;
 }) {
   const url = "agents/" + encodeURIComponent(agent) + "/runs/" + encodeURIComponent(turn) + "?scope=" + encodeURIComponent(scope);
   const { data: panel, error, status } = useWorkFeed<RunPanel>(url, onExpired);
   const ref = panel?.technical_detail?.ref;
-  const { data: technical, error: technicalError } = useWorkFeed<Technical>(ref ? technicalPath(ref) : null, onExpired);
+  const { data: technical, error: technicalError, refresh: refreshTechnical } = useWorkFeed<Technical>(ref ? technicalPath(ref) : null, onExpired);
   const [selected, select] = useState<string>();
   const [folded, fold] = useState(false);
   const [pane, setPane] = useState<TracePane>("list");
   const [notice, setNotice] = useState("");
   const root = useRef<HTMLDivElement>(null);
+  // Each step's input and output, read only when the step is opened, a piece at a time.
+  // What was read belongs to the technical address it was read from: a new address starts empty, and a read
+  // that comes back after the page has moved on, or has gone, is dropped and reads no further.
+  const base = ref ? technicalPath(ref) : null;
+  const [store, setStore] = useState<{ base: string | null; parts: Parts }>({ base: null, parts: {} });
+  const parts = store.base === base ? store.parts : {};
+  const readingFrom = useRef(base);
+  readingFrom.current = base;
+  const live = useRef(true);
+  // Steps whose reads were refused, by address: a reply to a read sent before the refusal does not bring them back.
+  const refused = useRef(new Set<string>());
+  useEffect(() => {
+    live.current = true;
+    return () => { live.current = false; };
+  }, []);
+  async function readPart(span: string, part: PartName, offset = 0) {
+    const from = base;
+    if (!from) return;
+    const stale = () => !live.current || readingFrom.current !== from;
+    const setParts = (update: (old: Parts) => Parts) =>
+      setStore((old) => ({ base: from, parts: update(old.base === from ? old.parts : {}) }));
+    const key = partKey(span, part);
+    const gone = () => refused.current.has(from + "|" + span);
+    if (gone()) return;
+    setParts((old) => {
+      const prev = old[key];
+      return { ...old, [key]: offset && prev?.status === "ready" ? { ...prev, reading: true } : { status: "loading" } };
+    });
+    try {
+      const piece = await api<{ text?: string; next?: number | null; total?: number; truncated?: boolean; withheld?: WithheldReason }>(
+        from + "&span=" + encodeURIComponent(span) + "&part=" + part + "&offset=" + offset);
+      if (stale() || gone()) return;
+      const next = piece.next ?? null;
+      setParts((old) => {
+        if (old[key]?.status === "gone") return old;
+        if (piece.withheld) return { ...old, [key]: { status: "withheld", reason: piece.withheld } };
+        const prev = old[key];
+        const text = (offset && prev?.status === "ready" ? prev.text : "") + (piece.text ?? "");
+        return { ...old, [key]: { status: "ready", text, next, total: piece.total ?? text.length, truncated: !!piece.truncated } };
+      });
+      // A part small enough to show whole is read through; a larger one waits to be asked for.
+      if (!piece.withheld && next !== null && (piece.total ?? 0) <= AUTO_READ) await readPart(span, part, next);
+    } catch (e) {
+      if (stale()) return;
+      if (e instanceof ApiError && e.status === 401) return onExpired();
+      // Refused, not failed: the step's words may no longer be shown here, so all of it that was read goes.
+      // The summary is read again at once, so other steps and the round's JSON follow now, and the card can give the reason.
+      if (e instanceof ApiError && (e.status === 403 || e.status === 404)) {
+        refused.current.add(from + "|" + span);
+        setParts((old) => ({ ...old, [partKey(span, "input")]: { status: "gone" }, [partKey(span, "output")]: { status: "gone" } }));
+        return refreshTechnical();
+      }
+      if (gone()) return;
+      setParts((old) => {
+        const prev = old[key];
+        return { ...old, [key]: offset && prev?.status === "ready" ? { ...prev, reading: false } : { status: "error" } };
+      });
+    }
+  }
   const now = Date.now();
   const rows = useMemo(() => (technical ? traceRows(technical, now) : undefined), [technical, now]);
   const order = rows ? [rows.round, ...rows.leaves] : [];
@@ -112,6 +189,31 @@ export function RunTrace({ agent, turn, scope, back, onExpired }: {
   useEffect(() => {
     document.querySelector('[data-trace-row="' + current?.id + '"]')?.scrollIntoView?.({ block: "nearest" });
   }, [current?.id, folded, pane]);
+
+  // A part the newest summary no longer offers, or a step it now withholds, keeps nothing that was read.
+  useEffect(() => {
+    if (!technical || !base) return;
+    const drop = Object.keys(parts).filter((key) => {
+      const at = key.lastIndexOf(":"), span = key.slice(0, at), part = key.slice(at + 1) as PartName;
+      const detail = technical.steps.find((s) => s.span_id === span)?.detail;
+      return parts[key].status !== "gone" && (!detail || !!detail.withheld || !detail[part]);
+    });
+    if (drop.length) setStore((old) => old.base !== base ? old
+      : { base, parts: Object.fromEntries(Object.entries(old.parts).filter(([key]) => !drop.includes(key))) });
+  }, [technical, base, parts]);
+  const opened = current?.step;
+  useEffect(() => {
+    const detail = opened?.detail;
+    if (!opened || !detail || detail.withheld) return;
+    for (const part of ["input", "output"] as const)
+      if (detail[part] && !parts[partKey(opened.span_id, part)]) void readPart(opened.span_id, part);
+  }, [opened?.span_id, !!opened?.detail, !!opened?.detail?.input, !!opened?.detail?.output, !!opened?.detail?.withheld, base]);
+  const more = (part: PartName) => {
+    if (!opened) return;
+    const state = parts[partKey(opened.span_id, part)];
+    if (state?.status === "ready" && state.next !== null) void readPart(opened.span_id, part, state.next);
+    else if (state?.status !== "ready") void readPart(opened.span_id, part);
+  };
 
   const go = (step: number) => {
     const next = order[Math.min(order.length - 1, Math.max(0, at + step))];
@@ -163,7 +265,8 @@ export function RunTrace({ agent, turn, scope, back, onExpired }: {
   const ticks = [0, 0.25, 0.5, 0.75, 1].map((f) => seconds(rows.total * f).replace(/\.0+s$/, "s"));
   const visible = folded ? [rows.round] : [rows.round, ...rows.leaves];
   const exportJson = () => JSON.stringify({ turn_id: panel.turn_id, trace_id: panel.root_trace_id, scope: technical.scope, outcome: technical.outcome,
-    reason_code: technical.reason_code, started_at: technical.started_at, ended_at: technical.ended_at, steps: technical.steps, deliveries: technical.deliveries }, null, 2);
+    reason_code: technical.reason_code, started_at: technical.started_at, ended_at: technical.ended_at,
+    steps: technical.steps.map((s) => withContent(s, parts)), deliveries: technical.deliveries }, null, 2);
 
   const list = <>
     <div className="trace-grid trace-head" aria-hidden="true">
@@ -230,10 +333,14 @@ export function RunTrace({ agent, turn, scope, back, onExpired }: {
       {step && !step.detail_hidden && step.summary && step.state === "problem" && (
         <section className="trace-problem"><strong>{step.summary}</strong></section>
       )}
+      {step && <StepContent step={step} parts={parts} more={more} copy={(text, done) => void copy(text, done)} />}
       <section className="trace-fields" aria-label="基本信息">
         <h3>基本信息</h3>
         <dl>{fields.map(([key, value]) => <div key={key}><dt>{key}</dt><dd>{value}</dd></div>)}</dl>
       </section>
+      {step && step.kind !== "io" && step.detail && <p className="trace-note">
+        原文不写在 span 上，打开这一步时按你现在的权限去读。答复只发给了某一个人、用到的消息后来被撤回或改过、这一轮没有正常结束，或者原文过了保留期，这里只写原因。
+      </p>}
     </div>
   </>;
 
