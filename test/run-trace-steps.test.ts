@@ -1,4 +1,5 @@
 import { env } from "cloudflare:workers";
+import { runInDurableObject } from "cloudflare:test";
 import { expect, it } from "vitest";
 import type { Env } from "../src/env";
 import { reg, request, member, invite } from "./web-session";
@@ -27,4 +28,37 @@ it.runIf(env.RUN_OUTCOMES === "record")("shows each model call, tool call and th
   expect(readable.filter((s) => s.title === "思考").every((s) => s.stage === "assistant")).toBe(true);
   // Nothing the person or the model wrote reaches a step.
   expect(JSON.stringify(panel.steps)).not.toMatch(/remember|Nothing stored/);
+});
+
+it.runIf(env.RUN_OUTCOMES === "record")("keeps refused, failed and undeclared calls as steps without storing what the model named", async () => {
+  installFakeModel();
+  const tenant = "trace-refusals", email = "trace-refusals@gmail.com";
+  const grant = await invite(tenant, email);
+  const owner = await member("trace-refusals-owner", email);
+  await request("web/invitations/accept", { invite: grant }, owner);
+  const root = "web/agents/" + tenant;
+  model.replies(
+    [call("not_a_declared_tool", {}, "call_secretish_1"), call("confirm_reminder", { notice: null }, "call_secretish_2"), call("send_message", {}, "call_secretish_3")],
+    [call("send_message", { text: "Here you go." }, "call_secretish_4")],
+    [say("")],
+  );
+  expect((await request(root + "/messages", { id: crypto.randomUUID(), text: "Do the things." }, owner)).status).toBe(202);
+  const person = (await reg().webViewer(owner.split("=")[1]))!.person;
+  const brain = (env as unknown as Env).BRAIN.getByName(tenant + ":user:" + person);
+  await wake(brain);
+  const { messages } = (await (await request(root + "/messages", undefined, owner)).json()) as { messages: { author: string; run?: { turn_id: string; scope: string } | null }[] };
+  const run = messages.find((m) => m.author === "agent" && m.run)!.run!;
+  const panel = (await (await request(root + "/runs/" + run.turn_id + "?" + new URLSearchParams({ scope: run.scope }), undefined, owner)).json()) as Panel;
+  const readable = panel.steps.filter((s) => !s.detail_hidden).map((s) => [s.title, s.state, s.summary]);
+  expect(readable).toEqual([
+    ["思考", "done", null],
+    ["使用工具", "problem", "没有成功"],
+    ["确认提醒", "problem", "没有照做"],
+    ["发出回复", "problem", "没有成功"],
+    ["思考", "done", null],
+    ["思考", "done", null],
+    ["发出回复", "done", "渠道已接收"],
+  ]);
+  const stored = await runInDurableObject(brain, (_b, state) => JSON.stringify(state.storage.sql.exec("SELECT * FROM spans").toArray()));
+  expect(stored).not.toMatch(/not_a_declared_tool|secretish/);
 });

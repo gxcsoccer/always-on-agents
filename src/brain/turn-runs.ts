@@ -1,7 +1,7 @@
 import { ownedBy, type ViewerIdentity } from "../person-identity";
 import type { Entry } from "../connectors/declarations";
 import { privateSessionKey, type InboundEvent, type Scope } from "../events";
-import { stepWords } from "../trace-names";
+import { AOA_DISPOSITION, stepWords } from "../trace-names";
 import { canTransition, openOutcome, outcomeReasons, type ReasonCode, type AttemptReceipt, type PanelStep, type RunOutcome, type RunPanel, type Stage, type TurnAuthority } from "../run-panel";
 
 type Turn = {
@@ -180,18 +180,30 @@ export class TurnRuns {
       VALUES(?,?,?,?,?,?,?,?,?,'active',?)`,trace,hexId().slice(0,16),id,key,stage,operation,
       stage === "receipt" ? "producer" : stage === "inbound" ? "consumer" : "internal",operation,at,outbound ?? null);
   }
-  /** A finished step inside the assistant's work: a model call or a tool call. Only names, counts and
-   * outcomes are kept here; what was said and returned stays in the transcript under its own rules. */
-  record(run: string, key: string, step: {name: string; operation: string; kind: "client" | "internal";
-    started: number; ended: number; problem?: boolean; error?: string; attributes: Record<string, string | number>}) {
+  /** A step inside the assistant's work: a model call or a tool call, opened before it starts so that a
+   * step cut short still leaves its evidence. Only names, counts and dispositions are kept here; what was
+   * said and returned stays in the transcript under its own rules. */
+  begin(run: string, key: string, step: {name: string; operation: string; kind: "client" | "internal"; started: number; attributes: Record<string, string | number>}) {
     const id = this.from("run",run);
     const row = id ? this.get(id) : undefined;
     if (!id || !row) return;
     const trace = row.root_trace ?? hexId();
     if (!row.root_trace) this.db.exec("UPDATE turn_runs SET root_trace=? WHERE id=?",trace,id);
-    this.db.exec(`INSERT OR IGNORE INTO spans(trace_id,span_id,turn_id,attempt_key,stage,name,kind,operation,started_at,duration_ms,status,error_type,attributes)
-      VALUES(?,?,?,?,'assistant',?,?,?,?,?,?,?,?)`,trace,hexId().slice(0,16),id,key,step.name,step.kind,step.operation,step.started,
-      Math.max(0,step.ended-step.started),step.problem ? "problem" : "done",step.error ?? null,JSON.stringify(step.attributes));
+    this.db.exec(`INSERT OR IGNORE INTO spans(trace_id,span_id,turn_id,attempt_key,stage,name,kind,operation,started_at,status,attributes)
+      VALUES(?,?,?,?,'assistant',?,?,?,?,'active',?)`,trace,hexId().slice(0,16),id,key,step.name,step.kind,step.operation,step.started,JSON.stringify(step.attributes));
+  }
+  /** Removes a step that another record already shows (a reply shown by its delivery). */
+  drop(run: string, key: string) {
+    const id = this.from("run",run);
+    if (id) this.db.exec("DELETE FROM spans WHERE turn_id=? AND attempt_key=? AND stage='assistant'",id,key);
+  }
+  /** Closes a step opened by begin(), once: a later close of the same attempt changes nothing. */
+  close(run: string, key: string, at: number, outcome: {problem?: boolean; error?: string; attributes?: Record<string, string | number>} = {}) {
+    const id = this.from("run",run);
+    if (!id) return;
+    this.db.exec(`UPDATE spans SET duration_ms=MAX(0,?-started_at),status=?,error_type=?,attributes=json_patch(attributes,?)
+      WHERE turn_id=? AND attempt_key=? AND status='active'`,at,outcome.problem ? "problem" : "done",outcome.error ?? null,
+      JSON.stringify(outcome.attributes ?? {}),id,key);
   }
   end(id: string, key: string, at: number, problem = false, receipt: AttemptReceipt["state"] | null = null) {
     this.db.exec(`UPDATE spans SET duration_ms=MAX(0,?-started_at),status=?,receipt=? WHERE turn_id=? AND attempt_key=?
@@ -347,8 +359,11 @@ export class TurnRuns {
 }
 
 const RECEIPT_WORDS: Record<string,string> = {accepted:"渠道已接收",refused:"渠道拒绝了这条回复",unconfirmed:"还不确定渠道是否收到"};
+const DISPOSITION_WORDS: Record<string,string> = {refused:"没有照做",failed:"没有成功",deferred:"推迟到稍后",discarded:"已停止，结果没有使用"};
 function stepSummary(s: Span): string | null {
   if (s.operation === "send") return s.receipt ? RECEIPT_WORDS[s.receipt] ?? null : s.status === "active" ? "正在发送" : null;
-  if (s.status === "problem") return s.operation === "chat" ? "这一步没有成功" : "工具没有成功";
-  return null;
+  if (s.status === "active") return "进行中";
+  const disposition = (JSON.parse(s.attributes || "{}") as Record<string,unknown>)[AOA_DISPOSITION];
+  if (typeof disposition === "string" && DISPOSITION_WORDS[disposition]) return DISPOSITION_WORDS[disposition];
+  return s.status === "problem" ? "没有成功" : null;
 }

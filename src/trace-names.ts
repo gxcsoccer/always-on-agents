@@ -14,6 +14,11 @@ export const GEN_AI = {
   tool: "gen_ai.tool.name",
 } as const;
 
+/** How a step ended, in words a tool's answer supports: never the answer itself. */
+export const AOA_DISPOSITION = "aoa.disposition";
+export type Disposition = "done" | "refused" | "deferred" | "failed" | "discarded";
+export const UNKNOWN_TOOL = "unknown";
+
 export const chatSpanName = (model: string) => `${GEN_AI.chat} ${model}`;
 export const toolSpanName = (tool: string) => `${GEN_AI.executeTool} ${tool}`;
 
@@ -46,7 +51,7 @@ const TOOL_WORDS: Record<string, string> = {
   list_repo_watches: "查看关注的仓库",
   budget_reply: "说明用量",
   github_read: "读取 GitHub",
-  github_api: "读取 GitHub",
+  github_api: "调用 GitHub",
   github_comment: "在 GitHub 上评论",
   github_create_issue: "在 GitHub 上建 issue",
   github_ready_pr: "把 PR 标为可评审",
@@ -60,6 +65,25 @@ const TOOL_WORDS: Record<string, string> = {
   doubao_ask: "询问豆包",
 };
 
+/** Read from a tool's answer by its documented shape, without keeping the answer. */
+export function toolDisposition(output: string): Disposition {
+  let v: unknown;
+  try { v = JSON.parse(output); } catch { return "done"; }
+  if (!v || typeof v !== "object" || Array.isArray(v)) return "done";
+  const o = v as Record<string, unknown>;
+  if ("put_off" in o || "waiting" in o) return "deferred";
+  if (o.ok === false) return "refused";
+  if ("error" in o) return "failed";
+  return "done";
+}
+
+/** An attempt key that holds no provider text: FNV-1a over the call id, scoped to the run. */
+export function toolAttempt(run: string, callId: string): string {
+  let h = 0xcbf29ce484222325n;
+  for (const c of new TextEncoder().encode(callId)) h = ((h ^ BigInt(c)) * 0x100000001b3n) & 0xffffffffffffffffn;
+  return `tool:${run}:${h.toString(16)}`;
+}
+
 export function toolWords(tool: string): string {
   return TOOL_WORDS[tool] ?? "使用工具";
 }
@@ -67,6 +91,7 @@ export function toolWords(tool: string): string {
 /** The step title for a recorded span, by its operation; null keeps the stored operation. */
 export function stepWords(operation: string, attributes: Record<string, unknown>): string | null {
   if (operation === GEN_AI.chat) return "思考";
+  if (operation === GEN_AI.executeTool && attributes[GEN_AI.tool] === "send_message") return "发出回复";
   if (operation === GEN_AI.executeTool && typeof attributes[GEN_AI.tool] === "string") return toolWords(attributes[GEN_AI.tool] as string);
   if (operation === "send") return "发出回复";
   return null;
