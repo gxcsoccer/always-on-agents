@@ -13,7 +13,7 @@ import { request } from "./web-session";
 afterEach(() => vi.unstubAllGlobals());
 
 it("shows earlier private messages only after consent and invalidates polling after withdrawal", async () => {
-  const f = await setup("identity-pilot");
+  const f = await setup("identity-history-consent");
   const base = "web/agents/" + f.tenant;
   const api = (path: string, body?: object) => request(base + path, body, f.web.cookie);
   await f.dm("Earlier private message");
