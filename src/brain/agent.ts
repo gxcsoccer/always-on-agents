@@ -1059,11 +1059,11 @@ export class BrainAgent extends DurableObject<Env> {
     if (!seen) return null;
     const { panel, record } = seen;
     if (panel.technical_detail && withDetail) {
-      const details = this.#store.turns!.details(record.id);
+      const details = this.#store.turns!.details(record.id), standing = this.#store.turns!.standing(record.id);
       for (const step of panel.steps) {
         const detail = details.get(step.span_id);
         if (!detail) continue;
-        const withheld = detail.withheld ?? this.#withheldNow(record.id, step.started_at);
+        const withheld = detail.withheld ?? standing.get(step.span_id);
         step.detail = withheld ? { model: detail.model, input_tokens: detail.input_tokens, output_tokens: detail.output_tokens, withheld } : detail;
       }
     }
@@ -1076,36 +1076,10 @@ export class BrainAgent extends DurableObject<Env> {
     if (!seen?.panel.technical_detail || !seen.panel.steps.some((step) => step.span_id === span)) return null;
     const piece = this.#store.turns!.part(seen.record.id, span, part, offset);
     if (!piece) return null;
-    const withheld = this.#withheldNow(seen.record.id, piece.started_at);
+    const withheld = this.#store.turns!.standing(seen.record.id).get(span);
     if (withheld) return { withheld };
     const { started_at: _, ...rest } = piece;
     return rest;
-  }
-
-  /**
-   * Why what a step of this turn kept may not be shown now, though its run ended clear: its answer has since been
-   * kept to one person, or a message heard here before the step (in any of this place's conversations, a thread's
-   * start included) has since been taken back or changed, so the step's input may hold words that no longer stand.
-   * Where that cannot be told, nothing is shown.
-   */
-  #withheldNow(turn: string, before: number): WithheldReason | undefined {
-    const runs = "SELECT source FROM turn_origins WHERE kind='run' AND turn=?";
-    if (this.#store.rows(`SELECT 1 FROM outbox WHERE private=1 AND run_id IN (${runs}) LIMIT 1`, turn).length) return "private";
-    // Heard as it was given, its subject and revision; one taken back before it arrived leaves a recalled row.
-    if (this.#store.rows("SELECT 1 FROM sqlite_master WHERE name='side_chat'").length &&
-      this.#store.rows("SELECT 1 FROM side_chat WHERE recalled=1 AND received_at<=? LIMIT 1", before).length) return "recalled";
-    const heard = this.#store.rows<InboxRow>("SELECT * FROM inbox WHERE kind='message' AND received_at<=?", before);
-    const marks = heard.flatMap((row) => markOf(row) ?? []);
-    for (let at = 0; at < marks.length; at += 200) {
-      const some = marks.slice(at, at + 200);
-      const now = new Map(this.#store.rows<{ subject: string; revision: number; deleted: number; holder: string }>(
-        `SELECT subject,revision,deleted,holder FROM revisions WHERE subject IN (${some.map(() => "?").join(",")})`, ...some.map((mark) => mark.subject)).map((row) => [row.subject, row]));
-      for (const mark of some) {
-        const stands = now.get(mark.subject);
-        if (stands && (stands.deleted === 1 || stands.revision > mark.revision || (mark.revision > 0 && stands.revision === mark.revision && stands.holder !== mark.holder))) return "recalled";
-      }
-    }
-    return undefined;
   }
 
   /** The panel as this viewer may see it, with the technical view offered only to the person whose request the turn answers. */

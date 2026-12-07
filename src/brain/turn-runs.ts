@@ -1,6 +1,7 @@
 import { ownedBy, type ViewerIdentity } from "../person-identity";
 import type { Entry } from "../connectors/declarations";
 import { privateSessionKey, type InboundEvent, type Scope } from "../events";
+import { AS_HEARD } from "./delegation";
 import { AOA_DISPOSITION, AOA_NEXT, GEN_AI, nextWords, stepWords } from "../trace-names";
 import { canTransition, openOutcome, outcomeReasons, type ReasonCode, type AttemptReceipt, type PanelStep, type StepDetail, type WithheldReason, type RunOutcome, type RunPanel, type Stage, type TurnAuthority } from "../run-panel";
 
@@ -41,12 +42,22 @@ const schema = [
   // not to be read again from here; otherwise why not. A run with no row here has not settled, and shows nothing.
   `CREATE TABLE IF NOT EXISTS span_content_runs (
     run_id TEXT PRIMARY KEY, turn_id TEXT NOT NULL REFERENCES turn_runs(id) ON DELETE CASCADE, state TEXT NOT NULL)`,
+  // What a run's model was given rests on (see `heard`): a message by its revision as heard ("mark"), a conversation
+  // whose background it may have read ("place"), or all that was heard here, where it read this place's history ("history").
+  `CREATE TABLE IF NOT EXISTS span_content_sources (
+    turn_id TEXT NOT NULL REFERENCES turn_runs(id) ON DELETE CASCADE, run_id TEXT NOT NULL, kind TEXT NOT NULL,
+    key TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0, holder TEXT NOT NULL DEFAULT '', PRIMARY KEY(run_id,kind,key))`,
 ];
 /** One part of one step is kept up to this many characters: a whole conversation sent to the model fits. */
 const CONTENT_LIMIT = 400_000;
 /** The most of a part read at once. */
 export const PART_LIMIT = 64_000;
 const PICTURE_NOT_KEPT = "[a picture shown for this turn only; not kept]";
+/** A message's revision as it came (see markOf), in SQL over an inbox row `i`: the one its connector gave with it, or
+ * the message by its own name, as heard. */
+const MARK_KEY = "COALESCE(json_extract(i.data,'$.subject'),i.source||':message:'||i.source_id)";
+const MARK_REVISION = "(CASE WHEN json_type(i.data,'$.subject')='text' THEN CAST(COALESCE(json_extract(i.data,'$.revision'),0) AS INTEGER) ELSE 0 END)";
+const MARK_HOLDER = `(CASE WHEN json_type(i.data,'$.subject')='text' THEN COALESCE(json_extract(i.data,'$.holder'),'') ELSE '${AS_HEARD}' END)`;
 /** The run a step's attempt key names: "model:<run>:<step>:<at>" or "tool:<run>:...". */
 const RUN_OF_KEY = "substr(s.attempt_key,instr(s.attempt_key,':')+1,instr(substr(s.attempt_key,instr(s.attempt_key,':')+1),':')-1)";
 /** Steps opened by this object and not yet closed: per storage handle, so a fresh object after a
@@ -250,6 +261,53 @@ export class TurnRuns {
   clear(run: string) {
     const id = this.from("run",run);
     if (id) this.db.exec("INSERT OR IGNORE INTO span_content_runs(run_id,turn_id,state) VALUES(?,?,'clear')",run,id);
+  }
+  /**
+   * Notes what this run's model is given rests on, before it is kept: each message taken up by a run whose turn is in
+   * the transcript from `from` (the message by the revision it came with, or as heard; the one it replied to, by the
+   * revision its words were had at; and each further up the chain it stands in), and the conversations those came in,
+   * whose background the run may read. Where the run read this place's history (`history`), all that was heard here.
+   * Noted at each model step, as the transcript grows; a source noted once stays as first noted.
+   */
+  heard(run: string, session: string, from: number, history: boolean) {
+    const id = this.from("run",run);
+    if (!id) return;
+    const took = "inbox i WHERE i.kind='message' AND i.run_id IN (SELECT run_id FROM items WHERE session_id=? AND seq>=? AND is_user=1)";
+    const add = (select: string) => this.db.exec(
+      `INSERT OR IGNORE INTO span_content_sources(turn_id,run_id,kind,key,revision,holder) ${select}`,id,run,session,from);
+    // (The one replied to first: by the revision its words were had at, where that is known.)
+    add(`SELECT ?,?,'mark',json_extract(i.data,'$.quoted_mark.subject'),CAST(COALESCE(json_extract(i.data,'$.quoted_mark.revision'),0) AS INTEGER),
+      COALESCE(json_extract(i.data,'$.quoted_mark.holder'),'') FROM ${took} AND json_type(i.data,'$.quoted_mark.subject')='text'`);
+    add(`SELECT ?,?,'mark',${MARK_KEY},${MARK_REVISION},${MARK_HOLDER} FROM ${took}`);
+    add(`SELECT ?,?,'mark',json_extract(i.data,'$.replies_to'),0,'${AS_HEARD}' FROM ${took} AND json_type(i.data,'$.replies_to')='text'`);
+    add(`SELECT ?,?,'mark',json_extract(c.value,'$.subject'),0,'${AS_HEARD}' FROM ${took.replace("inbox i", "inbox i, json_each(i.data,'$.chain') c")} AND json_type(c.value,'$.subject')='text'`);
+    add(`SELECT DISTINCT ?,?,'place',i.session_key,0,'' FROM ${took}`);
+    if (history) this.db.exec("INSERT OR IGNORE INTO span_content_sources(turn_id,run_id,kind,key) VALUES(?,?,'history','')",id,run);
+  }
+  /**
+   * Why what each step of this turn kept may not be shown now, though its run ended clear, by span: its answer has
+   * since been kept to one person ("private"), or something it rests on (see `heard`) has since been taken back or
+   * changed ("recalled"): a message, by a later revision, its deletion or another holder of the same one; one heard in
+   * the background of a conversation it was in, before the step. One query, in the database.
+   */
+  standing(turn: string): Map<string, WithheldReason> {
+    const R = RUN_OF_KEY, T = "s.started_at";
+    const changed = (subject: string, revision: string, holder: string) =>
+      `(v.deleted=1 OR v.revision>${revision} OR (${revision}>0 AND v.revision=${revision} AND v.holder<>${holder}))`;
+    const rows = this.db.exec<{span_id:string;why:string|null}>(
+      `SELECT s.span_id, CASE
+         WHEN EXISTS(SELECT 1 FROM outbox o WHERE o.private=1 AND o.run_id=${R}) THEN 'private'
+         WHEN EXISTS(SELECT 1 FROM span_content_sources x JOIN revisions v ON v.subject=x.key
+           WHERE x.run_id=${R} AND x.kind='mark' AND ${changed("x.key","x.revision","x.holder")}) THEN 'recalled'
+         WHEN EXISTS(SELECT 1 FROM span_content_sources x JOIN side_chat c ON c.session_key=x.key
+           WHERE x.run_id=${R} AND x.kind='place' AND c.recalled=1 AND c.received_at<=${T}) THEN 'recalled'
+         WHEN EXISTS(SELECT 1 FROM span_content_sources x WHERE x.run_id=${R} AND x.kind='history') AND (
+           EXISTS(SELECT 1 FROM side_chat c WHERE c.recalled=1 AND c.received_at<=${T}) OR
+           EXISTS(SELECT 1 FROM inbox i JOIN revisions v ON v.subject=${MARK_KEY}
+             WHERE i.kind='message' AND i.received_at<=${T} AND ${changed(MARK_KEY, MARK_REVISION, MARK_HOLDER)})) THEN 'recalled'
+       END AS why
+       FROM spans s WHERE s.turn_id=? AND s.stage='assistant' AND (s.attempt_key LIKE 'model:%' OR s.attempt_key LIKE 'tool:%')`,turn).toArray();
+    return new Map(rows.flatMap((row) => row.why ? [[row.span_id, row.why as WithheldReason]] : []));
   }
   /** Each step's technical detail, by span: model and tokens from its attributes, and the size of its kept
    * content, in characters, where it may be shown. No content: a part is read on its own (see `part`). */

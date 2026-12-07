@@ -44,6 +44,11 @@ it.runIf(env.RUN_OUTCOMES === "record")("shows each model call, tool call and th
   // The memory lookup's arguments and result are kept; a delivered reply is shown by its delivery instead.
   expect(tool.map((row) => row.part)).toEqual(["input", "output"]);
   expect(tool[0].body).toContain("memory_list");
+  // What the model was given rests on the person's message, noted by the run that kept it, with its conversation.
+  const sources = await runInDurableObject((env as unknown as Env).BRAIN.getByName(tenant + ":user:" + person), (_b, state) =>
+    state.storage.sql.exec<{ kind: string; key: string }>(
+      "SELECT x.kind, x.key FROM span_content_sources x JOIN inbox i ON i.run_id = x.run_id WHERE i.text LIKE '%What do you remember?%' ORDER BY x.kind").toArray());
+  expect(sources.map((row) => row.kind)).toEqual(["mark", "place"]);
 });
 
 it.runIf(env.RUN_OUTCOMES === "record")("keeps refused, failed and undeclared calls as steps without storing what the model named", async () => {

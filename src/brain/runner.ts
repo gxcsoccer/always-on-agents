@@ -885,7 +885,9 @@ export class Runner {
       // A step a previous attempt of this run left open ended without an answer that was seen.
       this.#s.turns?.abandon(runId, modelStarted);
       this.#s.turns?.begin(runId, modelAttempt, { name: chatSpanName(model), operation: GEN_AI.chat, kind: "client", started: modelStarted, attributes: { [GEN_AI.model]: model } });
-      // The request as sent, without its address or key.
+      // The request as sent, without its address or key; and the messages it was made from, so that what is kept of it
+      // is shown only while they stand.
+      this.#s.turns?.heard(runId, run.session_id, this.#transcriptFrom(run.session_id) ?? Number.MAX_SAFE_INTEGER, this.#s.meta(`history:${runId}`) !== undefined);
       this.#s.turns?.keep(runId, modelAttempt, "input", { model, instructions, input, tools: offered, ...REQUEST_OPTIONS });
       try {
         response = await this.#b.respond({
@@ -1635,12 +1637,18 @@ export class Runner {
    * - Before a person's turn that replied to one of those messages, the words replied to, as the
    *   agent's own.
    */
-  #transcript(sessionId: string, runId?: string): Item[] {
+  /** The first item of a conversation's transcript that is given to the model: none where it has none. */
+  #transcriptFrom(sessionId: string): number | undefined {
     const lastUser = this.#s.rows<{ seq: number | null }>("SELECT MAX(seq) AS seq FROM items WHERE session_id = ? AND is_user = 1", sessionId)[0]?.seq;
     const floor = this.#s.rows<{ seq: number | null }>("SELECT MIN(seq) AS seq FROM (SELECT seq FROM items WHERE session_id = ? ORDER BY seq DESC LIMIT ?)", sessionId, MAX_TRANSCRIPT_ITEMS * 4)[0]?.seq;
-    if (floor == null) return [];
+    if (floor == null) return undefined;
+    return lastUser != null ? Math.min(lastUser, floor) : floor;
+  }
+
+  #transcript(sessionId: string, runId?: string): Item[] {
+    const from = this.#transcriptFrom(sessionId);
+    if (from === undefined) return [];
     const discussion = runId && discussionOf(this.#s, runId);
-    const from = lastUser != null ? Math.min(lastUser, floor) : floor;
     // (Not what a run that was ended without its record being read had written: set aside until it is taken out.)
     const rows = this.#s.rows<{ run_id: string | null; is_user: number; item: string; outside: number }>(
       `SELECT run_id, is_user, item, outside FROM items WHERE session_id = ? AND seq >= ?
