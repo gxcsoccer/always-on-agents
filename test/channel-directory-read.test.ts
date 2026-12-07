@@ -749,20 +749,112 @@ it.runIf(env.RUN_OUTCOMES === "record")(
       );
       turns.start(id, "accepted", "inbound", "receive", now);
       turns.end(id, "accepted", now);
+      // One model call, with what went into it and what came out.
+      turns.link("run", "run-1", id);
+      turns.begin("run-1", "model:run-1:0:1", { name: "chat test-model", operation: "chat", kind: "client", started: now, attributes: { "gen_ai.request.model": "test-model" } });
+      turns.keep("run-1", "model:run-1:0:1", "input", { input: [{ role: "user", content: "the asker's words" }] });
+      turns.keep("run-1", "model:run-1:0:1", "output", [{ type: "function_call", name: "send_message" }]);
+      turns.close("run-1", "model:run-1:0:1", now + 5, { attributes: { "gen_ai.usage.input_tokens": 10, "gen_ai.usage.output_tokens": 5, "aoa.disposition": "done", "aoa.next": JSON.stringify(["send_message"]) } });
+      turns.clear("run-1");
       return id;
     });
     const path = "runs/" + id + "?scope=" + encodeURIComponent(scope);
     const summary = await request(path, webSeat);
     expect(summary.status, await summary.clone().text()).toBe(200);
-    const panel = await summary.json<{ technical_detail: { ref: string } }>();
+    const panel = await summary.clone().json<{ technical_detail: { ref: string }; steps: { title: string; summary: string | null }[] }>();
+    // The summary view names what the model chose, and carries none of the content.
+    expect(panel.steps.find((step) => step.title === "思考")).toMatchObject({ summary: "接着：发出回复" });
+    expect(await summary.text()).not.toContain("the asker's words");
     const ref = panel.technical_detail.ref.split("/agents/" + pilotTenant + "/")[1];
     const detail = await request(ref, webSeat);
     expect(detail.status).toBe(200);
-    expect(await detail.json()).toMatchObject({
+    const technical = await detail.json<{ steps: { title: string; span_id: string; detail?: Record<string, unknown> }[] }>();
+    expect(technical).toMatchObject({
       turn_id: id,
-      steps: [expect.objectContaining({ stage: "inbound" })],
+      steps: [
+        expect.objectContaining({ stage: "inbound" }),
+        expect.objectContaining({ title: "思考", detail: {
+          model: "test-model", input_tokens: 10, output_tokens: 5,
+          input: { chars: expect.any(Number), truncated: false }, output: { chars: expect.any(Number), truncated: false },
+        } }),
+      ],
     });
+    // The step list carries sizes only; each part is read on its own, a piece at a time.
+    expect(JSON.stringify(technical)).not.toContain("the asker's words");
+    const thought = technical.steps.find((step) => step.title === "思考")!;
+    const piece = (part: string, who = webSeat, offset = 0) => request(ref + "&" + new URLSearchParams({ span: thought.span_id, part, offset: String(offset) }), who);
+    const input = await (await piece("input")).json<{ text: string; offset: number; next: number | null; total: number }>();
+    expect(input).toMatchObject({ offset: 0, next: null, total: (thought.detail!.input as { chars: number }).chars });
+    expect(input.text).toContain("the asker's words");
+    expect((await (await piece("output")).json<{ text: string }>()).text).toContain("send_message");
+    expect((await piece("input", webSeat, 1e9)).status).toBe(200);
+    expect((await piece("sideways")).status).toBe(404);
+    expect((await piece("input", pilotPerson)).status).toBe(404);
     expect((await request(ref, pilotPerson)).status).toBe(404);
+    // Once the answer is kept to one person, what the turn's steps kept is no longer shown from here: the reason is.
+    await runInDurableObject(brain, (_i, s) => s.storage.sql.exec("INSERT INTO outbox(idem,run_id,target,text,private,next_at,created_at) VALUES('msg:kept',?,'{}','',1,0,0)", "run-1"));
+    expect(await (await piece("input")).json()).toEqual({ withheld: "private" });
+    const after = await (await request(ref, webSeat)).json<{ steps: { title: string; detail?: Record<string, unknown> }[] }>();
+    expect(after.steps.find((step) => step.title === "思考")!.detail).toEqual({ model: "test-model", input_tokens: 10, output_tokens: 5, withheld: "private" });
+    await runInDurableObject(brain, (_i, s) => s.storage.sql.exec("DELETE FROM outbox WHERE idem='msg:kept'"));
+    // What the step's input rests on is noted with it: the message its run took up (by the revision it came with), the
+    // one that replied to (by the revision its words were had at), one further up the chain, and its conversation.
+    // Another conversation's message is not among them, however much is heard there.
+    await runInDurableObject(brain, (_i, s) => {
+      const db = s.storage.sql;
+      db.exec("INSERT INTO runs(id,session_id,status,started_at) VALUES('run-1','s1','done',0),('run-0','s0','done',0)");
+      db.exec("INSERT INTO items(session_id,seq,run_id,is_user,item,outside) VALUES('s1',1,'run-1',1,'{}',0)");
+      db.exec("INSERT INTO inbox(source,source_id,kind,session_key,principal,received_at,run_id,data) VALUES('feishu','m1','message','k1','{}',0,'run-1',?)",
+        JSON.stringify({ subject: "feishu:m1", revision: 1, holder: "h1", replies_to: "feishu:message:p", quoted_mark: { subject: "feishu:message:p", revision: 3, holder: "hp" }, chain: [{ subject: "feishu:message:g", hidden: true }, { cut: true }] }));
+      // 150 ordinary messages in another conversation, each with its revision on record.
+      for (let n = 0; n < 150; n++) {
+        db.exec("INSERT INTO inbox(source,source_id,kind,session_key,principal,received_at,run_id,data) VALUES('feishu',?,'message','k0','{}',0,'run-0',?)", "o" + n, JSON.stringify({ subject: "feishu:o" + n, revision: 1, holder: "h" }));
+        db.exec("INSERT INTO revisions(subject,revision,deleted,holder) VALUES(?,1,0,'h')", "feishu:o" + n);
+      }
+      new TurnRuns(db).heard("run-1", { runs: ["run-1"], inbox: [] }, false);
+      expect(db.exec("SELECT kind,key,revision,holder FROM span_content_sources WHERE run_id='run-1' ORDER BY kind,key").toArray()).toEqual([
+        { kind: "mark", key: "feishu:m1", revision: 1, holder: "h1" },
+        { kind: "mark", key: "feishu:message:g", revision: 0, holder: "as-heard" },
+        { kind: "mark", key: "feishu:message:p", revision: 3, holder: "hp" },
+        { kind: "place", key: "k1", revision: 0, holder: "" },
+      ]);
+    });
+    expect((await piece("input")).status).toBe(200);
+    expect((await request(ref, webSeat)).status).toBe(200);
+    // Another conversation's message taken back, or one heard in its background: nothing to do with this step.
+    await runInDurableObject(brain, (_i, s) => {
+      s.storage.sql.exec("UPDATE revisions SET deleted=1 WHERE subject='feishu:o7'");
+      s.storage.sql.exec("INSERT INTO side_chat(source,source_id,session_key,person,text,received_at,recalled,gen) VALUES('feishu','b0','k0','x',NULL,0,1,1)");
+    });
+    expect((await piece("input")).status).toBe(200);
+    // Each thing the step rests on, changed or taken back since, and its content is no longer shown.
+    for (const change of [
+      "INSERT INTO revisions(subject,revision,deleted,holder) VALUES('feishu:m1',2,0,'h2')",
+      "INSERT INTO revisions(subject,revision,deleted,holder) VALUES('feishu:message:p',0,1,'')",
+      "INSERT INTO revisions(subject,revision,deleted,holder) VALUES('feishu:message:g',1,0,'hg')",
+      "INSERT INTO side_chat(source,source_id,session_key,person,text,received_at,recalled,gen) VALUES('feishu','b1','k1','x',NULL,0,1,1)",
+    ]) {
+      await runInDurableObject(brain, (_i, s) => s.storage.sql.exec(change));
+      expect(await (await piece("input")).json()).toEqual({ withheld: "recalled" });
+      const listed = await (await request(ref, webSeat)).json<{ steps: { title: string; detail?: Record<string, unknown> }[] }>();
+      expect(listed.steps.find((step) => step.title === "思考")!.detail).toMatchObject({ withheld: "recalled" });
+      await runInDurableObject(brain, (_i, s) => {
+        s.storage.sql.exec("DELETE FROM revisions WHERE subject NOT LIKE 'feishu:o%'");
+        s.storage.sql.exec("DELETE FROM side_chat WHERE source_id='b1'");
+      });
+      expect((await piece("input")).status).toBe(200);
+    }
+    // A run that read this place's history rests on all that was heard here.
+    await runInDurableObject(brain, (_i, s) => new TurnRuns(s.storage.sql).heard("run-1", { runs: ["run-1"], inbox: [] }, true));
+    expect(await (await piece("input")).json()).toEqual({ withheld: "recalled" });
+    await runInDurableObject(brain, (_i, s) => {
+      s.storage.sql.exec("DELETE FROM span_content_sources WHERE kind='history'");
+      s.storage.sql.exec("UPDATE revisions SET deleted=0");
+      s.storage.sql.exec("DELETE FROM side_chat");
+      s.storage.sql.exec("DELETE FROM inbox WHERE run_id='run-0'");
+      s.storage.sql.exec("DELETE FROM revisions");
+    });
+    expect((await piece("input")).status).toBe(200);
     await runInDurableObject(brain, (_i, s) => {
       const db = s.storage.sql,
         sess = privateSessionKey("web", {}),

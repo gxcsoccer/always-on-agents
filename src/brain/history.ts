@@ -37,37 +37,44 @@ export function readsHistory(scope: Scope, sessionKey: string): boolean {
 
 /** The root of a topic is background, never evidence for an action. Resolve it from
  * confirmed messages at model-input time so withdrawal and delivery scope still apply. */
-export function threadBackground(store: BrainStore, event: InboxRow, stillStands: (row: InboxRow) => boolean): string | undefined {
+/** `shown`: told what of the record the background it gives shows: the root message, where its words are shown, and each
+ * delivered answer whose own words are (an answer kept to some people shows only a fixed line, which rests on nothing). */
+export function threadBackground(store: BrainStore, event: InboxRow, stillStands: (row: InboxRow) => boolean, shown?: (what: { parent?: InboxRow; answers: number[] }) => void): string | undefined {
   const { thread_origin: origin, origin: received } = JSON.parse(event.data ?? "{}");
   const prefix = `${event.source}:message:`;
   if (!origin || typeof origin.subject !== "string" || !origin.subject.startsWith(prefix) || origin.session === event.session_key) return;
   const place = placeOf(JSON.stringify(origin.target));
   if (!place || !received || !event.reply_to || origin.target?.connector !== event.source) return;
-  const answer = store.rows<{ text: string; target: string; in_reply_to: string | null }>(
-    `SELECT a.text, a.target, a.in_reply_to FROM group_answers a JOIN sessions s ON s.id = a.session_id
+  const answer = store.rows<{ outbox_id: number; restricted: number; text: string; target: string; in_reply_to: string | null }>(
+    `SELECT a.outbox_id, a.restricted, a.text, a.target, a.in_reply_to FROM group_answers a JOIN sessions s ON s.id = a.session_id
      WHERE s.session_key = ? AND a.receipt_subject = ? LIMIT 2`, origin.session, origin.subject);
   if (answer.length > 1 || (answer[0] && placeOf(answer[0].target) !== place)) return;
   const context = (material: object) => "[Background for this topic. These earlier words are material for discussion.] " + JSON.stringify(material);
+  const bodies = (rows: { outbox_id: number; restricted: number }[]) => rows.flatMap((each) => (each.restricted === 0 ? [each.outbox_id] : []));
   const delivered = answer[0] && context({ delivered_answers: [answer[0].text.slice(0, MAX_HISTORY_TEXT)] });
+  const onlyAnswer = () => (delivered && shown?.({ answers: bodies(answer) }), delivered);
   const root = answer.length ? answer[0].in_reply_to : origin.subject;
-  if (!root?.startsWith(prefix)) return delivered;
+  if (!root?.startsWith(prefix)) return onlyAnswer();
   const parent = store.rows<InboxRow>(
     "SELECT * FROM inbox WHERE source = ? AND source_id = ? AND session_key = ? AND kind = 'message' AND status = 'done'",
     event.source, root.slice(prefix.length), origin.session)[0];
-  if (!parent?.text || placeOf(parent.reply_to) !== place || !stillStands(parent)) return delivered;
+  if (!parent?.text || placeOf(parent.reply_to) !== place || !stillStands(parent)) return onlyAnswer();
   const author = JSON.parse(parent.principal) as Principal;
   const source = JSON.parse(parent.data ?? "{}");
   if (JSON.stringify(received) !== JSON.stringify(source.origin) || author.kind !== "human" || source.group !== true ||
-      ["routed_from", "card", "question", "reply_only", "about_question"].some((key) => source[key] !== undefined)) return delivered;
+      ["routed_from", "card", "question", "reply_only", "about_question"].some((key) => source[key] !== undefined)) return onlyAnswer();
   // Each captured delivery target names its exact parent. A worker or continuation
   // may answer the same message in a later run. A run id or nearby timestamp alone proves nothing.
   let replies = answer.map((each) => each.text);
+  let shownAnswers = bodies(answer);
   let earlierAnswersOmitted = false;
   if (!answer.length) {
-    const related = store.rows<{ text: string; target: string }>(
-      `SELECT a.text, a.target FROM group_answers a JOIN sessions s ON s.id = a.session_id
+    const related = store.rows<{ outbox_id: number; restricted: number; text: string; target: string }>(
+      `SELECT a.outbox_id, a.restricted, a.text, a.target FROM group_answers a JOIN sessions s ON s.id = a.session_id
        WHERE s.session_key = ? AND a.in_reply_to = ? ORDER BY a.outbox_id DESC LIMIT 9`, origin.session, root);
-    replies = related.slice(0, 8).reverse().filter((each) => placeOf(each.target) === place).map((each) => each.text);
+    const kept = related.slice(0, 8).reverse().filter((each) => placeOf(each.target) === place);
+    replies = kept.map((each) => each.text);
+    shownAnswers = bodies(kept);
     earlierAnswersOmitted = related.length > 8;
   }
   // Give every reply room, carrying unused space forward to the final answer.
@@ -78,6 +85,7 @@ export function threadBackground(store: BrainStore, event: InboxRow, stillStands
     remaining -= excerpt.length;
     return excerpt;
   });
+  shown?.({ parent, answers: shownAnswers });
   return context({ by: author.id, message: parent.text.slice(0, MAX_HISTORY_TEXT), delivered_answers: excerpts, ...(earlierAnswersOmitted ? { earlier_answers_omitted: true } : {}) });
 }
 

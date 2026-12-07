@@ -22,12 +22,33 @@ it.runIf(env.RUN_OUTCOMES === "record")("shows each model call, tool call and th
   const run = messages.find((m) => m.author === "agent" && m.run)!.run!;
   const panel = (await (await request(root + "/runs/" + run.turn_id + "?" + new URLSearchParams({ scope: run.scope }), undefined, owner)).json()) as Panel;
   const readable = panel.steps.filter((s) => !s.detail_hidden);
-  expect(readable.map((s) => s.title)).toEqual(["思考", "查看记忆", "思考", "思考", "发出回复"]);
+  expect(readable.map((s) => [s.title, s.summary])).toEqual([
+    ["思考", "接着：查看记忆"], ["查看记忆", null], ["思考", "接着：发出回复"], ["思考", "结束"], ["发出回复", "渠道已接收"],
+  ]);
   expect(readable.every((s) => s.state === "done" && s.duration_ms !== null)).toBe(true);
   expect(readable.find((s) => s.title === "发出回复")).toMatchObject({ stage: "receipt", summary: "渠道已接收" });
   expect(readable.filter((s) => s.title === "思考").every((s) => s.stage === "assistant")).toBe(true);
-  // Nothing the person or the model wrote reaches a step.
+  // Nothing the person or the model wrote reaches the summary view; it is kept for the technical view.
   expect(JSON.stringify(panel.steps)).not.toMatch(/remember|Nothing stored/);
+  const kept = await runInDurableObject((env as unknown as Env).BRAIN.getByName(tenant + ":user:" + person), (_b, state) =>
+    state.storage.sql.exec<{ attempt_key: string; part: string; body: string }>("SELECT attempt_key,part,body FROM span_content ORDER BY rowid").toArray());
+  const calls = kept.filter((row) => row.attempt_key.startsWith("model:"));
+  expect(calls.filter((row) => row.part === "input")).toHaveLength(3);
+  expect(calls[0].body).toContain("What do you remember?");
+  // The request as sent: every offered tool in full, and no key or address.
+  expect(JSON.parse(calls[0].body)).toMatchObject({ parallel_tool_calls: false, store: false });
+  expect(JSON.parse(calls[0].body).tools.find((tool: { name: string }) => tool.name === "memory_list")).toMatchObject({ description: expect.any(String), parameters: expect.any(Object) });
+  expect(calls[0].body).not.toMatch(/Bearer|apiKey|baseUrl/);
+  expect(calls.find((row) => row.part === "output")!.body).toContain("memory_list");
+  const tool = kept.filter((row) => row.attempt_key.startsWith("tool:"));
+  // The memory lookup's arguments and result are kept; a delivered reply is shown by its delivery instead.
+  expect(tool.map((row) => row.part)).toEqual(["input", "output"]);
+  expect(tool[0].body).toContain("memory_list");
+  // What the model was given rests on the person's message, noted by the run that kept it, with its conversation.
+  const sources = await runInDurableObject((env as unknown as Env).BRAIN.getByName(tenant + ":user:" + person), (_b, state) =>
+    state.storage.sql.exec<{ kind: string; key: string }>(
+      "SELECT x.kind, x.key FROM span_content_sources x JOIN inbox i ON i.run_id = x.run_id WHERE i.text LIKE '%What do you remember?%' ORDER BY x.kind").toArray());
+  expect(sources.map((row) => row.kind)).toEqual(["mark", "place"]);
 });
 
 it.runIf(env.RUN_OUTCOMES === "record")("keeps refused, failed and undeclared calls as steps without storing what the model named", async () => {
@@ -51,12 +72,12 @@ it.runIf(env.RUN_OUTCOMES === "record")("keeps refused, failed and undeclared ca
   const panel = (await (await request(root + "/runs/" + run.turn_id + "?" + new URLSearchParams({ scope: run.scope }), undefined, owner)).json()) as Panel;
   const readable = panel.steps.filter((s) => !s.detail_hidden).map((s) => [s.title, s.state, s.summary]);
   expect(readable).toEqual([
-    ["思考", "done", null],
+    ["思考", "done", "接着：使用工具、确认提醒、发出回复"],
     ["使用工具", "problem", "没有成功"],
     ["确认提醒", "problem", "没有照做"],
     ["发出回复", "problem", "没有成功"],
-    ["思考", "done", null],
-    ["思考", "done", null],
+    ["思考", "done", "接着：发出回复"],
+    ["思考", "done", "结束"],
     ["发出回复", "done", "渠道已接收"],
   ]);
   const stored = await runInDurableObject(brain, (_b, state) => JSON.stringify(state.storage.sql.exec("SELECT * FROM spans").toArray()));
@@ -110,8 +131,8 @@ it.runIf(env.RUN_OUTCOMES === "record")("ends a model step left open by a vanish
   expect(readable.filter((s) => s.state === "active")).toEqual([]);
   expect(readable.map((s) => [s.title, s.state, s.summary])).toEqual([
     ["思考", "done", "中断了，结果不明"],
-    ["思考", "done", null],
-    ["思考", "done", null],
+    ["思考", "done", "接着：发出回复"],
+    ["思考", "done", "结束"],
     ["发出回复", "done", "渠道已接收"],
   ]);
 });
@@ -181,4 +202,10 @@ it.runIf(env.RUN_OUTCOMES === "record")("ends a model step whose turn was stoppe
   expect(terminal.outcome).toBe("stopped");
   expect(terminal.steps.filter((s) => s.state === "active")).toEqual([]);
   expect(terminal.steps.filter((s) => !s.detail_hidden).map((s) => [s.title, s.summary])).toEqual([["思考", "中断了，结果不明"]]);
+  // Stopped before its own cleanup: what its step kept is gone, and the run is withheld for good.
+  const kept = await runInDurableObject((env as unknown as Env).BRAIN.getByName(tenant + ":user:" + person), (_b, state) => ({
+    content: state.storage.sql.exec("SELECT 1 FROM span_content").toArray().length,
+    states: state.storage.sql.exec<{ state: string }>("SELECT state FROM span_content_runs").toArray().map((row) => row.state),
+  }));
+  expect(kept).toEqual({ content: 0, states: ["unsettled"] });
 }, 12_000);

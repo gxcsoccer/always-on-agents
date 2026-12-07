@@ -5,7 +5,7 @@ import { runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { WorkflowQueue } from "../src/brain/workflow-queue";
 import { BrainStore } from "../src/brain/store";
-import { TurnRuns, purgeTurnRecords } from "../src/brain/turn-runs";
+import { PART_LIMIT, TurnRuns, purgeTurnRecords } from "../src/brain/turn-runs";
 import { canTransition, outcomeReasons, runOutcomes, type RunOutcome } from "../src/run-panel";
 import { runPanelRoute } from "../src/run-panel-route";
 
@@ -53,6 +53,38 @@ describe("persisted turn outcomes", () => {
     const persisted = new TurnRuns(state.storage.sql);
     const panel = persisted.panel(persisted.get(a)!,true,false,{entry:null});
     expect(panel).toMatchObject({outcome:"delivered",reason_code:"channel_accepted",steps:[],deliveries:[],subject:null,root_trace_id:null,can:{stop:false}});
+  }));
+
+  it("keeps a step's content without picture bytes, shows it only once its run is clear, and reads it by characters", () => withStorage(state => {
+    const db = state.storage.sql, turns = new TurnRuns(db), now = Date.now();
+    const id = turns.admit("run","r1",workflow,now);
+    turns.begin("r1","model:r1:0:1",{name:"chat m",operation:"chat",kind:"client",started:now,attributes:{}});
+    // Each 🙂 is one character to the database and two to JavaScript; a piece never ends in half of one.
+    turns.keep("r1","model:r1:0:1","input",{input:[{role:"user",content:[{type:"input_image",image_url:"data:image/png;base64,AAAA"},{type:"input_text",text:"🙂".repeat(PART_LIMIT + 10)}]}]});
+    turns.keep("r1","model:r1:0:1","output","done");
+    const span = db.exec<{span_id:string}>("SELECT span_id FROM spans WHERE attempt_key='model:r1:0:1'").one().span_id;
+    // Under way: nothing is shown yet.
+    expect(turns.part(id,span,"input",0)).toBeUndefined();
+    expect(turns.details(id).get(span)).toEqual({withheld:"unsettled"});
+    turns.clear("r1");
+    const first = turns.part(id,span,"input",0)!;
+    expect(first.text).not.toContain("base64");
+    expect(first.text).toContain("not kept");
+    expect(first).toMatchObject({offset:0,next:PART_LIMIT,truncated:false});
+    expect([...first.text]).toHaveLength(PART_LIMIT);
+    expect(first.text.at(-1)).not.toMatch(/[\uD800-\uDBFF]/);
+    const rest = turns.part(id,span,"input",first.next!)!;
+    expect(rest).toMatchObject({offset:PART_LIMIT,next:null,total:first.total});
+    expect(first.text + rest.text).toBe(db.exec<{body:string}>("SELECT body FROM span_content WHERE part='input'").one().body);
+    expect(turns.details(id).get(span)).toEqual({input:{chars:first.total,truncated:false},output:{chars:4,truncated:false}});
+    expect(turns.part(id,span,"input",1e9)).toMatchObject({text:"",next:null});
+    // Withheld is final: a call coming back late keeps nothing, and clearing again does not undo it.
+    turns.withhold("r1","outside");
+    turns.keep("r1","model:r1:0:1","output","late");
+    turns.clear("r1");
+    expect(turns.part(id,span,"output",0)).toBeUndefined();
+    expect(turns.details(id).get(span)).toEqual({withheld:"outside"});
+    expect(db.exec("SELECT 1 FROM span_content").toArray()).toEqual([]);
   }));
 
   it("removes expired outcomes and spans using the native owners of live work", () => withStorage(state => {

@@ -12,6 +12,15 @@ export interface ToolDefinition {
   strict: true;
 }
 
+/** What every request asks for besides its instructions, input and tools; also kept with a step's trace. */
+export const REQUEST_OPTIONS = {
+  store: false,
+  // Without server-side storage, reasoning has to travel with the transcript.
+  include: ["reasoning.encrypted_content"],
+  reasoning: { effort: "low" },
+  parallel_tool_calls: false,
+} as const;
+
 /** An input or output item in the API's own shape. Stored verbatim. */
 export type Item = Record<string, any>;
 
@@ -77,11 +86,7 @@ async function once(request: ModelRequest): Promise<ModelResponse> {
         instructions: request.instructions,
         input: request.input,
         tools: request.tools,
-        store: false,
-        // Without server-side storage, reasoning has to travel with the transcript.
-        include: ["reasoning.encrypted_content"],
-        reasoning: { effort: "low" },
-        parallel_tool_calls: false,
+        ...REQUEST_OPTIONS,
       }),
       signal: AbortSignal.timeout(120_000),
     });
