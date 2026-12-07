@@ -313,3 +313,16 @@ it("recovers the channel settings action on the overview and uses the configured
     expect(location.pathname).toBe("/a/acme/settings/channels/feishu");
   } finally { history.replaceState(null, "", "/"); }
 });
+
+it.each([false,true])("asks for a separate unchecked history choice and submits the selection (%s)",async enabled=>{
+  reply({...record,history_available:true});
+  await act(async()=>root.render(<OAuthIdentity agent="w" attempt="sample"
+    channel={{...channel,display_name:"团队聊天"}} navigate={navigate} />));
+  const checkbox=host.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+  expect(checkbox.checked).toBe(false);
+  expect(checkbox.closest("label")?.textContent).toContain("我的团队聊天私聊记录");
+  if (enabled) await act(async()=>checkbox.click());
+  reply({ok:true,state:"linked"});
+  await click("确认关联");
+  expect(JSON.parse(String(fetchMock.mock.calls.at(-1)?.[1]?.body))).toEqual({attempt:"sample",...(enabled && {private_history:true})});
+});

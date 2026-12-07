@@ -44,8 +44,9 @@ export type WebLinkRoutes = {
   "GET /": WebIdentityResponse;
   "POST /code": { request: Record<string, never>; response: IssueLinkCode };
   "GET /challenge": LinkChallenge;
-  "POST /confirm": { request: LinkAttemptRequest; response: { state: "linked" } };
+  "POST /confirm": { request: LinkAttemptRequest & {private_history?: boolean}; response: { state: "linked" } };
   "POST /cancel": { request: LinkAttemptRequest; response: { state: "cancelled" } };
+  "POST /history": { request: { generation: number; enabled: boolean }; response: WebIdentityResponse };
   "POST /unlink": { request: { generation?: number }; response: { state: "unlinked" } };
   "GET /admin": LinkAdminPage;
   "POST /admin/remove": { request: { link: string; generation: number }; response: { state: "unlinked" } };

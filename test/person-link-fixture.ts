@@ -116,7 +116,7 @@ export async function setup(tenant: string) {
 }
 
 /** Real registry and browser link, with only Feishu's token and identity responses simulated. */
-export async function oauthFixture(tenant:string,cookie:string,who:{app:string;org:string;subject:string},confirm=true) {
+export async function oauthFixture(tenant:string,cookie:string,who:{app:string;org:string;subject:string},confirm:boolean | {private_history:true}=true) {
   const app=(await reg().feishuApp(who.app))!;
   const event=(event_type:string,data:object,at=Date.now())=>receiveFeishu(bindings,app,{
     header:{app_id:who.app,tenant_key:who.org,event_type,create_time:String(at)},event:data
@@ -141,7 +141,7 @@ export async function oauthFixture(tenant:string,cookie:string,who:{app:string;o
     const callback=await exports.default.fetch(new Request(origin+"/v1/identity/feishu/oauth/callback?code=fixture&state="+state,{headers:{Cookie:cookie},redirect:"manual"}));
     expect(callback.status).toBe(303);
     const attempt=new URL(callback.headers.get("location")!).searchParams.get("identity_attempt");
-    if (confirm) expect((await request(base+"/confirm",{attempt},cookie)).status).toBe(200);
+    if (confirm) expect((await request(base+"/confirm",{attempt,...(typeof confirm === "object" ? confirm : {})},cookie)).status).toBe(200);
   } finally {
     provider.mockRestore();
   }

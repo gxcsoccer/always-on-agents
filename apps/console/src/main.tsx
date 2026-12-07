@@ -42,7 +42,7 @@ import { GitHubSettings, MyAuthorizations } from "./ChannelAccess";
 import { LinkedWorkPolling, Workflows } from "./Workflows";
 import { workflowPageTitle } from "./workflow-display";
 import { Members } from "./Members";
-import { canManageAgent, roleName, sessionViewer, usesCommandKey, workspaceRooms, type SessionResponse, type Agent, type Viewer } from "./workspace";
+import { canManageAgent, roleName, sessionViewer, usesCommandKey, workspaceRooms, workspaceChannelName, type SessionResponse, type Agent, type Viewer } from "./workspace";
 import { Login } from "./Login";
 import { api, ApiError } from "./api";
 
@@ -56,6 +56,9 @@ import { WorkView, useWorkFeed } from "./WorkFeed";
 import { type WorkSummary } from "./work";
 
 interface Page {
+  before?: string | null;
+  after?: string;
+  partial?: boolean;
   messages: Message[];
   more: boolean;
 }
@@ -153,11 +156,28 @@ function Conversation({
   const [older, setOlder] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [error, setError] = useState("");
+  const positions = useRef<{after?:string; before?:string|null}>({});
+  const historyEpoch = useRef(0);
   const messageList = useRef(messages);
   messageList.current = messages;
   const latest = useRef<Message | undefined>(undefined);
   const [retry, setRetry] = useState(0);
   const url = `agents/${encodeURIComponent(agent.id)}/messages`;
+  const sharedView = agent.private_history_available === true;
+  const pageUrl = useCallback((direction?: "before" | "after", position?: string) => {
+    const params = new URLSearchParams();
+    if (sharedView) params.set("view","linked");
+    if (direction && position !== undefined) params.set(direction,position);
+    return url + (params.size ? "?" + params : "");
+  },[url,sharedView]);
+  const clearHistory = useCallback(() => {
+    historyEpoch.current++;
+    positions.current={};
+    latest.current=undefined;
+    setMessages([]);
+    setOlder(false);
+    setLoaded(false);
+  },[]);
   useEffect(() => {
     if (!active) return;
     const controller = new AbortController();
@@ -171,20 +191,34 @@ function Conversation({
       try {
         let page: Page;
         do {
-          const current = latest.current;
+          const current = positions.current.after ?? (latest.current && cursor(latest.current));
           page = await api<Page>(
-            url + (current ? "?after=" + cursor(current) : ""),
+            pageUrl(current ? "after" : undefined,current),
             undefined,
             controller.signal,
           );
           if (controller.signal.aborted) return;
-          if (!current) setOlder(page.more);
-          if (page.messages.length) {
+          if (page.partial) {
+            clearHistory();
+            setMessages(page.messages);
+            setLoaded(true);
+            setError("私聊记录暂时无法核对，稍后会自动重试。");
+            return;
+          }
+          if (page.after) positions.current.after=page.after;
+          if (!current) {
+            positions.current.before=page.before;
+            setOlder(page.more);
+          }
+          if (page.messages.length || page.after) {
             const incoming = page.messages;
-            latest.current = incoming.at(-1);
+            const linked = !!page.after;
+            if (incoming.length) latest.current = incoming.at(-1);
             setMessages((list) => {
               const seen = new Set(list.map((m) => m.id));
-              return [...list, ...incoming.filter((m) => !seen.has(m.id))];
+              const merged = [...list, ...incoming.filter((m) => !seen.has(m.id))].filter(m=>m.expires_at === undefined || m.expires_at>Date.now());
+              if (linked) merged.sort((a,b)=>a.at-b.at || (a.source ?? "").localeCompare(b.source ?? "") || (a.id<b.id?-1:a.id>b.id?1:0));
+              return merged;
             });
           }
           if (!current) break;
@@ -198,7 +232,7 @@ function Conversation({
               m.run.outcome === "unknown"),
         );
         const anchor = pending.find((m) => m.seq > checkedThrough) ?? pending[0];
-        if (anchor) {
+        if (anchor && !positions.current.after) {
           const page = await api<Page>(
             url + "?after=" + Math.max(0, anchor.seq - 1),
             undefined,
@@ -218,7 +252,13 @@ function Conversation({
           if (e instanceof ApiError && [401, 404].includes(e.status)) {
             setMessages([]);
             onExpired();
-          } else setError(failure(e));
+          } else if (sharedView && e instanceof ApiError && e.status === 409) {
+            clearHistory();
+            setRetry(i=>i+1);
+          } else {
+            if (sharedView) clearHistory();
+            setError(failure(e));
+          }
         }
       } finally {
         reading = false;
@@ -226,23 +266,45 @@ function Conversation({
       }
     }
     void refresh();
+    const leave = () => {
+      if (!sharedView) return;
+      controller.abort();
+      clearHistory();
+      setRetry(count => count + 1);
+    };
+    const hide = () => { if (document.hidden) leave(); };
+    const changes = sharedView && typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("aoa-channel-history") : null;
+    if (changes) changes.onmessage = event => { if (event.data === agent.id) leave(); };
+    document.addEventListener("visibilitychange", hide);
+    window.addEventListener("pagehide",leave);
     document.addEventListener("visibilitychange", refresh);
     return () => {
       controller.abort();
       clearTimeout(timer);
       document.removeEventListener("visibilitychange", refresh);
+      document.removeEventListener("visibilitychange",hide);
+      window.removeEventListener("pagehide",leave);
+      changes?.close();
     };
-  }, [url, retry, onExpired, active]);
+  }, [url,pageUrl,sharedView,clearHistory,retry,onExpired,active,agent.id]);
+  useEffect(()=>{
+    if (!active && sharedView) clearHistory();
+  },[active,sharedView,clearHistory]);
   async function earlier(beforePrepend: () => void) {
     if (!messages.length || loadingOlder) return;
     setLoadingOlder(true);
     try {
-      const page = await api<Page>(url + "?before=" + cursor(messages[0]));
+      const epoch = historyEpoch.current;
+      const page = await api<Page>(pageUrl("before",positions.current.before ?? cursor(messages[0])));
+      if (epoch!==historyEpoch.current) return;
+      if (page.partial) { clearHistory(); setRetry(i=>i+1); return; }
+      positions.current.before=page.before;
       beforePrepend();
       setMessages((list) => [...page.messages, ...list]);
       setOlder(page.more);
     } catch (e) {
       if (e instanceof ApiError && [401, 404].includes(e.status)) onExpired();
+      else if (sharedView) { clearHistory(); setRetry(i=>i+1); }
       else setError(failure(e));
     } finally {
       setLoadingOlder(false);
@@ -274,6 +336,7 @@ function Conversation({
             name={agent.name}
             avatar={avatar}
             pending={pending}
+            channelName={workspaceChannelName(agent,"feishu")}
             messages={messages}
             older={older ? { loading: loadingOlder, load: earlier } : undefined}
             send={async (text, id, replyTo) => {

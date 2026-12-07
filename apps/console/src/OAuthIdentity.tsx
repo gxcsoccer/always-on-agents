@@ -4,7 +4,7 @@ import type { WebIdentityResponse } from "../../../src/person-identity";
 import { calendarDateTime } from "./work";
 import { identityGeneration } from "./chat-identity";
 import { api, apiResponse, ApiError } from "./api";
-import { Action, Button, IconButton, Panel, PanelRow, PanelValue, StatusWord } from "./ui";
+import { Action, Button, IconButton, Input, Panel, PanelRow, PanelValue, StatusWord } from "./ui";
 import { OverlaySurface } from "./ui/Surface";
 import { Glyph, IconCheck, IconCopy } from "./ui/icons";
 import "./ChatIdentityPanel.css";
@@ -17,7 +17,7 @@ export type ChannelConfig = {
 };
 type Confirmation = {
   ok: true; state: "confirmation"; channel: string; web_account: string; chat_account: string;
-  chat_avatar_url?: string | null; chat_second_name?: string | null; private_history: boolean; scope: string[];
+  chat_avatar_url?: string | null; chat_second_name?: string | null; private_history: boolean; history_available?: boolean; scope: string[];
 };
 const refusal = {
   expired: "这次关联请求已过期。",
@@ -28,8 +28,8 @@ const refusal = {
   not_ready: "这个工作台的聊天渠道还没准备好，请稍后再试。",
 } as const;
 type View = { state: "loading" | "none" | "suspended" } |
-  { state: "temporarily_unconfirmed"; name?: string | null; time?: number | null } |
-  { state: "linked"; name: string; time?: number | null; generation?: number } |
+  { state: "temporarily_unconfirmed"; history?: boolean; generation?: number; name?: string | null; time?: number | null } |
+  { state: "linked"; name: string; time?: number | null; generation?: number; history?: boolean } |
   { state: "confirmation"; record: Confirmation } | { state: "error"; message: string };
 
 function accountError(error: unknown) {
@@ -46,10 +46,11 @@ function channelAvatar(value: string | null | undefined) {
 }
 
 function ConfirmationCard({ record, channel, busy, confirm, cancel }: {
-  record: Confirmation; channel: string; busy: boolean; confirm: () => void; cancel: () => void;
+  record: Confirmation; channel: string; busy: boolean; confirm: (history: boolean) => void; cancel: () => void;
 }) {
   const heading = useRef<HTMLHeadingElement>(null);
   useEffect(() => { heading.current?.focus(); }, []);
+  const [history, setHistory] = useState(false);
   const [avatarFailed, setAvatarFailed] = useState(false);
   const avatar = channelAvatar(record.chat_avatar_url);
   return <div className="identity-step">
@@ -62,8 +63,10 @@ function ConfirmationCard({ record, channel, busy, confirm, cancel }: {
       {record.chat_account}{record.chat_second_name && <small>{record.chat_second_name}</small>}
     </span>} />
     <p style={{ color: "var(--aoa-ink)" }}>请确认这是你本人的{channel}账号。</p>
-    <p>关联后，这里会显示你在{channel}中的授权和工作流。你可以撤销自己的授权、停止自己的工作流。私聊记录不会显示。</p>
-    <div className="identity-actions"><Button variant="primary" disabled={busy} onClick={confirm}>确认关联</Button><Button variant="quiet" disabled={busy} onClick={cancel}>取消</Button></div>
+    <p>关联后，这里会显示你在{channel}中的授权和工作流。你可以撤销自己的授权、停止自己的工作流。{!record.history_available && "私聊记录不会显示。"}</p>
+    {record.history_available && <label style={{display:"flex",alignItems:"baseline",gap:"var(--aoa-space-2)"}}><Input insideLabel type="checkbox" style={{height:"auto",width:"auto"}} checked={history} disabled={busy} onChange={e=>setHistory(e.target.checked)} />
+      <span>在网页对话中显示我的{channel}私聊记录<br/><small>包括关联前的消息。两个入口可参考最近的对话，回复发回提问处。你可以随时关闭。</small></span></label>}
+    <div className="identity-actions"><Button variant="primary" disabled={busy} onClick={()=>confirm(history)}>确认关联</Button><Button variant="quiet" disabled={busy} onClick={cancel}>取消</Button></div>
   </div>;
 }
 
@@ -131,9 +134,9 @@ export function OAuthIdentity({ agent, channel, attempt, navigate, onExpired }: 
         if (link?.state === "linked") {
           const generation = identityGeneration(headers.get("ETag"));
           setView({ state: "linked", name: link.display_name || title, time: link.linked_at,
-            generation });
+            generation,history:link.private_history });
         } else if (link?.state === "temporarily_unconfirmed") {
-          setView({ state: link.state, name: link.display_name, time: link.linked_at });
+          setView({ state: link.state, name: link.display_name, time: link.linked_at, history: link.private_history, generation:identityGeneration(headers.get("ETag")) });
           retry = setTimeout(check, 30_000);
         } else if (link?.state === "pending" || link?.state === "none") {
           setView({ state: "none" });
@@ -165,7 +168,13 @@ export function OAuthIdentity({ agent, channel, attempt, navigate, onExpired }: 
       request.current?.abort();
     };
   }, [oauth, identity, channel.id, title, attempt, revision, onExpired]);
-  async function act(action: "start" | "confirm" | "cancel" | "unlink") {
+  function historyChanged() {
+    if (typeof BroadcastChannel === "undefined") return;
+    const changes = new BroadcastChannel("aoa-channel-history");
+    changes.postMessage(agent);
+    changes.close();
+  }
+  async function act(action: "start" | "confirm" | "cancel" | "unlink" | "history", history = false) {
     if (busy || retryStartAt.current !== null) return;
     setNotice("");
     setBusy(true);
@@ -184,12 +193,18 @@ export function OAuthIdentity({ agent, channel, attempt, navigate, onExpired }: 
           retryStartAt.current = Date.now() + timeout;
           navigationTimer.current = setTimeout(resumeStart, timeout);
         }
+      } else if (action === "history" && (view.state === "linked" || view.state === "temporarily_unconfirmed" && !history) && view.generation) {
+        await api(identity + "/history", {generation:view.generation,enabled:history},controller.signal);
+        historyChanged();
+        if (!controller.signal.aborted) refresh(value => value + 1);
       } else if (action === "unlink" && view.state === "linked" && view.generation) {
         await api(identity + "/unlink", { generation: view.generation }, controller.signal);
+        historyChanged();
         if (!controller.signal.aborted) refresh(value => value + 1);
       } else if ((action === "confirm" || action === "cancel") && attempt) {
-        const result = await api<{ok: boolean; state: string}>(oauth + action, { attempt }, controller.signal);
+        const result = await api<{ok: boolean; state: string}>(oauth + action, { attempt, ...(action === "confirm" && history && {private_history:true}) }, controller.signal);
         if (!result.ok || result.state !== (action === "cancel" ? "cancelled" : "linked")) throw new Error("Unexpected account status");
+        if (action === "confirm" && history) historyChanged();
         if (!controller.signal.aborted) navigate(accountPage, true);
       }
     } catch (error) {
@@ -215,7 +230,11 @@ export function OAuthIdentity({ agent, channel, attempt, navigate, onExpired }: 
         {view.state === "temporarily_unconfirmed" && <>{hasStoredLink && <br />}暂时无法确认你的{channel.display_name}账号，系统会自动重试，无需操作。</>}</>}
       action={view.state === "temporarily_unconfirmed" ? undefined : view.generation ? <Unlink name={view.name} channel={channel.display_name} busy={busy} submit={() => void act("unlink")} /> :
         <Button onClick={() => refresh(value => value + 1)}>重新核对关联</Button>} />}
-    {view.state === "confirmation" && <ConfirmationCard record={view.record} channel={channel.display_name} busy={busy} confirm={() => void act("confirm")} cancel={() => void act("cancel")} />}
+    {(view.state === "linked" || view.state === "temporarily_unconfirmed" && view.history) && typeof view.history === "boolean" && view.generation && <PanelRow
+      title={channel.display_name + "私聊记录"}
+      description={view.history ? "已显示在网页对话中。回复发回提问处。" : "开启后，网页对话会显示关联前后的私聊消息。两个入口可参考最近的对话。"}
+      action={<Button disabled={busy} onClick={() => void act("history",!view.history)}>{view.history ? "停止共享" : "同意共享"}</Button>} />}
+    {view.state === "confirmation" && <ConfirmationCard record={view.record} channel={channel.display_name} busy={busy} confirm={choice => void act("confirm",choice)} cancel={() => void act("cancel")} />}
     {errorMessage && <p className="identity-problem" ref={result} role="alert" tabIndex={-1}>{errorMessage}</p>}
     {view.state === "error" && <div className="identity-actions"><Button variant="quiet" onClick={() => { if (attempt) navigate(accountPage, true); else refresh(value => value + 1); }}>重新开始关联</Button></div>}
   </Panel>;

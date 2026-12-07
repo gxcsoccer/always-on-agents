@@ -7,7 +7,7 @@ import { projectWorks, type WorkKey } from "./directory-works";
 import type { DirectoryChange } from "../channel-directory-index";
 import { appendImpact, type Affects } from "../workflow-types";
 import { adminAttribution, linkIsCurrent, liveViewerAdmin, viewerChatEntry, type ConnectorViewer, type WorkflowViewer } from "../connector-viewer";
-import { linkingEnabled, type ChatPerson } from "../person-links/types";
+import { historyEnabled, linkingEnabled, type ChatPerson } from "../person-links/types";
 import { canonicalTurnIdSql, hasTurnRecords, purgeTurnRecords } from "./turn-runs";
 import { mayStopTurn } from "./turn-stops";
 import { actingFor, ownedBy } from "../person-identity";
@@ -59,6 +59,8 @@ import { migrate } from "./schema";
 import { BrainStore, type RunRow, type InboxRow, type Row, type Wakes } from "./store";
 import { Outbox } from "./outbox";
 import { History } from "./history";
+import { sharedHistory, privateContentVersion, privateHistoryVersion, type HistoryProof, type SourceRead, type HistoryPosition } from "../person-links/history-source";
+import type { Entry } from "../connectors/declarations";
 import { Reminders } from "./reminders";
 import { Revisions, standingOfMark } from "./revisions";
 import { quotes } from "./approval";
@@ -1056,7 +1058,18 @@ export class BrainAgent extends DurableObject<Env> {
     const access = await this.#turnAccess(id, viewer);
     const turns = this.#store.turns;
     const record = turns?.get(id);
-    if (!access || !turns || !record) return null;
+    if (!turns || !record) return null;
+    if (!access && viewer.entry?.issuer==="web" && viewer.linked?.entry.issuer==="feishu" &&
+      this.#store.scope().kind==="user" && viewer.tenant===this.#store.scope().tenant &&
+      viewer.linked.entry.subject===this.#store.scope().id && historyEnabled(this.env,viewer.tenant)) {
+      const link=await registry(this.env).privateHistoryLink(viewer.tenant,viewer.entry);
+      if (link?.key && link.generation===viewer.linked.generation &&
+        sharedHistory(this.#store,link.entry,{before:null},1,undefined,id).messages.length) {
+        // A mirror exposes the canonical outcome and timing. Steps, evidence and controls stay with the source.
+        return turns.panel(record,false,false,{entry:viewer.entry});
+      }
+    }
+    if (!access) return null;
     const panel = turns.panel(record, access.detailed, access.canControl, access.audience);
     if (
       technicalRef &&
@@ -2107,8 +2120,22 @@ export class BrainAgent extends DurableObject<Env> {
     return fresh?.ask && !fresh.closed && !fresh.guard && active() ? approvalPrompt(JSON.parse(fresh.ask)) : hidden;
   }
 
-  async webHistory(direction: "after" | "before", cursor: number | null) {
-    const page = webMessages(this.#store, direction, cursor);
+  sharedHistoryRevision() { return privateHistoryVersion(this.#store); }
+  sharedContentRevision() { return privateContentVersion(this.#store); }
+  privateHistorySource(entry: Entry, pos: SourceRead, limit = 50, proof?: HistoryProof) {
+    return sharedHistory(this.#store,entry,pos,limit,proof);
+  }
+  async nativeWebHistory(pos: SourceRead) {
+    ensureWebTimeline(this.#store);
+    const high = this.#store.rows<{n:number}>("SELECT coalesce(max(seq),0) AS n FROM web_timeline")[0].n;
+    const version = privateHistoryVersion(this.#store);
+    const contentVersion=privateContentVersion(this.#store);
+    const page = "after" in pos ? await this.webHistory("after",pos.after)
+      : await this.webHistory("before",null,pos.before ?? {at:Number.MAX_SAFE_INTEGER,id:""});
+    return {...page,high,version,contentVersion};
+  }
+  async webHistory(direction: "after" | "before", cursor: number | null, chronological?: HistoryPosition) {
+    const page = webMessages(this.#store, direction, cursor, chronological);
     for (const message of page.messages) {
       if (message.author === "agent" && !message.text)
         message.text = await this.#activePrompt(Number(message.id.slice(2)), "web");

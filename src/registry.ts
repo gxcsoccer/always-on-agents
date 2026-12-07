@@ -25,7 +25,7 @@ import type { MemberChange } from "./web/member-types";
 import { applyInvitations, manageMembers } from "./web/members";
 import { LinkLookupUnavailable, liveChatName } from "./person-links/directory";
 import { credentialCurrent, lookupRecord } from "./person-links/lookup-record";
-import { decodeChat, linkingEnabled, type ChatPerson } from "./person-links/types";
+import { decodeChat, linkingEnabled, historyEnabled, type ChatPerson } from "./person-links/types";
 import { problem, unavailable, type BrowserAction, type ChatAction, type LinkResponse } from "./person-links/flow-types";
 import { isOn } from "./connectors/off";
 import { PersonLinks } from "./person-links/store";
@@ -925,10 +925,10 @@ export class Registry extends DurableObject<Env> {
   async identityOAuthCancel(tenant:string, attempt:string, session:string) {
     return this.#oauth.cancel(tenant,attempt,await digest(session));
   }
-  async identityOAuthConfirm(tenant:string, attempt:string, session:string, commit:boolean) {
+  async identityOAuthConfirm(tenant:string, attempt:string, session:string, commit:boolean, history=false) {
     const hash=await digest(session);
     if (commit) await this.#seeTo(Date.now());
-    const result=await this.#oauth.confirm(tenant,attempt,hash,commit);
+    const result=await this.#oauth.confirm(tenant,attempt,hash,commit,history);
     if (commit) await this.#seeTo(Date.now());
     return result;
   }
@@ -945,7 +945,15 @@ export class Registry extends DurableObject<Env> {
     if (!who) return problem(404, "not_found");
     switch (action.kind) {
       case "status":
-        return this.#links.status(tenant, who);
+        return this.#links.status(tenant, who, historyEnabled(this.env,tenant));
+      case "history": {
+        if (!historyEnabled(this.env,tenant)) return problem(404,"linking_unavailable");
+        if (action.enabled && (await this.lookupViewerLink(tenant,{issuer:"web",realm:tenant,subject:who.person}))?.generation !== action.generation)
+          return problem(409,"invalid_link_request");
+        if (!this.#links.webUser(tenant,hash) || !this.#links.setHistory(tenant,who.person,action.generation,action.enabled))
+          return problem(409,"invalid_link_request");
+        return this.#links.status(tenant,who,true);
+      }
       case "issue":
         return this.#links.issue(tenant, who, await digest(ingress));
       case "challenge":
@@ -966,7 +974,7 @@ export class Registry extends DurableObject<Env> {
         }
         if (chat && !name) return problem(503, "chat_verification_unavailable");
         await this.#seeTo(Date.now());
-        const result = this.#links.confirmBrowser(tenant, who, action.attempt, chat ?? null, name);
+        const result = this.#links.confirmBrowser(tenant, who, action.attempt, chat ?? null, name, historyEnabled(this.env,tenant) && action.history === true);
         await this.#seeTo(Date.now());
         return result;
       }
@@ -1079,6 +1087,24 @@ export class Registry extends DurableObject<Env> {
     return this.#links.nextNotice(tenants);
   }
 
+  async privateHistoryLink(tenant: string, entry: Entry) {
+    if (!historyEnabled(this.env, tenant) || !isOn(this.env,"feishu")) return null;
+    const pair = lookupRecord(this.ctx.storage,tenant,entry);
+    if (!pair) return null;
+    const generation = pair.counterpart.generation;
+    const key = this.#links.historyKey(tenant,generation);
+    if (!key) return null;
+    // A temporary source outage is distinct from a retired consent. Return data across RPC so the
+    // ordinary retry path does not report a provider outage as an unhandled Worker exception.
+    const unavailable = {key:null,generation:null} as const;
+    let live;
+    try { live = await this.lookupViewerLink(tenant,entry); }
+    catch { return unavailable; }
+    if (this.#links.historyKey(tenant,generation) !== key) return null;
+    if (live?.generation === generation) return {entry:live.entry,generation,key};
+    return this.#links.canRenew(tenant,generation) ? unavailable : null;
+  }
+
   /** RPC serializes errors without subclass fields; preserve the reason explicitly across this one boundary. */
   async viewerLinkResult(tenant:string, authenticated:Entry) {
     try { return {link:await this.lookupViewerLink(tenant,authenticated)}; }
@@ -1122,7 +1148,7 @@ export class Registry extends DurableObject<Env> {
           updated.sub,
         ).toArray().map(row => row.tenant) : []);
         return { ...updated, agents: updated.agents.map(agent => ({
-          ...agent, chat_channels: feishu.has(agent.id) ? [{ id: "feishu", display_name: "飞书", linking: linkingEnabled(this.env,agent.id) ? "oauth" as const : "code" as const }] : [],
+          ...agent, ...(historyEnabled(this.env,agent.id) && {private_history_available:true}), chat_channels: feishu.has(agent.id) ? [{ id: "feishu", display_name: "飞书", linking: linkingEnabled(this.env,agent.id) ? "oauth" as const : "code" as const }] : [],
         })) };
       }
       sql.exec("DELETE FROM web_sessions WHERE hash=?", hash);

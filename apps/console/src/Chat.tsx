@@ -24,6 +24,8 @@ export interface Message {
   text: string;
   at: number;
   seq: number;
+  expires_at?: number;
+  source?: "web" | "feishu";
   quote?: string | null;
   quote_author?: "person" | "agent" | null;
   run?: WebRunReference | null;
@@ -33,6 +35,7 @@ export function Chat({
   name,
   avatar,
   messages,
+  channelName,
   pending,
   active,
   send,
@@ -50,6 +53,7 @@ export function Chat({
   name: string;
   avatar: string;
   messages: Message[];
+  channelName?: string;
   pending: AcceptedInput[];
   active: boolean;
   older?: { loading: boolean; load: (beforePrepend: () => void) => void };
@@ -192,6 +196,7 @@ export function Chat({
                   name={m.author === "person" ? "你" : name}
                   avatar={avatar}
                   time={clock.format(m.at)}
+                  triggerLabel={m.source === "web" ? "网页" : m.source ? channelName : undefined}
                   quote={m.quote ?? undefined}
                   quoteMarkdown={m.quote_author === "agent"}
                   onOpenDetails={
@@ -211,7 +216,7 @@ export function Chat({
                         }
                       : undefined
                   }
-                  onQuoteReply={() => setQuote(m)}
+                  onQuoteReply={m.source === "feishu" ? undefined : () => setQuote(m)}
                   actions={
                     (!m.run || !openRun) &&
                     links.get(m.id)?.map(({ work, label }, _, siblings) => (

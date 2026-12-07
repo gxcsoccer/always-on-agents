@@ -40,8 +40,9 @@ export async function webLinkRoute(
   if (post && path === "code") action = { kind: "issue" };
   if (!post && path === "challenge" && (attempt === null || validAttempt))
     action = { kind: "challenge", attempt: attempt ?? undefined };
-  if (post && (path === "confirm" || path === "cancel") && validAttempt) action = { kind: path, attempt };
+  if (post && (path === "confirm" || path === "cancel") && validAttempt) action = { kind: path, attempt, ...(path === "confirm" && data.private_history === true && {history:true}) };
   if (post && typeof generation === "number" && Number.isSafeInteger(generation) && generation > 0) {
+    if (path === "history" && typeof data.enabled === "boolean") action = { kind: "history", generation, enabled:data.enabled };
     if (path === "unlink") action = { kind: "unlink", generation };
     if (
       path === "admin/remove" &&

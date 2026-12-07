@@ -75,6 +75,8 @@ export class PersonLinks {
     PersonLinks.migrateOAuth(this.sql);
   }
   static migrateOAuth(sql:SqlStorage) {
+    if (!sql.exec("SELECT 1 FROM pragma_table_info('person_links') WHERE name='history_key'").toArray().length)
+      sql.exec("ALTER TABLE person_links ADD COLUMN history_key TEXT");
     if (!sql.exec("SELECT 1 FROM pragma_table_info('person_links') WHERE name='oauth'").toArray().length) {
       sql.exec("ALTER TABLE person_links ADD COLUMN oauth INTEGER NOT NULL DEFAULT 0");
       if (sql.exec("SELECT 1 FROM sqlite_master WHERE type='table' AND name='person_oauth_credentials'").toArray().length)
@@ -202,7 +204,7 @@ export class PersonLinks {
       return { status: 201, body: { attempt: id, code: code.match(/.{4}/g)!.join("-"), expires_at: expires } };
     });
   }
-  private canRenew(tenant: string, generation: number) {
+  canRenew(tenant: string, generation: number) {
     return this.first("SELECT 1 FROM sqlite_master WHERE name='person_oauth_credentials'") &&
       this.first(`SELECT 1 FROM person_oauth_credentials c JOIN feishu_apps f
         ON f.app_id=c.app AND f.tenant=c.tenant AND f.identity_org=c.org
@@ -218,11 +220,22 @@ export class PersonLinks {
     });
   }
 
-  status(tenant: string, who: WebPerson): LinkResponse {
+  historyKey(tenant: string, generation: number): string | null {
+    return this.first<{history_key:string|null}>(
+      "SELECT history_key FROM person_links WHERE tenant=? AND generation=? AND chat IS NOT NULL", tenant, generation,
+    )?.history_key ?? null;
+  }
+  setHistory(tenant: string, web: string, generation: number, enabled: boolean) {
+    // A fresh opt-in gets a fresh cursor key, including after a withdrawal on the same link.
+    return this.sql.exec(`UPDATE person_links SET history_key=CASE WHEN ? THEN coalesce(history_key,?) ELSE NULL END
+      WHERE tenant=? AND web=? AND generation=? AND chat IS NOT NULL RETURNING generation`,
+      Number(enabled),crypto.randomUUID(),tenant,web,generation).toArray().length === 1;
+  }
+  status(tenant: string, who: WebPerson, offersHistory = false): LinkResponse {
     const link = this.byWeb(tenant, who.person);
     if (link && !credentialCurrent(this.sql,tenant,link.generation)) {
       if (this.canRenew(tenant, link.generation))
-        return {status:200, generation:link.generation, body:{linking:"available",link:{state:"temporarily_unconfirmed",display_name:link.name ?? null,linked_at:link.created || null},linked_entry_kinds:[]}};
+        return {status:200, generation:link.generation, body:{linking:"available",link:{state:"temporarily_unconfirmed",display_name:link.name ?? null,linked_at:link.created || null,...(offersHistory && {private_history:!!this.historyKey(tenant,link.generation)})},linked_entry_kinds:[]}};
       return {status:200,generation:link.generation,body:{linking:"available",link:{state:"suspended",reason:"reconnect_required"},linked_entry_kinds:[]}};
     }
     if (link)
@@ -231,7 +244,7 @@ export class PersonLinks {
         generation: link.generation,
         body: {
           linking: "available",
-          link: { state: "linked", display_name: link.name!, linked_at: link.created },
+          link: { state: "linked", display_name: link.name!, linked_at: link.created, ...(offersHistory && {private_history: !!this.historyKey(tenant,link.generation)}) },
           linked_entry_kinds: ["feishu"],
         } satisfies WebIdentityResponse,
       };
@@ -392,6 +405,7 @@ export class PersonLinks {
     id: string,
     verified: ChatPerson | null,
     name: string | null,
+    history = false,
   ): LinkResponse {
     return this.storage.transactionSync(() => {
       const live = this.webUser(tenant, who.session);
@@ -418,6 +432,7 @@ export class PersonLinks {
       const key = this.personKey(tenant, who.person);
       const seq = this.audit(tenant, key, "web", who.person, "linked", null, a.chat_ref);
       this.writeLink(tenant, who.person, key, a.chat, name, seq, seq);
+      if (history) this.setHistory(tenant,who.person,seq,true);
       this.sql.exec("UPDATE person_link_attempts SET state='linked',generation=? WHERE id=?", seq, id);
       return { status: 200, body: { state: "linked" }, generation: seq };
     });
@@ -431,7 +446,7 @@ export class PersonLinks {
       this.sql.exec("DELETE FROM person_oauth_relink WHERE tenant=? AND web=?",tenant,web);
     const now=Date.now();
     this.sql.exec(`INSERT INTO person_links(tenant,web,person_key,chat,name,generation,created,handle,oauth) VALUES(?,?,?,?,?,?,?,?,?)
-      ON CONFLICT(tenant,web) DO UPDATE SET handle=excluded.handle,chat=excluded.chat,name=excluded.name,generation=excluded.generation,created=excluded.created,oauth=excluded.oauth`,
+      ON CONFLICT(tenant,web) DO UPDATE SET handle=excluded.handle,chat=excluded.chat,name=excluded.name,generation=excluded.generation,created=excluded.created,oauth=excluded.oauth,history_key=NULL`,
       tenant,web,key,chat,name,generation,now,crypto.randomUUID(),Number(oauth));
     this.notifyBoth({tenant,web,person_key:key,chat,name,generation,created:now,oauth:Number(oauth)},audit,"linked",oauth);
   }
@@ -488,7 +503,7 @@ export class PersonLinks {
   private unlink(link: Link, actorKind: "web" | "feishu" | "system", actor: string, action: "unlinked" | "removed" | "membership_removed" | "suspended") {
     const next = this.audit(link.tenant, link.person_key, actorKind, actor, action, link.generation);
     this.sql.exec(
-      "UPDATE person_links SET handle=NULL,chat=NULL,name=NULL,generation=? WHERE tenant=? AND generation=?",
+      "UPDATE person_links SET handle=NULL,chat=NULL,name=NULL,history_key=NULL,generation=? WHERE tenant=? AND generation=?",
       next,
       link.tenant,
       link.generation,
