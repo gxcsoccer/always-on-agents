@@ -413,12 +413,12 @@ export function WorkspaceSidebar({
     const total = exact ? saved.reduce((sum, group) => sum + (group.total ?? 0), 0) : null;
     const icon = channel.id === "github" ? IconBrandGithub : channel.id === "webhook" ? IconWebhook : IconMessages;
     const unit = channel.id === "github" ? "仓库" : channel.id === "webhook" ? "来源" : "会话";
-    const hasOmittedGroups = Boolean(
-      showDirectoryNotices && channel.id === "feishu" && directory.data?.notices?.includes("large_groups_omitted"),
-    );
-    // Large groups left out are groups the sidebar does not list: the way to the directory, with its ⓘ, stays.
+    // Large groups left out are groups the sidebar does not list: the way to the directory stays, without a count.
+    const largeGroupsOmitted = channel.id === "feishu" && Boolean(directory.data?.notices?.includes("large_groups_omitted"));
+    // The ⓘ only where the page does not already say it.
+    const hasOmittedGroups = Boolean(showDirectoryNotices) && largeGroupsOmitted;
     const showAllChannel =
-      expanded && !compact && saved.length > 0 && (total === null || total > channel.rooms.length || hasOmittedGroups);
+      expanded && !compact && saved.length > 0 && (total === null || total > channel.rooms.length || largeGroupsOmitted);
     const inChannelDirectory =
       active && !selectedChild && new URLSearchParams(path.split("?")[1] ?? "").get("places") === "1";
     const omittedLabel = "部分大群暂不在这里显示";
@@ -454,7 +454,7 @@ export function WorkspaceSidebar({
               <SidebarRow
                 sub
                 muted
-                label={total === null ? `全部${unit} ›` : `全部 ${total} 个${unit} ›`}
+                label={total === null || largeGroupsOmitted ? `全部${unit} ›` : `全部 ${total} 个${unit} ›`}
                 current={inChannelDirectory}
                 hint={hasOmittedGroups ? omittedLabel : undefined}
                 end={

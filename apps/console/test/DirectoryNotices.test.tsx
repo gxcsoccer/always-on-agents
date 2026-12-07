@@ -24,6 +24,7 @@ it.each([
   ["feishu_group", true],
   ["", true],
   ["github", false],
+  ["webhook", false],
   ["web", false],
 ] as const)("shows the large-group line on the %s directory page: %s", async (channel, shown) => {
   vi.stubGlobal("fetch", async (input: string) => {
