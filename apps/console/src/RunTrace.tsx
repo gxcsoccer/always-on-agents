@@ -24,9 +24,10 @@ const clock = (at: number) => {
   return two(d.getHours()) + ":" + two(d.getMinutes()) + ":" + two(d.getSeconds()) + "." + String(d.getMilliseconds()).padStart(3, "0");
 };
 const count = (n: number) => n.toLocaleString("zh-CN");
+const han = /\p{Script=Han}/u;
 function stepLabel(step: PanelStep) {
   // Older runs and unnamed operations record only an operation key.
-  return /\p{Script=Han}/u.test(step.title) ? step.title : stages[step.stage];
+  return han.test(step.title) ? step.title : stages[step.stage];
 }
 
 export type TraceRow = {
@@ -53,9 +54,9 @@ export function traceRows(technical: Technical, now: number) {
     const length = ends[i] - step.started_at;
     const share = (length / total) * 100;
     const ordinal = step.kind === "model" ? ++thought : undefined;
-    const sub = step.kind === "model"
-      ? [step.model, step.summary].filter(Boolean).join(" · ")
-      : step.summary ?? (step.detail_hidden ? step.title : "");
+    // A subline is for people: a model's name and fixed Chinese words only. Raw operation names stay in the inspector's span field.
+    const words = step.summary && han.test(step.summary) ? step.summary : null;
+    const sub = step.kind === "model" ? [step.model, words].filter(Boolean).join(" · ") : words ?? "";
     return {
       id: step.span_id, label: stepLabel(step), sub, kind: step.kind ?? "io", failed: step.state === "problem",
       start: step.started_at, end: ends[i], open: step.ended_at === null,

@@ -304,6 +304,7 @@ a.template-record:hover {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
+  white-space: nowrap;
   gap: var(--aoa-space-3);
   margin-top: var(--aoa-space-1);
   color: var(--aoa-secondary);
@@ -559,6 +560,10 @@ a.template-record:hover {
   }
   .trace-bar-context {
     display: none;
+  }
+  /* The trace ID takes its own line; the copy actions follow on the next. */
+  .trace-id code {
+    flex: 1 1 calc(100% - 48px);
   }
   .trace-status {
     padding: var(--aoa-space-4);

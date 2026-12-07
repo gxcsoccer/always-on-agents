@@ -34,6 +34,16 @@ it("places the round and its steps on one scale; leaves share the whole and the 
   expect(rows.leaves.map((r) => r.ordinal)).toEqual([1, undefined, 2, undefined]);
 });
 
+it("never shows a raw operation name as a step's subline", () => {
+  const hidden = [
+    step("r1", "receive", "io", 0, 50, { stage: "inbound", detail_hidden: true }),
+    step("p1", "process work", "io", 60, 90, { stage: "executor", detail_hidden: true }),
+    step("x1", "send", "io", 95, 99, { detail_hidden: true, summary: "accepted" }),
+  ];
+  const rows = traceRows({ ...technical, steps: hidden } as never, start + 20000);
+  expect(rows.leaves.map((r) => [r.label, r.sub])).toEqual([["接收请求", ""], ["执行任务", ""], ["发送回复", ""]]);
+});
+
 async function render(fetched: Record<string, unknown>) {
   const host = document.createElement("main");
   document.body.append(host);
