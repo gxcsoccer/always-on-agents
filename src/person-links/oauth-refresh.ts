@@ -53,8 +53,8 @@ export class IdentityRenewal {
   }
   private eligible(r: Row) {
     return this.sql
-      .exec<{ app_id: string; app_secret: string }>(
-        `SELECT f.app_id,f.app_secret FROM person_links l
+      .exec<{ app_id: string; app_secret: string; oauth_v2: number | null }>(
+        `SELECT f.app_id,f.app_secret,f.oauth_v2 FROM person_links l
       JOIN web_accounts a ON a.person=l.web JOIN web_members m ON m.sub=a.sub AND m.tenant=l.tenant
       JOIN feishu_apps f ON f.app_id=? AND f.tenant=l.tenant AND f.identity_org=?
       WHERE l.tenant=? AND l.web=? AND l.generation=? AND l.chat=?`,

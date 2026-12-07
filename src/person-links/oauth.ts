@@ -87,7 +87,7 @@ export class IdentityOAuth {
   private app(tenant: string, id: string) {
     return this.sql
       .exec<App>(
-        "SELECT app_id,app_secret FROM feishu_apps WHERE tenant=? AND app_id=?",
+        "SELECT app_id,app_secret,oauth_v2 FROM feishu_apps WHERE tenant=? AND app_id=?",
         tenant,
         id,
       )
