@@ -504,6 +504,18 @@ async function walk(origin, captures, baseline, names) {
         const current=".aoa-nav[aria-current]", picker=".workspace-picker", toggle=".aoa-sidebar__head .sidebar-toggle", account=".account-trigger";
         const resting=await style(current);
         await pointer(current); assert((await style(current)).bg===resting.bg,"selected row must keep its paint on hover");
+        if (!baseline) {
+          const sidebarStructure = await page.evaluate(() => ({
+            topLabels: [...document.querySelectorAll("aside.sidebar .aoa-sidebar__items .aoa-nav:not(.aoa-nav--sub)")].map(el => el.getAttribute("aria-label")),
+            groupLabels: [...document.querySelectorAll("aside.sidebar .settings-group-label")].map(el => el.textContent),
+            allWorksSiblingSub: !!document.querySelector('aside.sidebar button[aria-label="全部工作"]')?.nextElementSibling?.classList.contains("sidebar-subtree"),
+            hasSubtree: !!document.querySelector("aside.sidebar .sidebar-subtree"),
+          }));
+          assert(!sidebarStructure.allWorksSiblingSub && sidebarStructure.hasSubtree &&
+            sidebarStructure.topLabels.slice(0, 3).join(",") === "对话,全部工作,工作流" &&
+            sidebarStructure.groupLabels.includes("渠道"),
+            "Sidebar splits core nav from channels with subtree guide and clean All Works row: " + JSON.stringify(sidebarStructure));
+        }
         await snapshot("selected",width,theme);
         await page.focus(toggle);
         await page.keyboard.press("Enter");
@@ -531,15 +543,19 @@ async function walk(origin, captures, baseline, names) {
             "Footer account menu must offer Settings, My Authorizations, and Sign out: " + JSON.stringify(accountItems));
           await page.keyboard.press("Escape");
           const navGaps = await page.evaluate(() => {
-            const groups = [...document.querySelectorAll('aside.sidebar .aoa-sidebar__items > .directory-group')];
+            const core = [
+              document.querySelector('aside.sidebar button[aria-label="对话"]'),
+              document.querySelector('aside.sidebar button[aria-label="全部工作"]'),
+              document.querySelector('aside.sidebar button[aria-label="工作流"]'),
+            ].filter(Boolean);
             const collapsedGaps = [];
-            for (let i = 0; i < groups.length - 1; i++) {
-              if (groups[i].querySelector('.aoa-nav--sub, .directory-notice')) continue;
-              collapsedGaps.push(Math.round(groups[i + 1].getBoundingClientRect().top - groups[i].getBoundingClientRect().bottom));
+            for (let i = 0; i < core.length - 1; i++) {
+              if (core[i].nextElementSibling?.classList.contains("sidebar-subtree")) continue;
+              collapsedGaps.push(Math.round(core[i + 1].getBoundingClientRect().top - core[i].getBoundingClientRect().bottom));
             }
             return collapsedGaps;
           });
-          assert(navGaps.every(gap => gap >= 0 && gap <= 4), "Collapsed top-level nav rows must keep tight uniform spacing: " + JSON.stringify(navGaps));
+          assert(navGaps.length > 0 && navGaps.every(gap => gap >= 0 && gap <= 4), "Collapsed top-level nav rows must keep tight uniform spacing: " + JSON.stringify(navGaps));
         }
       }
       await page.goto(origin + "/a/acme?review=invite#invite=" + "f".repeat(64));
@@ -591,12 +607,22 @@ async function walk(origin, captures, baseline, names) {
         await page.waitForSelector('main h1:text-is("3 件事出了问题")');
         assert(await page.evaluate(() => !document.querySelector("main .aoa-rows__head") && !document.querySelector("main").textContent.includes("当前网页私聊 ·")), "Work scope must follow the data");
         if (!phone) {
-          await page.waitForSelector('.aoa-sidebar .nav-count');
-          const badge = await page.evaluate(() => {
-            const el = document.querySelector(".aoa-sidebar .nav-count");
-            return { text: el.textContent, neutral: getComputedStyle(el).backgroundColor === "rgba(0, 0, 0, 0)" };
+          await page.waitForSelector('.aoa-sidebar [data-nav-count]');
+          const worksChrome = await page.evaluate(() => {
+            const el = document.querySelector(".aoa-sidebar [data-nav-count]");
+            const style = getComputedStyle(el);
+            const tabs = document.querySelector('main [aria-label="工作筛选"]')?.getBoundingClientRect();
+            const source = document.querySelector('main .aoa-tabs-bar button[aria-label="按来源筛选"]')?.getBoundingClientRect();
+            return {
+              text: el.textContent,
+              accent: style.backgroundColor !== "rgba(0, 0, 0, 0)",
+              needs: el.classList.contains("aoa-badge--needs"),
+              inlineSource: Boolean(tabs && source && Math.abs((tabs.top + tabs.height / 2) - (source.top + source.height / 2)) <= 6 && source.left >= tabs.right),
+              hasStackedSegment: !!document.querySelector('main .aoa-seg'),
+            };
           });
-          assert(badge.text === "3" && badge.neutral, "Use the viewer's verified neutral decision count");
+          assert(worksChrome.text === "3" && worksChrome.accent && worksChrome.needs && worksChrome.inlineSource && !worksChrome.hasStackedSegment,
+            "Use the viewer's verified accent waiting badge and inline source filter on the tab row: " + JSON.stringify(worksChrome));
           const row = "main a.template-list-row:first-of-type";
           const rest = await style(row);
           await pointer(row);
@@ -633,7 +659,11 @@ async function walk(origin, captures, baseline, names) {
         await page.keyboard.press("Escape");
         await page.waitForFunction(title => document.activeElement?.matches("a.template-list-row") &&
           document.activeElement.textContent.includes(title), phone ? "把结果" : "跑一下");
-        if(phone) { await checkEdges('[aria-label="工作筛选"] [role="tab"]'); await snapshot('coarse-scope',width,theme); }
+        if(phone) {
+          await checkEdges('[aria-label="工作筛选"] [role="tab"]');
+          await checkEdges('main .aoa-tabs-bar button[aria-label="按来源筛选"]');
+          await snapshot('coarse-scope',width,theme);
+        }
         if(!phone) {
           await page.goto(origin+"/a/acme/works/00000000-0000-4000-8000-000000000009");
           const row='.bench .scrubber button[aria-pressed="true"]';

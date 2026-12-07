@@ -69,7 +69,8 @@ it.each([
   await render(false);
   expect(row("网页")).toBeNull();
   const top = [...host.querySelectorAll(".aoa-sidebar__items .aoa-nav:not(.aoa-nav--sub)")].map(el => el.getAttribute("aria-label"));
-  expect(top).toEqual(["对话", "全部工作", "聊天渠道", "GitHub", "Webhook", "工作流"]);
+  expect(top).toEqual(["对话", "全部工作", "工作流", "聊天渠道", "GitHub", "Webhook"]);
+  expect([...host.querySelectorAll(".settings-group-label")].map(el => el.textContent)).toEqual(["渠道"]);
   expect(row("对话")?.getAttribute("aria-current")).toBe("page");
   expect(!!row("回归讨论")).toBe(children);
   if (children) {
@@ -202,4 +203,56 @@ it("renders the footer personal account menu with Settings, My Authorizations, a
   expect(items.map(el => el.textContent?.trim())).toEqual(["设置", "我的授权", "退出登录"]);
   await act(async () => items[2]!.click());
   expect(onLogout).toHaveBeenCalledTimes(1);
+});
+
+it("renders All Works as a clean single row with accent waiting badge, folds omitted-group notice into tooltip, and splits account email", async () => {
+  const navigate = vi.fn();
+  const base = "/a/acme";
+  const group = { channel: "feishu_group" as const, name: "测试 aoa", id: "group" };
+  const rooms = workspaceRooms(agent, [group], id => base + "?place=" + id);
+  await act(async () => root.render(
+    <WorkspaceSidebar viewer={{ email: "owner@example.invalid", agents: [agent] }} agent={agent} area="works"
+      returnAddress={base} path={base + "/works/w1"} compact={false}
+      rooms={rooms} recentChannels={[{ channel: "feishu_group", items: [group], total: 2 }]}
+      waitingCount={1}
+      works={[{ id: "w1", title: "哨兵测试", state: "待确认", author: "owner", place: "网页私聊", worker: "", updatedAt: 1, needsMe: true, message: null, askMessage: null, replies: [] }]}
+      directory={{ data: { items: [], notices: ["large_groups_omitted"] }, retry: vi.fn() }}
+      openDirectory={vi.fn()} expand={vi.fn()} navigate={navigate} />,
+  ));
+  const badge = host.querySelector<HTMLElement>('[data-nav-count]')!;
+  expect(badge.textContent).toBe("1");
+  expect(badge.className).toContain("aoa-badge--needs");
+  const allWorks = host.querySelector<HTMLButtonElement>('[aria-label="全部工作"]')!;
+  expect(allWorks.getAttribute("aria-description")).toBe("有 1 件待你处理");
+  expect(allWorks.getAttribute("aria-current")).toBe("page");
+  expect(host.querySelector('[aria-label="哨兵测试"]')).toBeNull();
+  expect(host.querySelector(".directory-notice")).toBeNull();
+  const allRooms = host.querySelector<HTMLButtonElement>('[aria-label="全部 2 个会话 ›"]')!;
+  expect(allRooms.getAttribute("aria-description")).toBe("部分大群暂不在这里显示");
+  expect(allRooms.querySelector(".sidebar-info-mark")).not.toBeNull();
+  expect(host.querySelector(".sidebar-subtree")).not.toBeNull();
+  expect(host.querySelector(".account-email small")?.textContent).toBe("@example.invalid");
+  await act(async () => allWorks.click());
+  expect(navigate).toHaveBeenCalledWith(base + "/works");
+});
+
+it("hides redundant all-channel links when every item is shown and highlights the all-channel row on directory pages", async () => {
+  const base = "/a/acme";
+  const repo = { channel: "github" as const, name: "acme/click", id: "repo" };
+  const rooms = workspaceRooms(agent, [repo], id => base + "?place=" + id);
+  await act(() => root.render(
+    <WorkspaceSidebar viewer={{ email: "member@example.invalid", agents: [agent] }} agent={agent} area="chat"
+      returnAddress={base} path={base + "?place=repo"} compact={false} activeChannel="github" rooms={rooms}
+      recentChannels={[{ channel: "github", items: [repo], total: 1 }]}
+      waitingCount={0} works={[]} directory={{ retry: vi.fn() }} openDirectory={vi.fn()} expand={vi.fn()} navigate={vi.fn()} />,
+  ));
+  expect(host.querySelector('[aria-label="全部 1 个仓库 ›"]')).toBeNull();
+  await act(() => root.render(
+    <WorkspaceSidebar viewer={{ email: "member@example.invalid", agents: [agent] }} agent={agent} area="chat"
+      returnAddress={base} path={base + "?places=1&channel=github"} compact={false} activeChannel="github" rooms={rooms}
+      recentChannels={[{ channel: "github", items: [repo], total: 4 }]}
+      waitingCount={0} works={[]} directory={{ retry: vi.fn() }} openDirectory={vi.fn()} expand={vi.fn()} navigate={vi.fn()} />,
+  ));
+  expect(host.querySelector('[aria-label="全部 4 个仓库 ›"]')?.getAttribute("aria-current")).toBe("page");
+  expect(host.querySelector('[aria-label="GitHub"]')?.getAttribute("aria-current")).toBeNull();
 });

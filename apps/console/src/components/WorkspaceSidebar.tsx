@@ -6,6 +6,7 @@ import {
   IconChevronDown,
   IconChevronRight,
   IconFolder,
+  IconInfoCircle,
   IconMessageCircle,
   IconWebhook,
   IconGitBranch,
@@ -182,6 +183,9 @@ export function WorkspaceSidebar({
     </>
   );
   const accountInitial = (viewer.email.trim()[0] ?? "U").toUpperCase();
+  const emailAt = viewer.email.indexOf("@");
+  const emailName = emailAt > 0 ? viewer.email.slice(0, emailAt) : viewer.email;
+  const emailDomain = emailAt > 0 ? viewer.email.slice(emailAt) : "";
   const accountLabel = "账号与设置，" + viewer.email;
   const onAuthorizations = Boolean(agent && path.startsWith(base + "/settings/authorizations"));
   const accountFooter = (
@@ -195,7 +199,10 @@ export function WorkspaceSidebar({
       ) : (
         <DropdownMenu.Trigger className="aoa-action menu-trigger account-trigger" aria-label={accountLabel}>
           <span className="account-avatar" aria-hidden="true">{accountInitial}</span>
-          <span>{viewer.email}</span>
+          <span className="account-email">
+            {emailName}
+            {emailDomain && <small>{emailDomain}</small>}
+          </span>
           <WorkbenchIcon name="accountMenu" />
         </DropdownMenu.Trigger>
       )}
@@ -297,6 +304,16 @@ export function WorkspaceSidebar({
       </Sidebar>
     );
   }
+  const feishuFallbackNotice =
+    !compact &&
+    showDirectoryNotices &&
+    !channels.some((c) => c.id === "feishu") &&
+    Boolean(directory.data?.notices?.includes("large_groups_omitted") || directory.data?.incomplete);
+  const feishuChannels = channels.filter((c) => c.id === "feishu");
+  const githubChannels = channels.filter((c) => c.id === "github");
+  const webhookChannels = channels.filter((c) => c.id === "webhook");
+  const hasChannelSection =
+    feishuChannels.length > 0 || githubChannels.length > 0 || webhookChannels.length > 0 || feishuFallbackNotice;
   return (
     <Sidebar
       name={agent?.name ?? "工作台"}
@@ -315,61 +332,42 @@ export function WorkspaceSidebar({
             current={path === base || activeChannel === "web"}
             onClick={() => navigate(base)}
           />
-          {!compact && hasWebChildren && webRooms.map(room => (
-            <SidebarRow sub key={room.path} label={room.name} onClick={() => navigate(room.path)} />
-          ))}
-          {!compact && showAllWeb && (
-            <SidebarRow sub muted label={webTotal == null ? "全部会话 ›" : `全部 ${webTotal} 个会话 ›`}
-              onClick={() => openDirectory("web")} />
+          {!compact && hasWebChildren && (
+            <div className="sidebar-subtree">
+              {webRooms.map((room) => (
+                <SidebarRow sub key={room.path} label={room.name} onClick={() => navigate(room.path)} />
+              ))}
+              {showAllWeb && (
+                <SidebarRow
+                  sub
+                  muted
+                  label={webTotal == null ? "全部会话 ›" : `全部 ${webTotal} 个会话 ›`}
+                  onClick={() => openDirectory("web")}
+                />
+              )}
+            </div>
           )}
         </div>
       )}
       {agent && (
-        <div className="directory-group">
-          <SidebarRow
-            label="全部工作"
-            icon={IconFolder}
-            compact={compact}
-            current={path === base + "/works"}
-            onClick={() => navigate(base + "/works")}
-            hint={!!waitingCount ? badgeLabel : undefined}
-            end={
-              !!waitingCount && (
-                <span className="nav-count" data-nav-count aria-hidden="true">{waitingCount}</span>
-              )
-            }
-          />
-          {works.slice(0, 3).map((work) => {
-            const href = base + "/works/" + encodeURIComponent(work.id);
-            return (
-              <SidebarRow
-                sub
-                compact={compact}
-                key={work.id}
-                label={work.title}
-                current={path === href}
-                onClick={() => navigate(href)}
-              />
-            );
-          })}
-        </div>
+        <SidebarRow
+          label="全部工作"
+          icon={IconFolder}
+          compact={compact}
+          current={path === base + "/works" || path.startsWith(base + "/works/")}
+          onClick={() => navigate(base + "/works")}
+          hint={!!waitingCount ? badgeLabel : undefined}
+          end={
+            !!waitingCount && (
+              <Tooltip side="right" disabled={compact} label={badgeLabel}>
+                <span className="aoa-badge aoa-badge--needs" data-nav-count aria-hidden="true">
+                  {waitingCount}
+                </span>
+              </Tooltip>
+            )
+          }
+        />
       )}
-      {channels.filter((c) => c.id === "feishu").map(renderChannel)}
-      {!compact &&
-        showDirectoryNotices &&
-        !channels.some((c) => c.id === "feishu") &&
-        (directory.data?.notices?.includes("large_groups_omitted") ||
-          directory.data?.incomplete) && (
-          <section aria-label="飞书" className="directory-group">
-            <div className="directory-channel-label">
-              <Glyph icon={IconMessages} />
-              飞书
-            </div>
-            <DirectoryScope read={directory} />
-          </section>
-        )}
-      {channels.filter((c) => c.id === "github").map(renderChannel)}
-      {channels.filter((c) => c.id === "webhook").map(renderChannel)}
       {agent && (
         <SidebarRow
           label="工作流"
@@ -378,6 +376,23 @@ export function WorkspaceSidebar({
           current={path.startsWith(base + "/workflows")}
           onClick={() => navigate(base + "/workflows")}
         />
+      )}
+      {hasChannelSection && (
+        <div className="settings-channels">
+          {!compact && <p className="settings-group-label">渠道</p>}
+          {feishuChannels.map(renderChannel)}
+          {feishuFallbackNotice && (
+            <section aria-label="飞书" className="directory-group">
+              <div className="directory-channel-label">
+                <Glyph icon={IconMessages} />
+                飞书
+              </div>
+              <DirectoryScope read={directory} />
+            </section>
+          )}
+          {githubChannels.map(renderChannel)}
+          {webhookChannels.map(renderChannel)}
+        </div>
       )}
       {!compact && showDirectoryNotices && directory.status && (
         <DirectoryNotice read={directory} />
@@ -395,39 +410,65 @@ export function WorkspaceSidebar({
     const total = exact ? saved.reduce((sum, group) => sum + (group.total ?? 0), 0) : null;
     const icon = channel.id === "github" ? IconBrandGithub : channel.id === "webhook" ? IconWebhook : IconMessages;
     const unit = channel.id === "github" ? "仓库" : channel.id === "webhook" ? "来源" : "会话";
+    const showAllChannel =
+      expanded && !compact && saved.length > 0 && (total === null || total > channel.rooms.length);
+    const inChannelDirectory =
+      active && !selectedChild && new URLSearchParams(path.split("?")[1] ?? "").get("places") === "1";
+    const hasOmittedGroups = Boolean(
+      showDirectoryNotices && channel.id === "feishu" && directory.data?.notices?.includes("large_groups_omitted"),
+    );
+    const omittedLabel = "部分大群暂不在这里显示";
+    const hasSubtree = expanded && !compact && (channel.rooms.length > 0 || showAllChannel);
     return (
       <div className="directory-group" key={channel.id}>
         <SidebarRow
           label={channel.name}
           icon={icon}
           compact={compact}
-          current={active && (compact || !expanded || !selectedChild)}
+          current={active && (compact || !expanded || (!selectedChild && !(inChannelDirectory && showAllChannel)))}
           expanded={compact ? undefined : expanded}
+          hint={hasOmittedGroups && !showAllChannel ? omittedLabel : undefined}
           end={!compact && <Glyph inline icon={expanded ? IconChevronDown : IconChevronRight} />}
           onClick={() => {
             if (compact) expand();
             setOpenGroups((groups) => ({ ...groups, [channel.id]: compact || !expanded }));
           }}
         />
-        {expanded &&
-          channel.rooms.map((room) => (
-            <SidebarRow
-              key={room.path}
-              sub
-              compact={compact}
-              label={room.name}
-              current={room.path === path && path !== base}
-              onClick={() => navigate(room.path)}
-            />
-          ))}
-        {expanded && !compact && saved.length > 0 && total !== 0 && (
-          <SidebarRow sub muted
-            label={total === null ? `全部${unit} ›` : `全部 ${total} 个${unit} ›`}
-            onClick={() => openDirectory(channel.id)}
-          />
+        {hasSubtree && (
+          <div className="sidebar-subtree">
+            {channel.rooms.map((room) => (
+              <SidebarRow
+                key={room.path}
+                sub
+                compact={compact}
+                label={room.name}
+                current={room.path === path && path !== base}
+                onClick={() => navigate(room.path)}
+              />
+            ))}
+            {showAllChannel && (
+              <SidebarRow
+                sub
+                muted
+                label={total === null ? `全部${unit} ›` : `全部 ${total} 个${unit} ›`}
+                current={inChannelDirectory}
+                hint={hasOmittedGroups ? omittedLabel : undefined}
+                end={
+                  hasOmittedGroups && (
+                    <Tooltip side="right" label={omittedLabel}>
+                      <span className="sidebar-info-mark" aria-hidden="true">
+                        <Glyph inline icon={IconInfoCircle} />
+                      </span>
+                    </Tooltip>
+                  )
+                }
+                onClick={() => openDirectory(channel.id)}
+              />
+            )}
+          </div>
         )}
         {!compact && showDirectoryNotices && channel.id === "feishu" && (
-          <DirectoryScope read={directory} />
+          <DirectoryScope read={directory} omitLargeGroupNotice />
         )}
       </div>
     );

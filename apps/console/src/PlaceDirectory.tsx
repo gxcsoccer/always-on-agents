@@ -190,12 +190,13 @@ export function DirectoryRetry({ read }: { read: Pick<DirectoryRead, "retryAt" |
     </Action>
   );
 }
-export function DirectoryScope({ read }: { read: DirectoryRead }) {
+export function DirectoryScope({ read, omitLargeGroupNotice = false }: { read: DirectoryRead; omitLargeGroupNotice?: boolean }) {
   const page = read.data;
-  if (!page?.incomplete && !page?.notices?.includes("large_groups_omitted")) return null;
+  const showOmitted = !omitLargeGroupNotice && Boolean(page?.notices?.includes("large_groups_omitted"));
+  if (!page?.incomplete && !showOmitted) return null;
   return (
     <div className="directory-notice">
-      {page?.notices?.includes("large_groups_omitted") && <p>部分大群暂不在这里显示</p>}
+      {showOmitted && <p>部分大群暂不在这里显示</p>}
       {page?.incomplete && (
         <p>
           部分会话暂时无法确认。 <DirectoryRetry read={read} />

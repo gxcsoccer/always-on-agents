@@ -46,41 +46,46 @@ export function Dialog({
   );
 }
 export function Menu({
+  label,
   trigger,
   items,
   selected,
 }: {
+  label?: string;
   selected?: string;
   trigger: ReactElement;
-  items: { label: string; onSelect: () => void }[];
+  items: { value?: string; label: string; onSelect: () => void }[];
 }) {
   return (
     <DropdownMenu.Root>
       <DropdownMenu.Trigger asChild>{trigger}</DropdownMenu.Trigger>
       <DropdownMenu.Portal>
         <OverlaySurface>
-          <DropdownMenu.Content align="end" sideOffset={4} className="aoa-menu">
+          <DropdownMenu.Content align="end" sideOffset={4} aria-label={label} className="aoa-menu">
             {selected !== undefined ? (
               <DropdownMenu.RadioGroup value={selected}>
-                {items.map((item) => (
-                  <DropdownMenu.RadioItem
-                    className="aoa-menu__item"
-                    key={item.label}
-                    value={item.label}
-                    onSelect={item.onSelect}
-                  >
-                    {item.label}
-                    <DropdownMenu.ItemIndicator className="aoa-menu__check">
-                      <Glyph icon={IconCheck} inline />
-                    </DropdownMenu.ItemIndicator>
-                  </DropdownMenu.RadioItem>
-                ))}
+                {items.map((item) => {
+                  const value = item.value ?? item.label;
+                  return (
+                    <DropdownMenu.RadioItem
+                      className="aoa-menu__item"
+                      key={value}
+                      value={value}
+                      onSelect={item.onSelect}
+                    >
+                      {item.label}
+                      <DropdownMenu.ItemIndicator className="aoa-menu__check">
+                        <Glyph icon={IconCheck} inline />
+                      </DropdownMenu.ItemIndicator>
+                    </DropdownMenu.RadioItem>
+                  );
+                })}
               </DropdownMenu.RadioGroup>
             ) : (
               items.map((item) => (
                 <DropdownMenu.Item
                   className="aoa-menu__item"
-                  key={item.label}
+                  key={item.value ?? item.label}
                   onSelect={item.onSelect}
                 >
                   {item.label}
