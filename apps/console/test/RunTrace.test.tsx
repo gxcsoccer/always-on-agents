@@ -56,14 +56,18 @@ it("never shows a raw operation name as a step's subline", () => {
   expect(rows.leaves.map((r) => [r.label, r.sub])).toEqual([["接收请求", ""], ["执行任务", ""], ["发送回复", ""]]);
 });
 
-async function render(fetched: Record<string, unknown>) {
+async function render(fetched: Record<string, unknown>, part?: (url: URL) => unknown) {
   const host = document.createElement("main");
   document.body.append(host);
   const root = createRoot(host);
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   const copied: string[] = [];
   vi.stubGlobal("navigator", { clipboard: { writeText: async (text: string) => void copied.push(text) } });
-  vi.stubGlobal("fetch", async (url: string) => Response.json(url.includes("/technical") ? fetched.technical : fetched.panel));
+  vi.stubGlobal("fetch", async (url: string) => {
+    const at = new URL(url, "https://console.test");
+    if (part && at.searchParams.has("part")) return Response.json(part(at));
+    return Response.json(url.includes("/technical") ? fetched.technical : fetched.panel);
+  });
   await act(async () => root.render(<RunTrace agent="acme" turn="turn" scope="web" back={vi.fn()} onExpired={vi.fn()} />));
   await act(async () => {});
   return { host, copied, done: async () => { await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals(); } };
@@ -197,5 +201,128 @@ it("opens the trace page from the detail panel when the round has technical deta
     await act(async () => root.unmount());
     host.remove();
     vi.unstubAllGlobals();
+  }
+});
+
+const request = JSON.stringify({
+  model: "sample-model", instructions: "You are an always-on agent.",
+  tools: [{ type: "function", name: "send_message" }, { type: "function", name: "memory_list" }],
+  input: [
+    { role: "user", content: "[16:39] hello" },
+    { type: "function_call", name: "send_message", arguments: "{\"text\":\"Hi\"}", call_id: "c1" },
+    { type: "function_call_output", call_id: "c1", output: "{\"ok\":true}" },
+    { type: "message", role: "assistant", content: [{ type: "output_text", text: "" }] },
+    { role: "user", content: "[2026-12-07T10:21:05.000Z] message from web/p1 (person, id web/p1, addressing you): 看看你记得什么\n  (ref m3)" },
+  ],
+});
+const decision = JSON.stringify([{ type: "function_call", name: "memory_list", arguments: "{\"limit\":5}", call_id: "c2" }]);
+const contentSteps = [
+  step("m1", "思考", "model", 100, 6100, { detail: { model: "sample-model", input_tokens: 7688, output_tokens: 14, cached_input_tokens: 4363,
+    input: { chars: request.length, truncated: false }, output: { chars: decision.length, truncated: false } } }),
+  step("t1", "查看记忆", "tool", 6200, 7000, { detail: { input: { chars: 40, truncated: false }, output: { chars: 12, truncated: false } } }),
+  step("m2", "思考", "model", 7100, 8000, { detail: { model: "sample-model", input_tokens: 9000, output_tokens: 4, withheld: "recalled" } }),
+];
+const contentTechnical = { ...technical, outcome: "delivered", steps: contentSteps };
+const contentPanel = { ...panel, outcome: "delivered", steps: contentSteps };
+const pieces: Record<string, string> = {
+  "m1:input": request, "m1:output": decision,
+  "t1:input": JSON.stringify({ tool: "memory_list", arguments: "{\"limit\":5}" }), "t1:output": "{\"files\":[]}",
+};
+
+it("shows what a model call was given and what it decided, read a part at a time through the technical endpoint", async () => {
+  const asked: string[] = [];
+  const { host, copied, done } = await render({ panel: contentPanel, technical: contentTechnical }, (url) => {
+    const key = url.searchParams.get("span") + ":" + url.searchParams.get("part");
+    asked.push(key + "@" + url.searchParams.get("offset"));
+    const text = pieces[key];
+    return { text, offset: 0, next: null, total: text.length, truncated: false };
+  });
+  try {
+    await act(async () => {});
+    expect(title(host)).toBe("思考 · 第 1 次");
+    expect(asked.sort()).toEqual(["m1:input@0", "m1:output@0"]);
+    const sections = [...host.querySelectorAll(".trace-section h3")].map((h) => h.textContent);
+    expect(sections).toEqual(["模型的决定", "发给模型的内容输入 7,688 token · 命中缓存 4,363"]);
+    expect(host.querySelector(".trace-call-head")?.textContent).toBe("调用工具memory_list");
+    expect([...host.querySelectorAll(".trace-call .trace-pairs dt, .trace-call .trace-pairs dd")].map((n) => n.textContent)).toEqual(["limit", "5"]);
+    expect(host.textContent).toContain("系统提示27 字");
+    expect(host.textContent).toContain("可用工具2 个");
+    const lines = [...host.querySelectorAll(".trace-conversation .trace-pairs > div")];
+    const heardAt = new Date("2026-12-07T10:21:05.000Z");
+    const hhmm = String(heardAt.getHours()).padStart(2, "0") + ":" + String(heardAt.getMinutes()).padStart(2, "0");
+    // A line the model heard shows who and when, then the words, without its envelope.
+    expect(lines.map((n) => n.querySelector("dt")?.textContent)).toEqual(["用户", "调用工具", "工具结果", "用户 " + hhmm]);
+    expect(lines.at(-1)?.querySelector("dd")?.textContent).toBe("看看你记得什么这一次的请求");
+    expect(lines.at(-1)?.hasAttribute("data-now")).toBe(true);
+    expect(lines.at(-1)?.textContent).toContain("这一次的请求");
+
+    // The tool step: its arguments and what came back.
+    await act(async () => key(host.querySelector(".trace-layout")!, "j"));
+    await act(async () => {});
+    expect(title(host)).toBe("查看记忆");
+    expect(host.querySelector(".trace-section h3")?.textContent).toBe("参数和结果");
+    expect([...host.querySelectorAll(".trace-call .trace-pairs dt")].map((n) => n.textContent)).toEqual(["limit", "结果"]);
+
+    // The round's JSON carries the words read so far, and none for a withheld step.
+    const json = [...host.querySelectorAll("button")].find((b) => b.textContent === "复制整轮 JSON")!;
+    await act(async () => json.click());
+    const round = JSON.parse(copied.at(-1)!);
+    expect(round.steps[0].content).toEqual({ input: { text: request, complete: true }, output: { text: decision, complete: true } });
+    expect(round.steps[1].content.output.text).toBe("{\"files\":[]}");
+    expect(round.steps[2].content).toBeUndefined();
+  } finally {
+    await done();
+  }
+});
+
+it("puts a placeholder in place of a withheld step's words and keeps its time, model and tokens", async () => {
+  const asked: string[] = [];
+  const { host, done } = await render({ panel: contentPanel, technical: contentTechnical }, (url) => {
+    asked.push(url.searchParams.get("span")!);
+    return { withheld: "recalled" };
+  });
+  try {
+    const row = host.querySelector('[data-trace-row="m2"]') as HTMLElement;
+    await act(async () => row.click());
+    await act(async () => {});
+    expect(title(host)).toBe("思考 · 第 2 次");
+    expect(asked).not.toContain("m2");
+    const card = host.querySelector(".trace-withheld")!;
+    expect(card.textContent).toContain("原文不可见");
+    expect(card.textContent).toContain("用到的消息后来被撤回或改过，原文不再显示。");
+    expect(host.querySelector(".trace-raw, .trace-call")).toBeNull();
+    const fields = [...host.querySelectorAll(".trace-fields dt")].map((n) => n.textContent);
+    expect(fields).toEqual(["开始", "耗时", "模型", "token", "span"]);
+    // A source that changed after the summary was read is withheld too, by the part's own answer.
+    const first = host.querySelector('[data-trace-row="m1"]') as HTMLElement;
+    await act(async () => first.click());
+    await act(async () => {});
+    expect(host.querySelector(".trace-withheld")?.textContent).toContain("用到的消息后来被撤回或改过");
+  } finally {
+    await done();
+  }
+});
+
+it("reads a large part on request, a piece at a time", async () => {
+  const big = "x".repeat(200_000);
+  const large = [step("m1", "思考", "model", 100, 6100, { detail: { model: "sample-model", input: { chars: big.length, truncated: true } } })];
+  const asked: string[] = [];
+  const { host, done } = await render({ panel: { ...contentPanel, steps: large }, technical: { ...contentTechnical, steps: large } }, (url) => {
+    const offset = Number(url.searchParams.get("offset"));
+    asked.push(String(offset));
+    const next = offset + 64_000 < big.length ? offset + 64_000 : null;
+    return { text: big.slice(offset, offset + 64_000), offset, next, total: big.length, truncated: true };
+  });
+  try {
+    await act(async () => {});
+    expect(asked).toEqual(["0"]);
+    expect(host.querySelector(".trace-note")?.textContent).toContain("已读 64,000 / 200,000 字");
+    const more = [...host.querySelectorAll("button")].find((b) => b.textContent === "继续读取")!;
+    await act(async () => more.click());
+    await act(async () => {});
+    expect(asked).toEqual(["0", "64000"]);
+    expect(host.querySelector(".trace-note")?.textContent).toContain("已读 128,000 / 200,000 字");
+  } finally {
+    await done();
   }
 });
