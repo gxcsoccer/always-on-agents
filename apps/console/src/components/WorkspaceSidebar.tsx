@@ -56,7 +56,8 @@ export function WorkspaceSidebar({
   showDirectoryNotices = true,
   openDirectory,
   toggle,
-  footerToggle,
+  onLogout,
+  loggingOut = false,
   searchOpen,
   onSearchOpenChange,
   searchReadStatus,
@@ -83,7 +84,8 @@ export function WorkspaceSidebar({
   showDirectoryNotices?: boolean;
   openDirectory: (channel: string) => void;
   toggle?: ReactNode;
-  footerToggle?: ReactNode;
+  onLogout?: () => void;
+  loggingOut?: boolean;
   searchOpen?: boolean;
   searchReadStatus?: string;
   workDirectory?: WorkCapability;
@@ -171,18 +173,76 @@ export function WorkspaceSidebar({
   );
   const search = agent && (
     <WorkspaceSearch key={JSON.stringify([viewer.email, agent.id])} workDirectory={workDirectory} agent={agent} viewer={viewer.email} rooms={rooms} works={works} compact={compact}
-      open={searchOpen} change={onSearchOpenChange} readStatus={searchReadStatus} expired={expired} navigate={navigate} />
+      showTrigger={!managing} open={searchOpen} change={onSearchOpenChange} readStatus={searchReadStatus} expired={expired} navigate={navigate} />
   );
   const header = (
     <>
       {picker}
-      {!compact && toggle}
+      {toggle}
     </>
+  );
+  const accountInitial = (viewer.email.trim()[0] ?? "U").toUpperCase();
+  const accountLabel = "账号与设置，" + viewer.email;
+  const onAuthorizations = Boolean(agent && path.startsWith(base + "/settings/authorizations"));
+  const accountFooter = (
+    <DropdownMenu.Root>
+      {compact ? (
+        <Tooltip side="right" label={viewer.email + " · 设置与账号"}>
+          <DropdownMenu.Trigger aria-describedby={undefined} className="aoa-action menu-trigger account-trigger" aria-label={accountLabel}>
+            <span className="account-avatar" aria-hidden="true">{accountInitial}</span>
+          </DropdownMenu.Trigger>
+        </Tooltip>
+      ) : (
+        <DropdownMenu.Trigger className="aoa-action menu-trigger account-trigger" aria-label={accountLabel}>
+          <span className="account-avatar" aria-hidden="true">{accountInitial}</span>
+          <span>{viewer.email}</span>
+          <WorkbenchIcon name="accountMenu" />
+        </DropdownMenu.Trigger>
+      )}
+      <DropdownMenu.Portal>
+        <DropdownMenu.Content
+          className="menu identity-menu account-menu"
+          aria-label="账号与设置"
+          side={compact ? "right" : "top"}
+          align={compact ? "end" : "start"}
+          sideOffset={6}
+          collisionPadding={8}
+        >
+          <div className="menu-account-head">{viewer.email}</div>
+          <DropdownMenu.Separator className="menu-separator" />
+          <DropdownMenu.Item
+            aria-current={managing && !onAuthorizations ? "true" : undefined}
+            onSelect={() => navigate(base ? base + "/settings" : "/settings")}
+          >
+            <Glyph icon={IconSettings} />
+            <span>设置</span>
+          </DropdownMenu.Item>
+          {agent && (
+            <DropdownMenu.Item
+              aria-current={onAuthorizations ? "true" : undefined}
+              onSelect={() => navigate(base + "/settings/authorizations")}
+            >
+              <Glyph icon={IconLock} />
+              <span>我的授权</span>
+            </DropdownMenu.Item>
+          )}
+          {onLogout && (
+            <>
+              <DropdownMenu.Separator className="menu-separator" />
+              <DropdownMenu.Item disabled={loggingOut} onSelect={() => onLogout()}>
+                <WorkbenchIcon name="signOut" />
+                <span>{loggingOut ? "正在退出…" : "退出登录"}</span>
+              </DropdownMenu.Item>
+            </>
+          )}
+        </DropdownMenu.Content>
+      </DropdownMenu.Portal>
+    </DropdownMenu.Root>
   );
   if (managing) {
     return (
-      <Sidebar name="设置" compact={compact} header={header} subheader={!compact && search} footerEnd={footerToggle}>
-        {compact && search}
+      <Sidebar name="设置" compact={compact} header={header} footerEnd={accountFooter}>
+        {search}
         <SidebarRow label="回到工作" icon={IconArrowLeft} compact={compact} onClick={() => navigate(returnAddress)} />
         {agent && (
           <div className="settings-channels">
@@ -242,9 +302,8 @@ export function WorkspaceSidebar({
       name={agent?.name ?? "工作台"}
       header={header}
       subheader={!compact && search}
-      footerEnd={footerToggle}
+      footerEnd={accountFooter}
       compact={compact}
-      onSettings={() => navigate(base + "/settings")}
     >
       {compact && search}
       {agent && (

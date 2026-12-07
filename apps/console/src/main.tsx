@@ -654,18 +654,18 @@ export function App() {
       searchOpen={searchSurface === (mobile ? "drawer" : "desktop")}
       onSearchOpenChange={value => setSearchSurface(value ? mobile ? "drawer" : "desktop" : null)}
       toggle={
-        mobile ? <Dialog.Close asChild><IconButton label="关闭导航"><WorkbenchIcon name="sidebar" /></IconButton></Dialog.Close> : undefined
-      }
-      footerToggle={
-        !mobile ? (
+        mobile ? (
+          <Dialog.Close asChild><IconButton label="关闭导航"><WorkbenchIcon name="sidebar" /></IconButton></Dialog.Close>
+        ) : (
           <SidebarToggle
-            row
             controls="workspace-sidebar"
             expanded={!compact}
             onToggle={() => collapse((value) => !value)}
           />
-        ) : undefined
+        )
       }
+      onLogout={logout}
+      loggingOut={busy}
       expand={() => collapse(false)}
       waitingCount={waitingCount}
       navigate={navigate}
