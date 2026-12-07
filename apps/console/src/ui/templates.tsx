@@ -1,4 +1,4 @@
-import { Action, TextLink, IconButton, Tooltip } from "./controls";
+import { Action, EmptyState, TextLink, IconButton, Tooltip } from "./controls";
 import { useEffect, useLayoutEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode, type ComponentProps, type KeyboardEvent as ReactKeyboardEvent, type Ref } from "react";
 import { WorkspaceToolbar } from "../components/WorkspaceToolbar";
 import { WorkbenchIcon } from "../components/WorkbenchIcon";
@@ -82,6 +82,17 @@ export function TracePage({ children }: { children: ReactNode }) {
 export type TracePane = "list" | "step";
 /** The trace page: a fixed bar and status, then the steps and the selected step side by side, each
  * scrolling on its own. Narrow screens show one of the two at a time, switched by tabs. */
+export function TraceEmpty({ bar, text }: { bar: ReactNode; text: string }) {
+  const headingId = useId();
+  // Nothing to lay out, yet or at all: one centred line under the bar, with no empty panes or tabs.
+  return (
+    <div className="trace-layout" aria-labelledby={headingId} role="region">
+      <header className="trace-bar-top">{bar}</header>
+      <div className="trace-empty" id={headingId} role="status"><EmptyState title={text} /></div>
+    </div>
+  );
+}
+
 export function TraceLayout({ bar, headline, summary, meta, list, inspector, listLabel, inspectorLabel, pane, onPane, onKeyDown, rootRef }: {
   bar: ReactNode; headline: ReactNode; summary?: ReactNode; meta?: ReactNode;
   list: ReactNode; inspector: ReactNode; listLabel: string; inspectorLabel: string;

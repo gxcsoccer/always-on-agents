@@ -107,13 +107,13 @@ export function EmptyState({
   action,
 }: {
   title: string;
-  reason: string;
+  reason?: string;
   action?: ReactNode;
 }) {
   return (
     <div className="aoa-empty">
       <b>{title}</b>
-      <p>{reason}</p>
+      {reason && <p>{reason}</p>}
       {action}
     </div>
   );

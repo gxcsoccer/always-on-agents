@@ -45,6 +45,7 @@ import {
   type Step,
   type WorkRow,
   StatusBar,
+  TraceEmpty,
   TraceLayout,
   StatusMark,
   StatusWord,
@@ -589,6 +590,13 @@ function TraceExample() {
     </div>
   );
 }
+function TraceEmptyExample() {
+  return (
+    <div style={{ display: "flex", height: 200 }}>
+      <TraceEmpty bar={<><span className="trace-bar-title">详情</span><span className="trace-bar-fill" /><Button>复制链接</Button></>} text="这一轮没有可看的技术细节。" />
+    </div>
+  );
+}
 function DetailPanelExample() {
   const [open, setOpen] = useState(false);
   return (
@@ -674,7 +682,7 @@ const examples: { id: string; label: string; render: () => ReactNode }[] = [
   },
   { id: "panel", label: "设置面板", render: () => <SettingsSample /> },
   { id: "detail-panel", label: "详情栏", render: () => <DetailPanelExample /> },
-  { id: "trace-page", label: "链路页", render: () => <TraceExample /> },
+  { id: "trace-page", label: "链路页", render: () => <><TraceExample /><TraceEmptyExample /></> },
   { id: "dialog", label: "确认弹窗", render: () => <DialogExample /> },
   { id: "feedback", label: "横幅、菜单与提示", render: () => <FeedbackExample /> },
   {

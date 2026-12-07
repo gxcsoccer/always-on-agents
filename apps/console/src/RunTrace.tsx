@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import type { PanelStep, Stage } from "../../../src/run-panel";
 import { useWorkFeed } from "./WorkFeed";
-import { Action, Button, IconButton, StatusBar, StatusMark, StatusWord, TraceLayout, type TracePane } from "./ui";
+import { Action, Button, IconButton, StatusBar, StatusMark, StatusWord, TraceEmpty, TraceLayout, type TracePane } from "./ui";
 import { WorkbenchIcon } from "./components/WorkbenchIcon";
 import { runStatus, verdict, type RunPanel } from "./run-status";
 
@@ -149,7 +149,7 @@ export function RunTrace({ agent, turn, scope, back, onExpired }: {
   </>;
   if (error || unavailable || technicalError || !panel || !technical || !rows) {
     const text = unavailable ? "这一轮没有可看的技术细节。" : error || technicalError ? "暂时无法读取技术细节。" : "正在读取技术细节…";
-    return <TraceLayout bar={bar} headline={text} list={null} inspector={null} listLabel="链路" inspectorLabel="这一步" pane={pane} onPane={setPane} />;
+    return <TraceEmpty bar={bar} text={text} />;
   }
 
   const conclusion = verdict(panel);
