@@ -263,18 +263,19 @@ export class TurnRuns {
     if (id) this.db.exec("INSERT OR IGNORE INTO span_content_runs(run_id,turn_id,state) VALUES(?,?,'clear')",run,id);
   }
   /**
-   * Notes what this run's model is given rests on, before it is kept: each message taken up by a run whose turn is in
-   * the transcript from `from` (the message by the revision it came with, or as heard; the one it replied to, by the
-   * revision its words were had at; and each further up the chain it stands in), and the conversations those came in,
+   * Notes what this run's model is given rests on, before it is kept, from what the window given to it was made of
+   * (`given`): each message taken up by a run whose turn is in that window, and each message shown in it besides (one
+   * led back to, a topic's root) — the message by the revision it came with, or as heard; the one it replied to, by the
+   * revision its words were had at; and each further up the chain it stands in — and the conversations those came in,
    * whose background the run may read. Where the run read this place's history (`history`), all that was heard here.
-   * Noted at each model step, as the transcript grows; a source noted once stays as first noted.
+   * Noted at each model step, as the window moves; a source noted once stays as first noted.
    */
-  heard(run: string, session: string, from: number, history: boolean) {
+  heard(run: string, given: { runs: string[]; inbox: number[] }, history: boolean) {
     const id = this.from("run",run);
     if (!id) return;
-    const took = "inbox i WHERE i.kind='message' AND i.run_id IN (SELECT run_id FROM items WHERE session_id=? AND seq>=? AND is_user=1)";
+    const took = "inbox i WHERE i.kind='message' AND (i.run_id IN (SELECT value FROM json_each(?)) OR i.id IN (SELECT value FROM json_each(?)))";
     const add = (select: string) => this.db.exec(
-      `INSERT OR IGNORE INTO span_content_sources(turn_id,run_id,kind,key,revision,holder) ${select}`,id,run,session,from);
+      `INSERT OR IGNORE INTO span_content_sources(turn_id,run_id,kind,key,revision,holder) ${select}`,id,run,JSON.stringify(given.runs),JSON.stringify(given.inbox));
     // (The one replied to first: by the revision its words were had at, where that is known.)
     add(`SELECT ?,?,'mark',json_extract(i.data,'$.quoted_mark.subject'),CAST(COALESCE(json_extract(i.data,'$.quoted_mark.revision'),0) AS INTEGER),
       COALESCE(json_extract(i.data,'$.quoted_mark.holder'),'') FROM ${took} AND json_type(i.data,'$.quoted_mark.subject')='text'`);

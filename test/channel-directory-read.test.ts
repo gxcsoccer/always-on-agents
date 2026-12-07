@@ -811,7 +811,7 @@ it.runIf(env.RUN_OUTCOMES === "record")(
         db.exec("INSERT INTO inbox(source,source_id,kind,session_key,principal,received_at,run_id,data) VALUES('feishu',?,'message','k0','{}',0,'run-0',?)", "o" + n, JSON.stringify({ subject: "feishu:o" + n, revision: 1, holder: "h" }));
         db.exec("INSERT INTO revisions(subject,revision,deleted,holder) VALUES(?,1,0,'h')", "feishu:o" + n);
       }
-      new TurnRuns(db).heard("run-1", "s1", 1, false);
+      new TurnRuns(db).heard("run-1", { runs: ["run-1"], inbox: [] }, false);
       expect(db.exec("SELECT kind,key,revision,holder FROM span_content_sources WHERE run_id='run-1' ORDER BY kind,key").toArray()).toEqual([
         { kind: "mark", key: "feishu:m1", revision: 1, holder: "h1" },
         { kind: "mark", key: "feishu:message:g", revision: 0, holder: "as-heard" },
@@ -845,7 +845,7 @@ it.runIf(env.RUN_OUTCOMES === "record")(
       expect((await piece("input")).status).toBe(200);
     }
     // A run that read this place's history rests on all that was heard here.
-    await runInDurableObject(brain, (_i, s) => new TurnRuns(s.storage.sql).heard("run-1", "s1", 1, true));
+    await runInDurableObject(brain, (_i, s) => new TurnRuns(s.storage.sql).heard("run-1", { runs: ["run-1"], inbox: [] }, true));
     expect(await (await piece("input")).json()).toEqual({ withheld: "recalled" });
     await runInDurableObject(brain, (_i, s) => {
       s.storage.sql.exec("DELETE FROM span_content_sources WHERE kind='history'");

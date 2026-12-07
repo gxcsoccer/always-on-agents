@@ -1,4 +1,5 @@
 import type { Worker } from "../src/workers";
+import { TurnRuns } from "../src/brain/turn-runs";
 import { runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -1291,6 +1292,51 @@ describe("the run loop, by itself", () => {
         // (As it is given: who wrote it, their words, and that nothing was answered to it.)
         expect(shown.replace(/\\+"/g, '"')).toMatch(/"by":"[^"]+","message":"Which build failed\?","delivered_answers":\[\]/);
       }, "chat:oc_1");
+    });
+
+    // What a step's kept content is shown against (see TurnRuns.heard): what the window given to the model was made of.
+    /** A run with a turn of its own on record, as one started by a message is. */
+    const traced = (b: ReturnType<typeof bench>, run: string) => {
+      const turns = ((b.store as { turns?: TurnRuns }).turns ??= new TurnRuns(b.store.sql));
+      const turn = turns.admit("test", crypto.randomUUID(), { kind: "chat", entry: { kind: "web", id: "p" } } as never, Date.now(), "deciding");
+      turns.link("run", run, turn);
+    };
+    const sourcesOf = (b: ReturnType<typeof bench>, run: string) =>
+      b.store.sql.exec<{ kind: string; key: string }>("SELECT kind, key FROM span_content_sources WHERE run_id = ? ORDER BY kind, key", run).toArray().map((row) => `${row.kind}:${row.key}`);
+
+    it.runIf(env.RUN_OUTCOMES === "record")("notes a topic's root as a source of the model input it is shown in", async () => {
+      await within(async (b) => {
+        const address = { connector: "feishu", address: { chat_id: "oc_1", app_id: "app" } };
+        b.event("Which build failed?", { source_id: "root", session_key: "chat", reply_to: JSON.stringify(address), data: { group: true, origin: ORIGIN } });
+        await b.go();
+        b.event("Any news?", { source_id: "follow", session_key: "thread:t9", data: { group: true, origin: ORIGIN, thread_origin: { subject: "feishu:message:root", session: "chat", target: address } }, reply_to: JSON.stringify({ connector: "feishu", address: { ...address.address, thread_id: "t9", thread: "1" } }) });
+        const id = (await b.runner.next())!;
+        traced(b, id);
+        await b.runner.execute(id);
+        expect(JSON.stringify(b.asked.at(-1)!.input)).toContain("Which build failed?");
+        expect(sourcesOf(b, id)).toEqual(expect.arrayContaining(["mark:feishu:message:follow", "mark:feishu:message:root", "place:chat", "place:thread:t9"]));
+      }, "chat:oc_1");
+    });
+
+    it.runIf(env.RUN_OUTCOMES === "record")("does not note a message that fell out of the model's window", async () => {
+      await within(async (b) => {
+        for (let n = 0; n < 45; n++) {
+          b.event("message " + n, { source_id: "m" + n });
+          await b.go();
+        }
+        b.event("the last one", { source_id: "last" });
+        const id = (await b.runner.next())!;
+        traced(b, id);
+        await b.runner.execute(id);
+        const input = JSON.stringify(b.asked.at(-1)!.input);
+        expect(input).not.toContain('message 0"');
+        const noted = sourcesOf(b, id);
+        expect(noted).toContain("mark:feishu:message:last");
+        expect(noted).not.toContain("mark:feishu:message:m0");
+        // What is in the window is noted, and only that.
+        const shownTurns = [...input.matchAll(/message (\d+)/g)].map((each) => "mark:feishu:message:m" + each[1]);
+        expect(noted.filter((each) => /:m\d+$/.test(each)).sort()).toEqual([...new Set(shownTurns)].sort());
+      });
     });
 
     it("uses only the main-chat root and its delivered replies as topic background", async () => {

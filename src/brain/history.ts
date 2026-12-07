@@ -37,7 +37,7 @@ export function readsHistory(scope: Scope, sessionKey: string): boolean {
 
 /** The root of a topic is background, never evidence for an action. Resolve it from
  * confirmed messages at model-input time so withdrawal and delivery scope still apply. */
-export function threadBackground(store: BrainStore, event: InboxRow, stillStands: (row: InboxRow) => boolean): string | undefined {
+export function threadBackground(store: BrainStore, event: InboxRow, stillStands: (row: InboxRow) => boolean, shown?: (parent: InboxRow) => void): string | undefined {
   const { thread_origin: origin, origin: received } = JSON.parse(event.data ?? "{}");
   const prefix = `${event.source}:message:`;
   if (!origin || typeof origin.subject !== "string" || !origin.subject.startsWith(prefix) || origin.session === event.session_key) return;
@@ -78,6 +78,7 @@ export function threadBackground(store: BrainStore, event: InboxRow, stillStands
     remaining -= excerpt.length;
     return excerpt;
   });
+  shown?.(parent);
   return context({ by: author.id, message: parent.text.slice(0, MAX_HISTORY_TEXT), delivered_answers: excerpts, ...(earlierAnswersOmitted ? { earlier_answers_omitted: true } : {}) });
 }
 
