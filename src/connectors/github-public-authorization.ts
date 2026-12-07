@@ -5,6 +5,7 @@ import { openForVisit, sealForVisit } from "./link-token";
 import { publicAuthEnabled } from "../public-authorization";
 
 export const githubPublicAuthorization = {
+  service: "GitHub",
   accepts(wait: Continuation) {
     const auth = /^github\|auth\|([0-9a-f]{64})\|([\w-]{20,100})$/.exec(wait.condition);
     return !!auth && !JSON.parse(wait.events).githubOperation && wait.subject === auth[1] && wait.interaction === `github.${auth[1]}.${auth[2]}`;

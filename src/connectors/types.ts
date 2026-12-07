@@ -790,7 +790,7 @@ export class DeliveryVoid extends Error {
 export type Standing = { revision: number; holder: string; deleted: boolean; edited: boolean };
 
 export interface OutboundMessage {
-  publicAuthorization?: {asker:string; url:string};
+  publicAuthorization?: {asker:string; service:string; url:string};
   /** A GitHub outbox delivery calls this after its network checks, immediately before each accepted send attempt. */
   claimGithubDelivery?: () => Promise<void>;
   id: number;

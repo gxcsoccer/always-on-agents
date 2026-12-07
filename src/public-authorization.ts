@@ -6,7 +6,6 @@ export interface PublicAttempt {
   chatName: string;
   digest?: string;
   active?: boolean;
-  matched?: string;
   claim?: string;
 }
 
@@ -16,7 +15,7 @@ export const publicAuthWords = {
   success: "已授权，继续处理中。",
   cancelled: "已授权；这个请求已按你的要求取消。",
   revoked: "授权已被撤销，这个请求没有继续。需要的话请重新问我。",
-  stopped: "授权已撤销，后续需要 GitHub 的步骤已停止。",
+  stopped: (service: string) => `授权已撤销，后续需要 ${service} 的步骤已停止。`,
   other: "这个验证码只能由 @提问人 发出。",
   refused: "需要你先授权，但授权入口没能发给你。请稍后再问一次，或联系管理员。",
   outside: "需要你先授权，但你还不在这个助手的可用范围内，我没法把授权入口发给你。请联系管理员把你加入可用范围。",
@@ -51,21 +50,12 @@ export async function unusedPublicCode(
   }
 }
 
-/** Only a unique, unexpired candidate for this card can be reserved. Retained duplicates fail closed. */
-export function matchPublicCode(pending: Pending[], entry: string, hash: string, event: string, now: number) {
+/** Matching is read-only. Brain owns the current attempt and decides whether this result can become a claim. */
+export function matchPublicCode(pending: Pending[], entry: string, hash: string, now: number) {
   const matches = pending.filter((p) => p.public?.digest === hash && p.expires_at > now);
-  if (matches.length > 1) {
-    for (const p of pending)
-      if (p.public?.entry === entry && !p.public.claim) {
-        p.public.active = false;
-        delete p.public.matched;
-      }
-    return;
-  }
+  if (matches.length > 1) return "ambiguous" as const;
   const found = matches[0];
-  if (found?.public?.entry !== entry || !found.public.active || (found.public.matched && found.public.matched !== event)) return;
-  found.public.matched = event;
-  return found.nonce;
+  if (found?.public?.entry === entry && found.public.active) return { nonce: found.nonce, until: found.expires_at };
 }
 
 export function publicReturnCode(text: string, bot: string | undefined, mentions: { key?: string; id?: { open_id?: string } }[]): string | undefined {

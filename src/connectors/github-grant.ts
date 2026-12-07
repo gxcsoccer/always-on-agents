@@ -531,7 +531,7 @@ export class GithubGrant extends DurableObject<Env> {
     if (!same(stored.who, who)) throw new Error("this authorisation belongs to someone else");
     if (stored.generation !== generation || (stored.grant && this.#usable(stored.grant))) return "superseded";
     const now = Date.now();
-    stored.pending = stored.pending.filter((each) => (each.public?.matched && each.state === "taken") || each.expires_at + INVITATION_KEPT_MS > now);
+    stored.pending = stored.pending.filter((each) => (each.public?.active && each.state === "taken") || each.expires_at + INVITATION_KEPT_MS > now);
     // One for each request: the card says which it is for. The same call made again has the same one.
     let pending = stored.pending.find((each) => !each.state && each.redirect === redirect && each.expires_at - now > 3 * 60_000 && each.brain === what.brain && each.call === what.call);
     if (!pending) {
@@ -567,10 +567,16 @@ export class GithubGrant extends DurableObject<Env> {
     const source = stored?.pending.find((p) => p.nonce === parent && !p.public && !p.state);
     if (!stored || !source?.brain || !same(stored.who, who) || !personName || !chatName) return;
     const now = Date.now();
-    const expires_at = Math.min(until, source.expires_at, now + 600_000);
+    const expires_at = Math.min(until, now + INVITATION_TTL_MS);
     if (expires_at <= now) return;
-    stored.pending = stored.pending.filter((p) => !p.public || p.expires_at > now || (p.public.matched && p.state === "taken"));
-    if (stored.pending.filter((p) => p.public).length >= 96) return;
+    stored.pending = stored.pending.filter((p) => !p.public || p.expires_at > now || (p.public.active && p.state === "taken"));
+    if (stored.pending.filter((p) => p.public).length >= 96) {
+      // An anonymous preview may displace another unopened visit, never an issued code or a claim.
+      const disposable = stored.pending.find((p) => p.public && !p.state) ??
+        stored.pending.find((p) => p.public && !p.public.digest && !p.held);
+      if (!disposable) return;
+      stored.pending = stored.pending.filter((p) => p !== disposable);
+    }
     const nonce = random(32),
       verifier = random(48);
     stored.pending.push({ nonce, verifier, redirect: source.redirect, expires_at, public: { entry, brain: source.brain, personName, chatName } });
@@ -593,7 +599,7 @@ export class GithubGrant extends DurableObject<Env> {
     const before = (await this.#load())?.pending.find((p) => p.nonce === nonce)?.public;
     if (!before || (agree && !(await this.env.BRAIN.getByName(before.brain).publicAuthorizationOpen(before.entry)))) return;
     // Storage retries the transaction when another browser or a revocation changes the ledger.
-    return this.ctx.storage.transaction(async (tx) => {
+    const prepared = await this.ctx.storage.transaction(async (tx) => {
       const stored = await tx.get<Stored>("grant");
       const attempt = stored?.pending.find((p) => p.nonce === nonce);
       const info = attempt?.public;
@@ -613,20 +619,29 @@ export class GithubGrant extends DurableObject<Env> {
         await tx.put("grant", stored);
         return { declined: true } as const;
       }
-      const related = stored.pending.filter((p) => p.public?.entry === info.entry);
-      if (related.some((p) => p.public?.matched)) return;
       const allocated = await unusedPublicCode(stored.pending, (code) => this.#codeDigest(code), undefined, stored.retiredCodes);
       if (!allocated) return;
-      for (const old of related)
-        if (old.public?.active) {
-          old.public.active = false;
-          delete old.held;
-        }
       info.active = true;
       info.digest = allocated.hash;
       await tx.put("grant", stored);
       return { code: allocated.code } as const;
     });
+    if (!prepared || !("code" in prepared)) return prepared;
+    // Only Brain can select the new code or freeze the old one into a claim. Never retire the
+    // old credential while a previously committed claim may still need it after a restart.
+    const selected = await this.env.BRAIN.getByName(before.brain).selectPublicAuthorizationAttempt(before.entry, nonce);
+    const retire = selected ? selected.previous : nonce;
+    if (retire && (!selected || retire !== nonce)) {
+      await this.ctx.storage.transaction(async (tx) => {
+        const stored = await tx.get<Stored>("grant");
+        const old = stored?.pending.find((p) => p.nonce === retire && p.public?.entry === before.entry);
+        if (!stored || !old?.public || old.public.claim) return;
+        old.public.active = false;
+        delete old.held;
+        await tx.put("grant", stored);
+      });
+    }
+    if (selected) return prepared;
   }
 
   async #codeDigest(code: string) {
@@ -644,27 +659,22 @@ export class GithubGrant extends DurableObject<Env> {
         p.state = "refused";
         p.public.active = false;
         delete p.held;
-        delete p.public.matched;
       }
     await this.ctx.storage.put("grant", stored);
   }
 
-  async matchPublic(entry: string, generation: number, code: string, event: string) {
+  async matchPublic(entry: string, generation: number, code: string) {
     if (!publicAuthEnabled(this.env)) return;
     const digest = await this.#codeDigest(code);
     const stored = await this.#load();
     if (!stored || stored.generation !== generation) return;
-    const nonce = matchPublicCode(stored.pending, entry, digest, event, Date.now());
-    const attempt = nonce && stored.pending.find((p) => p.nonce === nonce);
-    await this.ctx.storage.put("grant", stored);
-    if (attempt) return { nonce: attempt.nonce, until: attempt.expires_at };
+    return matchPublicCode(stored.pending, entry, digest, Date.now());
   }
 
   async installPublic(
     entry: string,
     nonce: string,
     generation: number,
-    event: string,
     claim: string,
   ): Promise<"installed" | "another" | "revoked" | "installed_then_revoked" | "obsolete"> {
     const execute = async () => {
@@ -676,7 +686,7 @@ export class GithubGrant extends DurableObject<Env> {
       if (previous) return receipt.result;
       const attempt = current.pending.find((p) => p.nonce === nonce);
       const info = attempt?.public;
-      if (!attempt?.held || !info || info.entry !== entry || !info.active || info.matched !== event || (info.claim && info.claim !== claim))
+      if (!attempt?.held || !info || info.entry !== entry || !info.active || (info.claim && info.claim !== claim))
         return "obsolete" as const;
       info.claim = claim;
       await this.ctx.storage.put("grant", current);

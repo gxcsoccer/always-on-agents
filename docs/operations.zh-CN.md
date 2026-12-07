@@ -4,7 +4,7 @@
 
 ## 部署
 
-`PUBLIC_AUTH_CARD` 默认是 `off`。在测试应用完成[普通群和话题的公开授权卡验收](design/auth-card-placement.zh-CN.md)后，可设为 `on` 启用 GitHub 个人授权的公开入口。切回 `off` 会停止新卡片和新授权尝试，已认领的请求会结算。
+`PUBLIC_AUTH_CARD` 默认是 `off`。在测试应用完成[普通群和话题的公开授权卡验收](design/auth-card-placement.zh-CN.md)后，可设为 `on` 启用 GitHub 个人授权的公开入口。切回 `off` 会停止新卡片和新授权尝试，已认领的请求会结算。已关闭卡片的新回复照常进入对话。请求认领前发生重启，提问人可以重发验证码或重新授权。
 
 已有 Worker 需要逐步切换开关时，按 [GitHub 声明和团队工作流上线手册](deploy/connector-workflow-rollout.zh-CN.md)操作、验收和回退。
 

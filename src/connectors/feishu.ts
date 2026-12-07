@@ -25,7 +25,7 @@ import { receiveIdentityCommand } from "../person-links/feishu";
 import { linkCodes, parseLinkCommand } from "../person-links/flow-types";
 import { type InboundEvent, type Scope, type Target, privateSessionKey, scopeName } from "../events";
 import { AMBIENT_GOAL_MAX, type FeishuApp, registry } from "../registry";
-import { publicReturnCode } from "../public-authorization";
+import { publicAuthEnabled, publicReturnCode } from "../public-authorization";
 import { API, chatFactsFor, hex, personInChat, tenantAccessToken, forgetTenantAccessToken } from "./feishu-api";
 export { type ChatFacts, chatFacts } from "./feishu-api";
 import { type DocumentRef, authorisationHolds, documentOf, documentsIn, handleOauthCallback, invitationFor, linksIn, readDocument } from "./feishu-docs";
@@ -374,7 +374,7 @@ export async function receiveFeishu(env: Env, app: FeishuApp, body: any, defer?:
       let words: unknown;
       try { words = JSON.parse(msg.content).text; } catch {}
       if (typeof words === "string" && (msg.mentions ?? []).every((m: any) => m.id?.open_id === app.bot_open_id)) {
-        if (kind === "chat" && body.header.app_id === app.app_id && typeof msg.parent_id === "string") {
+        if (publicAuthEnabled(env) && kind === "chat" && body.header.app_id === app.app_id && typeof msg.parent_id === "string") {
           const code = publicReturnCode(words, app.bot_open_id ?? undefined, msg.mentions ?? []);
           if (code && await brain.returnPublicAuthorizationCode({code,tenant:app.tenant,app:app.app_id,org,person,chat:msg.chat_id,session,
             parent:"feishu:message:" + msg.parent_id,root:msg.root_id ? "feishu:message:" + msg.root_id : undefined,event:msg.message_id})) return {accepted:true};
@@ -1230,7 +1230,7 @@ export async function deliverFeishu(env: Env, scope: Scope, target: Target, mess
  * text (another way to the same end, for whoever the buttons are not for). Never two buttons that
  * do the same.
  */
-export function publicAuthorizationCard(card: { asker: string; url: string }) {
+export function publicAuthorizationCard(card: { asker: string; service: string; url: string }) {
   if (!/^[\w-]{1,100}$/.test(card.asker) || card.asker.toLowerCase() === "all") throw new DeliveryVoid("invalid addressee");
   const mention = '<at id="' + card.asker + '"></at>';
   return {
@@ -1239,7 +1239,7 @@ export function publicAuthorizationCard(card: { asker: string; url: string }) {
         tag: "div",
         text: {
           tag: "lark_md",
-          content: `${mention} 需要先授权 GitHub，我才能继续。授权后网页会给你一个 6 位数字，回复这张卡片并 @我 发出来就完成了。只有 ${mention} 本人发出才有效。`,
+          content: `${mention} 需要先授权 ${card.service}，我才能继续。授权后网页会给你一个 6 位数字，回复这张卡片并 @我 发出来就完成了。只有 ${mention} 本人发出才有效。`,
         },
       },
       { tag: "action", actions: [{ tag: "button", type: "primary", text: { tag: "plain_text", content: "去授权" }, url: card.url }] },

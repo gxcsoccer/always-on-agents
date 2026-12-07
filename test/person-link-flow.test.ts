@@ -32,6 +32,19 @@ it("has no link storage, RPC, or mutation when the agent is outside the flag", a
   expect(offDirectory).not.toHaveBeenCalled();
   expect(await dbRows("SELECT name FROM sqlite_master WHERE name LIKE 'person_link%'")).toEqual([]);
 });
+it("continues to accept the original private identity link when public authorization cards are enabled", async () => {
+  const flag = env.PUBLIC_AUTH_CARD;
+  Object.assign(env, { PUBLIC_AUTH_CARD: "on" });
+  try {
+    const { web, dm, base, issue } = await setup("identity-pilot");
+    const a = await issue(web.cookie);
+    await dm("/link " + a.code);
+    await runDurableObjectAlarm(reg());
+    await dm("/link confirm " + a.attempt);
+    expect((await request(base() + "/confirm", { attempt: a.attempt }, web.cookie)).status).toBe(200);
+    expect(await (await request(base(), undefined, web.cookie)).json()).toMatchObject({ link: { state: "linked" } });
+  } finally { Object.assign(env, { PUBLIC_AUTH_CARD: flag }); }
+});
 it("links through the signed DM before browser confirmation, keeps the workflow private and fences a stale unlink", async () => {
   const { web, dm, sends, directory, who, peer, base, issue, tenant } = await setup("identity-pilot"),
     w = web.cookie;

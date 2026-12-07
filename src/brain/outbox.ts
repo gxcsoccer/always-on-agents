@@ -120,6 +120,7 @@ const MAX_UNASKED = 8;
 
 /** What the outbox needs from the Brain it is part of. */
 export interface OutboxHost {
+  publicAuthorizationEnabled(): boolean;
   /** Hands a message to the channel it is addressed to. Throws as a connector's `deliver` does. */
   deliver(target: Target, message: OutboundMessage): Promise<Receipt | void>;
   /** Whether this run has been given text from outside by a connector's tool. */
@@ -706,11 +707,13 @@ export class Outbox implements Wakes {
       // Given up on: where the system has a horizon for repeats and an attempt may have arrived,
       // that is what is recorded, not that it failed. Approval questions keep their own reckoning.
       const gaveUp = uncertain && window !== undefined ? "unverified" : "dead";
+      const publicInvitation = dead && row.interaction && this.#b.publicAuthorizationEnabled();
       this.#s.transaction(() => {
-        const privateRefusal = dead && !uncertain && row.interaction && target.connector === "feishu" && err instanceof DeliveryRejected && !gone;
+        const privateRefusal = publicInvitation && !uncertain && target.connector === "feishu" && err instanceof DeliveryRejected && !gone;
         this.#s.sql.exec("UPDATE outbox SET status = ?, attempts = ?, next_at = ?, error = ?, uncertain = ?, public_refusal = ? WHERE id = ? AND status = ?", dead ? gaveUp : status, attempts, nextAt, why, uncertain ? 1 : 0, privateRefusal ? (err.reason === "unavailable" ? "outside" : "refused") : null, row.id, status);
+        // Keep the fallback decision with its delivery evidence across a restart.
+        if (publicInvitation) this.#b.requests.shown(row, gaveUp === "dead" ? "failed" : "unknown");
         // (The system's words of a watched repository given up on: what they were to tell is settled in this same step.)
-        if (dead && row.interaction) this.#b.requests.shown(row, gaveUp === "dead" ? "failed" : "unknown");
         if (dead && String(row.idem).startsWith("public-auth:")) this.#b.requests.publicCardFailed(String(row.idem).slice(12), !uncertain && err instanceof DeliveryRejected, err instanceof DeliveryRejected && err.reason === "unavailable");
         if (dead && isWatchWords(row.idem)) this.#b.watchFailed(row, gone ? "gone" : gaveUp);
         // (A reminder's notice given up on: never delivered, to be asked again.)
@@ -720,6 +723,7 @@ export class Outbox implements Wakes {
       if (dead && row.continuation) this.#b.requests.endRequest(row.continuation, gaveUp === "dead" ? "failed" : "unverified", "its answer could not be delivered");
       // A way in given up on: where it was put somewhere else than the request was made, that place is told it did not get there.
       if (dead) this.#s.turns?.delivery(row,!uncertain && err instanceof DeliveryRejected ? "refused" : "unconfirmed",Date.now());
+      if (dead && row.interaction && !publicInvitation) this.#b.requests.shown(row, gaveUp === "dead" ? "failed" : "unknown");
       if (gone) {
         // (Kept, with nothing of the answer: whoever may ask how the thing stands is told that an answer to it was lost.)
         if (row.run_id) this.#s.sql.exec("INSERT OR IGNORE INTO answers_lost (run_id, at) VALUES (?, ?)", row.run_id, Date.now());

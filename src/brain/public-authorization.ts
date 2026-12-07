@@ -9,6 +9,7 @@ import type { Continuation, RequestsHost } from "./requests";
 type InstallResult = "installed" | "another" | "revoked" | "installed_then_revoked" | "obsolete";
 
 export interface PublicAuthProvider {
+  readonly service: string;
   accepts(wait: Continuation): boolean;
   configured(env: Env): boolean;
   link(env: Env, brain: string, entry: string): Promise<string>;
@@ -23,8 +24,8 @@ export interface PublicAuthProvider {
     env: Env,
     owner: string,
   ): {
-    matchPublic(entry: string, generation: number, code: string, event: string): Promise<{ nonce: string; until: number } | undefined>;
-    installPublic(entry: string, nonce: string, generation: number, event: string, claim: string): Promise<InstallResult>;
+    matchPublic(entry: string, generation: number, code: string): Promise<{ nonce: string; until: number } | "ambiguous" | undefined>;
+    installPublic(entry: string, nonce: string, generation: number, claim: string): Promise<InstallResult>;
     publicGeneration(generation: number): Promise<boolean>;
     closePublic(entry: string): Promise<void>;
   };
@@ -55,22 +56,28 @@ interface Card extends Continuation {
   errors: number;
   claim: string | null;
   attempt: string | null;
-  matched: string | null;
   cancel_after: number;
   installed: number;
 }
 
 const cards = `SELECT c.*, p.interaction AS cardInteraction, p.entry, p.app, p.org, p.receipt, p.url, p.errors, p.claim, p.attempt,
-  p.matched, p.cancel_after, p.installed, s.session_key AS session
+  p.cancel_after, p.installed, s.session_key AS session
   FROM public_auth_cards p JOIN continuations c ON c.id=p.request
   JOIN sessions s ON s.id=c.session_id`;
 
 export class PublicAuthorization {
+  // Cache both verified labels and misses. Concurrent link previews share the same Feishu lookup.
+  private readonly names = new Map<string, { until: number; result: ReturnType<typeof feishuPublicNames> }>();
+
   constructor(
     private store: BrainStore,
     private host: RequestsHost,
     private provider: PublicAuthProvider,
   ) {}
+
+  get service() {
+    return this.provider.service;
+  }
 
   /** Called only for the unambiguous original message of a still-waiting private invitation. */
   offer(wait: Continuation, basis: InboxRow[]): boolean {
@@ -128,7 +135,7 @@ export class PublicAuthorization {
       org,
     );
     if (created.length)
-      this.host.enqueueMessage("public-auth:" + entry, wait.session_id, null, "需要先授权 GitHub，我才能继续。", undefined, undefined, { target: wait.target });
+      this.host.enqueueMessage("public-auth:" + entry, wait.session_id, null, `需要先授权 ${this.service}，我才能继续。`, undefined, undefined, { target: wait.target });
     return true;
   }
 
@@ -154,7 +161,7 @@ export class PublicAuthorization {
   async delivery(entry: string, target: Target) {
     const card = this.card(entry);
     if (!this.active(card) || card.receipt || card.target !== JSON.stringify(target)) return;
-    if (card.url) return { asker: card.person, url: card.url };
+    if (card.url) return { asker: card.person, service: this.service, url: card.url };
     const link = await this.provider.link(this.host.env, this.store.scopeName(), entry);
     if (!this.active(this.card(entry))) return;
     const [saved] = this.store.rows<{ url: string }>(
@@ -162,7 +169,7 @@ export class PublicAuthorization {
       link,
       entry,
     );
-    if (saved) return { asker: card.person, url: saved.url };
+    if (saved) return { asker: card.person, service: this.service, url: saved.url };
   }
 
   isOpen(entry: string) {
@@ -170,12 +177,27 @@ export class PublicAuthorization {
     return !!card?.receipt && this.active(card);
   }
 
+  /** A new consent and a chat claim are ordered by this object's synchronous storage. */
+  selectAttempt(entry: string, nonce: string) {
+    const card = this.card(entry);
+    if (!this.active(card) || !card.receipt) return;
+    this.store.sql.exec("UPDATE public_auth_cards SET attempt=? WHERE entry=?", nonce, entry);
+    return { previous: card.attempt };
+  }
+
   async open(entry: string) {
     const card = this.card(entry),
       scope = this.store.scope();
     if (!this.active(card) || !card.receipt || scope.kind !== "chat") return;
     const who = { tenant: scope.tenant, chat_app_id: card.app, tenant_key: card.org, open_id: card.person };
-    const names = await feishuPublicNames(this.host.env, card.app, scope.id, card.org, card.person);
+    const key = JSON.stringify([card.app, scope.id, card.org, card.person]);
+    let cached = this.names.get(key);
+    if (!cached || cached.until <= Date.now()) {
+      if (this.names.size >= 32) this.names.delete(this.names.keys().next().value!);
+      cached = { until: Date.now() + 30_000, result: feishuPublicNames(this.host.env, card.app, scope.id, card.org, card.person) };
+      this.names.set(key, cached);
+    }
+    const names = await cached.result;
     if (!names || !this.active(this.card(entry))) return;
     return this.provider.visit(this.host.env, card, entry, who, names);
   }
@@ -183,39 +205,42 @@ export class PublicAuthorization {
   private notice(card: Card, key: string, text: string) {
     this.host.enqueueMessage("public-auth-notice:" + card.entry + ":" + key, card.session_id, null, text, undefined, undefined, {
       target: card.target,
-      ...(text === words.other ? { mention: () => [card.person], names: () => ({ [card.person]: "@提问人" }) } : {}),
+      ...(text === words.other ? { authored: true, mention: () => [card.person], names: () => ({ [card.person]: "@提问人" }) } : {}),
     });
   }
 
   async receive(reply: CodeReply, end: (id: string, why: string) => void) {
     const scope = this.store.scope();
-    if (scope.kind !== "chat" || scope.id !== reply.chat || !/^[0-9]{6}$/.test(reply.code)) return false;
+    if (!publicAuthEnabled(this.host.env) || scope.kind !== "chat" || scope.id !== reply.chat || !/^[0-9]{6}$/.test(reply.code)) return false;
     const card = this.store.rows<Card>(cards + " WHERE p.receipt=?", reply.parent)[0];
     if (!card || (card.session !== reply.session && !(card.session === "chat" && reply.root === reply.parent))) return false;
+    // A redelivery already consumed here must never reappear as a new chat message.
+    if (this.store.rows("SELECT 1 FROM public_auth_returns WHERE entry=? AND event=?", card.entry, reply.event).length) return true;
+    if (!this.active(card)) return false;
     if (scope.tenant !== reply.tenant || card.app !== reply.app || card.org !== reply.org || card.person !== reply.person) {
       this.notice(card, reply.event, words.other);
       return true;
     }
-    if (this.store.rows("SELECT 1 FROM public_auth_returns WHERE entry=? AND event=?", card.entry, reply.event).length) return true;
-    if (!this.active(card)) {
-      if (!card.claim && card.errors < 5) this.notice(card, reply.event, words.invalid);
-      return true;
-    }
-    const attempt = await this.provider.credential(this.host.env, card.subject).matchPublic(card.entry, card.generation, reply.code, reply.event);
-    this.store.transaction(() => {
-      if (!this.active(this.card(card.entry))) return;
-      if (!this.store.rows("INSERT OR IGNORE INTO public_auth_returns(entry,event) VALUES(?,?) RETURNING event", card.entry, reply.event).length) return;
-      if (!attempt || attempt.until <= Date.now()) {
+    const attempt = await this.provider.credential(this.host.env, card.subject).matchPublic(card.entry, card.generation, reply.code);
+    return this.store.transaction(() => {
+      const current = this.card(card.entry);
+      if (!this.active(current))
+        return this.store.rows("SELECT 1 FROM public_auth_returns WHERE entry=? AND event=?", card.entry, reply.event).length > 0;
+      if (!this.store.rows("INSERT OR IGNORE INTO public_auth_returns(entry,event) VALUES(?,?) RETURNING event", card.entry, reply.event).length) return true;
+      // A concurrent newer consent wins even if this read of the old code arrived first.
+      if (!attempt || attempt === "ambiguous" || current.attempt !== attempt.nonce || attempt.until <= Date.now()) {
+        if (attempt === "ambiguous" && current.attempt === card.attempt)
+          this.store.sql.exec("UPDATE public_auth_cards SET attempt=NULL WHERE entry=?", card.entry);
         const [row] = this.store.rows<{ errors: number }>("UPDATE public_auth_cards SET errors=errors+1 WHERE entry=? RETURNING errors", card.entry);
         this.notice(card, reply.event, row.errors >= 5 ? words.exhausted : words.invalid);
         if (row.errors >= 5) end(card.id, "public authorization code limit reached");
-        return;
+        return true;
       }
       const claim = crypto.randomUUID();
       this.store.sql.exec("UPDATE continuations SET status='granting' WHERE id=? AND status='waiting'", card.id);
-      this.store.sql.exec("UPDATE public_auth_cards SET claim=?,attempt=?,matched=?,retry_at=0 WHERE entry=?", claim, attempt.nonce, reply.event, card.entry);
+      this.store.sql.exec("UPDATE public_auth_cards SET claim=?,matched=?,retry_at=0 WHERE entry=?", claim, reply.event, card.entry);
+      return true;
     });
-    return true;
   }
 
   close(request: string) {
@@ -242,7 +267,7 @@ export class PublicAuthorization {
       const provider = this.provider.credential(this.host.env, card.subject);
       this.store.sql.exec("UPDATE public_auth_cards SET retry_at=? WHERE entry=?", Date.now() + 5000, card.entry);
       try {
-        const installed = await provider.installPublic(card.entry, card.attempt!, card.generation, card.matched!, card.claim!);
+        const installed = await provider.installPublic(card.entry, card.attempt!, card.generation, card.claim!);
         const valid = installed === "installed" && (await provider.publicGeneration(card.generation));
         this.store.transaction(() => {
           const current = this.card(card.entry);
@@ -253,7 +278,7 @@ export class PublicAuthorization {
               ? words.cancelled
               : words.success
             : installed === "another"
-              ? "这个 GitHub 账号已绑定给其他成员，或你已绑定了另一个账号。这个请求没有继续。"
+              ? `这个 ${this.service} 账号已绑定给其他成员，或你已绑定了另一个账号。这个请求没有继续。`
               : installed === "obsolete"
                 ? words.invalid
                 : words.revoked;

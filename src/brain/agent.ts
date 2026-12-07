@@ -1,3 +1,4 @@
+import { publicAuthEnabled } from "../public-authorization";
 import { stopConsoleTimer, consoleTimer, timerDependants, requestTimerPrompt, resumeTimer, type TimerResumeInput } from "./console-timer";
 import { consoleTimerBatch, timerCandidates, type TimerCandidate } from "./console-timer-list";
 import { projectBindings, type BindingKey } from "./directory-bindings";
@@ -326,6 +327,7 @@ export class BrainAgent extends DurableObject<Env> {
       },
     });
     this.#outbox = new Outbox(this.#store, {
+      publicAuthorizationEnabled: () => publicAuthEnabled(this.env),
       deliver: async (target, message) => {
         if (message.idem.startsWith("public-auth:")) {
           const card = await this.#requests.publicAuth.delivery(message.idem.slice(12),target);
@@ -1248,6 +1250,10 @@ export class BrainAgent extends DurableObject<Env> {
 
   publicAuthorizationOpen(entry: string) {
     return this.#requests.publicAuth.isOpen(entry);
+  }
+
+  selectPublicAuthorizationAttempt(entry: string, nonce: string) {
+    return this.#requests.publicAuth.selectAttempt(entry, nonce);
   }
 
   openPublicAuthorization(entry: string) {

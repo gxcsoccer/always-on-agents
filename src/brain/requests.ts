@@ -775,7 +775,7 @@ export class Requests implements Wakes {
     if (connector === "feishu" && event.startsWith("dropped:")) {
       const resumed = this.#s.rows<Continuation & {entry:string}>(`SELECT c.*,p.entry FROM continuations c JOIN public_auth_cards p ON p.request=c.id AND p.interaction=c.interaction WHERE c.subject=? AND c.status IN ('resuming','answering') AND p.installed=1`,subject);
       for (const card of resumed) if (!await this.publicAuth.generationStands(card)) {
-        this.#b.enqueueMessage("public-auth-notice:" + card.entry + ":revoked",card.session_id,null,publicAuthWords.stopped,undefined,undefined,{target:card.target});
+        this.#b.enqueueMessage("public-auth-notice:" + card.entry + ":revoked",card.session_id,null,publicAuthWords.stopped(this.publicAuth.service),undefined,undefined,{target:card.target});
         await this.#b.wakeBy(Date.now());
       }
     }
@@ -1043,11 +1043,11 @@ export class Requests implements Wakes {
   /** Ends a request, once. What ended it is kept; nothing ended is ever reopened. */
   endRequest(id: string, status: "done" | "failed" | "cancelled" | "expired" | "void" | "unverified", why: string): void {
     if (status === "cancelled" && this.#s.rows("UPDATE public_auth_cards SET cancel_after=1 WHERE request=? AND claim IS NOT NULL AND retry_at IS NOT NULL RETURNING entry",id).length) return;
-    const shown = this.#s.rows<{ interaction: string }>("SELECT interaction FROM continuations WHERE id = ?", id)[0]?.interaction;
+    const before = this.#s.rows<{ interaction: string; status: string }>("SELECT interaction,status FROM continuations WHERE id = ?", id)[0];
     const ended = this.#s.rows("UPDATE continuations SET status = ?, ended_at = ?, why = ? WHERE id = ? AND status IN ('waiting', 'resuming', 'answering') RETURNING id", status, Date.now(), why, id);
     if (ended.length && status === "expired") this.#s.turns?.decide(this.#s.turns.from("request",id),"expired","wait_deadline");
     if (ended.length && ["void","failed","cancelled","unverified"].includes(status)) this.#s.turns?.childClosed("request",id);
-    if (ended.length && status === "cancelled") {
+    if (ended.length && status === "cancelled" && before?.status === "waiting") {
       const card = this.#s.rows<{entry:string; session_id:string; target:string}>(
         "SELECT p.entry,c.session_id,c.target FROM public_auth_cards p JOIN continuations c ON p.request=c.id AND p.interaction=c.interaction WHERE p.request=? AND p.installed=1", id,
       )[0];
@@ -1059,7 +1059,7 @@ export class Requests implements Wakes {
     // where that is about the work itself: called off, out of time, no longer standing. That its
     // answer was sent, or could not be, says nothing of what the worker made of it: not known.
     if (ended.length > 0) this.#work(id, status === "cancelled" || status === "expired" || status === "void" ? status : "unknown");
-    if (ended.length > 0 && shown) this.#wayInOver(shown);
+    if (ended.length > 0 && before?.interaction) this.#wayInOver(before.interaction);
   }
 
   /**
