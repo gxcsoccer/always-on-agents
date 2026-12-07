@@ -102,7 +102,7 @@ export function RunTrace({ agent, turn, scope, back, onExpired }: {
   const url = "agents/" + encodeURIComponent(agent) + "/runs/" + encodeURIComponent(turn) + "?scope=" + encodeURIComponent(scope);
   const { data: panel, error, status } = useWorkFeed<RunPanel>(url, onExpired);
   const ref = panel?.technical_detail?.ref;
-  const { data: technical, error: technicalError } = useWorkFeed<Technical>(ref ? technicalPath(ref) : null, onExpired);
+  const { data: technical, error: technicalError, refresh: refreshTechnical } = useWorkFeed<Technical>(ref ? technicalPath(ref) : null, onExpired);
   const [selected, select] = useState<string>();
   const [folded, fold] = useState(false);
   const [pane, setPane] = useState<TracePane>("list");
@@ -117,6 +117,8 @@ export function RunTrace({ agent, turn, scope, back, onExpired }: {
   const readingFrom = useRef(base);
   readingFrom.current = base;
   const live = useRef(true);
+  // Steps whose reads were refused, by address: a reply to a read sent before the refusal does not bring them back.
+  const refused = useRef(new Set<string>());
   useEffect(() => {
     live.current = true;
     return () => { live.current = false; };
@@ -128,6 +130,8 @@ export function RunTrace({ agent, turn, scope, back, onExpired }: {
     const setParts = (update: (old: Parts) => Parts) =>
       setStore((old) => ({ base: from, parts: update(old.base === from ? old.parts : {}) }));
     const key = partKey(span, part);
+    const gone = () => refused.current.has(from + "|" + span);
+    if (gone()) return;
     setParts((old) => {
       const prev = old[key];
       return { ...old, [key]: offset && prev?.status === "ready" ? { ...prev, reading: true } : { status: "loading" } };
@@ -135,9 +139,10 @@ export function RunTrace({ agent, turn, scope, back, onExpired }: {
     try {
       const piece = await api<{ text?: string; next?: number | null; total?: number; truncated?: boolean; withheld?: WithheldReason }>(
         from + "&span=" + encodeURIComponent(span) + "&part=" + part + "&offset=" + offset);
-      if (stale()) return;
+      if (stale() || gone()) return;
       const next = piece.next ?? null;
       setParts((old) => {
+        if (old[key]?.status === "gone") return old;
         if (piece.withheld) return { ...old, [key]: { status: "withheld", reason: piece.withheld } };
         const prev = old[key];
         const text = (offset && prev?.status === "ready" ? prev.text : "") + (piece.text ?? "");
@@ -149,8 +154,13 @@ export function RunTrace({ agent, turn, scope, back, onExpired }: {
       if (stale()) return;
       if (e instanceof ApiError && e.status === 401) return onExpired();
       // Refused, not failed: the step's words may no longer be shown here, so all of it that was read goes.
-      if (e instanceof ApiError && (e.status === 403 || e.status === 404))
-        return setParts((old) => ({ ...old, [partKey(span, "input")]: { status: "gone" }, [partKey(span, "output")]: { status: "gone" } }));
+      // The summary is read again at once, so other steps and the round's JSON follow now, and the card can give the reason.
+      if (e instanceof ApiError && (e.status === 403 || e.status === 404)) {
+        refused.current.add(from + "|" + span);
+        setParts((old) => ({ ...old, [partKey(span, "input")]: { status: "gone" }, [partKey(span, "output")]: { status: "gone" } }));
+        return refreshTechnical();
+      }
+      if (gone()) return;
       setParts((old) => {
         const prev = old[key];
         return { ...old, [key]: offset && prev?.status === "ready" ? { ...prev, reading: false } : { status: "error" } };

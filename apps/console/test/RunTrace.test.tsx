@@ -463,3 +463,67 @@ it("carries in the round's JSON only the parts the newest summary still offers",
     await done();
   }
 });
+
+it("reads the summary again at once when a read is refused, so the card gives the reason and other steps follow", async () => {
+  const args = JSON.stringify({ tool: "memory_list", arguments: "{}" }) + " ".repeat(199_000);
+  const both = [
+    step("m1", "思考", "model", 100, 6100, { detail: { model: "sample-model", input: { chars: request.length, truncated: false }, output: { chars: decision.length, truncated: false } } }),
+    step("t1", "查看记忆", "tool", 6200, 7000, { detail: { input: { chars: args.length, truncated: false } } }),
+  ];
+  const state: Record<string, unknown> = { panel: { ...contentPanel, steps: both }, technical: { ...contentTechnical, steps: both } };
+  let technicalReads = 0, refuse = false;
+  const counted = new Proxy(state, { get: (t, k) => { if (k === "technical") technicalReads++; return t[k as string]; } });
+  const { host, copied, done } = await render(counted, (url) => {
+    if (refuse) return Response.json({ error: "not_found" }, { status: 404 });
+    if (url.searchParams.get("span") === "t1") return { text: args.slice(0, 64_000), offset: 0, next: 64_000, total: args.length, truncated: false };
+    const text = pieces["m1:" + url.searchParams.get("part")];
+    return { text, offset: 0, next: null, total: text.length, truncated: false };
+  });
+  try {
+    await act(async () => {});
+    await act(async () => (host.querySelector('[data-trace-row="t1"]') as HTMLElement).click());
+    await act(async () => {});
+    const round = await copyRound(host, copied);
+    expect(round.steps.map((s: { content?: unknown }) => !!s.content)).toEqual([true, true]);
+    // Since then both steps were withheld; the next read is refused.
+    state.technical = { ...contentTechnical, steps: both.map((s) => ({ ...s, detail: { ...(s as unknown as { detail: object }).detail, withheld: "recalled" } })) };
+    refuse = true;
+    const before = technicalReads;
+    const more = [...host.querySelectorAll("button")].find((b) => b.textContent === "继续读取")!;
+    await act(async () => more.click());
+    await act(async () => {});
+    // Read again without waiting for the next poll: the card names the reason, and the other step's words go too.
+    expect(technicalReads).toBeGreaterThan(before);
+    expect(host.querySelector(".trace-withheld")?.textContent).toContain("用到的消息后来被撤回或改过");
+    expect((await copyRound(host, copied)).steps.map((s: { content?: unknown }) => !!s.content)).toEqual([false, false]);
+  } finally {
+    await done();
+  }
+});
+
+it("keeps a refused step refused when an earlier read answers late", async () => {
+  const body = JSON.stringify({ tool: "memory_list", arguments: "{}" }) + " ".repeat(99_000);
+  const tool = [step("t1", "查看记忆", "tool", 100, 900, { detail: { input: { chars: body.length, truncated: false }, output: { chars: 12, truncated: false } } })];
+  const asked: string[] = [];
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const { host, copied, done } = await render({ panel: { ...contentPanel, steps: tool }, technical: { ...contentTechnical, steps: tool } }, async (url) => {
+    const part = url.searchParams.get("part"), offset = Number(url.searchParams.get("offset"));
+    asked.push(part + "@" + offset);
+    if (part === "output") return Response.json({ error: "not_found" }, { status: 404 });
+    await gate;
+    return { text: body.slice(offset, offset + 64_000), offset, next: offset + 64_000 < body.length ? offset + 64_000 : null, total: body.length, truncated: false };
+  });
+  try {
+    await act(async () => {});
+    expect(host.querySelector(".trace-withheld")?.textContent).toContain("这一步的原文现在读不到了");
+    // The input's first piece arrives after the refusal: it is not shown, and no further piece is asked for.
+    await act(async () => { release(); await new Promise((resolve) => setTimeout(resolve, 10)); });
+    expect(host.querySelector(".trace-withheld")).not.toBeNull();
+    expect(host.querySelector(".trace-raw, .trace-call")).toBeNull();
+    expect(asked.filter((a) => a.startsWith("input"))).toEqual(["input@0"]);
+    expect((await copyRound(host, copied)).steps[0].content).toBeUndefined();
+  } finally {
+    await done();
+  }
+});
