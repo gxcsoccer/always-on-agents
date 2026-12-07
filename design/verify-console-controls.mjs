@@ -348,6 +348,15 @@ async function walk(origin, captures, baseline, names) {
       }, selector);
       assert(metrics.fits && metrics.lines >= (width === 390 ? 2 : 1),
         "Detail title clipped at " + width + " on " + route + ": " + JSON.stringify(metrics));
+      if (route === "?place=header-group" && width >= 901) {
+        const clearance = await page.evaluate(() => {
+          const bar = document.querySelector(".workspace-toolbar").getBoundingClientRect();
+          const first = document.querySelector(".group-column > :first-child")?.getBoundingClientRect();
+          return first ? { barBottom: Math.round(bar.bottom), firstTop: Math.round(first.top) } : null;
+        });
+        assert(clearance && clearance.firstTop >= clearance.barBottom,
+          "Group conversation top sits under the faded bar: " + JSON.stringify(clearance));
+      }
       if (route.startsWith("/workflows")) await snapshot("timer-detail-full-title", width, theme);
     }
   }

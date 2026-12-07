@@ -1385,9 +1385,6 @@ blockquote {
     clip-path: inset(50%);
     overflow: hidden;
   }
-  .group-body .group-column {
-    padding-top: var(--aoa-space-14);
-  }
 }
 .workspace-settings-page {
   display: grid;
@@ -1565,6 +1562,11 @@ blockquote {
   margin: 0;
   padding: var(--aoa-space-6) 0;
   max-width: var(--aoa-layout-content);
+}
+@media (min-width: 901px) {
+  .group-body .group-column {
+    padding-top: var(--aoa-space-14);
+  }
 }
 .group-readonly { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--aoa-space-2); padding-block: var(--aoa-space-4); color: var(--aoa-secondary); font: var(--aoa-type-caption); }
 .group-links { display: flex; align-items: center; gap: var(--aoa-space-2); color: var(--aoa-secondary); }
