@@ -176,8 +176,9 @@ export async function commentIntegrity(token: string, t: Pick<CiTask, "repo" | "
   if (got === "unreachable") return null;
   if (got.status !== 200) return got.status === 404 || got.status === 410 ? false : null;
   const live = ciComment(got.body);
+  // A body that did not arrive or cannot be read says nothing about the comment: wait, as for an unreachable read.
+  if (!live) return null;
   if (
-    !live ||
     live.id !== c.id ||
     live.node !== c.node ||
     live.url.toLowerCase() !== questionPlace(t).toLowerCase() ||
