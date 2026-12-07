@@ -64,7 +64,7 @@ export function traceRows(technical: Technical, now: number) {
     const ordinal = step.kind === "model" ? ++thought : undefined;
     // A subline is for people: a model's name and fixed Chinese words only. Raw operation names stay in the inspector's span field.
     const words = step.summary && han.test(step.summary) ? step.summary : null;
-    const sub = step.kind === "model" ? [step.model, words].filter(Boolean).join(" · ") : words ?? "";
+    const sub = step.kind === "model" ? [step.detail?.model, words].filter(Boolean).join(" · ") : words ?? "";
     return {
       id: step.span_id, label: stepLabel(step), sub, kind: step.kind ?? "io", failed: step.state === "problem",
       start: step.started_at, end: ends[i], open: step.ended_at === null,
@@ -154,7 +154,7 @@ export function RunTrace({ agent, turn, scope, back, onExpired }: {
 
   const conclusion = verdict(panel);
   const level = panel.outcome === "partial" || panel.outcome === "incomplete" ? "unsure" : runStatus(panel.outcome).level;
-  const usage = technical.steps.reduce((sum, s) => s.usage ? { input: sum.input + s.usage.input, output: sum.output + s.usage.output } : sum, { input: 0, output: 0 });
+  const usage = technical.steps.reduce((sum, s) => ({ input: sum.input + (s.detail?.input_tokens ?? 0), output: sum.output + (s.detail?.output_tokens ?? 0) }), { input: 0, output: 0 });
   const totals = ["共 " + seconds(rows.total), usage.input || usage.output ? "输入 " + count(usage.input) + " / 输出 " + count(usage.output) + " token" : ""].filter(Boolean).join(" · ");
   const place = (row: TraceRow) => ({
     left: ((row.start - rows.start) / rows.total * 100).toFixed(2) + "%",
@@ -203,8 +203,9 @@ export function RunTrace({ agent, turn, scope, back, onExpired }: {
   const fields: [string, string][] = !current ? [] : step ? [
     ["开始", clock(step.started_at)],
     ["耗时", step.ended_at === null ? "进行中" : seconds(step.ended_at - step.started_at)],
-    ...(step.model ? [["模型", step.model] as [string, string]] : []),
-    ...(step.usage ? [["token", "输入 " + count(step.usage.input) + " · 输出 " + count(step.usage.output)] as [string, string]] : []),
+    ...(step.detail?.model ? [["模型", step.detail.model] as [string, string]] : []),
+    ...(step.detail?.input_tokens !== undefined && step.detail.output_tokens !== undefined
+      ? [["token", "输入 " + count(step.detail.input_tokens) + " · 输出 " + count(step.detail.output_tokens)] as [string, string]] : []),
     ["span", (step.detail_hidden ? step.title + " · " : "") + step.span_id],
   ] : [
     ["开始", clock(rows.start)],

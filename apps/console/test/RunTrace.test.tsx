@@ -11,9 +11,9 @@ const step = (span: string, title: string, kind: string, from: number, to: numbe
   duration_ms: to === null ? null : to - from, kind, ...extra,
 });
 const steps = [
-  step("m1", "思考", "model", 100, 6100, { model: "sample-model", usage: { input: 11999, output: 70 } }),
+  step("m1", "思考", "model", 100, 6100, { detail: { model: "sample-model", input_tokens: 11999, output_tokens: 70 } }),
   step("t1", "查 PR 评审", "tool", 6200, 7000, { state: "problem", summary: "没有成功" }),
-  step("m2", "思考", "model", 7100, 8000, { model: "sample-model", usage: { input: 12085, output: 4 } }),
+  step("m2", "思考", "model", 7100, 8000, { detail: { model: "sample-model", input_tokens: 12085, output_tokens: 4 } }),
   step("s1", "发出回复", "io", 8100, 8500, { summary: "渠道已接收" }),
 ];
 const panel = {
