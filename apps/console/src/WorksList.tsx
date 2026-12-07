@@ -6,7 +6,8 @@ import { RunDetails } from "./RunDetails";
 import { isFinishedWork, useWorkFeed } from "./WorkFeed";
 import type { WorkCapability } from "./use-missing-work-capability";
 import { runStatus, sameRun, type RunTarget } from "./run-status";
-import { Action, Button, EmptyState, ListRow, Segment, TabList, type Attention } from "./ui";
+import { Action, Button, EmptyState, Glyph, ListRow, Menu, TabList, type Attention } from "./ui";
+import { IconChevronDown, IconFilter2 } from "./ui/icons";
 import { attentionFor, timeOf, WORK_PAGE_SIZE, type WorkSummary } from "./work";
 import type { Agent } from "./workspace";
 import { zhText } from "./zh-text";
@@ -341,17 +342,41 @@ export function useWorkList({
           </p>
         )}
         <Tabs.Root value={filter} onValueChange={(value) => navigate(resultUrl(value as Filter, 0, undefined, undefined, "all"))}>
-          <TabList label="工作筛选" items={tabs} />
-          {!fallback && !loadingFilter && (sourceOptions.length > 1 || sourceFilter !== "all") && (
-            <div className="aoa-filters" style={{ marginBlock: "var(--aoa-space-3) var(--aoa-space-1)" }}>
-              <Segment
-                label="按来源筛选"
-                value={sourceFilter}
-                options={[{ value: "all", label: "全部来源" }, ...sourceOptions]}
-                onChange={(value) => navigate(resultUrl(filter, 0, cursor, undefined, value))}
-              />
-            </div>
-          )}
+          <TabList
+            label="工作筛选"
+            items={tabs}
+            end={
+              !fallback && !loadingFilter && (sourceOptions.length > 1 || sourceFilter !== "all") && (
+                <Menu
+                  label="按来源筛选"
+                  selected={sourceFilter}
+                  trigger={
+                    <Action
+                      type="button"
+                      className="works-source-trigger"
+                      data-filtered={sourceFilter !== "all" || undefined}
+                      aria-label="按来源筛选"
+                    >
+                      <Glyph icon={IconFilter2} inline />
+                      <span>
+                        {sourceFilter === "all"
+                          ? "全部来源"
+                          : selectedSourceLabel
+                            ? "来源：" + selectedSourceLabel
+                            : "来源筛选"}
+                      </span>
+                      <Glyph icon={IconChevronDown} inline />
+                    </Action>
+                  }
+                  items={[{ value: "all", label: "全部来源" }, ...sourceOptions].map((option) => ({
+                    value: option.value,
+                    label: option.label,
+                    onSelect: () => navigate(resultUrl(filter, 0, cursor, undefined, option.value)),
+                  }))}
+                />
+              )
+            }
+          />
           <Tabs.Content ref={listRef} className={selectedRun ? "works-results work-list-rows work-list-rows-open" : "works-results work-list-rows"} value={filter}>
             {(loadingFilter || (checkingPrivate && !legacy.error)) && <p role="status">正在读取工作…</p>}
             {checkingPrivate && legacy.error && <p role="alert">暂时无法读取网页交办的工作。 <Action onClick={legacy.refresh}>重试</Action></p>}
