@@ -133,6 +133,36 @@ it("opens the folded round when a step inside it is chosen, and shows the chosen
   }
 });
 
+it("brings the chosen row into view when the step list comes back after a jump made from the other tab", async () => {
+  const long = Array.from({ length: 55 }, (_, i) => step("s" + (i + 1), "查看记忆", "tool", i * 100, i * 100 + 90,
+    i === 54 ? { state: "problem", summary: "没有成功" } : {}));
+  const scrolled: (string | null)[] = [];
+  const original = Element.prototype.scrollIntoView;
+  Element.prototype.scrollIntoView = function (this: Element) { scrolled.push(this.getAttribute("data-trace-row")); };
+  const { host, done } = await render({ panel: { ...panel, steps: long }, technical: { ...technical, steps: long } });
+  try {
+    const roundRow = () => host.querySelector<HTMLButtonElement>(".trace-row[data-trace-row='round']")!;
+    const list = () => host.querySelector(".trace-list-pane")!;
+    // The list opens on the failed step, the last one.
+    expect(title(host)).toBe("查看记忆");
+    expect(host.querySelector(".trace-row[aria-selected='true']")?.getAttribute("data-trace-row")).toBe("s55");
+    await act(async () => roundRow().click());
+    await act(async () => roundRow().click());
+    expect(host.querySelectorAll(".trace-row").length).toBe(1);
+    await act(async () => [...host.querySelectorAll("button")].find((b) => b.textContent === "跳到出错的一步")!.click());
+    expect(list().hasAttribute("data-active")).toBe(false);
+    scrolled.length = 0;
+    const back = [...host.querySelectorAll('[role="tab"]')].find((t) => t.textContent === "链路")!;
+    await act(async () => void back.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0 })));
+    expect(list().hasAttribute("data-active")).toBe(true);
+    expect(host.querySelector(".trace-row[aria-selected='true']")?.getAttribute("data-trace-row")).toBe("s55");
+    expect(scrolled).toContain("s55");
+  } finally {
+    Element.prototype.scrollIntoView = original;
+    await done();
+  }
+});
+
 it("says there are no technical details when the round offers none", async () => {
   const { host, done } = await render({ panel: { ...panel, technical_detail: undefined }, technical });
   try {

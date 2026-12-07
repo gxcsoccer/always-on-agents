@@ -107,9 +107,11 @@ export function RunTrace({ agent, turn, scope, back, onExpired }: {
   useEffect(() => {
     if (folded && current && current.id !== ROOT) fold(false);
   }, [folded, current?.id]);
+  // The chosen row is brought into view whenever it or the list changes, including when the list
+  // comes back on a narrow screen after the selection moved while 这一步 was showing.
   useEffect(() => {
     document.querySelector('[data-trace-row="' + current?.id + '"]')?.scrollIntoView?.({ block: "nearest" });
-  }, [current?.id, folded]);
+  }, [current?.id, folded, pane]);
 
   const go = (step: number) => {
     const next = order[Math.min(order.length - 1, Math.max(0, at + step))];
