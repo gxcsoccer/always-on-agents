@@ -129,3 +129,56 @@ it.runIf(env.RUN_OUTCOMES === "record")("ends a model step left open by a vanish
   expect(readable.filter((s) => s.state === "active")).toEqual([]);
   expect(readable.map((s) => [s.title, s.summary])).toEqual([["思考", "中断了，结果不明"]]);
 });
+
+it.runIf(env.RUN_OUTCOMES === "record")("ends a model step whose turn was stopped while its request was open, when the object then goes away", async () => {
+  installFakeModel();
+  const tenant = "trace-stop-restart", email = tenant + "@gmail.com";
+  const grant = await invite(tenant, email);
+  const owner = await member(tenant + "-owner", email);
+  await request("web/invitations/accept", { invite: grant }, owner);
+  const root = "web/agents/" + tenant;
+  const post = await request(root + "/messages", { id: crypto.randomUUID(), text: "Hello?" }, owner);
+  const turn = ((await post.json()) as { run: { turn_id: string; scope: string } }).run;
+  const person = (await reg().webViewer(owner.split("=")[1]))!.person;
+  const brain = (env as unknown as Env).BRAIN.getByName(tenant + ":user:" + person);
+  model.replies([call("send_message", { text: "Hi." })], [say("")]);
+  const ctx = await runInDurableObject(brain, (_b, state) => state);
+  const fake = globalThis.fetch;
+  const sequence: string[] = [];
+  let gone = false;
+  // The model request stays open long enough for the owner to stop the turn; then its object goes away.
+  // Neither side waits on the other: the request keeps its own clock.
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = input instanceof Request ? input.url : String(input);
+    if (!gone && url.startsWith("https://model.test/")) {
+      gone = true;
+      await new Promise((done) => setTimeout(done, 1500));
+      sequence.push("abort");
+      ctx.abort("the Worker went away");
+    }
+    return fake(input, init);
+  });
+  const alarm = wake(brain).catch(() => undefined);
+  const path = root + "/runs/" + turn.turn_id, scope = "?" + new URLSearchParams({ scope: turn.scope });
+  const detail = () => request(path + scope, undefined, owner).then((r) => r.json() as Promise<Panel & { outcome: string; revision: number }>);
+  try {
+    let open = await detail();
+    for (let i = 0; i < 50 && !open.steps.some((s) => s.title === "思考" && s.state === "active"); i++) {
+      await new Promise((done) => setTimeout(done, 10));
+      open = await detail();
+    }
+    expect(open.steps.some((s) => s.title === "思考" && s.state === "active")).toBe(true);
+    const stop = await request(path + "/stop" + scope, { expected_revision: open.revision }, owner);
+    expect(stop.status).toBe(200);
+    sequence.push("stop-200");
+  } finally {
+    await alarm;
+    vi.unstubAllGlobals();
+  }
+  await wake((env as unknown as Env).BRAIN.getByName(tenant + ":user:" + person));
+  const terminal = await detail();
+  expect(sequence).toEqual(["stop-200", "abort"]);
+  expect(terminal.outcome).toBe("stopped");
+  expect(terminal.steps.filter((s) => s.state === "active")).toEqual([]);
+  expect(terminal.steps.filter((s) => !s.detail_hidden).map((s) => [s.title, s.summary])).toEqual([["思考", "中断了，结果不明"]]);
+}, 12_000);

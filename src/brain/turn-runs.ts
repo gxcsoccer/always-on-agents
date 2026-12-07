@@ -344,6 +344,8 @@ export class TurnRuns {
     }
   }
   panel(turn: Turn, detailed: boolean, canStop: boolean, viewer: ViewerIdentity, repository: string | null = null): RunPanel {
+    // A finished turn's step whose attempt went away with its object, after the turn ended, ends here: as of the end.
+    if (!openOutcome(turn.outcome)) this.endVanished(turn.id, turn.decided);
     const spans = this.db.exec<Span>("SELECT * FROM spans WHERE turn_id=? ORDER BY started_at,rowid",turn.id).toArray();
     const deliveries = new Map<string,RunPanel["deliveries"][number]>();
     const steps: PanelStep[] = [];
