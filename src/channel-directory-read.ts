@@ -525,7 +525,7 @@ export class DirectoryReads {
       if (!(await currentPage())) return miss();
       const senders = data.items.flatMap(row => row.sender ? [row.sender] : []);
       const names = senders.length
-        ? await this.senderNames.forPage(this.env, tenant, a.realm, senders, budget)
+        ? await this.senderNames.forPage(this.env, tenant, a.realm, senders, budget, parseScope(a.owner).id)
         : new Map<string, string>();
       if (senders.length && !(await currentPage())) return miss();
       const admitted = history.start(a.place, key, Date.now());

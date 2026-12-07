@@ -200,8 +200,11 @@ it("reads only addressed group events after the viewer's proven standing, includ
       }),
     );
   const traffic: string[] = [];
-  provider(() => members(1), traffic, undefined, () =>
-    yes({user: {open_id: asker.subject, tenant_key: org, name: "林青"}}));
+  // Feishu's member list names each member and their organisation; its user lookup does not say the organisation.
+  provider(() => yes({ items: [
+    { member_id: member.subject, member_id_type: "open_id", name: "测试成员", tenant_key: org },
+    { member_id: asker.subject, member_id_type: "open_id", name: "林青", tenant_key: org },
+  ], has_more: false }), traffic, undefined, () => yes({user: {open_id: asker.subject, name: "林青"}}));
   const places = await request("places");
   expect(places.status).toBe(200);
   const [place] = (await places.json<Page<Place>>()).items;
@@ -283,8 +286,7 @@ it("reads only addressed group events after the viewer's proven standing, includ
     "and the tests?",
   ]);
   expect(page.items[1]).toHaveProperty("senderName", "林青");
-  const contact = "/open-apis/contact/v3/users/" + asker.subject;
-  expect(traffic.indexOf(contact)).toBeGreaterThan(traffic.findIndex(path => path.endsWith("/members")));
+  expect(traffic.filter(path => path.endsWith("/members")).length).toBeGreaterThanOrEqual(2);
   expect(JSON.stringify(page)).not.toContain(asker.subject);
   expect(page.items[1].replyTo).toBe(page.items[0].id);
   expect(page.nextCursor).toEqual(expect.any(String));
@@ -302,7 +304,7 @@ it("reads only addressed group events after the viewer's proven standing, includ
     },
   ]);
   expect(oldest.nextCursor).toBeUndefined();
-  expect(traffic.filter(path => path.includes("/contact/"))).toEqual([contact]);
+  expect(traffic.filter(path => path.includes("/contact/"))).toEqual([]);
   const revokedTraffic: string[] = [];
   provider(() => yes({ items: [], has_more: false }), revokedTraffic);
   const revoked = await request(path);
@@ -397,6 +399,30 @@ it.each(["workflows?place=", "works?view=all&place="])(
     expect(await reply(await request(route + place.id))).toEqual(hidden);
   },
 );
+
+it("names group senders from that group's member list, only within the organization", async () => {
+  const names = new GroupSenderNames();
+  const pages: Record<string, object> = {
+    "": { items: [
+      { member_id: "ou_outside", member_id_type: "open_id", name: "外部成员", tenant_key: "other-org" },
+      { member_id: "ou_odd", member_id_type: "user_id", name: "Odd", tenant_key: org },
+    ], has_more: true, page_token: "p2" },
+    p2: { items: [{ member_id: "ou_asker", member_id_type: "open_id", name: "林青", tenant_key: org }], has_more: false },
+  };
+  const seen: string[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    const url = new URL(input instanceof Request ? input.url : input.toString());
+    seen.push(url.pathname + "?" + (url.searchParams.get("page_token") ?? ""));
+    return yes(pages[url.searchParams.get("page_token") ?? ""]);
+  }));
+  const found = await names.forPage(env, tenant, realm, ["ou_outside", "ou_odd", "ou_asker"], {tryOptionalRead: () => true}, "oc_room");
+  expect([...found]).toEqual([["ou_asker", "林青"]]);
+  expect(seen).toEqual(["/open-apis/im/v1/chats/oc_room/members?", "/open-apis/im/v1/chats/oc_room/members?p2"]);
+  // Without a spare call nothing is asked; a found name is kept for the next page.
+  expect([...await new GroupSenderNames().forPage(env, tenant, realm, ["ou_asker"], {tryOptionalRead: () => false}, "oc_room")]).toEqual([]);
+  expect((await names.forPage(env, tenant, realm, ["ou_asker"], {tryOptionalRead: () => false}, "oc_room")).get("ou_asker")).toBe("林青");
+  vi.unstubAllGlobals();
+});
 
 it("opens a linked web member's scoped workflow list and rejects the same handle after unlinking", async () => {
   await seen("oc_linked_filter");
@@ -1041,7 +1067,8 @@ it.runIf(env.RUN_OUTCOMES === "record")(
         target,
         now + 1,
       );
-      turns.link("outbox", "msg:maybe", id);
+      // As the runner keeps it: the reply is found through the run that wrote it.
+      turns.link("run", "reply", id);
       return id;
     });
     const batch = await brain.directoryPrepare();
