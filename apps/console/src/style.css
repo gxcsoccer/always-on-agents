@@ -1392,7 +1392,7 @@ blockquote {
   gap: var(--aoa-space-6);
   overflow-y: auto;
 }
-.chat .aoa-composer-wrap {
+.direct-chat > :last-child {
   width: min(100%, 720px);
   align-self: center;
   padding: var(--aoa-space-2) var(--aoa-space-4) var(--aoa-space-4);

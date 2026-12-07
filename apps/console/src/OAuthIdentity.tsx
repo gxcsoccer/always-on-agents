@@ -45,8 +45,12 @@ function channelAvatar(value: string | null | undefined) {
   } catch { return undefined; }
 }
 
-function ConfirmationCard({ record, channel, busy, confirm, cancel }: {
-  record: Confirmation; channel: string; busy: boolean; confirm: (history: boolean) => void; cancel: () => void;
+function historyDescription(channel: string, name: string) {
+  return `开启后，可以在网页里查看你在${channel}私聊中的消息，${name}在两边都能参考最近的对话。`;
+}
+
+function ConfirmationCard({ record, channel, name, busy, confirm, cancel }: {
+  record: Confirmation; channel: string; name: string; busy: boolean; confirm: (history: boolean) => void; cancel: () => void;
 }) {
   const heading = useRef<HTMLHeadingElement>(null);
   useEffect(() => { heading.current?.focus(); }, []);
@@ -65,7 +69,7 @@ function ConfirmationCard({ record, channel, busy, confirm, cancel }: {
     <p style={{ color: "var(--aoa-ink)" }}>请确认这是你本人的{channel}账号。</p>
     <p>关联后，这里会显示你在{channel}中的授权和工作流。你可以撤销自己的授权、停止自己的工作流。{!record.history_available && "私聊记录不会显示。"}</p>
     {record.history_available && <label style={{display:"flex",alignItems:"baseline",gap:"var(--aoa-space-2)"}}><Input insideLabel type="checkbox" style={{height:"auto",width:"auto"}} checked={history} disabled={busy} onChange={e=>setHistory(e.target.checked)} />
-      <span>在网页对话中显示我的{channel}私聊记录<br/><small>包括关联前的消息。两个入口可参考最近的对话，回复发回提问处。你可以随时关闭。</small></span></label>}
+      <span>共享我的{channel}私聊记录<br/><small>{historyDescription(channel, name)}包括关联前仍保留的消息。你可以随时关闭。</small></span></label>}
     <div className="identity-actions"><Button variant="primary" disabled={busy} onClick={()=>confirm(history)}>确认关联</Button><Button variant="quiet" disabled={busy} onClick={cancel}>取消</Button></div>
   </div>;
 }
@@ -86,8 +90,8 @@ function Unlink({ name, channel, busy, submit }: { name: string; channel: string
   </Popover.Root>;
 }
 
-export function OAuthIdentity({ agent, channel, attempt, navigate, onExpired }: {
-  agent: string; channel: LinkingChannel; attempt: string | null; navigate: (url: string, replace?: boolean) => void; onExpired?: () => void;
+export function OAuthIdentity({ agent, name, channel, attempt, navigate, onExpired }: {
+  agent: string; name: string; channel: LinkingChannel; attempt: string | null; navigate: (url: string, replace?: boolean) => void; onExpired?: () => void;
 }) {
   const [view, setView] = useState<View>({ state: "loading" });
   const [busy, setBusy] = useState(false);
@@ -169,7 +173,10 @@ export function OAuthIdentity({ agent, channel, attempt, navigate, onExpired }: 
     };
   }, [oauth, identity, channel.id, title, attempt, revision, onExpired]);
   function historyChanged() {
-    if (typeof BroadcastChannel === "undefined") return;
+    if (typeof BroadcastChannel === "undefined") {
+      window.dispatchEvent(new CustomEvent("aoa-channel-history", { detail: agent }));
+      return;
+    }
     const changes = new BroadcastChannel("aoa-channel-history");
     changes.postMessage(agent);
     changes.close();
@@ -232,9 +239,9 @@ export function OAuthIdentity({ agent, channel, attempt, navigate, onExpired }: 
         <Button onClick={() => refresh(value => value + 1)}>重新核对关联</Button>} />}
     {(view.state === "linked" || view.state === "temporarily_unconfirmed" && view.history) && typeof view.history === "boolean" && view.generation && <PanelRow
       title={channel.display_name + "私聊记录"}
-      description={view.history ? "已显示在网页对话中。回复发回提问处。" : "开启后，网页对话会显示关联前后的私聊消息。两个入口可参考最近的对话。"}
+      description={view.history ? `在侧栏「${channel.display_name} → 私聊」中查看。${name}在两边都能参考最近的对话。` : historyDescription(channel.display_name, name) + "包括关联前仍保留的消息。"}
       action={<Button disabled={busy} onClick={() => void act("history",!view.history)}>{view.history ? "停止共享" : "同意共享"}</Button>} />}
-    {view.state === "confirmation" && <ConfirmationCard record={view.record} channel={channel.display_name} busy={busy} confirm={choice => void act("confirm",choice)} cancel={() => void act("cancel")} />}
+    {view.state === "confirmation" && <ConfirmationCard name={name} record={view.record} channel={channel.display_name} busy={busy} confirm={choice => void act("confirm",choice)} cancel={() => void act("cancel")} />}
     {errorMessage && <p className="identity-problem" ref={result} role="alert" tabIndex={-1}>{errorMessage}</p>}
     {view.state === "error" && <div className="identity-actions"><Button variant="quiet" onClick={() => { if (attempt) navigate(accountPage, true); else refresh(value => value + 1); }}>重新开始关联</Button></div>}
   </Panel>;

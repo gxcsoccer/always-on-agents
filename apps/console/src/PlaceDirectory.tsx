@@ -165,9 +165,13 @@ export function useDirectoryPage<T>(
       document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [key, path, viewer, revision, expired, active, minInterval, timeoutMs]);
-  return { ...(state?.key === key ? state : {}), retry };
+  const invalidate = useCallback(() => {
+    setState(undefined);
+    setRevision(v => v + 1);
+  }, []);
+  return { ...(state?.key === key ? state : {}), retry, invalidate };
 }
-export type DirectoryRead = ReturnType<typeof useDirectoryPage<PlacesPage>>;
+export type DirectoryRead = Omit<ReturnType<typeof useDirectoryPage<PlacesPage>>, "invalidate">;
 
 export function DirectoryRetry({ read }: { read: Pick<DirectoryRead, "retryAt" | "retry" | "retrying"> }) {
   const { retryAt, retrying, retry } = read;

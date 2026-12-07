@@ -12,6 +12,9 @@ import { request } from "./web-session";
 
 afterEach(() => vi.unstubAllGlobals());
 
+const dmAccess = "/channels/feishu/private";
+const dmPath = dmAccess + "/messages";
+
 it("shows earlier private messages only after consent and invalidates polling after withdrawal", async () => {
   const f = await setup("identity-history-consent");
   const base = "web/agents/" + f.tenant;
@@ -22,25 +25,32 @@ it("shows earlier private messages only after consent and invalidates polling af
   await oauthFixture(f.tenant, f.web.cookie, f.who);
   const status = await api("/identity");
   const generation = Number(status.headers.get("etag")?.replaceAll('"', ""));
-  const page = async (suffix = "") => (await api("/messages?view=linked" + suffix)).json<Page>();
-  expect((await page()).messages.map((m) => m.text)).toEqual(["A web message"]);
+  const page = async (suffix = "") => (await api(dmPath + suffix)).json<Page>();
+  expect((await api(dmAccess)).status).toBe(404);
+  expect((await api(dmPath)).status).toBe(404);
   expect((await api("/identity/history", { generation, enabled: true })).status).toBe(200);
+  expect(await (await api(dmAccess)).json()).toEqual({available:true});
   const first = await page();
   expect(first.messages.map((m) => [m.source, m.text])).toEqual([
     ["feishu", "Earlier private message"],
-    ["web", "A web message"],
+
   ]);
+  const native = await (await api("/messages")).json<Page>();
+  expect(native.messages.map(m => m.text)).toEqual(["A web message"]);
+  expect((await (await api("/messages?view=linked")).json<Page>()).messages).toEqual(native.messages);
+  expect((await api(dmPath, {id:crypto.randomUUID(),text:"Reply from the web"})).status).toBe(404);
   expect(first.after).toEqual(expect.any(String));
   await f.dm("New private message");
-  const next = await page("&after=" + encodeURIComponent(first.after));
+  const next = await page("?after=" + encodeURIComponent(first.after));
   expect(next.messages.map((m) => m.text)).toEqual(["New private message"]);
   expect((await api("/identity/history", { generation, enabled: false })).status).toBe(200);
-  expect((await api("/messages?view=linked&after=" + encodeURIComponent(next.after))).status).toBe(
-    409,
+  expect((await api(dmPath + "?after=" + encodeURIComponent(next.after))).status).toBe(
+    404,
   );
-  expect((await page()).messages.map((m) => m.text)).toEqual(["A web message"]);
+  expect((await api(dmAccess)).status).toBe(404);
+  expect((await api(dmPath)).status).toBe(404);
   expect((await api("/identity/history", { generation, enabled: true })).status).toBe(200);
-  expect((await api("/messages?view=linked&after=" + encodeURIComponent(first.after))).status).toBe(
+  expect((await api(dmPath + "?after=" + encodeURIComponent(first.after))).status).toBe(
     409,
   );
   await dbRows(
@@ -49,16 +59,14 @@ it("shows earlier private messages only after consent and invalidates polling af
     f.tenant,
     generation,
   );
-  const partial = await page();
-  expect(partial.partial).toBe(true);
-  expect(partial.messages.map((m) => m.text)).toEqual(["A web message"]);
+  expect((await api(dmPath)).status).toBe(503);
   expect((await api("/identity/history", { generation, enabled: false })).status).toBe(200);
   await api("/identity/unlink", { generation });
-  expect((await page()).messages.map((m) => m.text)).toEqual(["A web message"]);
+  expect((await api(dmAccess)).status).toBe(404);
+  expect((await api(dmPath)).status).toBe(404);
 });
 
 interface Page {
-  partial?: boolean;
   messages: SharedMessage[];
   after: string;
   before: string | null;
@@ -71,7 +79,7 @@ async function linked(tenant: string) {
   const api = (path: string, body?: object) =>
     request("web/agents/" + f.tenant + path, body, f.web.cookie);
   await oauthFixture(f.tenant, f.web.cookie, f.who, { private_history: true });
-  const page = (query = "") => api("/messages?view=linked" + query).then((r) => r.json<Page>());
+  const page = (query = "") => api(dmPath + query).then((r) => r.json<Page>());
   const brain = (person: string) => bindings.BRAIN.getByName(f.tenant + ":user:" + person);
   return { ...f, api, page, webBrain: brain(f.web.entry.subject), dmBrain: brain(f.who.subject) };
 }
@@ -143,12 +151,12 @@ it("keeps source keys at equal times, admits a late arrival once, and rejects ex
     state.storage.sql.exec("UPDATE inbox SET received_at=? WHERE text='Web line'", at);
   });
   const p1 = await f.page();
-  const p2 = await f.page("&before=" + encodeURIComponent(p1.before!));
+  const p2 = await f.page("?before=" + encodeURIComponent(p1.before!));
   expect(p1.more).toBe(true);
   const all = [...p2.messages, ...p1.messages];
-  expect(all.length).toBe(57);
+  expect(all.length).toBe(56);
   expect(new Set(all.map((m) => m.id)).size).toBe(all.length);
-  expect(all.at(-2)?.text).toBe("Web line");
+  expect(all.map(m => m.text)).not.toContain("Web line");
   await runInDurableObject(f.dmBrain, (_brain, state) => {
     state.storage.sql.exec(
       `INSERT INTO inbox(source,source_id,kind,session_key,principal,text,data,reply_to,received_at)
@@ -156,12 +164,12 @@ it("keeps source keys at equal times, admits a late arrival once, and rejects ex
       at - 1000,
     );
   });
-  const next = await f.page("&after=" + encodeURIComponent(p1.after));
+  const next = await f.page("?after=" + encodeURIComponent(p1.after));
   expect(next.messages.map((m) => m.text)).toEqual(["Late line"]);
-  expect((await f.page("&after=" + encodeURIComponent(next.after))).messages).toEqual([]);
+  expect((await f.page("?after=" + encodeURIComponent(next.after))).messages).toEqual([]);
   await dbRows("UPDATE web_sessions SET expires=0 WHERE sub=?", f.web.sub);
   expect(
-    (await f.api("/messages?view=linked&before=" + encodeURIComponent(p1.before!))).status,
+    (await f.api(dmPath + "?before=" + encodeURIComponent(p1.before!))).status,
   ).toBe(401);
 });
 
@@ -181,7 +189,7 @@ it("withholds quoted and group content and projects a delivered question without
     );
     sql.exec("UPDATE outbox SET status='sent',sent_at=? WHERE idem='check'", Date.now());
   });
-  const next = await f.page("&after=" + encodeURIComponent(before.after));
+  const next = await f.page("?after=" + encodeURIComponent(before.after));
   expect(next.messages.map((m) => [m.author, m.source, m.text, m.quote])).toEqual([
     ["agent", "feishu", "有一项确认等待在原对话中处理。", null],
   ]);
@@ -199,7 +207,7 @@ it("withholds quoted and group content and projects a delivered question without
     state.storage.sql.exec("UPDATE outbox SET closed='{}' WHERE idem='check'");
   });
   expect(
-    (await f.api("/messages?view=linked&after=" + encodeURIComponent(next.after))).status,
+    (await f.api(dmPath + "?after=" + encodeURIComponent(next.after))).status,
   ).toBe(409);
   expect((await f.page()).messages.map((m) => m.text)).toContain("原对话中的确认已结束。");
 });
@@ -225,6 +233,13 @@ it("shows a delivered DM answer once with its original run and no controls on th
   model.replies([call("send_message", { text: "Reviewed the draft" })], [say("")]);
   await wake(f.dmBrain);
   expect(JSON.stringify(modelCalls[0]?.input)).toContain("Discuss the first draft here");
+  // An unrelated background turn and an ordinary tool in this turn do not change its audience.
+  await runInDurableObject(f.dmBrain, (_brain,state) => {
+    const sql = state.storage.sql;
+    sql.exec("INSERT INTO runs(id,session_id,status,started_at) SELECT 'earlier-background',session_id,'done',0 FROM said LIMIT 1");
+    sql.exec(`INSERT INTO items(session_id,seq,run_id,item)
+      SELECT session_id,(SELECT max(seq)+1 FROM items),run_id,'{"type":"function_call","name":"clock"}' FROM said LIMIT 1`);
+  });
   const messages = (await f.page()).messages;
   const delivered = messages.filter((m) => m.text === "Reviewed the draft");
   expect(delivered).toHaveLength(1);
@@ -245,19 +260,20 @@ it("shows a delivered DM answer once with its original run and no controls on th
     }>();
     expect(panel).toMatchObject({ turn_id: ref.turn_id, steps: [], deliveries: [] });
   }
+  const after = (await f.page()).after;
+  const restrictReply = (value: number) => runInDurableObject(f.dmBrain, (_brain,state) => {
+    state.storage.sql.exec("UPDATE said SET restricted=? WHERE text='Reviewed the draft'",value);
+  });
+  await restrictReply(1);
+  expect((await f.api(dmPath + "?after=" + encodeURIComponent(after))).status).toBe(409);
+  expect((await f.page()).messages.map(m => m.text)).not.toContain("Reviewed the draft");
+  await restrictReply(0);
+  expect((await f.page()).messages.map(m => m.text)).toContain("Reviewed the draft");
   // Redacting the source also withdraws a reply generated with that source in its model window.
   await runInDurableObject(f.webBrain, (_brain, state) => {
     state.storage.sql.exec(
       "UPDATE inbox SET text='Revised draft' WHERE text='Discuss the first draft here'",
     );
   });
-  expect((await f.page()).messages.map((m) => m.text)).not.toContain("Reviewed the draft");
-  const after = (await f.page()).after;
-  await runInDurableObject(f.dmBrain, (_brain, state) => {
-    state.storage.sql.exec("UPDATE said SET restricted=1 WHERE text='Reviewed the draft'");
-  });
-  expect((await f.api("/messages?view=linked&after=" + encodeURIComponent(after))).status).toBe(
-    409,
-  );
   expect((await f.page()).messages.map((m) => m.text)).not.toContain("Reviewed the draft");
 });

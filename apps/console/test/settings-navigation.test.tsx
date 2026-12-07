@@ -14,6 +14,7 @@ describe("回到工作", () => {
     "/a/acme/works/fca7f579-f439-454d-bf70-9e6b300e1840?view=bench",
     "/a/acme?place=feishu-review&directoryPage=2",
     "/a/acme?turn=42&scope=web",
+    "/a/acme/channels/feishu/private?turn=42&scope=channel",
   ])("restores a detail, directory or conversation address %s", (address) => {
     expect(returnToWork(settingsOrigin(address, settings, "viewer", null), "viewer", "acme")).toBe(address);
   });

@@ -58,7 +58,6 @@ import { type WorkSummary } from "./work";
 interface Page {
   before?: string | null;
   after?: string;
-  partial?: boolean;
   messages: Message[];
   more: boolean;
 }
@@ -71,6 +70,8 @@ function Conversation({
   works,
   openWork,
   active,
+  privateChannel,
+  onUnavailable,
   target,
   openRun,
   closeRun,
@@ -86,6 +87,8 @@ function Conversation({
   openRepository: (run: RunTarget, repository: string) => void;
   agent: Agent;
   active: boolean;
+  privateChannel?: string;
+  onUnavailable: () => void;
   onExpired: () => void;
   works: WorkSummary[];
   openWork: (id: string) => void;
@@ -162,14 +165,12 @@ function Conversation({
   messageList.current = messages;
   const latest = useRef<Message | undefined>(undefined);
   const [retry, setRetry] = useState(0);
-  const url = `agents/${encodeURIComponent(agent.id)}/messages`;
-  const sharedView = agent.private_history_available === true;
+  const url = `agents/${encodeURIComponent(agent.id)}/${privateChannel ? "channels/" + privateChannel + "/private/" : ""}messages`;
   const pageUrl = useCallback((direction?: "before" | "after", position?: string) => {
     const params = new URLSearchParams();
-    if (sharedView) params.set("view","linked");
     if (direction && position !== undefined) params.set(direction,position);
     return url + (params.size ? "?" + params : "");
-  },[url,sharedView]);
+  },[url]);
   const clearHistory = useCallback(() => {
     historyEpoch.current++;
     positions.current={};
@@ -198,13 +199,6 @@ function Conversation({
             controller.signal,
           );
           if (controller.signal.aborted) return;
-          if (page.partial) {
-            clearHistory();
-            setMessages(page.messages);
-            setLoaded(true);
-            setError("私聊记录暂时无法核对，稍后会自动重试。");
-            return;
-          }
           if (page.after) positions.current.after=page.after;
           if (!current) {
             positions.current.before=page.before;
@@ -212,12 +206,12 @@ function Conversation({
           }
           if (page.messages.length || page.after) {
             const incoming = page.messages;
-            const linked = !!page.after;
+            const chronological = !!page.after;
             if (incoming.length) latest.current = incoming.at(-1);
             setMessages((list) => {
               const seen = new Set(list.map((m) => m.id));
               const merged = [...list, ...incoming.filter((m) => !seen.has(m.id))].filter(m=>m.expires_at === undefined || m.expires_at>Date.now());
-              if (linked) merged.sort((a,b)=>a.at-b.at || (a.source ?? "").localeCompare(b.source ?? "") || (a.id<b.id?-1:a.id>b.id?1:0));
+              if (chronological) merged.sort((a,b)=>a.at-b.at || (a.id<b.id?-1:a.id>b.id?1:0));
               return merged;
             });
           }
@@ -249,14 +243,17 @@ function Conversation({
         setError("");
       } catch (e) {
         if (!controller.signal.aborted) {
-          if (e instanceof ApiError && [401, 404].includes(e.status)) {
+          if (privateChannel && e instanceof ApiError && e.status === 404) {
+            clearHistory();
+            onUnavailable();
+          } else if (e instanceof ApiError && [401, 404].includes(e.status)) {
             setMessages([]);
             onExpired();
-          } else if (sharedView && e instanceof ApiError && e.status === 409) {
+          } else if (privateChannel && e instanceof ApiError && e.status === 409) {
             clearHistory();
             setRetry(i=>i+1);
           } else {
-            if (sharedView) clearHistory();
+            if (privateChannel) clearHistory();
             setError(failure(e));
           }
         }
@@ -267,14 +264,12 @@ function Conversation({
     }
     void refresh();
     const leave = () => {
-      if (!sharedView) return;
+      if (!privateChannel) return;
       controller.abort();
       clearHistory();
       setRetry(count => count + 1);
     };
     const hide = () => { if (document.hidden) leave(); };
-    const changes = sharedView && typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("aoa-channel-history") : null;
-    if (changes) changes.onmessage = event => { if (event.data === agent.id) leave(); };
     document.addEventListener("visibilitychange", hide);
     window.addEventListener("pagehide",leave);
     document.addEventListener("visibilitychange", refresh);
@@ -284,12 +279,11 @@ function Conversation({
       document.removeEventListener("visibilitychange", refresh);
       document.removeEventListener("visibilitychange",hide);
       window.removeEventListener("pagehide",leave);
-      changes?.close();
     };
-  }, [url,pageUrl,sharedView,clearHistory,retry,onExpired,active,agent.id]);
+  }, [url,pageUrl,privateChannel,clearHistory,retry,onExpired,onUnavailable,active]);
   useEffect(()=>{
-    if (!active && sharedView) clearHistory();
-  },[active,sharedView,clearHistory]);
+    if (!active && privateChannel) clearHistory();
+  },[active,privateChannel,clearHistory]);
   async function earlier(beforePrepend: () => void) {
     if (!messages.length || loadingOlder) return;
     setLoadingOlder(true);
@@ -297,14 +291,14 @@ function Conversation({
       const epoch = historyEpoch.current;
       const page = await api<Page>(pageUrl("before",positions.current.before ?? cursor(messages[0])));
       if (epoch!==historyEpoch.current) return;
-      if (page.partial) { clearHistory(); setRetry(i=>i+1); return; }
-      positions.current.before=page.before;
+      positions.current.before = page.before;
       beforePrepend();
       setMessages((list) => [...page.messages, ...list]);
       setOlder(page.more);
     } catch (e) {
-      if (e instanceof ApiError && [401, 404].includes(e.status)) onExpired();
-      else if (sharedView) { clearHistory(); setRetry(i=>i+1); }
+      if (privateChannel && e instanceof ApiError && e.status === 404) onUnavailable();
+      else if (e instanceof ApiError && [401, 404].includes(e.status)) onExpired();
+      else if (privateChannel) { clearHistory(); setRetry(i=>i+1); }
       else setError(failure(e));
     } finally {
       setLoadingOlder(false);
@@ -336,10 +330,10 @@ function Conversation({
             name={agent.name}
             avatar={avatar}
             pending={pending}
-            channelName={workspaceChannelName(agent,"feishu")}
+            channelName={privateChannel && workspaceChannelName(agent,privateChannel)}
             messages={messages}
             older={older ? { loading: loadingOlder, load: earlier } : undefined}
-            send={async (text, id, replyTo) => {
+            send={privateChannel ? undefined : async (text, id, replyTo) => {
               try {
                 const receipt = await api<{ accepted: true; run?: RunTarget | null }>(url, {
                   text,
@@ -554,8 +548,28 @@ export function App() {
     agent ? "agents/" + encodeURIComponent(agent.id) + "/places?view=recent&limit=2" : null,
     refreshIdentity, { active: !inSettings || searchSurface !== null, minInterval: 60_000 },
   );
+  const channelChat = route?.page === "private-chat";
+  const privatePath = base + "/channels/feishu/private";
+  const privateApi = agent?.private_history_available ? "agents/" + agent.id + "/channels/feishu/private" : null;
+  const access = useDirectoryPage<{available: boolean}>(viewer?.email, privateApi, refreshIdentity);
+  const { retry: checkAccess, invalidate: forgetAccess } = access;
+  useEffect(() => {
+    if (!privateApi) return;
+    const timer = setInterval(() => { if (!document.hidden) checkAccess(); }, 30_000);
+    const changes = typeof BroadcastChannel === "undefined" ? null : new BroadcastChannel("aoa-channel-history");
+    if (changes) changes.onmessage = event => { if (event.data === agent?.id) forgetAccess(); };
+    const changed = (event: Event) => { if ((event as CustomEvent).detail === agent?.id) forgetAccess(); };
+    window.addEventListener("aoa-channel-history", changed);
+    return () => {
+      clearInterval(timer);
+      changes?.close();
+      window.removeEventListener("aoa-channel-history", changed);
+    };
+  }, [privateApi, agent?.id, checkAccess, forgetAccess]);
+  const privateVisible = access.data?.available === true;
   const recentChannels = recent.data?.channels ?? [];
   const recentRooms = workspaceRooms(agent, recentChannels.flatMap(ch => ch.items), id => placePath(base, undefined, id));
+  if (privateVisible) recentRooms.unshift({ channel: "feishu", channelName: workspaceChannelName(agent, "feishu"), name: "私聊", path: privatePath });
   const roomPath = (id: string) => placePath(base, directoryCursor, id, directoryChannel);
   // Feishu has one verified private conversation alongside the paged group results.
   const privateRooms = directoryChannel === "feishu_group" && !directoryCursor && !params.has("continue")
@@ -567,7 +581,8 @@ export function App() {
     navigate(placePath(base, cursor, undefined, directoryChannel) + (searchTerm ? "&" + new URLSearchParams({ q: searchTerm }) : ""));
   const { badge: badgeCapability, directory: workDirectory } = useMissingWorkCapabilities(viewer?.email, agent?.id);
   const workBadge = useWorkBadge(agent?.id, viewer?.email, refreshIdentity, badgeCapability, !inSettings);
-  const privateChat = !!agent && !missingAgent && !inSettings && !worksPage && !workflowsPage && !directoryRoute;
+  const privateChat = !!agent && route?.page === "chat" && !directoryRoute;
+  const conversationOpen = privateChat || channelChat;
   const workId = worksPage ? route.id : undefined;
   const globalWorkList = !!agent && !missingAgent && worksPage && !workId && !scopedList;
   const foregroundWorks = privateChat || globalWorkList || workflowReadsWorks;
@@ -733,7 +748,7 @@ export function App() {
     ? "会话目录"
     : workflowsPage
       ? workflowPageTitle
-      : area === "chat"
+      : channelChat ? "私聊" : area === "chat"
         ? agent!.name
         : area === "works"
           ? "全部工作"
@@ -772,7 +787,7 @@ export function App() {
             {side(false, true)}
           </Dialog.Content>
         </Dialog.Portal>
-        <main className="workspace" data-private-chat={privateChat || undefined}>
+        <main className="workspace" data-private-chat={conversationOpen || undefined}>
           {!(agent && workId) && !globalWorkList && !(agent && workflowsPage && !scopedList) && placeId === null && (
             <WorkspaceToolbar
               navigation={navigation}
@@ -938,7 +953,7 @@ export function App() {
               {accountSettings && agent && oauthChannel && !validCallback && <Panel inset title="账号关联"><PanelRow title="这次关联请求已过期。" action={<Button onClick={() => navigate(base + "/settings/account", true)}>重新开始关联</Button>} /></Panel>}
               {accountSettings && agent && oauthChannel && validCallback && <OAuthIdentity
                 key={viewer.email + "/" + agent.id + "/" + (params.get("identity_attempt") ?? "")}
-                channel={oauthChannel} agent={agent.id} onExpired={refreshIdentity} attempt={params.get("identity_attempt")} navigate={navigate} />}
+                channel={oauthChannel} agent={agent.id} name={agent.name} onExpired={refreshIdentity} attempt={params.get("identity_attempt")} navigate={navigate} />}
               {accountSettings && agent && !oauthChannel && (
                 <ChatIdentityPanel
                   configuredChannels={channelNames}
@@ -1024,20 +1039,26 @@ export function App() {
               ))}
             </section>
           )}
-          {agent && !missingAgent && (
-            <ConversationPage hidden={!privateChat}>
+          {agent && !missingAgent && (channelChat && !privateVisible ? (
+            privateApi && !access.status ? <ListPage headline="私聊"><p role="status">正在读取对话…</p></ListPage> :
+            access.status === 503 ? <ListPage headline="暂时无法核实私聊访问权限"><Action onClick={checkAccess}>重试</Action></ListPage> :
+            <ListPage headline={missingTitle} summary={missingSummary}><MissingReturn workspace={agent.id} /></ListPage>
+          ) : (
+            <ConversationPage hidden={!conversationOpen}>
               <Conversation
-                key={viewer.email + "/" + agent.id}
+                key={viewer.email + "/" + agent.id + "/" + (channelChat ? "feishu" : "web")}
+                privateChannel={channelChat ? "feishu" : undefined}
+                onUnavailable={forgetAccess}
                 agent={agent}
-                active={privateChat}
+                active={conversationOpen}
                 target={
-                  privateChat && params.get("turn") && params.get("scope")
+                  conversationOpen && params.get("turn") && params.get("scope")
                     ? { turn_id: params.get("turn")!, scope: params.get("scope")! }
                     : undefined
                 }
                 openRun={(run) => {
                   const next = new URLSearchParams({ turn: run.turn_id, scope: run.scope });
-                  navigate("/a/" + agent.id + "?" + next, !!params.get("turn"), {
+                  navigate((channelChat ? privatePath : base) + "?" + next, !!params.get("turn"), {
                     fromConversation: !params.get("turn") || history.state?.fromConversation,
                   });
                 }}
@@ -1052,16 +1073,16 @@ export function App() {
                 closeRun={() =>
                   history.state?.fromConversation
                     ? history.back()
-                    : navigate("/a/" + agent.id, true)
+                    : navigate(channelChat ? privatePath : base, true)
                 }
-                workReceipt={params.get("receipt") ?? undefined}
+                workReceipt={channelChat ? undefined : params.get("receipt") ?? undefined}
                 openReceipt={(id) => navigate("/a/" + agent.id + "?" + new URLSearchParams({receipt:id}), false, {fromConversation:true})}
                 onExpired={refreshIdentity}
-                works={works}
+                works={channelChat ? [] : works}
                 openWork={openWork}
               />
             </ConversationPage>
-          )}
+          ))}
         </main>
         </WorkspaceChannels.Provider>
         </LinkedWorkPolling.Provider>

@@ -73,15 +73,13 @@ export function webMessages(
   store: BrainStore,
   direction: "before" | "after",
   cursor: number | null,
-  chronological?: { at:number; id:string },
 ) {
   ensureWebTimeline(store);
   const ascending = direction === "after";
   const comparison = ascending ? ">" : "<";
   const order = ascending ? "ASC" : "DESC";
   const page = `SELECT id, author, text, at, quote, quote_author, seq FROM (${visible}) JOIN web_timeline ON message=id
-    WHERE ${chronological ? "(at,id) < (?2,?3)" : `?2 IS NULL OR seq ${comparison} ?2`} ORDER BY ${chronological ? "at DESC, id DESC" : `seq ${order}`} LIMIT 51`;
-  const args = chronological ? [webSessionKey, chronological.at, chronological.id] : [webSessionKey,cursor];
+    WHERE ?2 IS NULL OR seq ${comparison} ?2 ORDER BY seq ${order} LIMIT 51`;
   let rows: ChatMessage[];
   if (store.turns) {
     // Only join the already visible page. Old messages and system notices can lack a proved turn.
@@ -95,12 +93,12 @@ export function webMessages(
       LEFT JOIN turn_origins delivery ON delivery.kind='outbox' AND delivery.source=o.idem
       LEFT JOIN turn_origins request ON request.kind='request' AND request.source=o.continuation
       LEFT JOIN turn_runs original ON original.id=coalesce(inbound.turn,native.turn,delivery.turn,request.turn)
-      LEFT JOIN turn_runs t ON t.id=coalesce(original.merged_into,original.id) ORDER BY ${chronological ? "page.at DESC, page.id DESC" : "page.seq " + order}`,...args);
+      LEFT JOIN turn_runs t ON t.id=coalesce(original.merged_into,original.id) ORDER BY page.seq ${order}`,webSessionKey,cursor);
     rows = found.map(({turn_id,outcome,reason_code,started,ended,...message}) => ({
       ...message, run: turn_id ? {turn_id,scope,outcome,reason_code,started_at:started,ended_at:ended} : null,
     }));
   } else {
-    rows = store.rows<ChatMessage>(page,...args);
+    rows = store.rows<ChatMessage>(page,webSessionKey,cursor);
   }
   const messages = rows.slice(0, 50);
   return { messages: ascending ? messages : messages.reverse(), more: rows.length > 50 };

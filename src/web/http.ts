@@ -8,7 +8,7 @@ import { registry } from "../registry";
 import { digest, randomToken, SESSION_SECONDS } from "./accounts";
 import { linkCodes, parseLinkCommand } from "../person-links/flow-types";
 import { webLinkRoute } from "../person-links/web";
-import { linkedHistoryPage } from "../person-links/history-page";
+import { privateChatPage } from "../person-links/history-page";
 import { historyEnabled, linkingEnabled } from "../person-links/types";
 import { SESSION_COOKIE, WEB_TOKEN, validWebMutation, webCookie, webOriginConfigured } from "./session";
 
@@ -202,6 +202,12 @@ export async function handleWeb(request: Request, env: Env, path: string[]): Pro
     }
     return error("找不到这个页面。", 404);
   }
+  if (!post && path[2] === "channels" && path[3] === "feishu" && path[4] === "private" &&
+      (path.length === 5 || (path.length === 6 && path[5] === "messages")) && historyEnabled(env,path[1])) {
+    const direction = url.searchParams.has("after") ? "after" : "before";
+    const page = await privateChatPage(env,path[1],member.person,token,direction,url.searchParams.get(direction),path.length === 5);
+    return json(page.body,page.status);
+  }
   if (path.length !== 3 || path[2] !== "messages") return error("找不到这个页面。", 404);
   if (post) {
     if (
@@ -232,12 +238,6 @@ export async function handleWeb(request: Request, env: Env, path: string[]): Pro
   }
   const direction = url.searchParams.has("after") ? "after" : "before";
   const value = url.searchParams.get(direction);
-  if (url.searchParams.get("view") === "linked") {
-    if (historyEnabled(env,path[1])) {
-      const shared = await linkedHistoryPage(env,path[1],member.person,token,direction,value);
-      if (shared) return json(shared.body,shared.status);
-    } else if (value !== null && !/^\d+$/.test(value)) return json({error:"history_changed"},409);
-  }
   const cursor = value === null ? null : Number(value);
   if (cursor !== null && (!/^\d+$/.test(value!) || !Number.isSafeInteger(cursor)))
     return error("消息位置无效。", 400);

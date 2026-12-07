@@ -59,7 +59,7 @@ import { migrate } from "./schema";
 import { BrainStore, type RunRow, type InboxRow, type Row, type Wakes } from "./store";
 import { Outbox } from "./outbox";
 import { History } from "./history";
-import { sharedHistory, privateContentVersion, privateHistoryVersion, type HistoryProof, type SourceRead, type HistoryPosition } from "../person-links/history-source";
+import { sharedHistory, privateContentVersion, privateHistoryVersion, type HistoryProof, type SourceRead } from "../person-links/history-source";
 import type { Entry } from "../connectors/declarations";
 import { Reminders } from "./reminders";
 import { Revisions, standingOfMark } from "./revisions";
@@ -2125,17 +2125,8 @@ export class BrainAgent extends DurableObject<Env> {
   privateHistorySource(entry: Entry, pos: SourceRead, limit = 50, proof?: HistoryProof) {
     return sharedHistory(this.#store,entry,pos,limit,proof);
   }
-  async nativeWebHistory(pos: SourceRead) {
-    ensureWebTimeline(this.#store);
-    const high = this.#store.rows<{n:number}>("SELECT coalesce(max(seq),0) AS n FROM web_timeline")[0].n;
-    const version = privateHistoryVersion(this.#store);
-    const contentVersion=privateContentVersion(this.#store);
-    const page = "after" in pos ? await this.webHistory("after",pos.after)
-      : await this.webHistory("before",null,pos.before ?? {at:Number.MAX_SAFE_INTEGER,id:""});
-    return {...page,high,version,contentVersion};
-  }
-  async webHistory(direction: "after" | "before", cursor: number | null, chronological?: HistoryPosition) {
-    const page = webMessages(this.#store, direction, cursor, chronological);
+  async webHistory(direction: "after" | "before", cursor: number | null) {
+    const page = webMessages(this.#store, direction, cursor);
     for (const message of page.messages) {
       if (message.author === "agent" && !message.text)
         message.text = await this.#activePrompt(Number(message.id.slice(2)), "web");
