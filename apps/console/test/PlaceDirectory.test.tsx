@@ -342,3 +342,17 @@ it("opens the same workflow detail from verified place bindings and keeps timers
   await act(() => (rows[0] as HTMLAnchorElement).click());
   expect(navigate).toHaveBeenCalledWith("/a/test/workflows/opaque%2Fone");
 });
+
+it("uses repository-specific copy and renders workflows without an outer panel box for GitHub places", async () => {
+  const place = { id: "repo", channel: "github" as const, name: "acme/click" };
+  http.mockResolvedValueOnce(ok({
+    place,
+    items: [{ place, kind: "workflow", name: "PR 审查提醒", id: "wf-1", standing: "active", lastRun: null }],
+  }));
+  await act(() => root.render(<PlaceView agent="test" placeId={place.id} viewer="member" navigation={null}
+    navigate={vi.fn()} expired={expired} unavailable={first} />));
+  expect(host.textContent).toContain("这里暂未展示这个仓库的动态记录。");
+  expect(host.textContent).not.toContain("这个会话的历史消息");
+  expect(host.querySelector('[aria-label="此处的工作流"]')).not.toBeNull();
+  expect(host.querySelector(".aoa-panel")).toBeNull();
+});

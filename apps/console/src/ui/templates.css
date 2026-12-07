@@ -3,7 +3,7 @@
   min-height: 0;
   flex: 1;
   overflow: auto;
-  padding: var(--aoa-space-10) var(--aoa-space-6) var(--aoa-space-12);
+  padding: var(--aoa-space-8) var(--aoa-space-8) var(--aoa-space-12);
 }
 .template-content {
   width: 100%;
@@ -35,7 +35,7 @@
 }
 .template-tabs {
   margin-top: var(--aoa-space-6);
-  border-bottom: 1px solid var(--aoa-line);
+  border-bottom: 1px solid color-mix(in srgb, var(--aoa-line) 65%, transparent);
 }
 .template-head {
   margin-block-end: var(--aoa-space-6);
@@ -72,9 +72,9 @@
   flex-direction: column;
   width: min(100%, var(--aoa-layout-detail));
   flex: none;
-  background: var(--aoa-panel);
+  background: var(--aoa-sidebar);
   color: var(--aoa-ink);
-  border-inline-start: 1px solid var(--aoa-line);
+  border-inline-start: 1px solid color-mix(in srgb, var(--aoa-line) 68%, transparent);
 }
 .template-detail-overlay {
   width: 100%;
@@ -87,6 +87,7 @@
   min-height: 0;
   overflow: auto;
   padding: var(--aoa-space-6);
+  outline: none;
 }
 .template-detail-bar,
 .template-detail-footer {
@@ -102,13 +103,14 @@
   gap: var(--aoa-space-2);
   flex: none;
   padding-block: var(--aoa-space-2);
-  border-bottom: 1px solid var(--aoa-line);
+  border-bottom: 1px solid color-mix(in srgb, var(--aoa-line) 68%, transparent);
 }
 .template-detail-bar > span {
   display: grid;
   grid-template-columns: max-content minmax(0, 1fr);
   align-items: baseline;
   overflow-wrap: anywhere;
+  outline: none;
 }
 .template-detail-bar button {
   align-self: start;
@@ -118,12 +120,17 @@
   place-items: center;
 }
 .template-detail-footer {
-  justify-content: flex-start;
-  border-top: 1px solid var(--aoa-line);
+  justify-content: space-between;
+  gap: var(--aoa-space-3);
+  border-top: 1px solid color-mix(in srgb, var(--aoa-line) 68%, transparent);
+  font: var(--aoa-type-caption);
+  color: var(--aoa-secondary);
 }
 .template-detail-footer button {
-  border: 1px solid var(--aoa-control);
-  color: var(--aoa-ink);
+  margin-inline-start: auto;
+  flex: none;
+  border: 0;
+  color: var(--aoa-secondary);
   background: transparent;
 }
 .aoa .template-list-row,

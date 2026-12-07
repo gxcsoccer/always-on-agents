@@ -149,7 +149,11 @@ export function Members({
   }
 
   return (
-    <FormPage aria-labelledby="workspace-title" contentClassName="member-page">
+    <FormPage
+      headline="工作台成员"
+      summary="管理员能邀请和管理成员。一般成员可以和 agent 私聊，只能看到自己的网页对话。"
+      contentClassName="member-page"
+    >
       <Tabs.Root
         defaultValue="members"
         className="member-tabs"
@@ -174,9 +178,6 @@ export function Members({
                 <h2>
                   成员名单{directory && <span className="member-count">{entries.length}</span>}
                 </h2>
-                <p className="member-note">
-                  管理员能邀请和管理成员。一般成员可以和 agent 私聊，只能看到自己的网页对话。
-                </p>
               </div>
               <Button
                 ref={addButton}

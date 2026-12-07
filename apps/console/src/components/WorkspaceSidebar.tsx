@@ -12,6 +12,7 @@ import {
   IconArrowLeft,
   IconBrandGithub,
   IconLock,
+  IconSettings,
   IconUsers,
   IconUser,
   IconMessages,
@@ -55,6 +56,8 @@ export function WorkspaceSidebar({
   showDirectoryNotices = true,
   openDirectory,
   toggle,
+  onLogout,
+  loggingOut = false,
   searchOpen,
   onSearchOpenChange,
   searchReadStatus,
@@ -81,6 +84,8 @@ export function WorkspaceSidebar({
   showDirectoryNotices?: boolean;
   openDirectory: (channel: string) => void;
   toggle?: ReactNode;
+  onLogout?: () => void;
+  loggingOut?: boolean;
   searchOpen?: boolean;
   searchReadStatus?: string;
   workDirectory?: WorkCapability;
@@ -118,12 +123,12 @@ export function WorkspaceSidebar({
         {compact ? (
           <Tooltip side="right" label={pickerLabel}>
             <DropdownMenu.Trigger aria-describedby={undefined} className="aoa-action menu-trigger workspace-picker" aria-label={pickerLabel}>
-              <img className="brand-mark" src={workspaceMark} alt="" />
+              <span className="workspace-badge"><img className="brand-mark" src={workspaceMark} alt="" /></span>
             </DropdownMenu.Trigger>
           </Tooltip>
         ) : (
           <DropdownMenu.Trigger className="aoa-action menu-trigger workspace-picker" aria-label={pickerLabel}>
-            <img className="brand-mark" src={workspaceMark} alt="" />
+            <span className="workspace-badge"><img className="brand-mark" src={workspaceMark} alt="" /></span>
             <strong>{agent?.name ?? "我的 agent"}</strong>
             <WorkbenchIcon name="switchWorkspace" />
           </DropdownMenu.Trigger>
@@ -153,7 +158,7 @@ export function WorkspaceSidebar({
                   )
                 }
               >
-                <img className="menu-avatar brand-mark" src={workspaceMark} alt="" />
+                <span className="workspace-badge"><img className="brand-mark" src={workspaceMark} alt="" /></span>
                 <span className="menu-identity">
                   <strong>{a.name}</strong>
                   <small>{roleName[a.role]}</small>
@@ -166,33 +171,99 @@ export function WorkspaceSidebar({
       </DropdownMenu.Root>
     </div>
   );
+  const search = agent && (
+    <WorkspaceSearch key={JSON.stringify([viewer.email, agent.id])} workDirectory={workDirectory} agent={agent} viewer={viewer.email} rooms={rooms} works={works} compact={compact}
+      showTrigger={!managing} open={searchOpen} change={onSearchOpenChange} readStatus={searchReadStatus} expired={expired} navigate={navigate} />
+  );
   const header = (
     <>
       {picker}
-      {agent && <WorkspaceSearch key={JSON.stringify([viewer.email, agent.id])} workDirectory={workDirectory} agent={agent} viewer={viewer.email} rooms={rooms} works={works} compact={compact}
-        open={searchOpen} change={onSearchOpenChange} readStatus={searchReadStatus} expired={expired} navigate={navigate} />}
       {toggle}
     </>
   );
+  const accountInitial = (viewer.email.trim()[0] ?? "U").toUpperCase();
+  const accountLabel = "账号与设置，" + viewer.email;
+  const onAuthorizations = Boolean(agent && path.startsWith(base + "/settings/authorizations"));
+  const accountFooter = (
+    <DropdownMenu.Root>
+      {compact ? (
+        <Tooltip side="right" label={viewer.email + " · 设置与账号"}>
+          <DropdownMenu.Trigger aria-describedby={undefined} className="aoa-action menu-trigger account-trigger" aria-label={accountLabel}>
+            <span className="account-avatar" aria-hidden="true">{accountInitial}</span>
+          </DropdownMenu.Trigger>
+        </Tooltip>
+      ) : (
+        <DropdownMenu.Trigger className="aoa-action menu-trigger account-trigger" aria-label={accountLabel}>
+          <span className="account-avatar" aria-hidden="true">{accountInitial}</span>
+          <span>{viewer.email}</span>
+          <WorkbenchIcon name="accountMenu" />
+        </DropdownMenu.Trigger>
+      )}
+      <DropdownMenu.Portal>
+        <DropdownMenu.Content
+          className="menu identity-menu account-menu"
+          aria-label="账号与设置"
+          side={compact ? "right" : "top"}
+          align={compact ? "end" : "start"}
+          sideOffset={6}
+          collisionPadding={8}
+        >
+          <div className="menu-account-head">{viewer.email}</div>
+          <DropdownMenu.Separator className="menu-separator" />
+          <DropdownMenu.Item
+            aria-current={managing && !onAuthorizations ? "true" : undefined}
+            onSelect={() => navigate(base ? base + "/settings" : "/settings")}
+          >
+            <Glyph icon={IconSettings} />
+            <span>设置</span>
+          </DropdownMenu.Item>
+          {agent && (
+            <DropdownMenu.Item
+              aria-current={onAuthorizations ? "true" : undefined}
+              onSelect={() => navigate(base + "/settings/authorizations")}
+            >
+              <Glyph icon={IconLock} />
+              <span>我的授权</span>
+            </DropdownMenu.Item>
+          )}
+          {onLogout && (
+            <>
+              <DropdownMenu.Separator className="menu-separator" />
+              <DropdownMenu.Item disabled={loggingOut} onSelect={() => onLogout()}>
+                <WorkbenchIcon name="signOut" />
+                <span>{loggingOut ? "正在退出…" : "退出登录"}</span>
+              </DropdownMenu.Item>
+            </>
+          )}
+        </DropdownMenu.Content>
+      </DropdownMenu.Portal>
+    </DropdownMenu.Root>
+  );
   if (managing) {
     return (
-      <Sidebar name="设置" compact={compact} header={header}>
+      <Sidebar name="设置" compact={compact} header={header} footerEnd={accountFooter}>
+        {search}
         <SidebarRow label="回到工作" icon={IconArrowLeft} compact={compact} onClick={() => navigate(returnAddress)} />
         {agent && (
-          <>
-            <div className="settings-channels">
-              {!compact && <p className="settings-group-label">渠道</p>}
-              <SidebarRow
-                label="GitHub"
-                icon={IconBrandGithub}
-                compact={compact}
-                current={path === base + "/settings/github"}
-                onClick={() => navigate(base + "/settings/github")}
-              />
-              {managedChannel && <SidebarRow label={managedChannel.display_name} icon={IconMessages} compact={compact}
-                current={path === base + "/settings/channels/" + managedChannel.id}
-                onClick={() => navigate(base + "/settings/channels/" + managedChannel.id)} />}
-            </div>
+          <div className="settings-channels">
+            {!compact && <p className="settings-group-label">工作台</p>}
+            <SidebarRow
+              label="概览"
+              icon={IconSettings}
+              compact={compact}
+              current={path === base + "/settings"}
+              onClick={() => navigate(base + "/settings")}
+            />
+            <SidebarRow
+              label="GitHub"
+              icon={IconBrandGithub}
+              compact={compact}
+              current={path === base + "/settings/github"}
+              onClick={() => navigate(base + "/settings/github")}
+            />
+            {managedChannel && <SidebarRow label={managedChannel.display_name} icon={IconMessages} compact={compact}
+              current={path === base + "/settings/channels/" + managedChannel.id}
+              onClick={() => navigate(base + "/settings/channels/" + managedChannel.id)} />}
             {canManageAgent(agent) && (
               <SidebarRow
                 label="成员"
@@ -202,6 +273,11 @@ export function WorkspaceSidebar({
                 onClick={() => navigate(base + "/settings/members")}
               />
             )}
+          </div>
+        )}
+        <div className="settings-channels">
+          {!compact && <p className="settings-group-label">个人</p>}
+          {agent && (
             <SidebarRow
               label="我的授权"
               icon={IconLock}
@@ -209,15 +285,15 @@ export function WorkspaceSidebar({
               current={path.startsWith(base + "/settings/authorizations")}
               onClick={() => navigate(base + "/settings/authorizations")}
             />
-          </>
-        )}
-        <SidebarRow
-          label="账号"
-          icon={IconUser}
-          compact={compact}
-          current={path === base + "/settings/account" || !agent}
-          onClick={() => navigate(base ? base + "/settings/account" : "/settings")}
-        />
+          )}
+          <SidebarRow
+            label="账号"
+            icon={IconUser}
+            compact={compact}
+            current={path === base + "/settings/account" || !agent}
+            onClick={() => navigate(base ? base + "/settings/account" : "/settings")}
+          />
+        </div>
       </Sidebar>
     );
   }
@@ -225,9 +301,11 @@ export function WorkspaceSidebar({
     <Sidebar
       name={agent?.name ?? "工作台"}
       header={header}
+      subheader={!compact && search}
+      footerEnd={accountFooter}
       compact={compact}
-      onSettings={() => navigate(base + "/settings")}
     >
+      {compact && search}
       {agent && (
         <div className="directory-group">
           <SidebarRow
@@ -316,6 +394,7 @@ export function WorkspaceSidebar({
     const exact = saved.length > 0 && saved.every(group => group.total !== null);
     const total = exact ? saved.reduce((sum, group) => sum + (group.total ?? 0), 0) : null;
     const icon = channel.id === "github" ? IconBrandGithub : channel.id === "webhook" ? IconWebhook : IconMessages;
+    const unit = channel.id === "github" ? "仓库" : channel.id === "webhook" ? "来源" : "会话";
     return (
       <div className="directory-group" key={channel.id}>
         <SidebarRow
@@ -343,7 +422,7 @@ export function WorkspaceSidebar({
           ))}
         {expanded && !compact && saved.length > 0 && total !== 0 && (
           <SidebarRow sub muted
-            label={total === null ? "全部会话 ›" : `全部 ${total} 个会话 ›`}
+            label={total === null ? `全部${unit} ›` : `全部 ${total} 个${unit} ›`}
             onClick={() => openDirectory(channel.id)}
           />
         )}

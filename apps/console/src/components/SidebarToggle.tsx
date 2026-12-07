@@ -16,6 +16,7 @@ export function SidebarToggle({
   const button = useRef<HTMLButtonElement>(null);
   const mac = /Mac|iPhone|iPad/.test(navigator.platform);
   const label = expanded ? "收起侧栏" : "展开侧栏";
+  const keyHint = mac ? "⇧⌘S" : "Ctrl+Shift+S";
   useEffect(() => {
     function shortcut(event: KeyboardEvent) {
       if (
@@ -54,8 +55,8 @@ export function SidebarToggle({
     <IconButton
       ref={button}
       label={label}
-      side={expanded ? "bottom" : "right"}
-      shortcut={mac ? "⇧⌘S" : "Ctrl+Shift+S"}
+      side="right"
+      shortcut={keyHint}
       className={"sidebar-toggle " + className}
       aria-controls={controls}
       aria-expanded={expanded}

@@ -26,14 +26,15 @@ export function Action({ className = "", ...props }: ComponentPropsWithRef<"butt
 export function TextLink({ className = "", standalone = false, ...props }: ComponentPropsWithRef<"a"> & {standalone?: boolean}) {
   return <a {...props} className={["aoa-link", standalone && "aoa-link--standalone", className].filter(Boolean).join(" ")} />;
 }
-export function Tooltip({ children, label, side = "bottom" }: {
+export function Tooltip({ children, label, side = "bottom", disabled = false }: {
   children: ReactElement;
   label: ReactNode;
   side?: "right" | "bottom";
+  disabled?: boolean;
 }) {
   return (
     <RadixTooltip.Provider delayDuration={350} disableHoverableContent>
-      <RadixTooltip.Root>
+      <RadixTooltip.Root open={disabled ? false : undefined}>
         <RadixTooltip.Trigger asChild>{children}</RadixTooltip.Trigger>
         <RadixTooltip.Portal>
           <OverlaySurface>
