@@ -41,7 +41,7 @@ export class GroupSenderNames {
         for (let pages = 0; pages < 5 && wanted.size && budget.tryOptionalRead(); pages++) {
           const response = await fetch(API + "/im/v1/chats/" + encodeURIComponent(chat) + "/members?" + new URLSearchParams({
             member_id_type: "open_id", page_size: "100", ...(page ? { page_token: page } : {}),
-          }), { headers: { authorization: "Bearer " + token }, redirect: "error", signal: AbortSignal.timeout(2000) });
+          }), { headers: { authorization: "Bearer " + token }, redirect: "manual", signal: AbortSignal.timeout(2000) });
           if (!response.ok) break;
           const {code, data} = await response.json<{code: number; data?: {
             items?: { member_id?: string; member_id_type?: string; name?: string; tenant_key?: string }[]; has_more?: boolean; page_token?: string;
@@ -64,7 +64,7 @@ export class GroupSenderNames {
         // An optional name can only consume a spare physical call. It cannot make the page retry.
         if (!budget.tryOptionalRead()) return;
         const response = await fetch(API + "/contact/v3/users/" + encodeURIComponent(id) + "?user_id_type=open_id", {
-          headers: { authorization: "Bearer " + token }, redirect: "error", signal: AbortSignal.timeout(2000),
+          headers: { authorization: "Bearer " + token }, redirect: "manual", signal: AbortSignal.timeout(2000),
         });
         if (!response.ok) return;
         const {code, data} = await response.json<{code: number; data?: {user?: {
