@@ -1,7 +1,8 @@
-import { TOKEN_V3, API } from "../connectors/feishu-api";
+import { TOKEN_V2, TOKEN_V3, API } from "../connectors/feishu-api";
 
 export const identityAuthorize = "https://accounts.feishu.cn/open-apis/authen/v1/authorize";
-type App = { app_id: string; app_secret: string };
+/** oauth_v2 is the per-app token endpoint switch shared with document authorisation. */
+type App = { app_id: string; app_secret: string; oauth_v2?: number | null };
 export type RenewableIdentity = {
   openId: string;
   org: string;
@@ -45,7 +46,8 @@ export async function identify(
   const issued = Date.now();
   let token, response;
   try {
-    response = await fetch(TOKEN_V3, {
+    // Some apps fail PKCE on the current endpoint (20049); the operator switches those to the older one.
+    response = await fetch(app.oauth_v2 ? TOKEN_V2 : TOKEN_V3, {
       method: "POST",
       redirect: "manual",
       signal: AbortSignal.timeout(8000),

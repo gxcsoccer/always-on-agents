@@ -28,7 +28,8 @@ async function flow(tenant: string, initialLifetime = 3600) {
   });
   await reg().saveFeishuToken(app, "app-fixture", Date.now() + 3600000);
   const provider = { requests: 0, refreshes: 0, attempts: 0, unavailable: false, uncertain: false, refusal: false, consumed: false, incomplete: "",
-    infoFailure: false, malformed: false, serverError: false, envelopeError: false, wrongSubject: false, lifetime: 840 };
+    infoFailure: false, malformed: false, serverError: false, envelopeError: false, wrongSubject: false, lifetime: 840,
+    endpoints: [] as string[] };
   let providerOrg = org,
     exchangeCount = 0,
     failed = false,
@@ -36,8 +37,11 @@ async function flow(tenant: string, initialLifetime = 3600) {
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
     provider.requests++;
     const url = new URL(input instanceof Request ? input.url : String(input));
-    if (url.origin === "https://accounts.feishu.cn" && url.pathname === "/oauth/v3/token") {
+    const v3 = url.origin === "https://accounts.feishu.cn" && url.pathname === "/oauth/v3/token",
+      v2 = url.origin === "https://open.feishu.cn" && url.pathname === "/open-apis/authen/v2/oauth/token";
+    if (v3 || v2) {
       const payload = JSON.parse(String(init?.body));
+      provider.endpoints.push((v2 ? "v2:" : "v3:") + payload.grant_type);
       expect(payload.scope).toBe("offline_access");
       if (payload.grant_type === "refresh_token") {
         provider.attempts++;
@@ -909,4 +913,20 @@ it("returns a failed authorization to the workspace proven by the browser sessio
   const failed = await callback(url + "&tenant=ignored", f.me.cookie);
   expect(failed.status).toBe(502);
   expect(await failed.text()).toContain('href="' + account + '"');
+});
+
+it("exchanges and renews through the token endpoint configured for the app", async () => {
+  const f = await flow("identity-endpoint");
+  await reg().setFeishuOauth(f.app, { token_endpoint: "v2" });
+  await f.verify(f.org);
+  const response = await callback(await f.url(), f.me.cookie);
+  const attempt = new URL(response.headers.get("location")!).searchParams.get("identity_attempt");
+  expect((await request(f.base + "/confirm", { attempt }, f.me.cookie)).status).toBe(200);
+  await dbRows("UPDATE person_oauth_credentials SET due=0 WHERE tenant=?", f.tenant);
+  expect(await reg().lookupViewerLink(f.tenant, f.me.entry)).not.toBeNull();
+  expect(f.provider.endpoints).toEqual(["v2:authorization_code", "v2:refresh_token"]);
+  await reg().setFeishuOauth(f.app, { token_endpoint: "v3" });
+  await dbRows("UPDATE person_oauth_credentials SET due=0 WHERE tenant=?", f.tenant);
+  expect(await reg().lookupViewerLink(f.tenant, f.me.entry)).not.toBeNull();
+  expect(f.provider.endpoints.at(-1)).toBe("v3:refresh_token");
 });
