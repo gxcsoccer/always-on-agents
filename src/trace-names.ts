@@ -16,7 +16,7 @@ export const GEN_AI = {
 
 /** How a step ended, in words a tool's answer supports: never the answer itself. */
 export const AOA_DISPOSITION = "aoa.disposition";
-export type Disposition = "done" | "refused" | "deferred" | "failed" | "discarded";
+export type Disposition = "done" | "refused" | "deferred" | "failed" | "discarded" | "interrupted";
 export const UNKNOWN_TOOL = "unknown";
 
 export const chatSpanName = (model: string) => `${GEN_AI.chat} ${model}`;

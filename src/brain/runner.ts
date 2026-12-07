@@ -718,15 +718,18 @@ export class Runner {
           continue;
         }
         // Decided at the moment of use, a repeat after an interruption included.
-        // Only a declared tool's key is kept; anything else the model named is "unknown".
-        const declared = this.#toolsFor(runId).some((each) => each.name === call.name) ? call.name : UNKNOWN_TOOL;
-        const attempt = toolAttempt(runId, String(call.call_id));
-        this.#s.turns?.begin(runId, attempt, { name: toolSpanName(declared), operation: GEN_AI.executeTool, kind: "internal", started: Date.now(), attributes: { [GEN_AI.tool]: declared } });
+        // Only a declared tool's key is kept; anything else the model named is "unknown". Done only while recording.
+        const turns = this.#s.turns;
+        const declared = turns ? (this.#toolsFor(runId).some((each) => each.name === call.name) ? call.name : UNKNOWN_TOOL) : UNKNOWN_TOOL;
+        const attempt = turns ? toolAttempt(runId, String(call.call_id)) : "";
+        turns?.begin(runId, attempt, { name: toolSpanName(declared), operation: GEN_AI.executeTool, kind: "internal", started: Date.now(), attributes: { [GEN_AI.tool]: declared } });
         const output = this.mayUse(runId, call.name) ? await executeTool(this.#b.tools.for(run), call) : JSON.stringify({ error: READ_OUTSIDE });
-        const disposition = toolDisposition(output);
-        this.#s.turns?.close(runId, attempt, Date.now(), { problem: disposition === "failed" || disposition === "refused", attributes: { [AOA_DISPOSITION]: disposition } });
-        // A reply that went out is shown by its delivery; one that did not keeps its own step.
-        if (declared === "send_message" && disposition === "done") this.#s.turns?.drop(runId, attempt);
+        if (turns) {
+          const disposition = toolDisposition(output);
+          turns.close(runId, attempt, Date.now(), { problem: disposition === "failed" || disposition === "refused", attributes: { [AOA_DISPOSITION]: disposition } });
+          // A reply that went out is shown by its delivery; one that did not keeps its own step.
+          if (declared === "send_message" && disposition === "done") turns.drop(runId, attempt);
+        }
         const outside = this.#b.outside.delete(call.call_id);
         if (!this.#stillActive(runId)) return;
         this.append(run.session_id, runId, { type: "function_call_output", call_id: call.call_id, output }, outside);
@@ -877,6 +880,8 @@ export class Runner {
       this.#noteShape(runId, input, offered);
       let response;
       const modelStarted = Date.now(), model = this.#b.env.BRAIN_MODEL ?? "default", modelAttempt = `model:${runId}:${run.steps}:${modelStarted}`;
+      // A step a previous attempt of this run left open ended without an answer that was seen.
+      this.#s.turns?.abandon(runId, modelStarted);
       this.#s.turns?.begin(runId, modelAttempt, { name: chatSpanName(model), operation: GEN_AI.chat, kind: "client", started: modelStarted, attributes: { [GEN_AI.model]: model } });
       try {
         response = await this.#b.respond({

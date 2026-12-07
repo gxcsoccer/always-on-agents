@@ -1,6 +1,6 @@
 import { env } from "cloudflare:workers";
 import { runInDurableObject } from "cloudflare:test";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import type { Env } from "../src/env";
 import { reg, request, member, invite } from "./web-session";
 import { call, installFakeModel, model, say, wake } from "./helpers";
@@ -61,4 +61,51 @@ it.runIf(env.RUN_OUTCOMES === "record")("keeps refused, failed and undeclared ca
   ]);
   const stored = await runInDurableObject(brain, (_b, state) => JSON.stringify(state.storage.sql.exec("SELECT * FROM spans").toArray()));
   expect(stored).not.toMatch(/not_a_declared_tool|secretish/);
+});
+
+it.runIf(env.RUN_OUTCOMES === "record")("ends a model step left open by a vanished attempt when the run goes on and delivers", async () => {
+  installFakeModel();
+  const tenant = "trace-resume", email = "trace-resume@gmail.com";
+  const grant = await invite(tenant, email);
+  const owner = await member("trace-resume-owner", email);
+  await request("web/invitations/accept", { invite: grant }, owner);
+  const root = "web/agents/" + tenant;
+  const post = await request(root + "/messages", { id: crypto.randomUUID(), text: "Hello?" }, owner);
+  const turn = ((await post.json()) as { run: { turn_id: string; scope: string } }).run;
+  const person = (await reg().webViewer(owner.split("=")[1]))!.person;
+  const brain = (env as unknown as Env).BRAIN.getByName(tenant + ":user:" + person);
+  model.replies([call("send_message", { text: "Hi." })], [say("")]);
+  // The Worker goes away while the run's first model request is open: its model step stays open in storage.
+  const ctx = await runInDurableObject(brain, (_b, state) => state);
+  const fake = globalThis.fetch;
+  let gone = false;
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = input instanceof Request ? input.url : String(input);
+    if (!gone && url.startsWith("https://model.test/")) {
+      gone = true;
+      // The request has left (its writes are durable) when the Worker goes away.
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      ctx.abort("the Worker went away");
+    }
+    return fake(input, init);
+  });
+  await wake(brain).catch(() => undefined);
+  // A fresh object, as after a restart.
+  const again = (env as unknown as Env).BRAIN.getByName(tenant + ":user:" + person);
+  const left = await runInDurableObject(again, (_b, state) =>
+    state.storage.sql.exec("SELECT count(*) AS n FROM spans WHERE stage='assistant' AND status='active'").one().n);
+  expect(left).toBe(1);
+  await runInDurableObject(again, (_b, state) => void state.storage.sql.exec("UPDATE runs SET retry_at=0 WHERE status='running'"));
+  await wake(again);
+  vi.unstubAllGlobals();
+  const panel = (await (await request(root + "/runs/" + turn.turn_id + "?" + new URLSearchParams({ scope: turn.scope }), undefined, owner)).json()) as Panel & { outcome: string };
+  expect(panel.outcome).toBe("delivered");
+  const readable = panel.steps.filter((s) => !s.detail_hidden);
+  expect(readable.filter((s) => s.state === "active")).toEqual([]);
+  expect(readable.map((s) => [s.title, s.state, s.summary])).toEqual([
+    ["思考", "done", "中断了，结果不明"],
+    ["思考", "done", null],
+    ["思考", "done", null],
+    ["发出回复", "done", "渠道已接收"],
+  ]);
 });

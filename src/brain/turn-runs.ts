@@ -192,6 +192,14 @@ export class TurnRuns {
     this.db.exec(`INSERT OR IGNORE INTO spans(trace_id,span_id,turn_id,attempt_key,stage,name,kind,operation,started_at,status,attributes)
       VALUES(?,?,?,?,'assistant',?,?,?,?,'active',?)`,trace,hexId().slice(0,16),id,key,step.name,step.kind,step.operation,step.started,JSON.stringify(step.attributes));
   }
+  /** Steps this run left open when its Worker went away: their result is not known, and they end here. */
+  abandon(run: string, at: number) {
+    const id = this.from("run",run);
+    if (!id) return;
+    this.db.exec(`UPDATE spans SET duration_ms=MAX(0,?-started_at),status='done',attributes=json_patch(attributes,?)
+      WHERE turn_id=? AND stage='assistant' AND status='active' AND (attempt_key LIKE ? OR attempt_key LIKE ?)`,
+      at,JSON.stringify({"aoa.disposition":"interrupted"}),id,"model:"+run+":%","tool:"+run+":%");
+  }
   /** Removes a step that another record already shows (a reply shown by its delivery). */
   drop(run: string, key: string) {
     const id = this.from("run",run);
@@ -359,7 +367,7 @@ export class TurnRuns {
 }
 
 const RECEIPT_WORDS: Record<string,string> = {accepted:"渠道已接收",refused:"渠道拒绝了这条回复",unconfirmed:"还不确定渠道是否收到"};
-const DISPOSITION_WORDS: Record<string,string> = {refused:"没有照做",failed:"没有成功",deferred:"推迟到稍后",discarded:"已停止，结果没有使用"};
+const DISPOSITION_WORDS: Record<string,string> = {refused:"没有照做",failed:"没有成功",deferred:"推迟到稍后",discarded:"已停止，结果没有使用",interrupted:"中断了，结果不明"};
 function stepSummary(s: Span): string | null {
   if (s.operation === "send") return s.receipt ? RECEIPT_WORDS[s.receipt] ?? null : s.status === "active" ? "正在发送" : null;
   if (s.status === "active") return "进行中";
