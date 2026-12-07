@@ -19,8 +19,8 @@ import {
   type Position,
 } from "./channel-directory-pages";
 import { directoryView } from "./channel-directory-views";
-import { DirectoryQuota, PageCallBudget } from "./channel-directory-budget";
-import { GroupSenderNames } from "./group-sender-names";
+import { DirectoryQuota, PageCallBudget, type GroupMember } from "./channel-directory-budget";
+import { GroupSenderNames, memberNames } from "./group-sender-names";
 import { GroupReportAccess } from "./group-report-access";
 import type { Place, BindingSummary, Page, PlacesPage, BindingsPage, RecentPlaces, PlaceSearch, MessagesPage } from "./channel-directory-types";
 import type { OwnerSummary } from "./brain/directory-bindings";
@@ -44,7 +44,7 @@ const limited = (error: "directory_viewer_quota" | "directory_proof_limited"): P
 const unavailable = (): PageReply => ({ status: 503, body: { error: "temporarily_unavailable" } });
 type Candidate = { key: string; source?: { version: string; repo: string }; binding?: OwnerSummary };
 type Segment = { a: Audience; candidates: Candidate[]; more: boolean };
-type Proof = { timerVisible?:boolean; visibility: PlaceVisibility; name: string; unverified?: true; exclude?: "large" | "absent" };
+type Proof = { timerVisible?:boolean; visibility: PlaceVisibility; name: string; unverified?: true; exclude?: "large" | "absent"; members?: GroupMember[] };
 const ok = (
   items: (Place | BindingSummary)[],
   nextCursor: string | null,
@@ -234,6 +234,8 @@ export class DirectoryReads {
       visibility: calls.cutoff || calls.absent ? false : result === "unknown" ? "unknown" : result === "yes",
       ...(calls.cutoff ? { exclude: "large" as const } : calls.absent ? { exclude: "absent" as const } : {}),
       name: named.name || "飞书群",
+      // The whole member list this check read: senders on the page are named from it, with no further call.
+      ...(result === "yes" && calls.members && { members: calls.members }),
     };
   }
 
@@ -524,10 +526,7 @@ export class DirectoryReads {
         this.pages.resolve(tenant, person, gen, q.place!) && eligible("", 1, a.place)[0]?.revision === a.revision;
       if (!(await currentPage())) return miss();
       const senders = data.items.flatMap(row => row.sender ? [row.sender] : []);
-      const names = senders.length
-        ? await this.senderNames.forPage(this.env, tenant, a.realm, senders, budget, parseScope(a.owner).id)
-        : new Map<string, string>();
-      if (senders.length && !(await currentPage())) return miss();
+      const names = memberNames(proof.members ?? [], senders, tenant, a.realm);
       const admitted = history.start(a.place, key, Date.now());
       snapshot.guards[a.place] = a.revision;
       let nextCursor: string | undefined;

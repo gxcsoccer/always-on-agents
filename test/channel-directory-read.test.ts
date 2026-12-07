@@ -21,7 +21,7 @@ import { directoryFixtures } from "./fixtures/channel-directory";
 import { APP, setupGithubWorld, someone } from "./github-world";
 import { call, model, say } from "./helpers";
 import type { Page, Place, BindingSummary, PlaceSearch, RecentPlaces, MessagesPage } from "../src/channel-directory-types";
-import { GroupSenderNames } from "../src/group-sender-names";
+import { GroupSenderNames, memberNames } from "../src/group-sender-names";
 import { digest } from "../src/web/accounts";
 import { TurnRuns } from "../src/brain/turn-runs";
 import type { WorkflowItem } from "../src/workflow-types";
@@ -286,7 +286,8 @@ it("reads only addressed group events after the viewer's proven standing, includ
     "and the tests?",
   ]);
   expect(page.items[1]).toHaveProperty("senderName", "林青");
-  expect(traffic.filter(path => path.endsWith("/members")).length).toBeGreaterThanOrEqual(2);
+  // Names come from the member list the membership check read: one read, no second one.
+  expect(traffic.filter(path => path.endsWith("/members"))).toHaveLength(1);
   expect(JSON.stringify(page)).not.toContain(asker.subject);
   expect(page.items[1].replyTo).toBe(page.items[0].id);
   expect(page.nextCursor).toEqual(expect.any(String));
@@ -400,28 +401,18 @@ it.each(["workflows?place=", "works?view=all&place="])(
   },
 );
 
-it("names group senders from that group's member list, only within the organization", async () => {
-  const names = new GroupSenderNames();
-  const pages: Record<string, object> = {
-    "": { items: [
-      { member_id: "ou_outside", member_id_type: "open_id", name: "外部成员", tenant_key: "other-org" },
-      { member_id: "ou_odd", member_id_type: "user_id", name: "Odd", tenant_key: org },
-    ], has_more: true, page_token: "p2" },
-    p2: { items: [{ member_id: "ou_asker", member_id_type: "open_id", name: "林青", tenant_key: org }], has_more: false },
-  };
-  const seen: string[] = [];
-  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
-    const url = new URL(input instanceof Request ? input.url : input.toString());
-    seen.push(url.pathname + "?" + (url.searchParams.get("page_token") ?? ""));
-    return yes(pages[url.searchParams.get("page_token") ?? ""]);
-  }));
-  const found = await names.forPage(env, tenant, realm, ["ou_outside", "ou_odd", "ou_asker"], {tryOptionalRead: () => true}, "oc_room");
+it("names group senders only from the page's member list, within the organization", () => {
+  const members = [
+    { id: "ou_outside", open: true, name: "外部成员", org: "other-org" },
+    { id: "ou_odd", open: false, name: "Odd", org },
+    { id: "ou_asker", open: true, name: " 林青 ", org },
+    { id: "ou_unasked", open: true, name: "没说话", org },
+    { id: "ou_handle", open: true, name: "ou_handle", org },
+  ];
+  const found = memberNames(members, ["ou_outside", "ou_odd", "ou_asker", "ou_handle", "ou_left"], tenant, realm);
   expect([...found]).toEqual([["ou_asker", "林青"]]);
-  expect(seen).toEqual(["/open-apis/im/v1/chats/oc_room/members?", "/open-apis/im/v1/chats/oc_room/members?p2"]);
-  // Without a spare call nothing is asked; a found name is kept for the next page.
-  expect([...await new GroupSenderNames().forPage(env, tenant, realm, ["ou_asker"], {tryOptionalRead: () => false}, "oc_room")]).toEqual([]);
-  expect((await names.forPage(env, tenant, realm, ["ou_asker"], {tryOptionalRead: () => false}, "oc_room")).get("ou_asker")).toBe("林青");
-  vi.unstubAllGlobals();
+  // Nothing is kept between pages: a member gone from the list is unnamed on the next one.
+  expect(memberNames([], ["ou_asker"], tenant, realm).size).toBe(0);
 });
 
 it("opens a linked web member's scoped workflow list and rejects the same handle after unlinking", async () => {

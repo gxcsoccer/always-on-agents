@@ -29,6 +29,8 @@ export interface MembershipBudget {
   throttled(): void;
   largeGroup(): void;
   botAbsent(): void;
+  /** Given each whole member list a membership check read, for a caller that names members from it. */
+  roster?(items: { member_id?: unknown; member_id_type?: unknown; name?: unknown; tenant_key?: unknown }[]): void;
 }
 
 /** The app's tenant_access_token, cached in the registry until shortly before it expires. `signal` stops a request for a new one. */
@@ -187,6 +189,7 @@ async function checkMemberPages(
         return "unknown";
       }
       if (firstPageOnly && body.data.has_more !== false) return "unknown";
+      if (firstPageOnly) budget?.roster?.(body.data.items);
       if (matches(body.data.items)) return true;
       // (Only a list said to be whole is whole: one that does not say is not known.)
       if (body.data.has_more === false) return false;
