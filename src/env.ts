@@ -7,6 +7,7 @@ import type { FeishuLink } from "./connectors/feishu-link";
 import type { TaskSandbox } from "./workers/sandbox/task";
 
 export interface Env {
+  PUBLIC_AUTH_CARD?: string;
   ASSETS?: Fetcher;
   WEB_GOOGLE_CLIENT_ID?: string;
   BRAIN: DurableObjectNamespace<BrainAgent>;

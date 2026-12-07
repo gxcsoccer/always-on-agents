@@ -35,6 +35,7 @@ import { LINK_STATE, linkCallback, linkCard, linkConfirm, linkEnded, linkLogin, 
 import { CHAT_LINK_PRESSED } from "../registry";
 import { githubApi, githubRead } from "./github-read";
 import { githubWatchRepo, materialGoneOf, openedOf, updateOf } from "./github-watch";
+import { publicAuthorizationLink } from "./github-public-authorization";
 import { authorisationRevoked, githubComment, githubCreateIssue, githubDisconnect, githubReadyPr, githubRequestReviewers, githubUndo, grantCallback, grantConfirm, grantHolds, grantInvitation, grantName, grantOffers, grantStillIs, grantWrites, memberKey } from "./github-grant";
 import { recheckAndClaim } from "./github-prewrite";
 import { type CodeReview, type Connector, DeliveryDeferred, DeliveryVoid, type OutboundMessage, type Receipt, type Standing } from "./types";
@@ -83,6 +84,9 @@ export const githubConnector: Connector = {
   pressed: (env, source, by, press) => (CHAT_LINK_PRESSED.test(press) ? linkPressed(env, source, by, press) : Promise.resolve(undefined)),
   ended: (env, interaction) => (interaction.startsWith("github.link.") ? linkEnded(env, interaction.slice("github.link.".length)) : Promise.resolve(undefined)),
   async http(request, env, path) {
+    if (path[0] === "oauth" && path[1] === "public" && path.length === 4 && request.method === "GET") {
+      return publicAuthorizationLink(env,path[2],path[3]);
+    }
     if (path[0] === "webhook" && request.method === "POST") return handleGithubWebhook(request, env);
     // What comes back from GitHub's sign-in is one of two things, told apart by the shape of its state:
     // a visit to confirm a chat's link (which ends there, whatever happens), or a person's own authorisation.
