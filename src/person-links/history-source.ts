@@ -151,7 +151,8 @@ export function sharedHistory(
     AND json_type(s.target,'$.address.thread_id') IS NULL`
     : "json_extract(s.target,'$.address.session')=?1";
   // Only plain messages entered directly by the owner, and confirmed replies derived from such a turn.
-  // A protected or unverifiable earlier answer in this private transcript can also be paraphrased.
+  // A later native answer can paraphrase a protected reply, a quote, or a previous tool result.
+  // Retained turns whose input disappeared cannot prove the audience of that later answer.
   const source = `WITH eligible AS (SELECT i.* FROM inbox i WHERE ${input}),
     rows AS (SELECT 'p:'||i.id AS local, i.received_at AS at, 'person' AS author, i.text, i.id AS inbound, NULL AS run_id FROM eligible i
       UNION ALL SELECT 'a:'||s.outbox_id,s.sent_at,'agent',s.text,NULL,s.run_id FROM said s
@@ -162,8 +163,11 @@ export function sharedHistory(
       AND NOT EXISTS(SELECT 1 FROM inbox x WHERE x.run_id=s.run_id AND x.id NOT IN (SELECT id FROM eligible))
       AND NOT EXISTS(SELECT 1 FROM revisions rv WHERE rv.subject=s.receipt_subject)
       AND NOT EXISTS(SELECT 1 FROM said prior WHERE prior.session_id=s.session_id AND prior.sent_at<=s.sent_at AND prior.restricted IS NOT 0)
-      AND NOT EXISTS(SELECT 1 FROM items it WHERE it.run_id=s.run_id AND (it.outside!=0 OR
+      AND NOT EXISTS(SELECT 1 FROM items it JOIN runs seen ON seen.id=it.run_id
+        WHERE it.session_id=s.session_id AND seen.started_at<=s.sent_at AND (it.outside!=0 OR
         (json_extract(it.item,'$.type')='function_call' AND json_extract(it.item,'$.name')!='send_message')))
+      AND NOT EXISTS(SELECT 1 FROM runs seen WHERE seen.session_id=s.session_id AND seen.started_at<=s.sent_at
+        AND NOT EXISTS (SELECT 1 FROM inbox basis WHERE basis.run_id=seen.id))
       AND NOT EXISTS(SELECT 1 FROM inbox prior WHERE prior.session_key=?1 AND prior.run_id IS NOT NULL
         AND prior.received_at<=s.sent_at AND prior.id NOT IN (SELECT id FROM eligible))
       AND NOT EXISTS(SELECT 1 FROM private_history_inputs h JOIN runs seen ON seen.id=h.run
