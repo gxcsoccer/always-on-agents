@@ -692,6 +692,7 @@ export class RunTools {
     const callOff = (callId: string, requestId: string, ask: string) => {
       const chosen = this.#b.requests.mayCancel(run, requestId, callId, ask);
       this.#b.requests.cancel(chosen.record, callId, chosen.choosing);
+      if (chosen.record.status === "granting") return {ok:true, cancellation_pending:chosen.record.id, note:"The authorization is being installed. The request will be cancelled when installation finishes; its result will be reported in chat."};
       return { ok: true, cancelled: chosen.record.id, note: "It will not be carried on and nothing of it will be sent. Tell the person it has been cancelled." };
     };
     // A hand-over that waited is known to the model by the id it was told then; once the work has

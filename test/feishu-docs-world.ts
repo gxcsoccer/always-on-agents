@@ -32,6 +32,7 @@ export const feishu = {
   consented: new Map<string, string[]>(),
   /** How many of the bot's next cards Feishu fails to take. */
   failSends: 0,
+  rejectPrivateCards: false,
   /** How many of the bot's next messages in words Feishu fails on, without saying whether it took them. */
   failTexts: 0,
   /** How many of the bot's next messages in words Feishu refuses outright: nothing is posted. */
@@ -109,6 +110,7 @@ function installFakeFeishu() {
   feishu.failSends = 0;
   feishu.failTexts = 0;
   feishu.rejectTexts = 0;
+  feishu.rejectPrivateCards = false;
   feishu.refusals = [];
   feishu.reactions.length = 0;
   feishu.unreacted.length = 0;
@@ -161,6 +163,7 @@ function installFakeFeishu() {
       return aboutChat[2] ? Response.json({ code: 0, data: { is_in_chat: chat.botIn !== false } }) : Response.json({ code: 0, data: { name: "a chat's name", external: chat.external, tenant_key: chat.org ?? ORG, chat_mode: chat.mode ?? "group", chat_status: "normal" } });
     }
     if (url.host === "open.feishu.cn" && url.pathname.endsWith("/ephemeral/v1/send")) {
+      if (feishu.rejectPrivateCards) return Response.json({ code: 230013 }, { status: 400 });
       feishu.sent.push({ to: `only:${body.chat_id}:${body.open_id}`, type: "interactive", content: body.card, uuid: `eph${feishu.sent.length}`, format: "interactive" });
       return Response.json({ code: 0, data: { message_id: `om_eph_${feishu.sent.length}` } });
     }
@@ -182,6 +185,7 @@ function installFakeFeishu() {
       // Words, in either form Feishu takes them.
       const words = body.msg_type === "text" || body.msg_type === "post";
       if (body.msg_type === "interactive") feishu.sendAttempts++;
+      if (body.msg_type === "interactive" && feishu.rejectPrivateCards && !replyingTo) return Response.json({ code: 230013 }, { status: 400 });
       if (body.msg_type === "interactive" && feishu.failSends > 0) return (feishu.failSends--, Response.json({ code: 230001, msg: "busy" }, { status: 500 }));
       if (words && feishu.failTexts > 0) return (feishu.failTexts--, Response.json({ code: 230001, msg: "busy" }, { status: 500 }));
       if (words && feishu.rejectTexts > 0) return (feishu.rejectTexts--, Response.json({ code: 230002, msg: "refused" }, { status: 400 }));

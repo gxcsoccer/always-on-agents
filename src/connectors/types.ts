@@ -756,7 +756,7 @@ export class DeliveryDeferred extends Error {
  * that nothing was posted. Any other failure leaves that open.
  */
 export class DeliveryRejected extends Error {
-  constructor(message: string) {
+  constructor(message: string, readonly reason?: "unavailable") {
     super(message);
     this.name = "DeliveryRejected";
   }
@@ -790,6 +790,7 @@ export class DeliveryVoid extends Error {
 export type Standing = { revision: number; holder: string; deleted: boolean; edited: boolean };
 
 export interface OutboundMessage {
+  publicAuthorization?: {asker:string; service:string; url:string};
   /** A GitHub outbox delivery calls this after its network checks, immediately before each accepted send attempt. */
   claimGithubDelivery?: () => Promise<void>;
   id: number;

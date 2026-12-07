@@ -102,7 +102,7 @@
     "style.css": 460,
     "ui/moon-ui.css": 281,
     "ui/status.css": 13,
-    "ui/templates.css": 126
+    "ui/templates.css": 161
   },
   "routeChrome": {
     "Dialog.Portal": "Hosts the mobile navigation drawer outside the route content.",

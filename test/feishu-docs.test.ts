@@ -2497,6 +2497,24 @@ describe("a sign that a message arrived", () => {
 describe("reading a document for the one who asked, where several people talk", () => {
   const { turn, chat } = useGroupDocuments();
 
+  it("keeps a document connector without public authorization private after both invitation deliveries are refused", async () => {
+    const flag = env.PUBLIC_AUTH_CARD;
+    Object.assign(env, { PUBLIC_AUTH_CARD: "on" });
+    feishu.rejectPrivateCards = true;
+    try {
+      const person = someone(), here = inGroup(chat(), person);
+      const document = "DocGroupNoPublic00001";
+      feishu.docs.set(document, { readers: [person.openId], text: "测试文档" });
+      model.replies([readCall(document)], [say("")]);
+      await here.says(`读一下 ${link(document)}`);
+      expect(await rowsOf(here.stub, "SELECT public_refusal FROM outbox WHERE interaction IS NOT NULL ORDER BY id")).toEqual([
+        { public_refusal: "outside" }, { public_refusal: "outside" },
+      ]);
+      expect(await rowsOf(here.stub, "SELECT entry FROM public_auth_cards")).toEqual([]);
+      expect(here.everyone()).toEqual([]);
+    } finally { Object.assign(env, { PUBLIC_AUTH_CARD: flag }); }
+  });
+
   it("reads it with their own authorisation and answers in the chat", async () => {
     const ann = someone();
     feishu.docs.set("DocGroupAnn0000000001", { readers: [ann.openId], text: "Ann's plan has three steps." });

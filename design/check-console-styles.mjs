@@ -507,7 +507,7 @@ const controlRoots = {
   SidebarRow: ["aoa-nav"], WorkRows: ["aoa-row"], ListRow: ["template-list-row"],
   DetailPanel: ["template-detail-bar"],
   StatusBar: ["status-bar"],
-  TraceLayout: ["trace-axis", "trace-back", "trace-bar-context", "trace-bar-fill", "trace-bar-title", "trace-bar-top", "trace-chevron", "trace-copy", "trace-empty", "trace-fields", "trace-fill", "trace-grid", "trace-head", "trace-id", "trace-inspector", "trace-inspector-body", "trace-inspector-head", "trace-inspector-title", "trace-layout", "trace-legend", "trace-list-pane", "trace-step-name", "trace-notice", "trace-num", "trace-page", "trace-pane", "trace-panes", "trace-problem", "trace-row", "trace-share", "trace-status", "trace-steps", "trace-tabs", "trace-title", "trace-totals", "trace-lane"],
+  TraceLayout: ["trace-axis", "trace-back", "trace-bar-context", "trace-bar-fill", "trace-bar-title", "trace-bar-top", "trace-chevron", "trace-copy", "trace-empty", "trace-fields", "trace-fill", "trace-grid", "trace-head", "trace-id", "trace-inspector", "trace-inspector-body", "trace-inspector-head", "trace-inspector-title", "trace-layout", "trace-legend", "trace-list-pane", "trace-step-name", "trace-notice", "trace-num", "trace-page", "trace-pane", "trace-panes", "trace-problem", "trace-row", "trace-share", "trace-status", "trace-steps", "trace-tabs", "trace-title", "trace-totals", "trace-lane", "trace-section", "trace-card", "trace-withheld", "trace-call", "trace-call-head", "trace-tools", "trace-pairs", "trace-raw", "trace-fold", "trace-fold-body", "trace-conversation", "trace-conversation-head", "trace-more", "trace-note", "trace-copies"],
 };
 function selectorInventory(sheet) {
   const entries = new Map();

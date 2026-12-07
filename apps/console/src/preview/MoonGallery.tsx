@@ -10,6 +10,8 @@ import {
   IconSearch,
 } from "../ui/icons";
 import agentAvatar from "../../../../brand/avatars-blob/png/manbo.png";
+import type { PanelStep } from "../../../../src/run-panel";
+import { partKey, StepContent } from "../TraceContent";
 import {
   Action,
   Badge,
@@ -562,6 +564,11 @@ function StepsExample() {
     />
   );
 }
+const traceStep: PanelStep = {
+  trace_id: "4bf92f3577b34da6a3ce929d0e0e4736", span_id: "7d1c0e52", stage: "assistant", state: "problem", duration_ms: 1100,
+  detail_hidden: false, evidence: [], title: "查 PR 评审", summary: null, started_at: 0, ended_at: 1100, kind: "tool",
+  detail: { input: { chars: 70, truncated: false }, output: { chars: 44, truncated: false } },
+};
 function TraceExample() {
   const [pane, setPane] = useState<"list" | "step">("list");
   const rows = [
@@ -586,7 +593,16 @@ function TraceExample() {
             </Action>
           ))}
         </div>}
-        inspector={<div className="trace-inspector-head"><div className="trace-inspector-title"><h2>查 PR 评审</h2><StatusWord level="fail">失败</StatusWord></div></div>} />
+        inspector={<>
+          <div className="trace-inspector-head"><div className="trace-inspector-title"><h2>查 PR 评审</h2><StatusWord level="fail">失败</StatusWord></div></div>
+          <div className="trace-inspector-body">
+            <StepContent step={traceStep} copy={() => undefined} more={() => undefined} parts={{
+              [partKey(traceStep.span_id, "input")]: { status: "ready", text: '{"tool":"github_pr_reviews","arguments":"{\\"repo\\":\\"acme-org/release\\",\\"pr\\":482}"}', next: null, total: 70, truncated: false },
+              [partKey(traceStep.span_id, "output")]: { status: "ready", text: '"403 Resource not accessible by integration"', next: null, total: 44, truncated: false },
+            }} />
+            <StepContent step={{ ...traceStep, span_id: "withheld", detail: { ...traceStep.detail, withheld: "outside" } }} copy={() => undefined} more={() => undefined} parts={{}} />
+          </div>
+        </>} />
     </div>
   );
 }

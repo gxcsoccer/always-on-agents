@@ -850,7 +850,8 @@ export function App() {
                   <Action onClick={() => params.has("continue") && !directoryCursor ? directory.retry()
                     : navigate(placePath(base, undefined, undefined, directoryChannel) + "&continue=1" + (searchTerm ? "&" + new URLSearchParams({q:searchTerm}) : ""))}>继续查找</Action>
                 )}
-                <DirectoryScope read={directory} />
+                {/* The large-group line belongs to Feishu groups: the full directory and the Feishu one. */}
+                <DirectoryScope read={directory} omitLargeGroupNotice={!!directoryChannel && directoryChannel !== "feishu_group"} />
                 <DirectoryNotice
                   read={directory}
                   cursor={directoryCursor}
@@ -861,7 +862,7 @@ export function App() {
             )
           ) : agent && tracePage ? (
             <TracePage>
-              <RunTrace key={viewer.email + "/" + route.id + "/" + (params.get("scope") ?? "")} agent={agent.id} turn={route.id!}
+              <RunTrace key={viewer.email + "/" + agent.id + "/" + route.id + "/" + (params.get("scope") ?? "")} agent={agent.id} turn={route.id!}
                 scope={params.get("scope") ?? ""} onExpired={refreshIdentity}
                 back={() => (history.state?.trace ? history.back() : navigate("/a/" + agent.id))} />
             </TracePage>
