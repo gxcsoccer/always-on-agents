@@ -131,6 +131,7 @@
   background: var(--aoa-selected);
   color: var(--aoa-secondary);
   font: var(--aoa-type-count);
+  font-variant-numeric: tabular-nums;
   text-align: center;
   flex: none;
 }
@@ -211,10 +212,13 @@
   white-space: nowrap;
 }
 .aoa .aoa-nav--sub {
-  padding-left: calc(var(--aoa-space-2) + 16px + var(--aoa-space-2));
+  margin-left: var(--aoa-space-6);
+  width: calc(100% - var(--aoa-space-6));
+  padding-left: var(--aoa-space-2);
+  color: var(--aoa-secondary);
 }
-.aoa .aoa-nav--sub .aoa-dot {
-  margin-right: 6px;
+.aoa .aoa-nav--sub:hover {
+  color: var(--aoa-ink);
 }
 
 /* ── 顶栏、页头 ───────────────────────────────────── */
@@ -530,6 +534,18 @@
   outline: 2px solid var(--aoa-focus);
   outline-offset: 2px;
 }
+.aoa-tabs-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--aoa-space-3);
+  flex-wrap: wrap;
+  margin-bottom: var(--aoa-space-1);
+  border-bottom: 1px solid color-mix(in srgb, var(--aoa-line) 65%, transparent);
+}
+.aoa-tabs-bar > .aoa-tabs {
+  border-bottom: 0;
+}
 .aoa-tabs {
   display: flex;
   gap: var(--aoa-space-5);
@@ -629,8 +645,15 @@
   background: color-mix(in srgb, var(--aoa-ink) 28%, transparent);
 }
 .aoa-dialog {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  z-index: var(--aoa-z-popover);
   width: var(--aoa-layout-dialog);
   max-width: calc(100% - 32px);
+  max-height: calc(100dvh - 32px);
+  overflow: auto;
   padding: var(--aoa-space-6);
   border-radius: var(--aoa-radius-panel);
   background: var(--aoa-panel);
@@ -686,6 +709,8 @@
   margin-block: var(--aoa-space-0-5);
   padding: 0 10px;
   border-radius: var(--aoa-radius-row);
+  cursor: pointer;
+  outline: none;
 }
 .aoa-menu__item[data-highlighted] {
   background: color-mix(in srgb, var(--aoa-ink) 4.5%, transparent);
@@ -940,22 +965,9 @@
 .aoa-tabbody {
   padding-block: var(--aoa-space-4);
 }
-.aoa-menu__item {
-  cursor: pointer;
-  outline: none;
-}
 .aoa .aoa-btn--danger {
   color: var(--aoa-diff-del);
   border-color: var(--aoa-control);
-}
-.aoa-dialog {
-  position: fixed;
-  top: 50%;
-  left: 50%;
-  transform: translate(-50%, -50%);
-  z-index: var(--aoa-z-popover);
-  max-height: calc(100dvh - 32px);
-  overflow: auto;
 }
 .aoa-dialog p {
   margin-top: var(--aoa-space-2);

@@ -662,7 +662,7 @@ export function App() {
         items: [], incomplete: recent.data.incomplete, notices: recent.data.notices,
       } }}
       localBadge={workBadge?.unavailable}
-      showDirectoryNotices={!directoryIndex}
+      showDirectoryNotices={!(directoryIndex && (!directoryChannel || directoryChannel === "feishu_group"))}
       openDirectory={id => navigate(placePath(base, undefined, undefined, id === "feishu" ? "feishu_group" : id))}
       expired={refreshIdentity}
       searchReadStatus={recent.status || feed.error ? "部分记录暂时无法加载。" :

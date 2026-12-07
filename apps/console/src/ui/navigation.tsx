@@ -47,7 +47,8 @@ export function SidebarRow({
       {end}
     </Action>
   );
-  return compact ? <Tooltip label={description ?? label} side="right">{control}</Tooltip> : control;
+  const compactLabel = hint ? `${description ?? label} · ${hint}` : (description ?? label);
+  return compact ? <Tooltip label={compactLabel} side="right">{control}</Tooltip> : control;
 }
 
 export function Sidebar({
