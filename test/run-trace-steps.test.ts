@@ -5,7 +5,7 @@ import type { Env } from "../src/env";
 import { reg, request, member, invite } from "./web-session";
 import { call, installFakeModel, model, say, wake } from "./helpers";
 
-type Panel = { steps: { title: string; stage: string; state: string; summary: string | null; detail_hidden: boolean; duration_ms: number | null }[] };
+type Panel = { steps: { title: string; stage: string; state: string; summary: string | null; detail_hidden: boolean; duration_ms: number | null; kind: string; model?: string; usage?: { input: number; output: number } }[] };
 
 it.runIf(env.RUN_OUTCOMES === "record")("shows each model call, tool call and the delivered reply as a readable step", async () => {
   installFakeModel();
@@ -28,6 +28,13 @@ it.runIf(env.RUN_OUTCOMES === "record")("shows each model call, tool call and th
   expect(readable.filter((s) => s.title === "思考").every((s) => s.stage === "assistant")).toBe(true);
   // Nothing the person or the model wrote reaches a step.
   expect(JSON.stringify(panel.steps)).not.toMatch(/remember|Nothing stored/);
+  // Each step says what it is; a model call carries its model and token counts.
+  expect(readable.map((s) => s.kind)).toEqual(["model", "tool", "model", "model", "io"]);
+  for (const step of readable.filter((s) => s.kind === "model")) {
+    expect(step.model).toEqual(expect.any(String));
+    expect(step.usage).toEqual({ input: expect.any(Number), output: expect.any(Number) });
+  }
+  expect(readable.filter((s) => s.kind !== "model").every((s) => s.model === undefined && s.usage === undefined)).toBe(true);
 });
 
 it.runIf(env.RUN_OUTCOMES === "record")("keeps refused, failed and undeclared calls as steps without storing what the model named", async () => {

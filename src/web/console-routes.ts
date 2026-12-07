@@ -9,6 +9,7 @@ const agentPages = [
   ["account-settings", /^\/settings\/account$/],
   ["workflows", /^\/workflows(?:\/([a-f0-9]{64}))?$/],
   ["works", /^\/works(?:\/([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}))?$/],
+  ["runs", /^\/runs\/([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/],
 ] as const;
 
 type ConsoleRoute = {
@@ -36,6 +37,7 @@ export const consoleRouteTemplates = {
   "account-settings": ["FormPage"],
   workflows: ["ListPage", "DetailPanel"],
   works: ["ListPage", "DetailPanel"],
+  runs: ["TracePage"],
   home: ["ListPage"],
   agents: ["ListPage"],
 } as const satisfies Record<ConsoleRoute["page"], readonly string[]>;

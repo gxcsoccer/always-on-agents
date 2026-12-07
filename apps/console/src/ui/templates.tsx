@@ -1,11 +1,12 @@
 import { Action, TextLink, IconButton, Tooltip } from "./controls";
-import { useEffect, useLayoutEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode, type ComponentProps } from "react";
+import { useEffect, useLayoutEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode, type ComponentProps, type KeyboardEvent as ReactKeyboardEvent, type Ref } from "react";
 import { WorkspaceToolbar } from "../components/WorkspaceToolbar";
 import { WorkbenchIcon } from "../components/WorkbenchIcon";
-import { Dialog } from "radix-ui";
+import { Dialog, Tabs as RadixTabs } from "radix-ui";
 import { StatusMark, StatusWord } from "./status";
 import { type Attention } from "./controls";
 import { OverlaySurface } from "./Surface";
+import { TabList } from "./lists";
 import "./templates.css";
 
 type PageProps = {
@@ -70,6 +71,41 @@ export function ConversationPage({ children, hidden }: { children: ReactNode; hi
     <section className="conversation-pane" data-template="conversation" hidden={hidden}>
       {children}
     </section>
+  );
+}
+
+/** A whole page for one round's trace. Its one child lays the page out with TraceLayout. */
+export function TracePage({ children }: { children: ReactNode }) {
+  return <section className="aoa trace-page" data-template="trace">{children}</section>;
+}
+
+export type TracePane = "list" | "step";
+/** The trace page: a fixed bar and status, then the steps and the selected step side by side, each
+ * scrolling on its own. Narrow screens show one of the two at a time, switched by tabs. */
+export function TraceLayout({ bar, headline, summary, meta, list, inspector, listLabel, inspectorLabel, pane, onPane, onKeyDown, rootRef }: {
+  bar: ReactNode; headline: ReactNode; summary?: ReactNode; meta?: ReactNode;
+  list: ReactNode; inspector: ReactNode; listLabel: string; inspectorLabel: string;
+  pane: TracePane; onPane: (pane: TracePane) => void;
+  onKeyDown?: (event: ReactKeyboardEvent<HTMLDivElement>) => void;
+  rootRef?: Ref<HTMLDivElement>;
+}) {
+  const headingId = useId();
+  return (
+    <div className="trace-layout" aria-labelledby={headingId} role="region" tabIndex={-1} ref={rootRef} onKeyDown={onKeyDown}>
+      <header className="trace-bar-top">{bar}</header>
+      <div className="trace-status">
+        <h1 id={headingId}>{headline}</h1>
+        {summary && <p>{summary}</p>}
+        {meta}
+      </div>
+      <RadixTabs.Root className="trace-tabs" value={pane} onValueChange={(value) => onPane(value as TracePane)}>
+        <TabList label="查看" items={[{ value: "list", label: listLabel }, { value: "step", label: inspectorLabel }]} />
+      </RadixTabs.Root>
+      <div className="trace-panes">
+        <section className="trace-pane trace-list-pane" aria-label={listLabel} data-active={pane === "list" || undefined}>{list}</section>
+        <aside className="trace-pane trace-inspector" aria-label={inspectorLabel} data-active={pane === "step" || undefined}>{inspector}</aside>
+      </div>
+    </div>
   );
 }
 

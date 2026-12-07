@@ -213,7 +213,7 @@ export function selectorCount(sheet) {
   return count;
 }
 
-const templates = new Set(["ListPage", "FormPage", "DetailPanel", "ConversationPage"]);
+const templates = new Set(["ListPage", "FormPage", "DetailPanel", "ConversationPage", "TracePage"]);
 function checkRoutes(tree, report, { legacy = new Map(), capture = false, routeChrome = {} } = {}) {
   const app = tree.statements.find(
     (node) => ts.isFunctionDeclaration(node) && node.name?.text === "App",
@@ -336,11 +336,14 @@ function checkRoutes(tree, report, { legacy = new Map(), capture = false, routeC
         name === "ConversationPage" &&
         (children.length !== 1 ||
           !["Conversation", "PlaceView", "Chat"].includes(tag(children[0])));
+      // A round's trace is laid out by its one page component, through TraceLayout.
+      const wrongTrace = name === "TracePage" && (children.length !== 1 || tag(children[0]) !== "RunTrace");
       if (
         wrongRoute ||
         wrongChat ||
+        wrongTrace ||
         attrs.some((prop) => prop.name?.text === "standalone") ||
-        (name !== "ConversationPage" && !has("headline") &&
+        (!["ConversationPage", "TracePage"].includes(name) && !has("headline") &&
           !(["ListPage", "FormPage"].includes(name) && attr(node, "aria-labelledby") === "workspace-title")) ||
         (name === "DetailPanel" && !has("onClose"))
       )
@@ -503,6 +506,8 @@ const controlRoots = {
   TextLink: ["aoa-link", "aoa-link--standalone"], Segment: ["aoa-segment", "aoa-seg"],
   SidebarRow: ["aoa-nav"], WorkRows: ["aoa-row"], ListRow: ["template-list-row"],
   DetailPanel: ["template-detail-bar"],
+  StatusBar: ["status-bar"],
+  TraceLayout: ["trace-axis", "trace-back", "trace-bar-context", "trace-bar-fill", "trace-bar-title", "trace-bar-top", "trace-chevron", "trace-copy", "trace-fields", "trace-fill", "trace-grid", "trace-head", "trace-id", "trace-inspector", "trace-inspector-body", "trace-inspector-head", "trace-inspector-title", "trace-layout", "trace-legend", "trace-list-pane", "trace-step-name", "trace-notice", "trace-num", "trace-page", "trace-pane", "trace-panes", "trace-problem", "trace-row", "trace-share", "trace-status", "trace-steps", "trace-tabs", "trace-title", "trace-totals", "trace-lane"],
 };
 function selectorInventory(sheet) {
   const entries = new Map();

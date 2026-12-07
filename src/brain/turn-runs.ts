@@ -1,7 +1,7 @@
 import { ownedBy, type ViewerIdentity } from "../person-identity";
 import type { Entry } from "../connectors/declarations";
 import { privateSessionKey, type InboundEvent, type Scope } from "../events";
-import { AOA_DISPOSITION, stepWords } from "../trace-names";
+import { AOA_DISPOSITION, GEN_AI, stepWords } from "../trace-names";
 import { canTransition, openOutcome, outcomeReasons, type ReasonCode, type AttemptReceipt, type PanelStep, type RunOutcome, type RunPanel, type Stage, type TurnAuthority } from "../run-panel";
 
 type Turn = {
@@ -361,10 +361,11 @@ export class TurnRuns {
         deliveries.set(s.outbound_id,delivery);
       }
       // Titles and summaries are fixed vocabulary. No source text, resource labels or provider receipt is exposed.
-      const words = stepWords(s.operation, JSON.parse(s.attributes || "{}"));
+      const attributes = JSON.parse(s.attributes || "{}") as Record<string, unknown>;
+      const words = stepWords(s.operation, attributes);
       if (detailed) steps.push({trace_id:s.trace_id,span_id:s.span_id,stage:s.stage,state:s.status,
         title:words ?? s.operation,summary:words ? stepSummary(s) : null,detail_hidden:!words,evidence:[],started_at:s.started_at,
-        ended_at:s.duration_ms === null ? null : s.started_at+s.duration_ms,duration_ms:s.duration_ms});
+        ended_at:s.duration_ms === null ? null : s.started_at+s.duration_ms,duration_ms:s.duration_ms,...stepFacts(s.operation, attributes)});
     }
     const who: Entry | null = turn.subject ? JSON.parse(turn.subject) : null;
     const viewerRef = { label: "你", ref: "self" };
@@ -385,6 +386,15 @@ export class TurnRuns {
   }
 }
 
+/** The kind of a step, and a model call's model and token counts, as recorded on it: names and counts only. */
+function stepFacts(operation: string, attributes: Record<string, unknown>): Pick<PanelStep, "kind" | "model" | "usage"> {
+  if (operation === GEN_AI.executeTool) return {kind:"tool"};
+  if (operation !== GEN_AI.chat) return {kind:"io"};
+  const model = attributes[GEN_AI.model], input = attributes[GEN_AI.inputTokens], output = attributes[GEN_AI.outputTokens];
+  const count = (n: unknown) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+  return {kind:"model", ...(typeof model === "string" && model ? {model} : {}),
+    ...(count(input) && count(output) ? {usage:{input:input as number, output:output as number}} : {})};
+}
 const RECEIPT_WORDS: Record<string,string> = {accepted:"渠道已接收",refused:"渠道拒绝了这条回复",unconfirmed:"还不确定渠道是否收到"};
 const DISPOSITION_WORDS: Record<string,string> = {refused:"没有照做",failed:"没有成功",deferred:"推迟到稍后",discarded:"已停止，结果没有使用",interrupted:"中断了，结果不明"};
 function stepSummary(s: Span): string | null {
