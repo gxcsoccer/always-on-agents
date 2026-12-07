@@ -85,12 +85,13 @@ const AUTO_READ = 160_000;
 
 /** A step as the round's JSON carries it: with whatever of its words this viewer has read, and none that are withheld. */
 export function withContent(step: PanelStep, parts: Parts) {
-  if (step.detail?.withheld) return step;
+  if (!step.detail || step.detail.withheld) return step;
   const content: Partial<Record<PartName, { text: string; complete: boolean }>> = {};
   for (const part of ["input", "output"] as const) {
     const state = parts[partKey(step.span_id, part)];
-    if (state?.status === "withheld") return step;
-    if (state?.status === "ready") content[part] = { text: state.text, complete: state.next === null && !state.truncated };
+    if (state?.status === "withheld" || state?.status === "gone") return step;
+    // Only what the newest summary still offers: a part it no longer lists is not carried, whatever was read.
+    if (state?.status === "ready" && step.detail[part]) content[part] = { text: state.text, complete: state.next === null && !state.truncated };
   }
   return Object.keys(content).length ? { ...step, content } : step;
 }
@@ -147,6 +148,9 @@ export function RunTrace({ agent, turn, scope, back, onExpired }: {
     } catch (e) {
       if (stale()) return;
       if (e instanceof ApiError && e.status === 401) return onExpired();
+      // Refused, not failed: the step's words may no longer be shown here, so all of it that was read goes.
+      if (e instanceof ApiError && (e.status === 403 || e.status === 404))
+        return setParts((old) => ({ ...old, [partKey(span, "input")]: { status: "gone" }, [partKey(span, "output")]: { status: "gone" } }));
       setParts((old) => {
         const prev = old[key];
         return { ...old, [key]: offset && prev?.status === "ready" ? { ...prev, reading: false } : { status: "error" } };
@@ -176,13 +180,24 @@ export function RunTrace({ agent, turn, scope, back, onExpired }: {
     document.querySelector('[data-trace-row="' + current?.id + '"]')?.scrollIntoView?.({ block: "nearest" });
   }, [current?.id, folded, pane]);
 
+  // A part the newest summary no longer offers, or a step it now withholds, keeps nothing that was read.
+  useEffect(() => {
+    if (!technical || !base) return;
+    const drop = Object.keys(parts).filter((key) => {
+      const at = key.lastIndexOf(":"), span = key.slice(0, at), part = key.slice(at + 1) as PartName;
+      const detail = technical.steps.find((s) => s.span_id === span)?.detail;
+      return parts[key].status !== "gone" && (!detail || !!detail.withheld || !detail[part]);
+    });
+    if (drop.length) setStore((old) => old.base !== base ? old
+      : { base, parts: Object.fromEntries(Object.entries(old.parts).filter(([key]) => !drop.includes(key))) });
+  }, [technical, base, parts]);
   const opened = current?.step;
   useEffect(() => {
     const detail = opened?.detail;
     if (!opened || !detail || detail.withheld) return;
     for (const part of ["input", "output"] as const)
       if (detail[part] && !parts[partKey(opened.span_id, part)]) void readPart(opened.span_id, part);
-  }, [opened?.span_id, !!opened?.detail, base]);
+  }, [opened?.span_id, !!opened?.detail, !!opened?.detail?.input, !!opened?.detail?.output, !!opened?.detail?.withheld, base]);
   const more = (part: PartName) => {
     if (!opened) return;
     const state = parts[partKey(opened.span_id, part)];

@@ -8,6 +8,8 @@ export type PartState =
   | { status: "loading" }
   | { status: "ready"; text: string; next: number | null; total: number; truncated: boolean; reading?: boolean }
   | { status: "withheld"; reason: WithheldReason }
+  // The server refused a later read (403 or 404): what had been read is dropped, not kept on show.
+  | { status: "gone" }
   | { status: "error" };
 export type Parts = Record<string, PartState>;
 export const partKey = (span: string, part: PartName) => span + ":" + part;
@@ -21,6 +23,9 @@ export const withheldText: Record<WithheldReason, string> = {
   private: "答复只发给了某一个人，原文不在这里显示。",
   unsettled: "这一轮没有正常结束，原文不显示。",
 };
+
+/** When a part can no longer be read from here, though the summary did not say why. */
+export const goneText = "这一步的原文现在读不到了：可能是查看权限变了，或者内容已经撤回。";
 
 const count = (n: number) => n.toLocaleString("zh-CN");
 const PROMPT_STEP = 2000;
@@ -178,11 +183,12 @@ export function StepContent({ step, parts, more, copy }: {
   if (step.kind === "io" || !detail) return null;
   const input = parts[partKey(step.span_id, "input")], output = parts[partKey(step.span_id, "output")];
   const reason = detail.withheld ?? (input?.status === "withheld" ? input.reason : output?.status === "withheld" ? output.reason : undefined);
+  const gone = input?.status === "gone" || output?.status === "gone";
   const label = step.kind === "model" ? "发给模型的内容 · 模型的决定" : "参数和结果";
-  if (reason) return <Section title={label}>
+  if (reason || gone) return <Section title={label}>
     <div className="trace-withheld" role="note">
       <strong>原文不可见</strong>
-      <p>{withheldText[reason]}</p>
+      <p>{reason ? withheldText[reason] : goneText}</p>
       <small>{step.kind === "model" ? "下面的开始时间、耗时、模型和 token 仍然照常显示。" : "下面的开始时间和耗时仍然照常显示。"}</small>
     </div>
   </Section>;

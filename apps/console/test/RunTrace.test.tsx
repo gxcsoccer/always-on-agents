@@ -65,7 +65,10 @@ async function render(fetched: Record<string, unknown>, part?: (url: URL) => unk
   vi.stubGlobal("navigator", { clipboard: { writeText: async (text: string) => void copied.push(text) } });
   vi.stubGlobal("fetch", async (url: string) => {
     const at = new URL(url, "https://console.test");
-    if (part && at.searchParams.has("part")) return Response.json(await part(at));
+    if (part && at.searchParams.has("part")) {
+      const answer = await part(at);
+      return answer instanceof Response ? answer : Response.json(answer);
+    }
     return Response.json(url.includes("/technical") ? fetched.technical : fetched.panel);
   });
   await act(async () => root.render(<RunTrace agent="acme" turn="turn" scope="web" back={vi.fn()} onExpired={vi.fn()} />));
@@ -400,6 +403,63 @@ it("stops reading a part once the page has gone", async () => {
     // The first piece was asked for; once it came back to a page that had gone, no further piece was.
     expect(asked).toEqual(["0"]);
   } finally {
+    await done();
+  }
+});
+
+const copyRound = async (host: HTMLElement, copied: string[]) => {
+  const json = [...host.querySelectorAll("button")].find((b) => b.textContent === "复制整轮 JSON")!;
+  await act(async () => json.click());
+  return JSON.parse(copied.at(-1)!);
+};
+
+it("drops what was read of a step when a later read is refused, on the page and in the round's JSON", async () => {
+  const args = JSON.stringify({ tool: "memory_list", arguments: "{\"limit\":5}" }) + " ".repeat(199_000);
+  const tool = [step("t1", "查看记忆", "tool", 100, 900, { detail: { input: { chars: args.length, truncated: false }, output: { chars: 12, truncated: false } } })];
+  let refuse = false;
+  const { host, copied, done } = await render({ panel: { ...contentPanel, steps: tool }, technical: { ...contentTechnical, steps: tool } }, (url) => {
+    if (refuse) return Response.json({ error: "not_found" }, { status: 404 });
+    if (url.searchParams.get("part") === "output") return { text: "{\"files\":[]}", offset: 0, next: null, total: 12, truncated: false };
+    return { text: args.slice(0, 64_000), offset: 0, next: 64_000, total: args.length, truncated: false };
+  });
+  try {
+    await act(async () => {});
+    expect(host.querySelector(".trace-section .trace-raw")).not.toBeNull();
+    expect((await copyRound(host, copied)).steps[0].content.input.text.length).toBe(64_000);
+    refuse = true;
+    const more = [...host.querySelectorAll("button")].find((b) => b.textContent === "继续读取")!;
+    await act(async () => more.click());
+    await act(async () => {});
+    expect(host.querySelector(".trace-withheld")?.textContent).toContain("这一步的原文现在读不到了");
+    expect(host.querySelector(".trace-raw, .trace-call, .trace-copies")).toBeNull();
+    expect((await copyRound(host, copied)).steps[0].content).toBeUndefined();
+  } finally {
+    await done();
+  }
+});
+
+it("carries in the round's JSON only the parts the newest summary still offers", async () => {
+  const fetched: Record<string, unknown> = { panel: contentPanel, technical: contentTechnical };
+  const { host, copied, done } = await render(fetched, (url) => {
+    const text = pieces[url.searchParams.get("span") + ":" + url.searchParams.get("part")];
+    return { text, offset: 0, next: null, total: text.length, truncated: false };
+  });
+  try {
+    await act(async () => {});
+    expect(Object.keys((await copyRound(host, copied)).steps[0].content)).toEqual(["input", "output"]);
+    // The next summary no longer offers the first model call's input; its output stays.
+    const first = contentSteps[0] as unknown as Record<string, unknown> & { detail: Record<string, unknown> };
+    const { input: _, ...rest } = first.detail;
+    fetched.technical = { ...contentTechnical, steps: [{ ...first, detail: rest }, ...contentSteps.slice(1)] };
+    const later = Date.now() + 60_000;
+    vi.spyOn(Date, "now").mockReturnValue(later);
+    await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+    await act(async () => {});
+    const sections = [...host.querySelectorAll(".trace-section h3")].map((h) => h.textContent);
+    expect(sections).toEqual(["模型的决定"]);
+    expect((await copyRound(host, copied)).steps[0].content).toEqual({ output: { text: decision, complete: true } });
+  } finally {
+    vi.restoreAllMocks();
     await done();
   }
 });
