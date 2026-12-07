@@ -1363,6 +1363,43 @@ describe("the run loop, by itself", () => {
       }, "chat:oc_1");
     });
 
+    it.runIf(env.RUN_OUTCOMES === "record")("notes a delivered answer quoted in an ordinary group reply, and reads it again as answers are", async () => {
+      await within(async (b) => {
+        const address = { connector: "feishu", address: { chat_id: "oc_1", app_id: "app" } };
+        b.event("Which build failed?", { source_id: "root", session_key: "chat", reply_to: JSON.stringify(address), data: { group: true, origin: ORIGIN } });
+        await b.go();
+        const session = b.store.rows<{ id: string }>("SELECT id FROM sessions WHERE session_key = 'chat'")[0].id;
+        const reply = (id: number, text: string, restricted: number | null) =>
+          b.store.sql.exec("INSERT INTO said(outbox_id,run_id,session_id,text,sent_at,receipt_subject,target,in_reply_to,restricted) VALUES (?, 'earlier', ?, ?, 1, ?, ?, NULL, ?)", id, session, text, `feishu:message:r${id}`, JSON.stringify(address), restricted);
+        reply(81, "Build 42 failed.", 0);
+        reply(82, "Kept to one person.", 1);
+        const ask = async (subject: string) => {
+          b.event("why?", { session_key: "chat", reply_to: JSON.stringify(address), data: { group: true, origin: ORIGIN, replies_to: subject } });
+          const id = (await b.runner.next())!;
+          traced(b, id);
+          await b.runner.execute(id);
+          return id;
+        };
+        const quoting = await ask("feishu:message:r81");
+        expect(JSON.stringify(b.asked.at(-1)!.input)).toContain("Build 42 failed.");
+        expect(sourcesOf(b, quoting)).toContain("answer:81");
+        // A fixed delivery line stands on nothing unseen.
+        const notice = await ask("feishu:message:r82");
+        expect(JSON.stringify(b.asked.at(-1)!.input)).not.toContain("Kept to one person.");
+        expect(sourcesOf(b, notice)).not.toContain("answer:82");
+        const turns = (b.store as { turns?: TurnRuns }).turns!;
+        const turn = turns.from("run", quoting)!;
+        turns.begin(quoting, `model:${quoting}:9:1`, { name: "chat m", operation: "chat", kind: "client", started: 1, attributes: {} });
+        const standing = () => [...turns.standing(turn).values()];
+        expect(standing()).toEqual([]);
+        // Restricted, or of no known standing (NULL), as the group view has it: not shown.
+        b.store.sql.exec("UPDATE said SET restricted = NULL WHERE outbox_id = 81");
+        expect(standing()).toContain("private");
+        b.store.sql.exec("UPDATE said SET restricted = 1 WHERE outbox_id = 81");
+        expect(standing()).toContain("private");
+      }, "chat:oc_1");
+    });
+
     it.runIf(env.RUN_OUTCOMES === "record")("does not note a message that fell out of the model's window", async () => {
       await within(async (b) => {
         for (let n = 0; n < 45; n++) {

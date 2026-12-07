@@ -305,7 +305,7 @@ export class TurnRuns {
          WHEN EXISTS(SELECT 1 FROM span_content_sources x WHERE x.run_id=${R} AND x.kind='answer'
            AND NOT EXISTS(SELECT 1 FROM group_answers a WHERE a.outbox_id=CAST(x.key AS INTEGER))) THEN 'recalled'
          WHEN EXISTS(SELECT 1 FROM span_content_sources x JOIN group_answers a ON a.outbox_id=CAST(x.key AS INTEGER)
-           WHERE x.run_id=${R} AND x.kind='answer' AND a.restricted<>0) THEN 'private'
+           WHERE x.run_id=${R} AND x.kind='answer' AND a.restricted IS NOT 0) THEN 'private'
          WHEN EXISTS(SELECT 1 FROM span_content_sources x JOIN revisions v ON v.subject=x.key
            WHERE x.run_id=${R} AND x.kind='mark' AND ${changed("x.key","x.revision","x.holder")}) THEN 'recalled'
          WHEN EXISTS(SELECT 1 FROM span_content_sources x JOIN side_chat c ON c.session_key=x.key

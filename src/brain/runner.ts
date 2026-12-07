@@ -1666,17 +1666,20 @@ export class Runner {
       ...(discussion ? [runId!] : []),
     );
     // Each scrubbed turn's delivered words go after the last of its kept items. One query for all of them.
-    const wordsOf = new Map<string, Item[]>();
+    const wordsOf = new Map<string, { item: Item; answer?: number }[]>();
     const answers = this.#s.answers;
+    // A delivered answer whose own words are given here, where several people talk: by its delivery, so that what a
+    // step was given is read again as group answers are (a fixed delivery line stands on nothing unseen, and is not noted).
+    const bodyOf = (each: { outbox_id: number; restricted: number | null }) => (answers === "group_answers" && each.restricted === 0 ? each.outbox_id : undefined);
     // Shared history projects protected and legacy deliveries to a receipt. Source metadata
     // for a quoted answer stays with the runs entitled to request that source again.
-    for (const each of this.#s.rows<{ run_id: string; text: string }>(
-      `SELECT run_id, text FROM ${answers} WHERE session_id = ? AND run_id IN (SELECT DISTINCT run_id FROM items WHERE session_id = ? AND seq >= ? AND is_user = 0 AND outside = 2) ORDER BY outbox_id`,
+    for (const each of this.#s.rows<{ run_id: string; text: string; outbox_id: number; restricted: number | null }>(
+      `SELECT run_id, text, outbox_id, restricted FROM ${answers} WHERE session_id = ? AND run_id IN (SELECT DISTINCT run_id FROM items WHERE session_id = ? AND seq >= ? AND is_user = 0 AND outside = 2) ORDER BY outbox_id`,
       sessionId,
       sessionId,
       from,
     )) {
-      wordsOf.set(each.run_id, [...(wordsOf.get(each.run_id) ?? []), { role: "assistant", content: each.text }]);
+      wordsOf.set(each.run_id, [...(wordsOf.get(each.run_id) ?? []), { item: { role: "assistant", content: each.text } as Item, answer: bodyOf(each) }]);
     }
     // The words people replied to, for every reply in the window, in one query.
     const pointed = rows.flatMap((row) => {
@@ -1685,13 +1688,13 @@ export class Runner {
       return [...(item._replied ?? []), ...(item._chain ?? []).flatMap((each) => (each.kind === "said" ? [each.id] : []))];
     });
     const quotedOf = new Map(
-      pointed.length === 0 ? [] : this.#s.rows<{ outbox_id: number; text: string; sent_at: number; reads: string; person: string | null }>(`SELECT outbox_id, text, sent_at, reads, person FROM ${answers} WHERE session_id = ? AND outbox_id IN (SELECT value FROM json_each(?))`, sessionId, JSON.stringify(pointed)).map((each) => [each.outbox_id, each] as const),
+      pointed.length === 0 ? [] : this.#s.rows<{ outbox_id: number; restricted: number | null; text: string; sent_at: number; reads: string; person: string | null }>(`SELECT outbox_id, restricted, text, sent_at, reads, person FROM ${answers} WHERE session_id = ? AND outbox_id IN (SELECT value FROM json_each(?))`, sessionId, JSON.stringify(pointed)).map((each) => [each.outbox_id, each] as const),
     );
     const lastOf = new Map<string, number>();
     rows.forEach((each, index) => each.run_id && lastOf.set(each.run_id, index));
     // What is kept beside an item for the system's own use (names starting with "_") is never shown.
     const shown = (item: Record<string, unknown>) => Object.fromEntries(Object.entries(item).filter(([key]) => !key.startsWith("_"))) as Item;
-    const entries: { item: Item; starts: boolean; run?: string; inbox?: number }[] = [];
+    const entries: { item: Item; starts: boolean; run?: string; inbox?: number; answer?: number }[] = [];
     // Who the run acts for, worked out once and only if some answer is quoted: what they can still
     // point at decides what an answer is shown as written from.
     const leads = rows.some((row) => row.is_user === 1 && (row.item.includes('"_pointed"') || row.item.includes('"_chain"')));
@@ -1750,7 +1753,7 @@ export class Runner {
             if (!words) continue;
             const source = eligibleSource(JSON.parse(words.reads) as { connector: string; tool: string; args: string; identity: string }[], acting, this.#b.toolsOn, words.person, carrying);
             const from = source ? linksOf([{ args: JSON.stringify(source.request) }]) : [];
-            lead(`[A message of yours further up the chain of replies, sent at ${new Date(words.sent_at).toISOString()}${from.length > 0 ? `, written from ${from.join(", ")}` : ""}:]\n${words.text}`, "assistant");
+            entries.push({ item: { role: "assistant", content: `[A message of yours further up the chain of replies, sent at ${new Date(words.sent_at).toISOString()}${from.length > 0 ? `, written from ${from.join(", ")}` : ""}:]\n${words.text}` }, starts: entries.length === before, run: row.run_id ?? undefined, answer: bodyOf(words) });
           } else lead(each.kind === "cut" ? "[The chain of replies goes further back than was followed.]" : "[A message here that this leads back to is not shown to you: someone else's, or one that could not be read.]");
         }
         const led = entries.length > before;
@@ -1762,7 +1765,7 @@ export class Runner {
           // person can still point at: what they are asking about, even once that turn is out of sight.
           const source = eligibleSource(JSON.parse(each.reads) as { connector: string; tool: string; args: string; identity: string }[], acting, this.#b.toolsOn, each.person, carrying);
           const from = source ? linksOf([{ args: JSON.stringify(source.request) }]) : [];
-          entries.push({ run: row.run_id ?? undefined, item: { role: "assistant", content: `[The message of yours they are replying to, sent at ${new Date(each.sent_at).toISOString()}${from.length > 0 ? `, written from ${from.join(", ")}` : ""}:]\n${each.text}` }, starts: at === 0 && !led });
+          entries.push({ run: row.run_id ?? undefined, item: { role: "assistant", content: `[The message of yours they are replying to, sent at ${new Date(each.sent_at).toISOString()}${from.length > 0 ? `, written from ${from.join(", ")}` : ""}:]\n${each.text}` }, starts: at === 0 && !led, answer: bodyOf(each) });
           // A proposal it carried, for this very person (design §2 R3): its items as they saw them, by number, and how to
           // carry it out, so that nothing of it has to be read again or typed out anew.
           // (Only for this run's own message, replying directly to it: an older turn, or a reply only to where a thread
@@ -1786,7 +1789,7 @@ export class Runner {
         const ref = kept.type === "function_call_output" ? sentRefs.get(String(kept.call_id)) : undefined;
         entries.push({ item: ref ? withRef(kept, ref) : kept, starts: false });
       }
-      if (row.run_id && lastOf.get(row.run_id) === index) for (const words of wordsOf.get(row.run_id) ?? []) entries.push({ item: words, starts: false });
+      if (row.run_id && lastOf.get(row.run_id) === index) for (const words of wordsOf.get(row.run_id) ?? []) entries.push({ ...words, starts: false });
     });
     let start = Math.max(0, entries.length - MAX_TRANSCRIPT_ITEMS);
     while (start < entries.length && !entries[start].starts) start++;
@@ -1801,6 +1804,7 @@ export class Runner {
       for (const each of kept) {
         if (each.run && each.item.role === "user") sources.runs.add(each.run);
         if (each.inbox !== undefined) sources.inbox.add(each.inbox);
+        if (each.answer !== undefined) sources.answers.add(each.answer);
       }
       if (background && backed?.parent) sources.inbox.add(backed.parent.id);
       if (background) for (const each of backed?.answers ?? []) sources.answers.add(each);
