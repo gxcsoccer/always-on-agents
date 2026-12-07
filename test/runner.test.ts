@@ -1318,6 +1318,51 @@ describe("the run loop, by itself", () => {
       }, "chat:oc_1");
     });
 
+    it.runIf(env.RUN_OUTCOMES === "record")("notes each delivered answer shown in a topic's background, and reads it again as answers are", async () => {
+      await within(async (b) => {
+        const address = { connector: "feishu", address: { chat_id: "oc_1", app_id: "app" } };
+        b.event("Which build failed?", { source_id: "root", session_key: "chat", reply_to: JSON.stringify(address), data: { group: true, origin: ORIGIN } });
+        await b.go();
+        const session = b.store.rows<{ id: string }>("SELECT id FROM sessions WHERE session_key = 'chat'")[0].id;
+        const reply = (id: number, text: string, restricted: number) =>
+          b.store.sql.exec("INSERT INTO said(outbox_id,run_id,session_id,text,sent_at,receipt_subject,target,in_reply_to,restricted) VALUES (?, 'earlier', ?, ?, 1, ?, ?, 'feishu:message:root', ?)", id, session, text, `feishu:message:r${id}`, JSON.stringify(address), restricted);
+        reply(71, "Check finished.", 0);
+        reply(72, "Protected result.", 1);
+        let n = 0;
+        const topic = (subject: string) => {
+          const key = "t" + ++n;
+          b.event("Any news?", { source_id: "q" + n, session_key: `thread:${key}`, data: { group: true, origin: ORIGIN, thread_origin: { subject, session: "chat", target: address } }, reply_to: JSON.stringify({ connector: address.connector, address: { ...address.address, thread_id: key, thread: "1" } }) });
+        };
+        const run = async () => {
+          const id = (await b.runner.next())!;
+          traced(b, id);
+          await b.runner.execute(id);
+          return id;
+        };
+        // Opened on the person's message: its answers come with it. Only the one whose words were shown is noted.
+        topic("feishu:message:root");
+        const onRoot = await run();
+        expect(JSON.stringify(b.asked.at(-1)!.input)).toContain("Check finished.");
+        expect(sourcesOf(b, onRoot)).toEqual(expect.arrayContaining(["answer:71", "mark:feishu:message:root"]));
+        expect(sourcesOf(b, onRoot)).not.toContain("answer:72");
+        // Opened on the answer itself.
+        topic("feishu:message:r71");
+        const onAnswer = await run();
+        expect(sourcesOf(b, onAnswer)).toEqual(expect.arrayContaining(["answer:71"]));
+        // Read again as answers are: taken back, or kept to some people since, and what the step kept is not shown.
+        const turns = (b.store as { turns?: TurnRuns }).turns!;
+        const turn = turns.from("run", onAnswer)!;
+        turns.begin(onAnswer, `model:${onAnswer}:9:1`, { name: "chat m", operation: "chat", kind: "client", started: 1, attributes: {} });
+        const standing = () => [...turns.standing(turn).values()];
+        expect(standing()).toEqual([]);
+        b.store.sql.exec("UPDATE said SET restricted = 1 WHERE outbox_id = 71");
+        expect(standing()).toContain("private");
+        b.store.sql.exec("UPDATE said SET restricted = 0 WHERE outbox_id = 71");
+        b.store.sql.exec("INSERT INTO revisions(subject,revision,deleted,holder) VALUES('feishu:message:r71',0,1,'')");
+        expect(standing()).toContain("recalled");
+      }, "chat:oc_1");
+    });
+
     it.runIf(env.RUN_OUTCOMES === "record")("does not note a message that fell out of the model's window", async () => {
       await within(async (b) => {
         for (let n = 0; n < 45; n++) {

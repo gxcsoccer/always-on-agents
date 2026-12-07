@@ -142,7 +142,7 @@ export interface RunnerHost {
 }
 
 /** What a transcript given to the model is made from: see Runner.#transcript. */
-type TranscriptSources = { runs: Set<string>; inbox: Set<number> };
+type TranscriptSources = { runs: Set<string>; inbox: Set<number>; answers: Set<number> };
 
 export class Runner {
   readonly #s: BrainStore;
@@ -666,7 +666,7 @@ export class Runner {
       const pictures = await this.#picturesShown(runId);
       const run = this.#stillActive(runId);
       if (!run) return;
-      const sources: TranscriptSources = { runs: new Set(), inbox: new Set() };
+      const sources: TranscriptSources = { runs: new Set(), inbox: new Set(), answers: new Set() };
       const items = this.#transcript(run.session_id, runId, sources);
       if (run.closed === "settled") {
         this.#s.transaction(() => {
@@ -891,7 +891,7 @@ export class Runner {
       this.#s.turns?.begin(runId, modelAttempt, { name: chatSpanName(model), operation: GEN_AI.chat, kind: "client", started: modelStarted, attributes: { [GEN_AI.model]: model } });
       // The request as sent, without its address or key; and the messages it was made from, so that what is kept of it
       // is shown only while they stand.
-      this.#s.turns?.heard(runId, { runs: [...sources.runs], inbox: [...sources.inbox] }, this.#s.meta(`history:${runId}`) !== undefined);
+      this.#s.turns?.heard(runId, { runs: [...sources.runs], inbox: [...sources.inbox], answers: [...sources.answers] }, this.#s.meta(`history:${runId}`) !== undefined);
       this.#s.turns?.keep(runId, modelAttempt, "input", { model, instructions, input, tools: offered, ...REQUEST_OPTIONS });
       try {
         response = await this.#b.respond({
@@ -1709,8 +1709,8 @@ export class Runner {
     const through = acting ? { connector: acting.connector, origin: acting.origin } : writer;
     const me = scope.kind === "chat" ? (acting?.person ?? writer?.person) : scope.kind === "user" ? scope.id : undefined;
     const topic = scope.kind === "chat" && runId ? this.#s.rows<InboxRow>("SELECT i.* FROM inbox i JOIN sessions s ON s.session_key = i.session_key WHERE s.id = ? AND i.kind = 'message' AND i.status IN ('claimed', 'done') AND json_type(i.data, '$.thread_origin') = 'object' ORDER BY i.id LIMIT 1", sessionId)[0] : undefined;
-    let root: number | undefined;
-    const background = topic && threadBackground(this.#s, topic, (event) => this.#b.stillStands(event), (parent) => (root = parent.id));
+    let backed: { parent?: InboxRow; answers: number[] } | undefined;
+    const background = topic && threadBackground(this.#s, topic, (event) => this.#b.stillStands(event), (what) => (backed = what));
     // The refs of the agent's own messages of earlier runs, by the call that sent each: said with what that call was told.
     const refs = this.#refs(sessionId, rows, runId);
     const sentRefs = refs.sent;
@@ -1802,7 +1802,8 @@ export class Runner {
         if (each.run && each.item.role === "user") sources.runs.add(each.run);
         if (each.inbox !== undefined) sources.inbox.add(each.inbox);
       }
-      if (background && root !== undefined) sources.inbox.add(root);
+      if (background && backed?.parent) sources.inbox.add(backed.parent.id);
+      if (background) for (const each of backed?.answers ?? []) sources.answers.add(each);
     }
     return window;
   }

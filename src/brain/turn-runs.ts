@@ -43,7 +43,8 @@ const schema = [
   `CREATE TABLE IF NOT EXISTS span_content_runs (
     run_id TEXT PRIMARY KEY, turn_id TEXT NOT NULL REFERENCES turn_runs(id) ON DELETE CASCADE, state TEXT NOT NULL)`,
   // What a run's model was given rests on (see `heard`): a message by its revision as heard ("mark"), a conversation
-  // whose background it may have read ("place"), or all that was heard here, where it read this place's history ("history").
+  // whose background it may have read ("place"), a delivered answer whose words were shown, by its outbox id ("answer"),
+  // or all that was heard here, where it read this place's history ("history").
   `CREATE TABLE IF NOT EXISTS span_content_sources (
     turn_id TEXT NOT NULL REFERENCES turn_runs(id) ON DELETE CASCADE, run_id TEXT NOT NULL, kind TEXT NOT NULL,
     key TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0, holder TEXT NOT NULL DEFAULT '', PRIMARY KEY(run_id,kind,key))`,
@@ -270,7 +271,7 @@ export class TurnRuns {
    * whose background the run may read. Where the run read this place's history (`history`), all that was heard here.
    * Noted at each model step, as the window moves; a source noted once stays as first noted.
    */
-  heard(run: string, given: { runs: string[]; inbox: number[] }, history: boolean) {
+  heard(run: string, given: { runs: string[]; inbox: number[]; answers?: number[] }, history: boolean) {
     const id = this.from("run",run);
     if (!id) return;
     const took = "inbox i WHERE i.kind='message' AND (i.run_id IN (SELECT value FROM json_each(?)) OR i.id IN (SELECT value FROM json_each(?)))";
@@ -283,13 +284,16 @@ export class TurnRuns {
     add(`SELECT ?,?,'mark',json_extract(i.data,'$.replies_to'),0,'${AS_HEARD}' FROM ${took} AND json_type(i.data,'$.replies_to')='text'`);
     add(`SELECT ?,?,'mark',json_extract(c.value,'$.subject'),0,'${AS_HEARD}' FROM ${took.replace("inbox i", "inbox i, json_each(i.data,'$.chain') c")} AND json_type(c.value,'$.subject')='text'`);
     add(`SELECT DISTINCT ?,?,'place',i.session_key,0,'' FROM ${took}`);
+    // A delivered answer whose words were shown (a topic's background): by its delivery, read again as answers are.
+    for (const each of given.answers ?? []) this.db.exec("INSERT OR IGNORE INTO span_content_sources(turn_id,run_id,kind,key) VALUES(?,?,'answer',?)",id,run,String(each));
     if (history) this.db.exec("INSERT OR IGNORE INTO span_content_sources(turn_id,run_id,kind,key) VALUES(?,?,'history','')",id,run);
   }
   /**
    * Why what each step of this turn kept may not be shown now, though its run ended clear, by span: its answer has
    * since been kept to one person ("private"), or something it rests on (see `heard`) has since been taken back or
    * changed ("recalled"): a message, by a later revision, its deletion or another holder of the same one; one heard in
-   * the background of a conversation it was in, before the step. One query, in the database.
+   * the background of a conversation it was in, before the step; a delivered answer shown in it that is no longer one
+   * here (taken back), or that is now kept to some people ("private"), as `group_answers` has it. One query, in the database.
    */
   standing(turn: string): Map<string, WithheldReason> {
     const R = RUN_OF_KEY, T = "s.started_at";
@@ -298,6 +302,10 @@ export class TurnRuns {
     const rows = this.db.exec<{span_id:string;why:string|null}>(
       `SELECT s.span_id, CASE
          WHEN EXISTS(SELECT 1 FROM outbox o WHERE o.private=1 AND o.run_id=${R}) THEN 'private'
+         WHEN EXISTS(SELECT 1 FROM span_content_sources x WHERE x.run_id=${R} AND x.kind='answer'
+           AND NOT EXISTS(SELECT 1 FROM group_answers a WHERE a.outbox_id=CAST(x.key AS INTEGER))) THEN 'recalled'
+         WHEN EXISTS(SELECT 1 FROM span_content_sources x JOIN group_answers a ON a.outbox_id=CAST(x.key AS INTEGER)
+           WHERE x.run_id=${R} AND x.kind='answer' AND a.restricted<>0) THEN 'private'
          WHEN EXISTS(SELECT 1 FROM span_content_sources x JOIN revisions v ON v.subject=x.key
            WHERE x.run_id=${R} AND x.kind='mark' AND ${changed("x.key","x.revision","x.holder")}) THEN 'recalled'
          WHEN EXISTS(SELECT 1 FROM span_content_sources x JOIN side_chat c ON c.session_key=x.key
