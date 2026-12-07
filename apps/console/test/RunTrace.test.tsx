@@ -65,12 +65,13 @@ async function render(fetched: Record<string, unknown>, part?: (url: URL) => unk
   vi.stubGlobal("navigator", { clipboard: { writeText: async (text: string) => void copied.push(text) } });
   vi.stubGlobal("fetch", async (url: string) => {
     const at = new URL(url, "https://console.test");
-    if (part && at.searchParams.has("part")) return Response.json(part(at));
+    if (part && at.searchParams.has("part")) return Response.json(await part(at));
     return Response.json(url.includes("/technical") ? fetched.technical : fetched.panel);
   });
   await act(async () => root.render(<RunTrace agent="acme" turn="turn" scope="web" back={vi.fn()} onExpired={vi.fn()} />));
   await act(async () => {});
-  return { host, copied, done: async () => { await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals(); } };
+  const unmount = async () => { await act(async () => root.unmount()); host.remove(); };
+  return { host, copied, unmount, done: async () => { if (host.isConnected) await unmount(); vi.unstubAllGlobals(); } };
 }
 const title = (host: HTMLElement) => host.querySelector(".trace-inspector-title h2")?.textContent;
 const key = (target: Element, k: string) => target.dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true }));
@@ -212,7 +213,7 @@ const request = JSON.stringify({
     { type: "function_call", name: "send_message", arguments: "{\"text\":\"Hi\"}", call_id: "c1" },
     { type: "function_call_output", call_id: "c1", output: "{\"ok\":true}" },
     { type: "message", role: "assistant", content: [{ type: "output_text", text: "" }] },
-    { role: "user", content: "[2026-12-07T10:21:05.000Z] message from web/p1 (person, id web/p1, addressing you): 看看你记得什么\n  (ref m3)" },
+    { role: "user", content: "[2026-12-07T10:21:05.000Z] message from web/p1 (person, id web/p1, addressing you): 看看你记得什么\n[ ] 待办\n[说明](https://example.com)\n  (ref m3)" },
   ],
 });
 const decision = JSON.stringify([{ type: "function_call", name: "memory_list", arguments: "{\"limit\":5}", call_id: "c2" }]);
@@ -252,7 +253,8 @@ it("shows what a model call was given and what it decided, read a part at a time
     const hhmm = String(heardAt.getHours()).padStart(2, "0") + ":" + String(heardAt.getMinutes()).padStart(2, "0");
     // A line the model heard shows who and when, then the words, without its envelope.
     expect(lines.map((n) => n.querySelector("dt")?.textContent)).toEqual(["用户", "调用工具", "工具结果", "用户 " + hhmm]);
-    expect(lines.at(-1)?.querySelector("dd")?.textContent).toBe("看看你记得什么这一次的请求");
+    // A checklist or a Markdown link in someone's own words is not taken for another event.
+    expect(lines.at(-1)?.querySelector("dd")?.textContent).toBe("看看你记得什么\n[ ] 待办\n[说明](https://example.com)这一次的请求");
     expect(lines.at(-1)?.hasAttribute("data-now")).toBe(true);
     expect(lines.at(-1)?.textContent).toContain("这一次的请求");
 
@@ -322,6 +324,81 @@ it("reads a large part on request, a piece at a time", async () => {
     await act(async () => {});
     expect(asked).toEqual(["0", "64000"]);
     expect(host.querySelector(".trace-note")?.textContent).toContain("已读 128,000 / 200,000 字");
+  } finally {
+    await done();
+  }
+});
+
+it("says when a part was cut where it was kept, and copies only what was kept", async () => {
+  const kept = "y".repeat(100_000);
+  const cut = [step("m1", "思考", "model", 100, 6100, { detail: { model: "sample-model", input: { chars: kept.length, truncated: true } } })];
+  const { host, copied, done } = await render({ panel: { ...contentPanel, steps: cut }, technical: { ...contentTechnical, steps: cut } }, (url) => {
+    const offset = Number(url.searchParams.get("offset"));
+    const next = offset + 64_000 < kept.length ? offset + 64_000 : null;
+    return { text: kept.slice(offset, offset + 64_000), offset, next, total: kept.length, truncated: true };
+  });
+  try {
+    await act(async () => {});
+    await act(async () => {});
+    const notes = [...host.querySelectorAll(".trace-section .trace-note")].map((n) => n.textContent);
+    expect(notes).toContain("原文超出保留上限，后面的部分没有留下。");
+    const button = [...host.querySelectorAll("button")].find((b) => b.textContent === "复制已保留输入（JSON）")!;
+    expect(button).toBeDefined();
+    await act(async () => button.click());
+    expect(copied.at(-1)).toBe(kept);
+    expect([...host.querySelectorAll("button")].some((b) => b.textContent === "复制完整输入（JSON）")).toBe(false);
+  } finally {
+    await done();
+  }
+});
+
+it("keeps a tool's read arguments in view while a large result is still to be read", async () => {
+  const result = "z".repeat(200_000);
+  const tool = [step("t1", "查看记忆", "tool", 100, 900, { detail: { input: { chars: 40, truncated: false }, output: { chars: result.length, truncated: false } } })];
+  const { host, done } = await render({ panel: { ...contentPanel, steps: tool }, technical: { ...contentTechnical, steps: tool } }, (url) => {
+    if (url.searchParams.get("part") === "input") { const text = pieces["t1:input"]; return { text, offset: 0, next: null, total: text.length, truncated: false }; }
+    return { text: result.slice(0, 64_000), offset: 0, next: 64_000, total: result.length, truncated: false };
+  });
+  try {
+    await act(async () => {});
+    expect([...host.querySelectorAll(".trace-call .trace-pairs dt")].map((n) => n.textContent)).toEqual(["limit"]);
+    expect(host.querySelector(".trace-section .trace-raw")?.textContent?.length).toBe(64_000);
+    expect(host.textContent).toContain("已读 64,000 / 200,000 字");
+  } finally {
+    await done();
+  }
+});
+
+it("words a withheld tool step without model or tokens", async () => {
+  const tool = [step("t1", "查看记忆", "tool", 100, 900, { detail: { withheld: "outside" } })];
+  const { host, done } = await render({ panel: { ...contentPanel, steps: tool }, technical: { ...contentTechnical, steps: tool } }, () => ({}));
+  try {
+    const card = host.querySelector(".trace-withheld")!;
+    expect(card.textContent).toContain("下面的开始时间和耗时仍然照常显示。");
+    expect(card.textContent).not.toContain("token");
+  } finally {
+    await done();
+  }
+});
+
+it("stops reading a part once the page has gone", async () => {
+  const big = "x".repeat(150_000);
+  const large = [step("m1", "思考", "model", 100, 6100, { detail: { model: "sample-model", input: { chars: big.length, truncated: false } } })];
+  const asked: string[] = [];
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const { unmount, done } = await render({ panel: { ...contentPanel, steps: large }, technical: { ...contentTechnical, steps: large } }, async (url) => {
+    const offset = Number(url.searchParams.get("offset"));
+    asked.push(String(offset));
+    await gate;
+    return { text: big.slice(offset, offset + 64_000), offset, next: offset + 64_000 < big.length ? offset + 64_000 : null, total: big.length, truncated: false };
+  });
+  try {
+    await unmount();
+    release();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    // The first piece was asked for; once it came back to a page that had gone, no further piece was.
+    expect(asked).toEqual(["0"]);
   } finally {
     await done();
   }

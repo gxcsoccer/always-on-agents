@@ -59,7 +59,8 @@ function argumentRows(raw: unknown): Call["rows"] {
 const envelope = /^\[(\d{4}-\d\d-\d\dT[\d:.]+Z)\] [^\n]*?\): ([\s\S]*?)(?:\n\s*\(ref [^)\n]+\))?$/;
 function heard(text: string): Line {
   const match = envelope.exec(text);
-  if (!match || text.split("\n[").length > 1) return { who: "用户", text };
+  // Several events heard at once stay as they are; a bracket in someone's own words does not count.
+  if (!match || /\n\[\d{4}-\d\d-\d\dT/.test(text)) return { who: "用户", text };
   const at = new Date(match[1]);
   const two = (n: number) => String(n).padStart(2, "0");
   return { who: "用户 " + two(at.getHours()) + ":" + two(at.getMinutes()), text: match[2] };
@@ -132,8 +133,10 @@ function CallCard({ calls }: { calls: Call[] }) {
   </div>;
 }
 
-function Raw({ text }: { text: string }) {
-  return <pre className="trace-raw">{text}</pre>;
+/** Text as it was kept, scrolling within its own frame; inside a card it takes the card's frame. */
+function Raw({ text, framed = true }: { text: string; framed?: boolean }) {
+  const pre = <pre className="trace-raw">{text}</pre>;
+  return framed ? <div className="trace-card">{pre}</div> : pre;
 }
 
 /** A part still being read, or read only in part: what has come so far, and how to read on. */
@@ -143,10 +146,8 @@ function Progress({ state, more }: { state: PartState; more: () => void }) {
   if (state.status !== "ready") return null;
   return <>
     <Raw text={state.text} />
-    {state.next !== null
-      ? <p className="trace-note">已读 {count(state.text.length)} / {count(state.total)} 字。
-        <Action className="trace-more" disabled={state.reading} onClick={more}>{state.reading ? "正在读取…" : "继续读取"}</Action></p>
-      : state.truncated && <p className="trace-note">原文超出保留上限，后面的部分没有留下。</p>}
+    {state.next !== null && <p className="trace-note">已读 {count(state.text.length)} / {count(state.total)} 字。
+      <Action className="trace-more" disabled={state.reading} onClick={more}>{state.reading ? "正在读取…" : "继续读取"}</Action></p>}
   </>;
 }
 
@@ -154,7 +155,7 @@ function Prompt({ text }: { text: string }) {
   const [shown, setShown] = useState(PROMPT_STEP);
   return <div className="trace-fold"><Disclosure label={<>系统提示<small>{count(text.length)} 字</small></>}>
     <div className="trace-fold-body">
-      <Raw text={text.slice(0, shown) + (shown < text.length ? "…" : "")} />
+      <Raw framed={false} text={text.slice(0, shown) + (shown < text.length ? "…" : "")} />
       {shown < text.length && <Action className="trace-more" onClick={() => setShown(shown + PROMPT_STEP)}>
         再读 {count(Math.min(PROMPT_STEP, text.length - shown))} 字
       </Action>}
@@ -182,7 +183,7 @@ export function StepContent({ step, parts, more, copy }: {
     <div className="trace-withheld" role="note">
       <strong>原文不可见</strong>
       <p>{withheldText[reason]}</p>
-      <small>下面的开始时间、耗时、模型和 token 仍然照常显示。</small>
+      <small>{step.kind === "model" ? "下面的开始时间、耗时、模型和 token 仍然照常显示。" : "下面的开始时间和耗时仍然照常显示。"}</small>
     </div>
   </Section>;
   if (!detail.input && !detail.output) return <Section title={label}>
@@ -190,24 +191,25 @@ export function StepContent({ step, parts, more, copy }: {
   </Section>;
 
   const done = (state?: PartState) => state?.status === "ready" && state.next === null ? state.text : null;
+  // Read to its end but cut where it was kept: what is shown, and what is copied, is only the part that was kept.
+  const cut = (state?: PartState) => state?.status === "ready" && state.next === null && state.truncated;
   const inText = detail.input ? done(input) : null, outText = detail.output ? done(output) : null;
-  const copies = <div className="trace-copies">
-    {inText !== null && <Button onClick={() => copy(inText, "完整输入已复制。")}>复制完整输入（JSON）</Button>}
-    {outText !== null && <Button onClick={() => copy(outText, "完整输出已复制。")}>复制完整输出（JSON）</Button>}
+  const kept = <p className="trace-note">原文超出保留上限，后面的部分没有留下。</p>;
+  const copies = (inText !== null || outText !== null) && <div className="trace-copies">
+    {inText !== null && <Button onClick={() => copy(inText, "输入已复制。")}>{cut(input) ? "复制已保留输入（JSON）" : "复制完整输入（JSON）"}</Button>}
+    {outText !== null && <Button onClick={() => copy(outText, "输出已复制。")}>{cut(output) ? "复制已保留输出（JSON）" : "复制完整输出（JSON）"}</Button>}
   </div>;
 
-  if (step.kind === "tool") {
-    const ready = (!detail.input || inText !== null) && (!detail.output || outText !== null);
-    return <>
-      <Section title={label}>
-        {ready ? <CallCard calls={[toolCall(inText, outText)]} /> : <>
-          {detail.input && inText === null && input && <Progress state={input} more={() => more("input")} />}
-          {detail.output && outText === null && output && <Progress state={output} more={() => more("output")} />}
-        </>}
-      </Section>
-      {copies}
-    </>;
-  }
+  if (step.kind === "tool") return <>
+    <Section title={label}>
+      {/* What has been read shows at once; a part still being read shows its progress below it. */}
+      {(inText !== null || outText !== null) && <CallCard calls={[toolCall(inText, outText)]} />}
+      {detail.input && inText === null && input && <Progress state={input} more={() => more("input")} />}
+      {detail.output && outText === null && output && <Progress state={output} more={() => more("output")} />}
+      {(cut(input) || cut(output)) && kept}
+    </Section>
+    {copies}
+  </>;
 
   const decided = outText === null ? null : modelOutput(outText);
   const given = inText === null ? null : modelInput(inText);
@@ -217,6 +219,7 @@ export function StepContent({ step, parts, more, copy }: {
   return <>
     {detail.output && <Section title="模型的决定">
       {decided ? <CallCard calls={decided} /> : outText !== null ? <Raw text={outText} /> : output && <Progress state={output} more={() => more("output")} />}
+      {cut(output) && kept}
     </Section>}
     {detail.input && <Section title="发给模型的内容" note={size}>
       {given ? <div className="trace-card">
@@ -229,11 +232,12 @@ export function StepContent({ step, parts, more, copy }: {
           <dl className="trace-pairs">
             {given.lines.map((line, i) => <div key={i} data-dim={line.dim || undefined} data-now={line.now || undefined}>
               <dt>{line.who}</dt>
-              <dd>{clip(line.text)}{line.now && <small>这一次的请求</small>}</dd>
+              <dd>{clip(line.text)}{line.now && <p className="trace-note">这一次的请求</p>}</dd>
             </div>)}
           </dl>
         </div>
       </div> : inText !== null ? <Raw text={inText} /> : input && <Progress state={input} more={() => more("input")} />}
+      {cut(input) && kept}
     </Section>}
     {copies}
   </>;

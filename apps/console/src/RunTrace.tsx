@@ -108,10 +108,24 @@ export function RunTrace({ agent, turn, scope, back, onExpired }: {
   const [notice, setNotice] = useState("");
   const root = useRef<HTMLDivElement>(null);
   // Each step's input and output, read only when the step is opened, a piece at a time.
-  const [parts, setParts] = useState<Parts>({});
+  // What was read belongs to the technical address it was read from: a new address starts empty, and a read
+  // that comes back after the page has moved on, or has gone, is dropped and reads no further.
   const base = ref ? technicalPath(ref) : null;
+  const [store, setStore] = useState<{ base: string | null; parts: Parts }>({ base: null, parts: {} });
+  const parts = store.base === base ? store.parts : {};
+  const readingFrom = useRef(base);
+  readingFrom.current = base;
+  const live = useRef(true);
+  useEffect(() => {
+    live.current = true;
+    return () => { live.current = false; };
+  }, []);
   async function readPart(span: string, part: PartName, offset = 0) {
-    if (!base) return;
+    const from = base;
+    if (!from) return;
+    const stale = () => !live.current || readingFrom.current !== from;
+    const setParts = (update: (old: Parts) => Parts) =>
+      setStore((old) => ({ base: from, parts: update(old.base === from ? old.parts : {}) }));
     const key = partKey(span, part);
     setParts((old) => {
       const prev = old[key];
@@ -119,7 +133,8 @@ export function RunTrace({ agent, turn, scope, back, onExpired }: {
     });
     try {
       const piece = await api<{ text?: string; next?: number | null; total?: number; truncated?: boolean; withheld?: WithheldReason }>(
-        base + "&span=" + encodeURIComponent(span) + "&part=" + part + "&offset=" + offset);
+        from + "&span=" + encodeURIComponent(span) + "&part=" + part + "&offset=" + offset);
+      if (stale()) return;
       const next = piece.next ?? null;
       setParts((old) => {
         if (piece.withheld) return { ...old, [key]: { status: "withheld", reason: piece.withheld } };
@@ -130,6 +145,7 @@ export function RunTrace({ agent, turn, scope, back, onExpired }: {
       // A part small enough to show whole is read through; a larger one waits to be asked for.
       if (!piece.withheld && next !== null && (piece.total ?? 0) <= AUTO_READ) await readPart(span, part, next);
     } catch (e) {
+      if (stale()) return;
       if (e instanceof ApiError && e.status === 401) return onExpired();
       setParts((old) => {
         const prev = old[key];

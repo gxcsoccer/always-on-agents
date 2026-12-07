@@ -861,7 +861,7 @@ export function App() {
             )
           ) : agent && tracePage ? (
             <TracePage>
-              <RunTrace key={viewer.email + "/" + route.id + "/" + (params.get("scope") ?? "")} agent={agent.id} turn={route.id!}
+              <RunTrace key={viewer.email + "/" + agent.id + "/" + route.id + "/" + (params.get("scope") ?? "")} agent={agent.id} turn={route.id!}
                 scope={params.get("scope") ?? ""} onExpired={refreshIdentity}
                 back={() => (history.state?.trace ? history.back() : navigate("/a/" + agent.id))} />
             </TracePage>

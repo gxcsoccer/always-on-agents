@@ -594,7 +594,6 @@ a.template-record:hover {
   margin: 0;
   color: var(--aoa-secondary);
 }
-.trace-call + .trace-call,
 .trace-fold,
 .trace-call-head {
   border-bottom: 1px solid var(--aoa-line);
@@ -647,25 +646,16 @@ a.template-record:hover {
   border-radius: var(--aoa-radius-row);
   background: var(--aoa-selected);
 }
-.trace-pairs dd small {
-  display: block;
-  color: var(--aoa-secondary);
-  font: var(--aoa-type-caption);
-}
 .trace-raw {
   max-height: 360px;
   margin: 0;
   padding: var(--aoa-space-3);
   overflow: auto;
-  border: 1px solid var(--aoa-line);
-  border-radius: var(--aoa-radius-panel);
-  background: var(--aoa-panel);
   color: var(--aoa-secondary);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
 .trace-fold-body .trace-raw {
-  border: 0;
   padding: 0;
 }
 .trace-fold {
@@ -702,9 +692,6 @@ a.template-record:hover {
   display: flex;
   flex-wrap: wrap;
   gap: var(--aoa-space-2);
-}
-.trace-copies:empty {
-  display: none;
 }
 @media (max-width: 900px) {
   .trace-bar-top {
