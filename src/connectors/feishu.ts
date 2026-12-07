@@ -25,6 +25,7 @@ import { receiveIdentityCommand } from "../person-links/feishu";
 import { linkCodes, parseLinkCommand } from "../person-links/flow-types";
 import { type InboundEvent, type Scope, type Target, privateSessionKey, scopeName } from "../events";
 import { AMBIENT_GOAL_MAX, type FeishuApp, registry } from "../registry";
+import { publicReturnCode } from "../public-authorization";
 import { API, chatFactsFor, hex, personInChat, tenantAccessToken, forgetTenantAccessToken } from "./feishu-api";
 export { type ChatFacts, chatFacts } from "./feishu-api";
 import { type DocumentRef, authorisationHolds, documentOf, documentsIn, handleOauthCallback, invitationFor, linksIn, readDocument } from "./feishu-docs";
@@ -373,6 +374,11 @@ export async function receiveFeishu(env: Env, app: FeishuApp, body: any, defer?:
       let words: unknown;
       try { words = JSON.parse(msg.content).text; } catch {}
       if (typeof words === "string" && (msg.mentions ?? []).every((m: any) => m.id?.open_id === app.bot_open_id)) {
+        if (kind === "chat" && body.header.app_id === app.app_id && typeof msg.parent_id === "string") {
+          const code = publicReturnCode(words, app.bot_open_id ?? undefined, msg.mentions ?? []);
+          if (code && await brain.returnPublicAuthorizationCode({code,tenant:app.tenant,app:app.app_id,org,person,chat:msg.chat_id,session,
+            parent:"feishu:message:" + msg.parent_id,root:msg.root_id ? "feishu:message:" + msg.root_id : undefined,event:msg.message_id})) return {accepted:true};
+        }
         const result = await brain.githubChatInput({event:msg.message_id, person,org,app:app.app_id,session,chat:msg.chat_id,
           parent:msg.parent_id ? "feishu:message:" + msg.parent_id : undefined,
           words: kind === "chat" && msg.mentions?.length ? named(words, msg.mentions, [app.bot_open_id]) : words,
@@ -1107,7 +1113,7 @@ export async function deliverFeishu(env: Env, scope: Scope, target: Target, mess
   // What the person is to act on, made now and kept nowhere. One that can no longer be used is
   // not sent at all: there is nothing left to act on.
   // (One a plugged-in connector made is shown as it gave it: words and one link.)
-  const invitation = message.invitation ? plainCard(message.invitation) : message.interaction ? await invitationFor(env, message.interaction) : undefined;
+  const invitation = message.publicAuthorization ? publicAuthorizationCard(message.publicAuthorization) : message.invitation ? plainCard(message.invitation) : message.interaction ? await invitationFor(env, message.interaction) : undefined;
   if (message.interaction && !invitation) throw new DeliveryVoid("the invitation can no longer be used");
   // Every invitation carries its mark in its title: where it was sent somewhere else than it was asked for, the conversation was given the same mark.
   const titled = (invitation as { header?: { title?: { content?: unknown } } } | undefined)?.header?.title;
@@ -1203,7 +1209,7 @@ export async function deliverFeishu(env: Env, scope: Scope, target: Target, mess
   // (That a message cannot be seen, 230050, does not say it is gone.)
   if (response.status < 500 && (result.code === 230011 || result.code === 230019)) throw new DeliveryGone(said);
   // Feishu answered and said no: nothing was posted. A failure on its side leaves that open.
-  if (response.status < 500 && typeof result.code === "number" && result.code !== 0) throw new DeliveryRejected(said);
+  if (response.status < 500 && typeof result.code === "number" && result.code !== 0) throw new DeliveryRejected(said, result.code === 230013 ? "unavailable" : undefined);
   if (!response.ok || result.code !== 0) throw new Error(said);
   // Which message this is, so a reply to it can be told from a reply to anything else, and so a
   // question's card can be closed later. Accepted without saying which message it became is not
@@ -1224,6 +1230,23 @@ export async function deliverFeishu(env: Env, scope: Scope, target: Target, mess
  * text (another way to the same end, for whoever the buttons are not for). Never two buttons that
  * do the same.
  */
+export function publicAuthorizationCard(card: { asker: string; url: string }) {
+  if (!/^[\w-]{1,100}$/.test(card.asker) || card.asker.toLowerCase() === "all") throw new DeliveryVoid("invalid addressee");
+  const mention = '<at id="' + card.asker + '"></at>';
+  return {
+    elements: [
+      {
+        tag: "div",
+        text: {
+          tag: "lark_md",
+          content: `${mention} 需要先授权 GitHub，我才能继续。授权后网页会给你一个 6 位数字，回复这张卡片并 @我 发出来就完成了。只有 ${mention} 本人发出才有效。`,
+        },
+      },
+      { tag: "action", actions: [{ tag: "button", type: "primary", text: { tag: "plain_text", content: "去授权" }, url: card.url }] },
+    ],
+  };
+}
+
 export function plainCard(invitation: Invitation): unknown {
   const plain = (content: string) => ({ tag: "plain_text", content: content.slice(0, 1_000) });
   // What is put before the person to decide on is shown whole or not at all: never cut.

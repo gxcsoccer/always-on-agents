@@ -163,13 +163,44 @@ export function personInChat(env: Env, appId: string, chatId: string, openId: st
   return checkMemberPages(env, appId, chatId, items => items.some(each => each.member_id === openId), again, budget, firstPageOnly);
 }
 
+/** Resolve both labels from live platform data before the browser can consent. */
+export async function feishuPublicNames(env: Env, app: string, chat: string, org: string, person: string) {
+  const label: { name?: string } = {};
+  const facts = await chatFactsFor(env, app, chat, label);
+  if (
+    facts.info.code !== 0 ||
+    facts.info.external !== false ||
+    facts.info.tenant_key !== org ||
+    facts.member.code !== 0 ||
+    facts.member.is_in_chat !== true ||
+    !label.name
+  )
+    return;
+  let name: string | undefined;
+  const member = await checkMemberPages(
+    env,
+    app,
+    chat,
+    (items) =>
+      items.some((item) => {
+        if (item.member_id !== person || (item.tenant_key && item.tenant_key !== org) || typeof item.name !== "string") return false;
+        name = item.name.trim().slice(0, 100);
+        return !!name;
+      }),
+    true,
+    undefined,
+    false,
+  );
+  if (member === true && name) return { person: name, chat: label.name };
+}
+
 /** An admin directory read needs proof the entire group fits on one page, regardless of who is in it. */
 export function groupFitsDirectoryPage(env: Env, appId: string, chatId: string, budget: MembershipBudget) {
   return checkMemberPages(env, appId, chatId, () => true, true, budget, true);
 }
 
 async function checkMemberPages(
-  env: Env, appId: string, chatId: string, matches: (items: { member_id?: unknown }[]) => boolean,
+  env: Env, appId: string, chatId: string, matches: (items: { member_id?: unknown; name?: unknown; tenant_key?: unknown }[]) => boolean,
   again: boolean, budget: MembershipBudget | undefined, firstPageOnly: boolean,
 ): Promise<boolean | "unknown"> {
   const LAPSED = 99991663;

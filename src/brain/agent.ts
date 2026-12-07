@@ -38,6 +38,7 @@ import { notSteered, reviewReceiptText, taskReview } from "./pr-review";
 import { guidanceEnabled } from "../connectors/github-capabilities";
 import { DurableObject } from "cloudflare:workers";
 
+import { DeliveryVoid } from "../connectors/types";
 import { placeKind, shows, unshown, amend, aside, closeInvitation, currentRevision, immutableInbox, holds, canRevisit, deliver, direct, offeredFor, pictures, quoted, received, standingOf, saysWhoWrites, stillIs, toolsOf, toolsOn, trusts, unreceived, wanted, writes } from "../connectors";
 import { webMessages, webQuote, webSessionKey, ensureWebTimeline } from "../web/history";
 import type { WithheldReason } from "../run-panel";
@@ -325,7 +326,12 @@ export class BrainAgent extends DurableObject<Env> {
       },
     });
     this.#outbox = new Outbox(this.#store, {
-      deliver: (target, message) => {
+      deliver: async (target, message) => {
+        if (message.idem.startsWith("public-auth:")) {
+          const card = await this.#requests.publicAuth.delivery(message.idem.slice(12),target);
+          if (!card) throw new DeliveryVoid("public authorization entry closed");
+          return deliver(this.env,this.#store.scope(),target,{...message, publicAuthorization:card});
+        }
         const send = () => deliver(this.env, this.#store.scope(), target, message);
         return /^workflow-(preview|guidance):/.test(message.idem)
           ? this.#workflows.deliver(message.idem, JSON.stringify(target), message.text, send) : send();
@@ -1240,6 +1246,20 @@ export class BrainAgent extends DurableObject<Env> {
     if (this.#workflows.runtime.eventReady(repository)) await this.#wakeBy(Date.now());
   }
 
+  publicAuthorizationOpen(entry: string) {
+    return this.#requests.publicAuth.isOpen(entry);
+  }
+
+  openPublicAuthorization(entry: string) {
+    return this.#requests.publicAuth.open(entry);
+  }
+
+  async returnPublicAuthorizationCode(input: import("./public-authorization").CodeReply) {
+    const handled = await this.#requests.publicAuth.receive(input, (id, why) => this.#requests.endRequest(id, "void", why));
+    if (handled) await this.#wakeBy(Date.now());
+    return handled;
+  }
+
   async alarm(): Promise<void> {
     this.#listed();
     let failed = false;
@@ -1251,6 +1271,7 @@ export class BrainAgent extends DurableObject<Env> {
       ]));
       this.#runner.owed(Date.now());
       await this.#timers.fireDue(Date.now(), this.env);
+      await this.#requests.settlePublicClaims();
       this.#requests.deadlines(Date.now());
       this.#reminderStrands(Date.now());
       this.#housekeeping(Date.now());

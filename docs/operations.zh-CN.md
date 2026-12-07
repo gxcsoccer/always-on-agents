@@ -4,6 +4,8 @@
 
 ## 部署
 
+`PUBLIC_AUTH_CARD` 默认是 `off`。在测试应用完成[普通群和话题的公开授权卡验收](design/auth-card-placement.zh-CN.md)后，可设为 `on` 启用 GitHub 个人授权的公开入口。切回 `off` 会停止新卡片和新授权尝试，已认领的请求会结算。
+
 已有 Worker 需要逐步切换开关时，按 [GitHub 声明和团队工作流上线手册](deploy/connector-workflow-rollout.zh-CN.md)操作、验收和回退。
 
 需要一个开通了 Workers Paid 套餐（用到 Durable Objects 和 Containers）并启用了 R2 的 Cloudflare 账号，以及部署所用机器上一个兼容 Docker 的运行时：`wrangler deploy` 会构建沙箱镜像。
