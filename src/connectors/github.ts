@@ -321,7 +321,7 @@ async function earlierComment(headers: Headers, comments: string, marker: string
   // answer is not known and nothing is posted.
   for (let page = 1; ; page++) {
     if (page > SEARCH_PAGES) throw new Error("too many comments here to tell whether this one was already posted");
-    const recent = await githubFetch(`${comments}?per_page=100&page=${page}&since=${encodeURIComponent(new Date(since).toISOString())}`, { headers }, { entry: "event" });
+    const recent = await githubFetch(`${comments}?per_page=100&page=${page}&since=${encodeURIComponent(new Date(since).toISOString())}`, { headers, redirect: "manual" }, { entry: "event" });
     if (!recent.ok) await refused(recent, "listing comments");
     const batch = (await recent.json()) as { id: number; body?: string; created_at?: string; user?: { login?: string } }[];
     const found = batch.find((comment) => (!thread || String((comment as { in_reply_to_id?: number }).in_reply_to_id) === thread) && isOurs(comment, marker, own));

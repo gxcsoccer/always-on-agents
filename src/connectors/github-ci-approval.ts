@@ -284,7 +284,10 @@ export async function syncCiReplies(
   created: { [id: string]: CiComment },
   resumedAt = 0,
 ) {
-  if (!(await pristine(token, q.target, q.comment))) return { state: "invalid" } as const;
+  // The question's own integrity: unknown for now leaves it open for another read; only a verified edit or deletion ends it.
+  const integrity = await commentIntegrity(token, q.target, q.comment);
+  if (integrity === null) return { state: "pending" } as const;
+  if (!integrity) return { state: "invalid" } as const;
   const all = await pullComments(token, q.target);
   if (!all) return { state: "pending" } as const;
   const pos = all.findIndex((c) => c.id === q.comment.id);

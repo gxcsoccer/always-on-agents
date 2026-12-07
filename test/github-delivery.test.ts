@@ -19,7 +19,7 @@ beforeAll(async () => {
 });
 afterEach(() => vi.unstubAllGlobals());
 
-function fixture(tenant: string, api: (path: string, init?: RequestInit) => Response, credential = () => true) {
+function fixture(tenant: string, api: (path: string, init?: RequestInit) => Response, credential: () => boolean | "redirect" = () => true) {
   const settings = {
     ...env, GITHUB_APP_ID: "123", GITHUB_APP_PRIVATE_KEY: pem, GITHUB_BOT_HANDLE: "agent",
     GITHUB_CI_FOLLOWUP: JSON.stringify([{ tenant, repo, id: 55, epoch: "one", mode: "on" }]),
@@ -27,9 +27,15 @@ function fixture(tenant: string, api: (path: string, init?: RequestInit) => Resp
   } as unknown as Env;
   vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(input instanceof Request ? input.url : String(input));
-    if (url.pathname === "/app/installations/17/access_tokens") return credential()
+    if (url.pathname === "/app/installations/17/access_tokens") {
+      // The App's key is never sent on to wherever a redirect points.
+      expect(init?.redirect).toBe("manual");
+      const given = credential();
+      if (given === "redirect") return new Response(null, { status: 302, headers: { location: "https://api.github.com/elsewhere" } });
+      return given
       ? Response.json({ token: "fixture", expires_at: new Date(Date.now() + 3600_000).toISOString(), repositories: [{ id: 55, full_name: repo }] }, { status: 201 })
       : Response.json({}, { status: 404 });
+    }
     if (url.origin !== "https://api.github.com" || !url.pathname.startsWith("/repos/" + repo + "/")) throw new Error("unexpected fixture route");
     return api(url.pathname.slice(("/repos/" + repo).length), init);
   });
@@ -70,7 +76,7 @@ describe("GitHub channel and CI notice claims", () => {
     expect(writes).toHaveLength(["ordinary", "inline"].includes(mode) ? 1 : 0);
   });
 
-  it.each(["send", "stop", "head moved", "round changed", "control pending", "reservation changed", "credential lost", "receipt lost"])("settles the same CI notice version: %s", async mode => {
+  it.each(["send", "stop", "head moved", "round changed", "control pending", "reservation changed", "credential lost", "receipt lost", "credential redirected", "earlier comments redirected"])("settles the same CI notice version: %s", async mode => {
     const tenant = "notice-" + mode.replaceAll(" ", "-");
     await runInDurableObject(env.BRAIN.getByName(tenant + ":repo:" + repo), async (_brain, ctx) => {
       const db = new BrainStore(ctx);
@@ -85,7 +91,12 @@ describe("GitHub channel and CI notice claims", () => {
           comments.push({ id: 99, body: JSON.parse(String(init.body)).body, user: { login: bot } });
           return new Response(null, { status: mode === "receipt lost" ? 502 : 201 });
         }
-        if (path === "/issues/7/comments") { listed = true; return Response.json(comments); }
+        if (path === "/issues/7/comments") {
+          expect(init?.redirect).toBe("manual");
+          listed = true;
+          if (mode === "earlier comments redirected") return new Response(null, { status: 302, headers: { location: "https://api.github.com/elsewhere" } });
+          return Response.json(comments);
+        }
         if (path === "/pulls/7") {
           if (mode === "stop") db.sql.exec("INSERT INTO ci_stops VALUES(55,7,1,8)");
           if (mode === "control pending") db.sql.exec("INSERT INTO ci_control_words(key,repo_id,number,action,word,due) VALUES('control',55,7,'created','stop',1)");
@@ -94,14 +105,15 @@ describe("GitHub channel and CI notice claims", () => {
           return Response.json({ number: 7, state: "open", base: { repo: { id: 55 } }, head: { repo: { id: 55 }, sha: mode === "head moved" ? "2".repeat(40) : head } });
         }
         throw new Error(path);
-      }, () => !(mode === "credential lost" && listed));
+      }, () => mode === "credential redirected" ? "redirect" : !(mode === "credential lost" && listed));
       const flush = () => flushCiPrNotice(db, settings, Date.now());
       await Promise.all([flush(), flush()]);
       if (mode === "receipt lost") { db.sql.exec("UPDATE ci_pr_notices SET due=0"); await flush(); }
       expect(writes).toBe(mode === "send" || mode === "receipt lost" ? 1 : 0);
       const due = db.rows("SELECT due FROM ci_pr_notices")[0].due;
       if (mode === "reservation changed") expect(due).toBe(nextOwner);
-      else if (mode === "credential lost" || mode === "control pending") expect(due).toBeGreaterThan(now);
+      // Nothing posted, and the notice is still owed.
+      else if (["credential lost", "control pending", "credential redirected", "earlier comments redirected"].includes(mode)) expect(due).toBeGreaterThan(now);
       else expect(due).toBeNull();
     });
   });
