@@ -6,6 +6,8 @@
 
 `PUBLIC_AUTH_CARD` defaults to `off`. Set it to `on` for GitHub personal authorization only after verifying private delivery refusals, public card receipts and signed code replies with an out-of-range test user in both a group and a topic. Verify that a second participant cannot complete the binding for the asker. Switching it back to `off` stops new cards and attempts. Claims already committed by the Brain finish normally. New replies to inactive cards follow the ordinary chat route. A restart before the request is claimed leaves the asker free to resend the code or consent again.
 
+Opening a public card reserves no slot. Once GitHub verifies an account, up to eight browsers per card and 96 per asker can wait for consent. If the Feishu name lookup fails, opening the card again retries it immediately.
+
 For an existing Worker, use the [GitHub declaration and team workflow rollout runbook](deploy/connector-workflow-rollout.md) to change flags, verify a stage and roll it back.
 
 You need a Cloudflare account on the Workers Paid plan (Durable Objects and Containers) with R2 enabled, and a Docker-compatible runtime on the machine you deploy from: `wrangler deploy` builds the sandbox image.

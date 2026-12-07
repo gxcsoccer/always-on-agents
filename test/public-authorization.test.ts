@@ -2,6 +2,7 @@ import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { env, exports } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { publicAuthWords as words, publicReturnCode, unusedPublicCode, matchPublicCode } from "../src/public-authorization";
+import { challengeOf, random } from "../src/oauth-crypto";
 import { GithubGrant } from "../src/connectors/github-grant";
 import { PublicAuthorization } from "../src/brain/public-authorization";
 import { BrainAgent } from "../src/brain/agent";
@@ -87,12 +88,15 @@ async function visit(url: URL) {
 }
 
 async function browser(url: URL, account: number) {
-  const authorize = await visit(url);
+  return returnedBrowser(await visit(url), account);
+}
+
+async function returnedBrowser(authorize: URL, account: number) {
   const shown = await consent(authorize, account, false);
   expect(shown.status).toBe(200);
   const html = await shown.text();
   const secret = /name="confirm" value="([^"]+)"/.exec(html)![1];
-  const state = authorize.searchParams.get("state")!;
+  const state = /name="state" value="([^"]+)"/.exec(html)![1];
   const decide = (decision: string) =>
     endpoint(new URL("confirm", authorize.searchParams.get("redirect_uri")!), {
       method: "POST",
@@ -416,25 +420,117 @@ describe("public authorization fallback", () => {
     expect((await claimOf(sample))[0]).toBe(card.entry);
   });
 
-  it("opens a fresh visit when the anonymous pool is full, preserving consent and reusing verified names", async () => {
-    const { url, person, here, reply } = await fallback();
-    const original = await (await browser(url, person.account)).issue();
+  it("preserves a browser at GitHub across previews of the same card and another card", async () => {
+    const { url, person, card, reply, here } = await fallback();
     const first = await visit(url);
-    const nonce = first.searchParams.get("state")!.split(".").at(-1);
-    await runInDurableObject(await person.grant(), async (_i, state) => {
+    const next = await ask(person, "second-topic", "另一张授权卡");
+    const second = await visit(linkOn(next.here.cards().at(-1)));
+    const before = await person.stored();
+    // Model a full batch of previews directly in the fixture's grant owner, without network traffic.
+    const owner = await person.grant();
+    const entries = await rowsOf(here.stub, "SELECT p.entry,c.interaction,c.until FROM public_auth_cards p JOIN continuations c ON c.id=p.request");
+    await runInDurableObject(owner, async (instance) => {
+      for (const row of entries) {
+        const [, name, parent] = row.interaction.split(".");
+        for (let i = 0; i < 96; i++) {
+          expect(await instance.publicVisit(name, parent, row.entry, before.who, "测试成员", "测试群", row.until)).toBeTruthy();
+        }
+      }
+    });
+    expect((await person.stored()).pending).toEqual(before.pending);
+    const older = await returnedBrowser(first, person.account);
+    const other = await returnedBrowser(second, person.account);
+    expect((await other.decide("decline")).status).toBe(200);
+    await here.stub.returnPublicAuthorizationCode(reply(await older.issue()));
+    expect((await rowsOf(here.stub, "SELECT claim FROM public_auth_cards WHERE entry=?",card.entry))[0].claim).toBeTruthy();
+  });
+
+  it("retries Feishu names immediately after a failure and caches a verified result", async () => {
+    const { url } = await fallback();
+    world.membersDown = true;
+    expect((await endpoint(url)).status).toBe(410);
+    world.membersDown = false;
+    expect((await endpoint(url)).status).toBe(302);
+    world.membersDown = true;
+    expect((await endpoint(url)).status).toBe(302);
+  });
+
+  it("keeps a rejected or repeated OAuth return out of the waiting slots", async () => {
+    const { url, person } = await fallback();
+    const first = await visit(url);
+    const second = await visit(url);
+    const state = first.searchParams.get("state")!.split(".");
+    const foreign = second.searchParams.get("state")!.split(".");
+    const back = new URL(first.searchParams.get("redirect_uri")!);
+    back.searchParams.set("error","access_denied");
+    back.searchParams.set("state", [...state.slice(0,3),foreign[3]].join("."));
+    expect((await endpoint(back)).status).toBe(400);
+    back.searchParams.set("state",state.join("."));
+    expect((await endpoint(back)).status).toBe(200);
+    expect((await endpoint(back)).status).toBe(400);
+    expect((await person.stored()).pending.filter((p: any) => p.public)).toHaveLength(0);
+    expect(await (await returnedBrowser(second,person.account)).issue()).toMatch(/^\d{6}$/);
+  });
+
+  it("bounds confirmed browsers per card and preserves existing browsers on both cards", async () => {
+    const { url, person } = await fallback();
+    const next = await ask(person, "separate-card", "另一个授权请求");
+    const second = await visit(linkOn(next.here.cards().at(-1)));
+    const held = await browser(url, person.account);
+    const rest = [];
+    for (let i = 1; i < 8; i++) rest.push(await browser(url, person.account));
+    expect((await consent(await visit(url), person.account, false)).status).toBe(400);
+    const other = await returnedBrowser(second, person.account);
+    expect((await rest[0].decide("decline")).status).toBe(200);
+    expect((await consent(await visit(url), person.account, false)).status).toBe(200);
+    expect(await held.issue()).toMatch(/^\d{6}$/);
+    expect(await other.issue()).toMatch(/^\d{6}$/);
+  });
+
+  it("preserves the waiting browsers when all of an asker's slots are occupied", async () => {
+    const { url, person } = await fallback();
+    const held = await browser(url, person.account);
+    const second = await ask(person, "second-card", "另一个授权请求");
+    const other = linkOn(second.here.cards().at(-1));
+    await runInDurableObject(await person.grant(), async (_instance, state) => {
       const stored = await state.storage.get<any>("grant");
-      const anonymous = stored.pending.find((p: any) => p.nonce === nonce);
-      for (let i = 0; i < 94; i++) stored.pending.push({ ...anonymous, nonce: "unused-preview-" + i });
+      const live = stored.pending.find((p: any) => p.public && p.held);
+      for (let i = 1; i < 96; i++) {
+        stored.pending.push({ ...live, nonce: "fixture-" + i, public: { ...live.public, entry: "card-" + i } });
+      }
       await state.storage.put("grant", stored);
     });
-    world.membersDown = true;
-    const next = await visit(url);
-    expect(next.searchParams.get("state")).not.toBe(first.searchParams.get("state"));
-    const { pending } = await person.stored();
-    expect(pending.filter((p: any) => p.public)).toHaveLength(96);
-    expect(pending.some((p: any) => p.nonce === nonce)).toBe(false);
-    await here.stub.returnPublicAuthorizationCode(reply(original));
+    const pending = (await person.stored()).pending;
+    expect((await consent(await visit(other), person.account, false)).status).toBe(400);
+    expect((await person.stored()).pending).toEqual(pending);
+    expect((await held.decide("decline")).status).toBe(200);
+    expect(await (await browser(other, person.account)).issue()).toMatch(/^\d{6}$/);
+  });
+
+  it("finishes a still-live public redirect issued by the preceding version", async () => {
+    const { url, here, card, person, reply } = await fallback();
+    const redirect = await visit(url), nonce = random(32), verifier = random(48);
+    await runInDurableObject(await person.grant(), async (_i, state) => {
+      const stored = await state.storage.get<any>("grant");
+      const source = stored.pending.find((p: any) => !p.public);
+      stored.pending.push({ nonce, verifier, redirect: source.redirect, expires_at: Date.now() + 60000,
+        public: { entry: card.entry, brain: source.brain, personName: "测试成员", chatName: "测试群" } });
+      await state.storage.put("grant",stored);
+    });
+    redirect.searchParams.set("state", "public." + card.owner + "." + nonce);
+    redirect.searchParams.set("code_challenge",await challengeOf(verifier));
+    const previous = await returnedBrowser(redirect,person.account);
+    expect((await consent(redirect,person.account,false)).status).toBe(400);
+    await here.stub.returnPublicAuthorizationCode(reply(await previous.issue()));
     expect((await rowsOf(here.stub, "SELECT claim FROM public_auth_cards"))[0].claim).toBeTruthy();
+  });
+
+  it("rejects a pre-revocation ticket without reserving a hold", async () => {
+    const { url, person } = await fallback();
+    const first = await visit(url);
+    await (await person.grant()).drop();
+    expect((await consent(first,person.account,false)).status).toBe(400);
+    expect((await person.stored()).pending).toHaveLength(0);
   });
 
   it("reserves a revoked code until its deadline even when consent draws the same starting number", async () => {

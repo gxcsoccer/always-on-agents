@@ -66,7 +66,7 @@ const cards = `SELECT c.*, p.interaction AS cardInteraction, p.entry, p.app, p.o
   JOIN sessions s ON s.id=c.session_id`;
 
 export class PublicAuthorization {
-  // Cache both verified labels and misses. Concurrent link previews share the same Feishu lookup.
+  // Cache verified labels. Concurrent link previews share the lookup, including one that fails.
   private readonly names = new Map<string, { until: number; result: ReturnType<typeof feishuPublicNames> }>();
 
   constructor(
@@ -197,7 +197,12 @@ export class PublicAuthorization {
       cached = { until: Date.now() + 30_000, result: feishuPublicNames(this.host.env, card.app, scope.id, card.org, card.person) };
       this.names.set(key, cached);
     }
-    const names = await cached.result;
+    let names: Awaited<typeof cached.result>;
+    try {
+      names = await cached.result;
+    } finally {
+      if (!names && this.names.get(key) === cached) this.names.delete(key);
+    }
     if (!names || !this.active(this.card(entry))) return;
     return this.provider.visit(this.host.env, card, entry, who, names);
   }
