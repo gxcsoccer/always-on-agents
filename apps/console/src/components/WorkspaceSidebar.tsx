@@ -103,6 +103,8 @@ export function WorkspaceSidebar({
   const webTotal = recentChannels.find(group => group.channel === "web")?.total;
   const hasWebChildren = (webTotal ?? webRooms.length) > 1;
   const showAllWeb = hasWebChildren && (webTotal == null || webTotal > webRooms.length);
+  // On the web conversation directory, the 「全部 N 个会话 ›」 row is the current one, as for channels.
+  const webDirectory = activeChannel === "web" && new URLSearchParams(path.split("?")[1] ?? "").get("places") === "1";
   const channels = groupRooms(rooms.filter(room => room.channel !== "web"));
   for (const group of recentChannels) {
     if (group.channel === "web") continue;
@@ -329,7 +331,7 @@ export function WorkspaceSidebar({
             label="对话"
             icon={IconMessageCircle}
             compact={compact}
-            current={path === base || activeChannel === "web"}
+            current={(path === base || activeChannel === "web") && !(webDirectory && showAllWeb && !compact)}
             onClick={() => navigate(base)}
           />
           {!compact && hasWebChildren && (
@@ -342,6 +344,7 @@ export function WorkspaceSidebar({
                   sub
                   muted
                   label={webTotal == null ? "全部会话 ›" : `全部 ${webTotal} 个会话 ›`}
+                  current={webDirectory}
                   onClick={() => openDirectory("web")}
                 />
               )}
@@ -410,13 +413,14 @@ export function WorkspaceSidebar({
     const total = exact ? saved.reduce((sum, group) => sum + (group.total ?? 0), 0) : null;
     const icon = channel.id === "github" ? IconBrandGithub : channel.id === "webhook" ? IconWebhook : IconMessages;
     const unit = channel.id === "github" ? "仓库" : channel.id === "webhook" ? "来源" : "会话";
-    const showAllChannel =
-      expanded && !compact && saved.length > 0 && (total === null || total > channel.rooms.length);
-    const inChannelDirectory =
-      active && !selectedChild && new URLSearchParams(path.split("?")[1] ?? "").get("places") === "1";
     const hasOmittedGroups = Boolean(
       showDirectoryNotices && channel.id === "feishu" && directory.data?.notices?.includes("large_groups_omitted"),
     );
+    // Large groups left out are groups the sidebar does not list: the way to the directory, with its ⓘ, stays.
+    const showAllChannel =
+      expanded && !compact && saved.length > 0 && (total === null || total > channel.rooms.length || hasOmittedGroups);
+    const inChannelDirectory =
+      active && !selectedChild && new URLSearchParams(path.split("?")[1] ?? "").get("places") === "1";
     const omittedLabel = "部分大群暂不在这里显示";
     const hasSubtree = expanded && !compact && (channel.rooms.length > 0 || showAllChannel);
     return (
