@@ -26,7 +26,7 @@ export class GroupSenderNames {
         // An optional name can only consume a spare physical call. It cannot make the page retry.
         if (!budget.tryOptionalRead()) return;
         const response = await fetch(API + "/contact/v3/users/" + encodeURIComponent(id) + "?user_id_type=open_id", {
-          headers: { authorization: "Bearer " + token }, redirect: "error", signal: AbortSignal.timeout(2000),
+          headers: { authorization: "Bearer " + token }, redirect: "manual", signal: AbortSignal.timeout(2000),
         });
         if (!response.ok) return;
         const {code, data} = await response.json<{code: number; data?: {user?: {

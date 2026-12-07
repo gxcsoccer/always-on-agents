@@ -870,7 +870,7 @@ export async function deliverCiNotice(
       const fresh = await githubTokenFor(env, tenant, repo, "review", token.installation, notice.id);
       if (!fresh?.token || !(fresh.expires_at > Date.now()) || fresh.installation !== token.installation) return { not: false };
       const liveHeaders = { ...headers, authorization: "Bearer " + fresh.token };
-      const result = await githubFetch(base + "/pulls/" + notice.number, { headers: liveHeaders, redirect: "error", signal: AbortSignal.timeout(10_000) }, { entry: "event", credential: "installation" });
+      const result = await githubFetch(base + "/pulls/" + notice.number, { headers: liveHeaders, redirect: "manual", signal: AbortSignal.timeout(10_000) }, { entry: "event", credential: "installation" });
       if (result.status === 404 || result.status === 410) return { not: true };
       if (result.status !== 200) return { not: false };
       const pr = ciPull(await result.json(), notice.id);
@@ -880,7 +880,7 @@ export async function deliverCiNotice(
   });
   if ("not" in ticket) return ticket.not;
   const words = notice.state === "failed" ? (ciRepairRollout(env, tenant, repo, notice.id) ? "CI 检查失败，已开始跟进。要停止，可以在此 PR 上回复「先别跟了」。" : "CI 检查失败，已开始诊断。") : "已核实原失败项及预期检查全部通过。";
-  const sent = await githubFetch(comments, { method: "POST", headers: ticket.ok, redirect: "error", signal: AbortSignal.timeout(10_000), body: JSON.stringify({ body: words + "\n\nCommit: `" + notice.head + "`\n\n" + marker }) }, { entry: "event", credential: "installation" });
+  const sent = await githubFetch(comments, { method: "POST", headers: ticket.ok, redirect: "manual", signal: AbortSignal.timeout(10_000), body: JSON.stringify({ body: words + "\n\nCommit: `" + notice.head + "`\n\n" + marker }) }, { entry: "event", credential: "installation" });
   return sent.status === 201;
 }
 

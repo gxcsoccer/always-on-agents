@@ -133,7 +133,7 @@ export async function postApprovalQuestion(token: string, t: Pick<CiTask, "repo"
   try {
     const response = await githubFetch(
       questionPlace(t) + "/comments",
-      { method: "POST", headers: headers(token), body: JSON.stringify({ body }), redirect: "error", signal: AbortSignal.timeout(15_000) },
+      { method: "POST", headers: headers(token), body: JSON.stringify({ body }), redirect: "manual", signal: AbortSignal.timeout(15_000) },
       { entry: "event", credential: "installation" },
     );
     const limited = response.headers.has("retry-after") || response.headers.get("x-ratelimit-remaining") === "0";
@@ -194,7 +194,7 @@ export async function commentIntegrity(token: string, t: Pick<CiTask, "repo" | "
       method: "POST",
       headers: headers(token),
       body: JSON.stringify({ query, variables: { id: c.node } }),
-      redirect: "error",
+      redirect: "manual",
       signal: AbortSignal.timeout(10_000),
     },
     { entry: "event", credential: "installation" },

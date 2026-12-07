@@ -336,7 +336,7 @@ export async function sendApprovedWrite(
           "content-type": "application/json",
           "user-agent": "always-on-agent",
         },
-        redirect: "error",
+        redirect: "manual",
         signal: AbortSignal.timeout(15000),
       },
       { entry: "grant", credential: t.credential },
