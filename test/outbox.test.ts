@@ -41,6 +41,7 @@ function bench(state: DurableObjectState, recording?: string) {
   const gates: Record<string, "send" | "hold" | "wait" | "void" | "unasked"> = {};
   const settings = { sessionKey: 'private:feishu:[["app_id","cli_1"]]', reads: {} as Record<string, unknown[]>, acted: [] as string[] };
   const host: OutboxHost = {
+    publicAuthorizationEnabled: () => false,
     deliver: async (target, message) => {
       delivered.push({ target, message });
       return (channel[message.idem] ?? (() => RECEIPT))(message);

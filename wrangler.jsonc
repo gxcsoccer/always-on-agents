@@ -15,6 +15,8 @@
   // Markdown shipped with the Worker (the guidance on which worker a piece of work goes to) is read as text.
   "rules": [{ "type": "Text", "globs": ["**/*.md"], "fallthrough": true }],
   "vars": {
+    // Enable only after verifying out-of-range delivery and signed replies in both a group and a topic.
+    "PUBLIC_AUTH_CARD": "off",
     // Where model calls go. The Brain calls it directly; the sandbox proxy adds the key for this host only.
     "OPENAI_BASE_URL": "https://api.openai.com/v1",
     "BRAIN_MODEL": "gpt-6.2-sol",
