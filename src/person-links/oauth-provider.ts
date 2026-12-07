@@ -47,7 +47,7 @@ export async function identify(
   try {
     response = await fetch(TOKEN_V3, {
       method: "POST",
-      redirect: "error",
+      redirect: "manual",
       signal: AbortSignal.timeout(8000),
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
@@ -79,7 +79,7 @@ export async function identify(
   try {
     const found = await fetch(API + "/authen/v1/user_info", {
       headers: { authorization: "Bearer " + token.access_token },
-      redirect: "error",
+      redirect: "manual",
       signal: AbortSignal.timeout(8000),
     });
     info = (await found.json()) as {

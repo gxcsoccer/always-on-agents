@@ -88,7 +88,7 @@ export async function ciCallback(req: Request, env: Env) {
   if (!ticket || !enabled(env, ticket.spec)) return gone();
   const answer = await fetch("https://github.com/login/oauth/access_token", {
     method: "POST",
-    redirect: "error",
+    redirect: "manual",
     headers: { accept: "application/json" },
     body: new URLSearchParams({
       client_id: env.GITHUB_CLIENT_ID!,

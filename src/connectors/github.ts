@@ -321,7 +321,7 @@ async function earlierComment(headers: Headers, comments: string, marker: string
   // answer is not known and nothing is posted.
   for (let page = 1; ; page++) {
     if (page > SEARCH_PAGES) throw new Error("too many comments here to tell whether this one was already posted");
-    const recent = await githubFetch(`${comments}?per_page=100&page=${page}&since=${encodeURIComponent(new Date(since).toISOString())}`, { headers }, { entry: "event" });
+    const recent = await githubFetch(`${comments}?per_page=100&page=${page}&since=${encodeURIComponent(new Date(since).toISOString())}`, { headers, redirect: "manual" }, { entry: "event" });
     if (!recent.ok) await refused(recent, "listing comments");
     const batch = (await recent.json()) as { id: number; body?: string; created_at?: string; user?: { login?: string } }[];
     const found = batch.find((comment) => (!thread || String((comment as { in_reply_to_id?: number }).in_reply_to_id) === thread) && isOurs(comment, marker, own));
@@ -870,7 +870,7 @@ export async function deliverCiNotice(
       const fresh = await githubTokenFor(env, tenant, repo, "review", token.installation, notice.id);
       if (!fresh?.token || !(fresh.expires_at > Date.now()) || fresh.installation !== token.installation) return { not: false };
       const liveHeaders = { ...headers, authorization: "Bearer " + fresh.token };
-      const result = await githubFetch(base + "/pulls/" + notice.number, { headers: liveHeaders, redirect: "error", signal: AbortSignal.timeout(10_000) }, { entry: "event", credential: "installation" });
+      const result = await githubFetch(base + "/pulls/" + notice.number, { headers: liveHeaders, redirect: "manual", signal: AbortSignal.timeout(10_000) }, { entry: "event", credential: "installation" });
       if (result.status === 404 || result.status === 410) return { not: true };
       if (result.status !== 200) return { not: false };
       const pr = ciPull(await result.json(), notice.id);
@@ -880,7 +880,7 @@ export async function deliverCiNotice(
   });
   if ("not" in ticket) return ticket.not;
   const words = notice.state === "failed" ? (ciRepairRollout(env, tenant, repo, notice.id) ? "CI 检查失败，已开始跟进。要停止，可以在此 PR 上回复「先别跟了」。" : "CI 检查失败，已开始诊断。") : "已核实原失败项及预期检查全部通过。";
-  const sent = await githubFetch(comments, { method: "POST", headers: ticket.ok, redirect: "error", signal: AbortSignal.timeout(10_000), body: JSON.stringify({ body: words + "\n\nCommit: `" + notice.head + "`\n\n" + marker }) }, { entry: "event", credential: "installation" });
+  const sent = await githubFetch(comments, { method: "POST", headers: ticket.ok, redirect: "manual", signal: AbortSignal.timeout(10_000), body: JSON.stringify({ body: words + "\n\nCommit: `" + notice.head + "`\n\n" + marker }) }, { entry: "event", credential: "installation" });
   return sent.status === 201;
 }
 

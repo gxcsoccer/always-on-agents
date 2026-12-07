@@ -18,6 +18,8 @@ function fixture(width: number) {
 
 const cases = [
   "approved",
+  "question check redirected once",
+  "question body interrupted once",
   "approved sha256",
   "task ended before question claim",
   "worker ended before question claim",
@@ -62,7 +64,7 @@ describe("claiming one CI patch", () => {
     const { target, head, patch } = fixture(mode === "approved sha256" ? 64 : 40);
     const lostQuestion = ["lost question receipt", "question visible on retry", "question from another app", "edited question after 502",
       "different question body", "no question after 502", "veto after recovery"].includes(mode);
-    const allowed = ["approved", "approved sha256", "lost question receipt", "question visible on retry"].includes(mode);
+    const allowed = ["approved", "question check redirected once", "question body interrupted once", "approved sha256", "lost question receipt", "question visible on retry"].includes(mode);
     const boundTarget = mode === "prepared before enabling push" ? { ...target, push: false } : target;
     const tenant = "gate-" + cases.indexOf(mode);
     const name = tenant + ":repo:" + repo;
@@ -110,6 +112,7 @@ describe("claiming one CI patch", () => {
     const comments: ReturnType<typeof raw>[] = [];
     let beforeQuestionClaim = () => {};
     let revokedWriter = false;
+    let questionRedirected = false;
     let currentHead = head,
       listReads = 0;
     const previous = globalThis.fetch;
@@ -147,6 +150,12 @@ describe("claiming one CI patch", () => {
       }
       if (path === "/graphql") {
         const id = payload.variables.id;
+        expect(init?.redirect).toBe("manual");
+        // A redirect is no answer about the question: it stays open for the next read.
+        if (mode === "question check redirected once" && id === "IC51" && !questionRedirected) {
+          questionRedirected = true;
+          return new Response(null, { status: 302, headers: { location: "https://api.github.com/elsewhere" } });
+        }
         return Response.json({
           data: { node: { id, lastEditedAt: (mode === "edited" && id === "IC52") || (mode === "edited question after 502" && id === "IC51") ? "2026-12-04" : null, includesCreatedEdit: false } },
         });
@@ -165,7 +174,14 @@ describe("claiming one CI patch", () => {
         listReads++;
         return Response.json(mode === "question visible on retry" && listReads === 1 ? [] : comments);
       }
-      if (path.includes("/issues/comments/")) return Response.json(comments.find((c) => c.id === Number(path.split("/").pop())) ?? null);
+      if (path.includes("/issues/comments/")) {
+        // GitHub answered 200 but the body broke off: no word on the question either way.
+        if (mode === "question body interrupted once" && path.endsWith("/51") && !questionRedirected) {
+          questionRedirected = true;
+          return new Response('{"id": 51, "body": "', { status: 200, headers: { "content-type": "application/json" } });
+        }
+        return Response.json(comments.find((c) => c.id === Number(path.split("/").pop())) ?? null);
+      }
       if (path.endsWith("/pulls/1"))
         return Response.json({
           number: 1,
@@ -219,7 +235,14 @@ describe("claiming one CI patch", () => {
           if (mode === "moved") currentHead = "c".repeat(40);
           if (mode === "disabled before claim") withApp.GITHUB_CI_REPAIR = undefined;
           if (mode === "no question after 502") db.sql.exec("UPDATE ci_proposals SET at=0");
-          const first = mode === "other patch" ? await gate.hold("t", held, boundTarget, { ...patch, new: "d".repeat(40) }) : await claim();
+          let first = mode === "other patch" ? await gate.hold("t", held, boundTarget, { ...patch, new: "d".repeat(40) }) : await claim();
+          if (mode === "question check redirected once" || mode === "question body interrupted once") {
+            // The check that could not be read leaves the question open, not vetoed; the next read approves.
+            expect(first.state).toBe("pending");
+            expect(db.rows("SELECT state FROM ci_proposals")[0].state).toBe("open");
+            db.sql.exec("UPDATE ci_proposals SET check_at=0");
+            first = await claim();
+          }
           if (mode === "no question after 502") {
             expect(first.state).toBe("deny");
             expect(db.rows("SELECT state FROM ci_proposals")[0].state).toBe("void");
@@ -261,6 +284,7 @@ describe("claiming one CI patch", () => {
         const send = () =>
           proxy.fetch(new Request("https://github.com/" + repo + ".git/git-receive-pack", { method: "POST", body: packet }));
         expect((await send()).status).toBe(allowed ? 200 : 403);
+        if (mode === "question check redirected once" || mode === "question body interrupted once") expect(questionRedirected).toBe(true);
         if (allowed) expect((await send()).status).toBe(403);
         expect(forwarded).toBe(allowed ? 1 : 0);
         expect(declared).toBe(["intake only", "prepare only", "stale epoch", "prepared before enabling push", "task ended before question claim", "control arrived before question claim", "worker ended before question claim", "request withdrawn before question claim", "head moved before question claim"].includes(mode) ? 0 : 1);

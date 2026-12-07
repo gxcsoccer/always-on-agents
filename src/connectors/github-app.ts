@@ -36,6 +36,8 @@ export async function githubTokenFor(env: Env, tenant: string, repo: string, to:
   for (const installation of (await registry(env).githubInstallations(tenant)).filter((each) => only === undefined || each === only)) {
     const response = await fetch(`${API}/app/installations/${encodeURIComponent(installation)}/access_tokens`, {
       method: "POST",
+      // A redirect is not followed with the App's key.
+      redirect: "manual",
       headers: { authorization: `Bearer ${jwt}`, accept: "application/vnd.github+json", "user-agent": "always-on-agent", "content-type": "application/json" },
       // Narrowed to the one repository and to what the agent does: read and push code, comment.
       // Or, asked for to read with: the same three, to read only.
@@ -84,6 +86,8 @@ export async function covers(env: Env, installation: string, repo: string, repoI
   try {
     const response = await fetch(`${API}/app/installations/${encodeURIComponent(installation)}/access_tokens`, {
       method: "POST",
+      // A redirect is not followed with the App's key.
+      redirect: "manual",
       headers: { authorization: `Bearer ${await appJwt(env.GITHUB_APP_ID, env.GITHUB_APP_PRIVATE_KEY)}`, accept: "application/vnd.github+json", "user-agent": "always-on-agent", "content-type": "application/json" },
       body: JSON.stringify({ repositories: [repo.split("/")[1]], permissions: { metadata: "read" } }),
       signal: AbortSignal.timeout(20_000),

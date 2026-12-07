@@ -129,7 +129,7 @@ export async function sendPersonalReview(
           "user-agent": "always-on-agent",
         },
         body: JSON.stringify({ event: op.verdict, body: op.body, commit_id: op.head }),
-        redirect: "error",
+        redirect: "manual",
         signal: AbortSignal.timeout(15000),
       },
       { entry: "grant", credential: "personal" },
