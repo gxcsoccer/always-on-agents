@@ -280,6 +280,7 @@ it.each([
     await act(async () => root.render(<App />));
     expect(host.querySelector("main")?.textContent).toContain(label);
     expect(host.querySelectorAll("main h1")).toHaveLength(1);
+    if (role === "admin" && status === 200) expect(host.querySelector("main h1")?.textContent).toBe("团队聊天");
     expect(http.mock.calls.some(([url]) => url.endsWith("/config"))).toBe(role === "admin");
     expect(host.querySelector('button[aria-label="复制"]') !== null).toBe(role === "admin" && status === 200);
   } finally { history.replaceState(null, "", "/"); }

@@ -697,7 +697,8 @@ export function App() {
   const validChannel = !!(canManage && oauthChannel && oauthChannel.id === route?.id);
   const channelMissing = channelSettings && (!validChannel || configuration.status === 403 || configuration.status === 404 ||
     (!configuration.error && !!configuration.data && !managedChannel));
-  const pageHasHeading = Boolean(directoryIndex || channelMissing || workflowsPage || githubSettings || authorizations || settingsHome || accountSettings || (membersPage && canManage) || (worksPage && (workId || workList.headline)));
+  const channelReady = Boolean(channelSettings && managedChannel && managedChannel.id === route?.id && configuration.data);
+  const pageHasHeading = Boolean(directoryIndex || channelMissing || channelReady || workflowsPage || githubSettings || authorizations || settingsHome || accountSettings || (membersPage && canManage) || (worksPage && (workId || workList.headline)));
   const directoryHeadline = searchTerm
     ? "查找会话 · " + searchTerm
     : directoryChannel === "github"
@@ -829,11 +830,17 @@ export function App() {
                 )}
                 {!searchTerm && directory.data && !rooms.length && !directory.status && !directory.data.incomplete && (
                   <p className="detail-note">
-                    {directoryChannel === "github"
-                      ? "这里还没有可查看的仓库。"
-                      : directoryChannel === "webhook"
-                        ? "这里还没有可查看的来源。"
-                        : "这里还没有可查看的会话。"}
+                    {directory.data.canContinue
+                      ? directoryChannel === "github"
+                        ? "这一批暂未找到可查看的仓库，可继续查找。"
+                        : directoryChannel === "webhook"
+                          ? "这一批暂未找到可查看的来源，可继续查找。"
+                          : "这一批暂未找到可查看的会话，可继续查找。"
+                      : directoryChannel === "github"
+                        ? "这里还没有可查看的仓库。"
+                        : directoryChannel === "webhook"
+                          ? "这里还没有可查看的来源。"
+                          : "这里还没有可查看的会话。"}
                   </p>
                 )}
                 {rooms.map((room) => (
@@ -877,8 +884,13 @@ export function App() {
               works={works}
             />
           ) : agent && channelSettings ? (
-            <FormPage aria-labelledby="workspace-title" contentClassName="workspace-settings-page">
-              {managedChannel && managedChannel.id === route.id && configuration.data ? <OAuthChannelSettings channel={managedChannel} config={configuration.data} /> :
+            <FormPage
+              aria-labelledby={channelReady ? undefined : "workspace-title"}
+              headline={channelReady ? managedChannel!.display_name : undefined}
+              summary={channelReady ? `查看${managedChannel!.display_name}渠道状态与账号关联配置。` : undefined}
+              contentClassName="workspace-settings-page"
+            >
+              {channelReady ? <OAuthChannelSettings channel={managedChannel!} config={configuration.data!} /> :
                 channelMissing ? <MissingPage workspace={agent.id} /> :
                 configuration.error ? <PanelRow title="现在查不了，请稍后再试。" action={<Button onClick={configuration.refresh}>再查一次</Button>} /> :
                 <p role="status">正在读取渠道设置…</p>}
