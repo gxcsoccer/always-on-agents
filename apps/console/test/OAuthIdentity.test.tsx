@@ -3,6 +3,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { App } from "../src/main";
 import { OAuthChannelSettings, OAuthIdentity } from "../src/OAuthIdentity";
+import { linkPromptLabel } from "../src/components/WorkspaceSidebar";
 
 const channel = { id: "feishu", display_name: "飞书", linking: "oauth" } as const;
 const base = "/v1/web/agents/w/identity/oauth/feishu/";
@@ -353,5 +354,57 @@ it("recovers the channel settings action on the overview and uses the configured
     expect(http.mock.calls.filter(([url]) => url.endsWith("/config"))).toHaveLength(2);
     await click("查看渠道设置");
     expect(location.pathname).toBe("/a/acme/settings/channels/feishu");
+  } finally { history.replaceState(null, "", "/"); }
+});
+
+function linkingSession(identity: () => object) {
+  vi.spyOn(crypto.subtle, "digest").mockResolvedValue(new ArrayBuffer(32));
+  const http = vi.fn(async (url: string, init?: RequestInit) => {
+    if (url.endsWith("/session")) return Response.json({ email: "lin@example.invalid", agents: [{
+      id: "acme", name: "Acme", role: "member", chat_channels: [channel],
+    }] });
+    if (url.endsWith("/agents/acme/identity")) return Response.json(identity());
+    if (url.includes("/confirmation?")) return Response.json(record);
+    if (url.endsWith("/oauth/feishu/confirm") && init?.method === "POST") return Response.json({ ok: true, state: "linked" });
+    return Response.json({ items: [], channels: [], works: [], messages: [] });
+  });
+  vi.stubGlobal("fetch", http);
+  return http;
+}
+const prompt = () => host.querySelector('[aria-label="' + linkPromptLabel("飞书") + '"]');
+
+it("stops showing the sidebar way to link once the account is linked in the same tab", async () => {
+  let link: object = { state: "none" };
+  linkingSession(() => ({ linking: "available", link, linked_entry_kinds: [] }));
+  history.replaceState(null, "", "/a/acme");
+  try {
+    await act(async () => root.render(<App />));
+    expect(prompt()).not.toBeNull();
+    await act(async () => (prompt() as HTMLElement).click());
+    expect(location.pathname + location.search).toBe("/a/acme/settings/account?section=identity");
+    // The provider sends the person back with an attempt to confirm.
+    await act(async () => { history.pushState(null, "", "/a/acme/settings/account?identity_channel=feishu&identity_attempt=sample"); dispatchEvent(new PopStateEvent("popstate")); });
+    expect(host.textContent).toContain("确认关联这两个账号？");
+    link = { state: "linked", display_name: "阿澄", linked_at: 1, generation: "g1" };
+    await click("确认关联");
+    expect(host.textContent).toContain("阿澄");
+    await click("回到工作");
+    expect(location.pathname).toBe("/a/acme");
+    expect(prompt()).toBeNull();
+  } finally { history.replaceState(null, "", "/"); }
+});
+
+it("shows no sidebar way to link while linking cannot be configured here; the account page says why", async () => {
+  linkingSession(() => ({ linking: "available", oauth: "not_configured", link: { state: "none" }, linked_entry_kinds: [] }));
+  history.replaceState(null, "", "/a/acme");
+  try {
+    await act(async () => root.render(<App />));
+    expect(host.textContent).toContain("对话");
+    expect(prompt()).toBeNull();
+    history.replaceState(null, "", "/a/acme/settings/account?section=identity");
+    await act(async () => root.unmount());
+    root = createRoot(host);
+    await act(async () => root.render(<App />));
+    expect(host.querySelector("main")?.textContent).toContain("账号关联暂时不可用，需要管理员完成配置。");
   } finally { history.replaceState(null, "", "/"); }
 });

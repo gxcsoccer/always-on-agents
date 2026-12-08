@@ -565,7 +565,8 @@ export function App() {
   const ownIdentity = useWorkFeed<WebIdentityResponse>(agent && oauthChannel ? "agents/" + encodeURIComponent(agent.id) + "/identity" : null,
     refreshIdentity, undefined, false);
   const ownLink = ownIdentity.data?.link?.state;
-  const linkChannel = oauthChannel && ownIdentity.data?.linking === "available" &&
+  // Only while starting a link would work: when it cannot be configured from here, there is nothing to act on in the sidebar.
+  const linkChannel = oauthChannel && ownIdentity.data?.linking === "available" && ownIdentity.data.oauth !== "not_configured" &&
     (ownLink === "none" || ownLink === "pending" || ownLink === "suspended") ? oauthChannel : undefined;
   useEffect(() => {
     if (viewer && !invite && path === "/" && viewer.agents.length) {
@@ -981,7 +982,8 @@ export function App() {
               {accountSettings && agent && oauthChannel && !validCallback && <Panel inset title="账号关联"><PanelRow title="这次关联请求已过期。" action={<Button onClick={() => navigate(base + "/settings/account", true)}>重新开始关联</Button>} /></Panel>}
               {accountSettings && agent && oauthChannel && validCallback && <OAuthIdentity
                 key={viewer.email + "/" + agent.id + "/" + (params.get("identity_attempt") ?? "")}
-                channel={oauthChannel} agent={agent.id} onExpired={refreshIdentity} attempt={params.get("identity_attempt")} navigate={navigate} />}
+                channel={oauthChannel} agent={agent.id} onExpired={refreshIdentity} attempt={params.get("identity_attempt")} navigate={navigate}
+                onLinkChanged={ownIdentity.refresh} />}
               {accountSettings && agent && !oauthChannel && (
                 <ChatIdentityPanel
                   configuredChannels={channelNames}

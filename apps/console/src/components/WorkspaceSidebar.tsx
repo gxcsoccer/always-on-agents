@@ -36,6 +36,9 @@ import type { WorkCapability } from "../use-missing-work-capability";
 import type { WorkSummary } from "../work";
 import { DirectoryNotice, DirectoryScope, type DirectoryRead } from "../PlaceDirectory";
 
+/** The sidebar row that leads an unlinked viewer to account linking. One place, so its wording changes in one line. */
+export const linkPromptLabel = (channel: string) => `关联${channel}账号后显示你的私聊 ›`;
+
 const ignoreExpiry = () => {};
 
 export function WorkspaceSidebar({
@@ -452,7 +455,7 @@ export function WorkspaceSidebar({
               <SidebarRow
                 sub
                 muted
-                label={`关联${linkPrompt.display_name}账号后显示你的私聊 ›`}
+                label={linkPromptLabel(linkPrompt.display_name)}
                 onClick={() => navigate(base + "/settings/account?section=identity")}
               />
             )}

@@ -83,8 +83,10 @@ function Unlink({ name, channel, busy, submit }: { name: string; channel: string
   </Popover.Root>;
 }
 
-export function OAuthIdentity({ agent, channel, attempt, navigate, onExpired }: {
+export function OAuthIdentity({ agent, channel, attempt, navigate, onExpired, onLinkChanged }: {
   agent: string; channel: LinkingChannel; attempt: string | null; navigate: (url: string, replace?: boolean) => void; onExpired?: () => void;
+  /** Called after this panel confirmed, cancelled or removed a link, so other views of the same identity read it again. */
+  onLinkChanged?: () => void;
 }) {
   const [view, setView] = useState<View>({ state: "loading" });
   const [busy, setBusy] = useState(false);
@@ -193,10 +195,12 @@ export function OAuthIdentity({ agent, channel, attempt, navigate, onExpired }: 
         }
       } else if (action === "unlink" && view.state === "linked" && view.generation) {
         await api(identity + "/unlink", { generation: view.generation }, controller.signal);
+        onLinkChanged?.();
         if (!controller.signal.aborted) refresh(value => value + 1);
       } else if ((action === "confirm" || action === "cancel") && attempt) {
         const result = await api<{ok: boolean; state: string}>(oauth + action, { attempt }, controller.signal);
         if (!result.ok || result.state !== (action === "cancel" ? "cancelled" : "linked")) throw new Error("Unexpected account status");
+        onLinkChanged?.();
         if (!controller.signal.aborted) navigate(accountPage, true);
       }
     } catch (error) {

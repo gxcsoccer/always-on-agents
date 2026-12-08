@@ -4,7 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { GitHubSettings } from "../src/ChannelAccess";
 import { workspaceRooms } from "../src/workspace";
 import { SidebarToggle } from "../src/components/SidebarToggle";
-import { WorkspaceSidebar } from "../src/components/WorkspaceSidebar";
+import { linkPromptLabel, WorkspaceSidebar } from "../src/components/WorkspaceSidebar";
 
 const agent = { id: "acme", name: "Acme", role: "member", chat_channels: [] } satisfies import("../src/workspace").Agent;
 let host: HTMLDivElement;
@@ -322,12 +322,12 @@ it("shows the way to link a chat account under that channel until the account is
   await render(linkable);
   // The channel is listed even with no conversations, so the way in has a place.
   expect(host.querySelector('[aria-label="飞书"]')).not.toBeNull();
-  const prompt = host.querySelector<HTMLButtonElement>('[aria-label="关联飞书账号后显示你的私聊 ›"]')!;
+  const prompt = host.querySelector<HTMLButtonElement>('[aria-label="' + linkPromptLabel("飞书") + '"]')!;
   expect(prompt).not.toBeNull();
   expect(prompt.closest(".sidebar-subtree")).not.toBeNull();
   expect(prompt.hasAttribute("data-muted")).toBe(true);
   await act(async () => prompt.click());
   expect(navigate).toHaveBeenCalledWith(base + "/settings/account?section=identity");
   await render(undefined);
-  expect(host.querySelector('[aria-label="关联飞书账号后显示你的私聊 ›"]')).toBeNull();
+  expect(host.querySelector('[aria-label="' + linkPromptLabel("飞书") + '"]')).toBeNull();
 });
