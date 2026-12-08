@@ -130,8 +130,8 @@ function collectTransitiveImports(entryFiles, targetPrefixes) {
   return [...found].sort();
 }
 
-test("push and workflow_dispatch always run static-and-console and all 12 matrix combinations", () => {
-  for (const event of ["push", "workflow_dispatch"]) {
+test("push, merge_group, and workflow_dispatch always run static-and-console and all 12 matrix combinations", () => {
+  for (const event of ["push", "merge_group", "workflow_dispatch"]) {
     const result = classifyChanges({ event, files: ["docs/README.md"] });
     assert.equal(result.runStatic, true);
     assert.equal(result.runWorkers, true);

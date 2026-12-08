@@ -4,18 +4,19 @@ on:
   push:
     branches: [main, github-integration]
   pull_request:
+  merge_group:
   workflow_dispatch:
 
 concurrency:
   # Cancel superseded PR runs and superseded pushes on non-main branches (e.g. github-integration)
-  # so runners focus on the latest tip. Keep main and manual workflow_dispatch runs queued.
+  # so runners focus on the latest tip. Keep main, merge_group, and manual workflow_dispatch runs queued.
   group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('{0}-{1}', github.event_name, github.ref) }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.event_name != 'workflow_dispatch' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.event_name != 'workflow_dispatch' && github.event_name != 'merge_group' }}
 
 # A PR run checks GitHub's synthetic merge. Its first parent is the exact
 # integration snapshot in that checkout, even if the PR event payload is older.
 env:
-  AOA_STYLE_BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || (github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000' && github.event.before || 'HEAD') }}
+  AOA_STYLE_BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || (github.event_name == 'merge_group' && github.event.merge_group.base_sha || (github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000' && github.event.before || 'HEAD')) }}
 
 permissions:
   contents: read
