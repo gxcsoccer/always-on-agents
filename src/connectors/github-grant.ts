@@ -68,6 +68,9 @@ const CONFIRM_MS = 5 * 60_000;
 /** How long an invitation is kept after its time: for as long as a request could still wait on it. */
 const INVITATION_KEPT_MS = 60 * 60_000;
 const MAX_INVITATIONS = 100;
+const MAX_PUBLIC_HOLDS = 96;
+const MAX_PUBLIC_HOLDS_PER_CARD = 8;
+const MAX_PUBLIC_CANCELLATIONS = 128;
 /** One limit for the whole of a request, whatever it waits on. */
 const LIMIT_MS = 60 * 60_000;
 const KEPT_AFTER_MS = 2 * 60 * 60_000;
@@ -465,6 +468,26 @@ async function limited(response: Response): Promise<number | undefined> {
 
 type PublicReceipt = {nonce: string; generation: number; entry: string; result: "installed" | "another" | "obsolete"};
 
+/** Opaque OAuth state sealed for one grant owner and one nonce; anonymous opens use no storage slots. */
+interface PublicVisit {
+  parent: string;
+  entry: string;
+  generation: number;
+  expires_at: number;
+  verifier: string;
+  personName: string;
+  chatName: string;
+}
+type ReturnedVisit = Pick<PublicVisit, "verifier" | "expires_at"> & { redirect: string; public: PublicAttempt };
+type Redemption = {
+  who: Who;
+  verifier: string;
+  redirect: string;
+  generation: number;
+  names?: { person: string; chat: string };
+  returned?: ReturnedVisit;
+};
+
 interface Stored {
   who: Who;
   generation: number;
@@ -521,6 +544,7 @@ function tokensOf(issued: Issued, now: number) {
 export class GithubGrant extends DurableObject<Env> {
   /** Renewals and sends under way in this instance: a second asker waits for the first, and nothing is done twice. */
   #renewing?: Promise<Acting | "later" | undefined>;
+  #publicReturnsReady = false;
   /** Confirmations of an account under way in this instance: each waits for the one before it. */
   #installing: Promise<unknown> = Promise.resolve();
   #posting = new Map<string, Promise<Op | "unauthorised" | "later" | "not_yet" | "held" | undefined>>();
@@ -569,25 +593,17 @@ export class GithubGrant extends DurableObject<Env> {
     const now = Date.now();
     const expires_at = Math.min(until, now + INVITATION_TTL_MS);
     if (expires_at <= now) return;
-    stored.pending = stored.pending.filter((p) => !p.public || p.expires_at > now || (p.public.active && p.state === "taken"));
-    if (stored.pending.filter((p) => p.public).length >= 96) {
-      // An anonymous preview may displace another unopened visit, never an issued code or a claim.
-      const disposable = stored.pending.find((p) => p.public && !p.state) ??
-        stored.pending.find((p) => p.public && !p.public.digest && !p.held);
-      if (!disposable) return;
-      stored.pending = stored.pending.filter((p) => p !== disposable);
-    }
-    const nonce = random(32),
-      verifier = random(48);
-    stored.pending.push({ nonce, verifier, redirect: source.redirect, expires_at, public: { entry, brain: source.brain, personName, chatName } });
-    await this.ctx.storage.put("grant", stored);
+    const nonce = random(32), verifier = random(48);
+    const visit: PublicVisit = { parent, entry, generation: stored.generation, expires_at, verifier, personName, chatName };
+    const sealed = await seal(await this.#key(), JSON.stringify(visit), "public-oauth-visit:" + nonce);
+    const ticket = sealed.replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
     return (
       AUTHORIZE +
       "?" +
       new URLSearchParams({
         client_id: this.env.GITHUB_CLIENT_ID,
         redirect_uri: source.redirect,
-        state: "public." + name + "." + nonce,
+        state: "public." + name + "." + nonce + "." + ticket,
         code_challenge: await challengeOf(verifier),
         code_challenge_method: "S256",
       })
@@ -610,6 +626,7 @@ export class GithubGrant extends DurableObject<Env> {
         info.digest ||
         attempt.state !== "taken" ||
         attempt.held.confirm !== confirm ||
+        attempt.held.until <= Date.now() ||
         attempt.expires_at <= Date.now()
       )
         return;
@@ -707,8 +724,55 @@ export class GithubGrant extends DurableObject<Env> {
     return stored?.generation === generation && !!stored.grant && this.#usable(stored.grant);
   }
 
+  /** Plain nonces record GitHub-verified returns. A separate key prefix bounds anonymous cancellations. */
+  #publicReturn(nonce: string, until: number, action: "check" | "cancel" | "complete"): boolean {
+    const sql = this.ctx.storage.sql;
+    if (!this.#publicReturnsReady) {
+      sql.exec("CREATE TABLE IF NOT EXISTS public_oauth_returns(nonce TEXT PRIMARY KEY, until INTEGER NOT NULL)");
+      sql.exec("CREATE INDEX IF NOT EXISTS public_oauth_expiry ON public_oauth_returns(until)");
+      this.#publicReturnsReady = true;
+    }
+    const now = Date.now();
+    if (until <= now) return false;
+    sql.exec("DELETE FROM public_oauth_returns WHERE until<=?", now);
+    const cancellation = "cancel:" + nonce;
+    if (sql.exec("SELECT 1 FROM public_oauth_returns WHERE nonce IN (?,?)", nonce, cancellation).toArray().length) return false;
+    if (action === "check") return true;
+    if (action === "cancel") {
+      const { count } = sql.exec<{ count: number }>("SELECT count(*) AS count FROM public_oauth_returns WHERE nonce GLOB 'cancel:*'").one();
+      if (count >= MAX_PUBLIC_CANCELLATIONS) return false;
+    }
+    sql.exec("INSERT INTO public_oauth_returns(nonce,until) VALUES(?,?)", action === "cancel" ? cancellation : nonce, until);
+    return true;
+  }
+
+  async #redeemPublic(nonce: string, ticket: string, cancelled: boolean): Promise<Redemption | null> {
+    if (!publicAuthEnabled(this.env)) return null;
+    let visit: PublicVisit;
+    try {
+      visit = JSON.parse(await open(await this.#key(), ticket.replaceAll("-", "+").replaceAll("_", "/"), "public-oauth-visit:" + nonce));
+    } catch { return null; }
+    const stored = await this.#load();
+    const parent = stored?.pending.find((p) => p.nonce === visit.parent && !p.public && !p.state);
+    if (!stored || !parent?.brain || stored.generation !== visit.generation || visit.expires_at <= Date.now()) return null;
+    if (!await this.env.BRAIN.getByName(parent.brain).publicAuthorizationOpen(visit.entry)) return null;
+    const current = await this.#load();
+    const now = Date.now();
+    if (current?.generation !== visit.generation || visit.expires_at <= now ||
+        !current.pending.some((p) => p.nonce === visit.parent && !p.public && !p.state)) return null;
+    if (!this.#publicReturn(nonce, visit.expires_at, cancelled ? "cancel" : "check")) return null;
+    const returned: ReturnedVisit = {
+      verifier: visit.verifier, redirect: parent.redirect, expires_at: visit.expires_at,
+      public: { entry: visit.entry, brain: parent.brain, personName: visit.personName, chatName: visit.chatName },
+    };
+    return { who: stored.who, verifier: visit.verifier, redirect: parent.redirect, generation: visit.generation,
+      names: { person: visit.personName, chat: visit.chatName }, returned };
+  }
+
   /** Takes an invitation out, once. */
-  async redeem(nonce: string, publicly = false): Promise<{ who: Who; verifier: string; redirect: string; generation: number; names?: { person: string; chat: string } } | null> {
+  async redeem(nonce: string, publicly = false, ticket?: string, cancelled = false): Promise<Redemption | null> {
+    if (ticket) return publicly ? this.#redeemPublic(nonce, ticket, cancelled) : null;
+    // Also finish a still-live public redirect issued by the previous version.
     if (publicly) {
       const attempt = (await this.#load())?.pending.find(p => p.nonce === nonce)?.public;
       if (!publicAuthEnabled(this.env) || !attempt || !await this.env.BRAIN.getByName(attempt.brain).publicAuthorizationOpen(attempt.entry)) return null;
@@ -727,17 +791,48 @@ export class GithubGrant extends DurableObject<Env> {
    * with yet: whoever came back is first shown which account it is and asked whether it is to be
    * used (they may have been handed someone else's link). Gives what their browser has to bring back.
    */
-  async hold(nonce: string, generation: number, issued: Issued, account: { id: number; login: string }): Promise<string | undefined> {
+  async hold(nonce: string, generation: number, issued: Issued, account: { id: number; login: string }, returned?: ReturnedVisit): Promise<string | { busy: true } | undefined> {
     const key = await this.#key();
     const version = random(16);
     const access = await seal(key, issued.access_token, version);
     const refresh = issued.refresh_token ? await seal(key, issued.refresh_token, version) : undefined;
-    const stored = await this.#load();
-    const through = stored?.pending.find((each) => each.nonce === nonce);
-    if (!stored || stored.generation !== generation || through?.state !== "taken" || through.held) return undefined;
-    through.held = { access, ...(refresh ? { refresh } : {}), version, ...tokensOf(issued, Date.now()), account: account.id, login: account.login, confirm: random(32), until: Date.now() + CONFIRM_MS };
-    void this.ctx.storage.put("grant", stored);
-    return through.held.confirm;
+    if (returned && (!publicAuthEnabled(this.env) ||
+        !await this.env.BRAIN.getByName(returned.public.brain).publicAuthorizationOpen(returned.public.entry) ||
+        !this.#publicReturn(nonce, returned.expires_at, "complete"))) return;
+    return this.ctx.storage.transaction(async (tx) => {
+      const stored = await tx.get<Stored>("grant");
+      if (!stored || stored.generation !== generation) return;
+      let through = stored.pending.find((p) => p.nonce === nonce);
+      if (returned) {
+        if (through) return;
+        through = { nonce, ...returned, state: "taken" };
+      }
+      if (through?.state !== "taken" || through.held) return;
+      const now = Date.now();
+      if (through.public) {
+        if (through.expires_at <= now) return;
+        const entry = through.public.entry;
+        const retired = (stored.retiredCodes ?? []).filter((code) => code.until > now);
+        stored.pending = stored.pending.filter((p) => {
+          // An issued code or a committed claim has its own deadline.
+          if (!p.public || p === through || (p.public.active && p.held)) return true;
+          if (p.expires_at <= now) return false;
+          if (p.held && !p.public.digest) {
+            return p.held.until > now && (p.public.entry !== entry || p.held.account !== account.id);
+          }
+          if (!p.state || p.held) return true;
+          if (p.public.digest) retired.push({ digest: p.public.digest, until: p.expires_at });
+          return false;
+        });
+        stored.retiredCodes = retired;
+        const held = stored.pending.filter((p) => p.public && p.held && !p.public.digest);
+        if (held.length >= MAX_PUBLIC_HOLDS || held.filter((p) => p.public!.entry === entry).length >= MAX_PUBLIC_HOLDS_PER_CARD) return { busy: true } as const;
+        if (returned) stored.pending.push(through);
+      }
+      through.held = { access, ...(refresh ? { refresh } : {}), version, ...tokensOf(issued, now), account: account.id, login: account.login, confirm: random(32), until: now + CONFIRM_MS };
+      await tx.put("grant", stored);
+      return through.held.confirm;
+    });
   }
 
   /**
@@ -4674,21 +4769,31 @@ export async function grantCallback(request: Request, env: Env): Promise<Respons
   const url = new URL(request.url);
   const raw = url.searchParams.get("state") ?? "";
   const publicly = raw.startsWith("public.");
-  const state = /^([0-9a-f]{64})\.([A-Za-z0-9_-]{20,100})$/.exec(publicly ? raw.slice(7) : raw);
+  const state = publicly
+    ? /^public\.([0-9a-f]{64})\.([A-Za-z0-9_-]{20,100})(?:\.([A-Za-z0-9_-]{38,4096}))?$/.exec(raw)
+    : /^([0-9a-f]{64})\.([A-Za-z0-9_-]{20,100})$/.exec(raw);
   if (!state || !setUp(env)) return page("这个链接无法使用", "请回到聊天里，重新向我发起请求。", 400);
+  const code = url.searchParams.get("code") ?? "";
+  const validCode = /^[A-Za-z0-9_-]{1,512}$/.test(code);
+  const hasError = url.searchParams.has("error");
+  const cancelled = url.searchParams.get("error") === "access_denied";
+  if (state[3] && (hasError ? !cancelled || url.searchParams.has("code") : !validCode)) {
+    return page("无法确认这次授权", "请重新打开群里的授权卡片。", 400);
+  }
   const grant = env.GITHUB_GRANTS.getByName(state[1]);
-  const invitation = await grant.redeem(state[2], publicly);
+  const invitation = await grant.redeem(state[2], publicly, state[3], cancelled);
   if (!invitation || (await grantName(invitation.who)) !== state[1]) return page("这个链接已经用过或已失效", "链接只能使用一次，并且 10 分钟内有效。请回到聊天里，重新向我发起请求。", 400);
   const failed = page("授权没有成功", "请回到聊天里，需要的话再跟我说一遍。如果一直不成功，请联系管理员。", 400);
   const succeeded = page("授权成功", "现在可以回到聊天里。如果你刚才的请求还在等待，我会接着处理，不用再发一遍。");
-  // From here the invitation is spent: however this ends, whoever waits on it is told.
+  // Private invitations notify their waiter on refusal. Public returns finish only their own browser attempt.
   const refused = async (why: string, shown = failed) => {
     console.log(JSON.stringify({ github_authorisation_refused: why }));
+    // A sealed ticket has no pending invitation to refuse. Another callback may have just completed it.
+    if (invitation.returned) return shown;
     return (await grant.refuse(state[2])) === "done" ? succeeded : shown;
   };
   try {
-    const code = url.searchParams.get("code") ?? "";
-    if (url.searchParams.has("error") || !/^[A-Za-z0-9_-]{1,512}$/.test(code)) return await refused("not_consented", page("没有授权", "你没有完成授权，我不会以你的身份在 GitHub 上做任何事。需要时可以回到聊天里重新发起请求。"));
+    if (hasError || !validCode) return await refused("not_consented", page("没有授权", "你没有完成授权，我不会以你的身份在 GitHub 上做任何事。需要时可以回到聊天里重新发起请求。"));
     const exchange = await fetch(TOKEN, { method: "POST", headers: { accept: "application/json", "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ client_id: env.GITHUB_CLIENT_ID!, client_secret: env.GITHUB_CLIENT_SECRET!, code, redirect_uri: invitation.redirect, code_verifier: invitation.verifier }), signal: AbortSignal.timeout(20_000) });
     const issued = (((await exchange.json().catch(() => null)) as unknown) ?? {}) as Partial<Issued>;
     if (!exchange.ok || typeof issued.access_token !== "string" || !issued.access_token) return await refused("exchange_failed");
@@ -4700,13 +4805,14 @@ export async function grantCallback(request: Request, env: Env): Promise<Respons
     // Nothing is acted with yet. Whoever is at this browser may have been handed someone else's
     // link, and GitHub does not ask again once the App is authorised: they are shown the account
     // and asked. What they send back carries a word only this page was given.
-    const confirm = await grant.hold(state[2], invitation.generation, issued as Issued, { id: account.id, login: account.login });
+    const confirm = await grant.hold(state[2], invitation.generation, issued as Issued, { id: account.id, login: account.login }, invitation.returned);
     if (!confirm) return await refused("superseded");
+    if (typeof confirm !== "string") return await refused("public_card_busy", page("等待确认的人数已满", "请稍后重新打开这张授权卡片。待确认名额最多保留 5 分钟，在原页面点「不是我要授权的」可以提前释放。", 429));
     if (publicly && invitation.names) {
       const escape = (s: string) => s.replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">","&gt;").replaceAll('"',"&quot;");
       const person = escape(invitation.names.person), chat = escape(invitation.names.chat);
       const body = `你正在把 GitHub 账号 ${account.login} 绑定给飞书用户 ${person}（来自群 ${chat}）。绑定后，助手会以这个账号的身份，为 ${person} 读写你有权限的仓库，直到你撤销。`;
-      return page("确认绑定 GitHub 账号", body, 200, `<img alt="GitHub 头像" height="64" width="64" src="https://avatars.githubusercontent.com/u/${account.id}?s=128"><form method="post" action="/v1/github/oauth/confirm"><input type="hidden" name="state" value="${raw}"><input type="hidden" name="confirm" value="${confirm}"><button name="decision" value="agree">同意绑定，给我验证码</button><button name="decision" value="decline">不是我要授权的</button></form>`, "'self'", true);
+      return page("确认绑定 GitHub 账号", body, 200, `<img alt="GitHub 头像" height="64" width="64" src="https://avatars.githubusercontent.com/u/${account.id}?s=128"><form method="post" action="/v1/github/oauth/confirm"><input type="hidden" name="state" value="public.${state[1]}.${state[2]}"><input type="hidden" name="confirm" value="${confirm}"><button name="decision" value="agree">同意绑定，给我验证码</button><button name="decision" value="decline">不是我要授权的</button></form>`, "'self'", true);
     }
     return page("确认使用这个 GitHub 账号", `即将把 GitHub 账号 @${account.login} 交给聊天里向我发起这次请求的人使用：之后我会按那个人在聊天里的要求，以 @${account.login} 的名义在 GitHub 上操作；@${account.login} 在这个组织接入的仓库里向我提出的请求，也会被当作那个人提出的。如果这次请求不是你自己在聊天里发起的（比如链接是别人发给你的），请直接关闭这个页面。`, 200, `<form method="post" action="/v1/github/oauth/confirm"><input type="hidden" name="state" value="${state[1]}.${state[2]}"><input type="hidden" name="confirm" value="${confirm}"><button type="submit">是我发起的，确认</button></form>`);
   } catch {
