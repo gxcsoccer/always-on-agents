@@ -93,6 +93,20 @@ export class IdentityOAuth {
       )
       .toArray()[0];
   }
+  /** Whether this deployment could start linking at all: only server configuration, nothing about the person. */
+  async configured(tenant: string): Promise<boolean> {
+    if (!redirectUri(this.env) || !this.live(tenant)) return false;
+    const apps = this.sql
+      .exec<{ app_id: string }>("SELECT app_id FROM feishu_apps WHERE tenant=? LIMIT 2", tenant)
+      .toArray();
+    if (apps.length !== 1 || !pinnedOrganization(this.sql, tenant, apps[0].app_id)) return false;
+    try {
+      await IdentityTokenKeys.load(this.env);
+    } catch {
+      return false;
+    }
+    return true;
+  }
   async start(tenant: string, session: string, installation?: string) {
     const redirect = redirectUri(this.env);
     if (!redirect || !this.live(tenant)) return refuse("not_ready");

@@ -200,7 +200,39 @@ it("handles an unknown state without offering to link the account", async () => 
   reply({ linking: "available", link: { state: "unexpected" } });
   await mount(null);
   expect(host.querySelector('[role="alert"]')?.textContent).toBe("暂时无法读取账号关联。");
-  expect(host.textContent).not.toContain("关联飞书账号");
+  // The row stays, so the page still says what this is about, but it offers no way to start linking.
+  expect(host.querySelector(".aoa-panel__title")?.textContent).toBe("飞书账号");
+  expect([...host.querySelectorAll("button")].map(b => b.textContent)).not.toContain("关联飞书账号");
+});
+
+it("keeps the account row when a start fails, with the problem and a retry under it, in line with the row", async () => {
+  reply({ linking: "available", link: { state: "none" } });
+  await mount(null);
+  reply({ error: "not_ready" }, 503);
+  await click("关联飞书账号");
+  const row = host.querySelector(".aoa-panel__row");
+  expect(row?.textContent).toContain("飞书账号");
+  expect(row?.textContent).toContain("尚未关联");
+  const problem = host.querySelector(".identity-problem");
+  expect(problem?.previousElementSibling).toBe(row);
+  expect(problem?.querySelector('[role="alert"]')?.textContent).toBe("这个工作台的聊天渠道还没准备好，请稍后再试。");
+  // The retry is an ordinary button, not the quiet text style.
+  const retry = [...problem!.querySelectorAll("button")].find(b => b.textContent === "重新开始关联");
+  expect(retry?.className).toContain("aoa-btn");
+  expect(retry?.className).not.toMatch(/quiet/);
+  reply({ linking: "available", link: { state: "none" } });
+  await click("重新开始关联");
+  expect(host.querySelector(".identity-problem")).toBeNull();
+  expect(host.querySelector(".aoa-panel__row")?.textContent).toContain("尚未关联");
+});
+
+it("says up front when linking cannot work on this deployment, and offers no start", async () => {
+  reply({ linking: "available", oauth: "not_configured", link: { state: "none" }, linked_entry_kinds: [] });
+  await mount(null);
+  expect(host.querySelector(".aoa-panel__title")?.textContent).toBe("飞书账号");
+  expect(host.querySelector(".aoa-panel__note")?.textContent).toBe("账号关联暂时不可用，需要管理员完成配置。");
+  expect(host.querySelectorAll("button")).toHaveLength(0);
+  expect(host.textContent).not.toContain("稍后再试");
 });
 
 it.each(["timeout", "pageshow"])("unlocks the start after %s", async reason => {

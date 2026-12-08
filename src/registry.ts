@@ -30,7 +30,7 @@ import { problem, unavailable, type BrowserAction, type ChatAction, type LinkRes
 import { isOn } from "./connectors/off";
 import { PersonLinks } from "./person-links/store";
 import { sendToPerson } from "./connectors/feishu-api";
-import type { ViewerLink } from "./person-identity";
+import type { ViewerLink, WebIdentityResponse } from "./person-identity";
 import { WEB_SCHEMA, SESSION_SECONDS, randomToken, digest, webViewer, claimOwner, pendingOwner } from "./web/accounts";
 import type { Env } from "./env";
 import type { Mentioned, Opened, SetterEvent, Update } from "./connectors/github-watch";
@@ -944,8 +944,15 @@ export class Registry extends DurableObject<Env> {
     const who = this.#links.webUser(tenant, hash);
     if (!who) return problem(404, "not_found");
     switch (action.kind) {
-      case "status":
-        return this.#links.status(tenant, who);
+      case "status": {
+        const status = this.#links.status(tenant, who);
+        // Someone who would have to start linking learns up front that it cannot work here yet, not after trying.
+        const body = status.body as WebIdentityResponse;
+        if (status.status === 200 && body?.linking === "available" &&
+            ["none", "pending", "suspended"].includes(body.link?.state) && !(await this.#oauth.configured(tenant)))
+          return { ...status, body: { ...body, oauth: "not_configured" } };
+        return status;
+      }
       case "issue":
         return this.#links.issue(tenant, who, await digest(ingress));
       case "challenge":

@@ -45,6 +45,7 @@ export function WorkspaceSidebar({
   area,
   returnAddress,
   managedChannel,
+  linkChannel,
   membersPage,
   rooms,
   path,
@@ -73,6 +74,8 @@ export function WorkspaceSidebar({
   area: "chat" | "works" | "settings" | "account";
   returnAddress: string;
   managedChannel?: { id:string; display_name:string };
+  /** A chat channel whose private chats appear here only once the viewer links their account to it. */
+  linkChannel?: { id:string; display_name:string };
   membersPage?: boolean;
   rooms: WorkspaceRoom[];
   path: string;
@@ -114,6 +117,9 @@ export function WorkspaceSidebar({
       channels.push({ id, name, rooms: [] });
     }
   }
+  // A channel the viewer can link keeps its place even with nothing listed yet: that is where the way to link is.
+  if (linkChannel && !channels.some(group => group.id === linkChannel.id))
+    channels.push({ id: linkChannel.id, name: linkChannel.display_name, rooms: [] });
   // A deep-linked room can be outside the recent page. Its verified channel still has a rail destination.
   if (activeChannel && activeChannel !== "web" && !channels.some(group => group.id === activeChannel)) {
     const name = workspaceChannelName(agent, activeChannel);
@@ -422,7 +428,9 @@ export function WorkspaceSidebar({
     const inChannelDirectory =
       active && !selectedChild && new URLSearchParams(path.split("?")[1] ?? "").get("places") === "1";
     const omittedLabel = "部分大群暂不在这里显示";
-    const hasSubtree = expanded && !compact && (channel.rooms.length > 0 || showAllChannel);
+    // Without a linked account the viewer's private chats in this channel are not shown: say how to get them.
+    const linkPrompt = linkChannel?.id === channel.id ? linkChannel : undefined;
+    const hasSubtree = expanded && !compact && (channel.rooms.length > 0 || showAllChannel || !!linkPrompt);
     return (
       <div className="directory-group" key={channel.id}>
         <SidebarRow
@@ -440,6 +448,14 @@ export function WorkspaceSidebar({
         />
         {hasSubtree && (
           <div className="sidebar-subtree">
+            {linkPrompt && (
+              <SidebarRow
+                sub
+                muted
+                label={`关联${linkPrompt.display_name}账号后显示你的私聊 ›`}
+                onClick={() => navigate(base + "/settings/account?section=identity")}
+              />
+            )}
             {channel.rooms.map((room) => (
               <SidebarRow
                 key={room.path}

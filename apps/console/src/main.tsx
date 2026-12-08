@@ -6,6 +6,7 @@ import { workspacePageAgent, matchConsoleRoute } from "../../../src/web/console-
 import { useMissingWorkCapabilities } from "./use-missing-work-capability";
 import { useWorkBadge } from "./use-work-badge";
 import type { Place, PlaceSearch, PlacesPage, RecentPlaces } from "../../../src/channel-directory-types";
+import type { WebIdentityResponse } from "../../../src/person-identity";
 import {
   PlaceView,
   PlaceLoading,
@@ -561,6 +562,11 @@ export function App() {
   const configuration = useWorkFeed<ChannelConfig>(canManage && agent && oauthChannel && inSettings
     ? "agents/" + encodeURIComponent(agent.id) + "/identity/oauth/" + encodeURIComponent(oauthChannel.id) + "/config" : null, refreshIdentity, undefined, false);
   const managedChannel = !configuration.error && configuration.data?.redirect_uri ? oauthChannel : undefined;
+  const ownIdentity = useWorkFeed<WebIdentityResponse>(agent && oauthChannel ? "agents/" + encodeURIComponent(agent.id) + "/identity" : null,
+    refreshIdentity, undefined, false);
+  const ownLink = ownIdentity.data?.link?.state;
+  const linkChannel = oauthChannel && ownIdentity.data?.linking === "available" &&
+    (ownLink === "none" || ownLink === "pending" || ownLink === "suspended") ? oauthChannel : undefined;
   useEffect(() => {
     if (viewer && !invite && path === "/" && viewer.agents.length) {
       const last = viewer.agents.find((a) => a.id === localStorage.getItem("aoa.last-agent"));
@@ -650,6 +656,7 @@ export function App() {
       area={area}
       returnAddress={returnToWork(history.state?.settingsOrigin, viewer.navigationScope, agent?.id)}
       managedChannel={managedChannel}
+      linkChannel={linkChannel}
       membersPage={membersPage}
       key={viewer.email + "/" + base}
       path={placeId ? placePath(base, undefined, placeId) : directoryRoute ? address : path.replace(/\/$/, "")}

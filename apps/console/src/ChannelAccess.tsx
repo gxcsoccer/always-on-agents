@@ -96,7 +96,7 @@ export function MyAuthorizations({
           ? "还没有 GitHub 个人授权"
           : list.data &&
               !identity.error &&
-              identity.data?.linking === "available" &&
+              identity.data?.linking === "available" && identity.data.oauth !== "not_configured" &&
               (identity.data.link?.state === "none" || identity.data.link?.state === "pending")
             ? identity.data.link.state === "pending"
               ? account + "正在关联"
@@ -153,7 +153,7 @@ export function MyAuthorizations({
               description={zhText("需要时，", name, "会在", channel, "里给你一张授权卡片。")}
             />
           ) : !identity.error &&
-            identity.data?.linking === "available" &&
+            identity.data?.linking === "available" && identity.data.oauth !== "not_configured" &&
             (identity.data.link?.state === "none" || identity.data.link?.state === "pending") ? (
             <PanelRow
               title={identity.data.link.state === "pending" ? account + "正在关联" : "先关联你的" + account}
@@ -166,6 +166,8 @@ export function MyAuthorizations({
                 </Button>
               }
             />
+          ) : identity.data?.linking === "available" && identity.data.oauth === "not_configured" ? (
+            <PanelRow title="这里还看不到你的 GitHub 授权" description="账号关联暂时不可用，需要管理员完成配置。" />
           ) : identity.data?.linking === "unavailable" ? (
             <PanelRow
               title="这里还看不到你的 GitHub 授权"
