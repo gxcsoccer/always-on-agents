@@ -23,7 +23,8 @@ const refuse = (error: Reason) => ({ ok: false as const, error });
 /** Which readiness check failed, as a fixed word: no ids, names or secrets, so operators can tell the causes apart. */
 const notReady = (why: string) => {
   console.log(JSON.stringify({ identity_link_not_ready: why }));
-  return refuse("not_ready");
+  // Carried back to the Worker, which logs it where request logs are visible; error responses never include it.
+  return { ...refuse("not_ready"), why };
 };
 type App = { app_id: string; app_secret: string };
 type Proof = {
