@@ -318,6 +318,7 @@ export class Registry extends DurableObject<Env> {
         app_id TEXT PRIMARY KEY, tenant TEXT NOT NULL, app_secret TEXT NOT NULL, encrypt_key TEXT, verification_token TEXT,
         bot_open_id TEXT, token TEXT, token_expires_at INTEGER
       );
+      CREATE TABLE IF NOT EXISTS feishu_apps_removed (app_id TEXT PRIMARY KEY, tenant TEXT NOT NULL, at INTEGER NOT NULL);
       DROP TABLE IF EXISTS github_tokens;
       CREATE TABLE IF NOT EXISTS github_repos (repo TEXT PRIMARY KEY, tenant TEXT NOT NULL, secret TEXT);
       CREATE TABLE IF NOT EXISTS github_people (tenant TEXT NOT NULL, account TEXT NOT NULL, grant_name TEXT NOT NULL, PRIMARY KEY (tenant, account));
@@ -1230,7 +1231,8 @@ export class Registry extends DurableObject<Env> {
   async setFeishuApp(
     tenant: string,
     app: { app_id: string; app_secret: string; encrypt_key?: string; verification_token?: string; bot_open_id?: string; transport?: "webhook" | "long_connection" },
-  ): Promise<void> {
+    options: { only?: boolean } = {},
+  ): Promise<{ ok: true } | { ok: false; registered: string }> {
     this.#requireTenant(tenant);
     if (!/^[A-Za-z0-9_]{1,64}$/.test(app.app_id) || !app.app_secret) throw new Error("app_id and app_secret are required");
     const transport = app.transport ?? "webhook";
@@ -1240,6 +1242,17 @@ export class Registry extends DurableObject<Env> {
     if (transport === "webhook" && !app.encrypt_key) throw new Error("an encrypt_key is required: events are only accepted encrypted and signed");
     const owner = this.ctx.storage.sql.exec<{ tenant: string }>("SELECT tenant FROM feishu_apps WHERE app_id = ?", app.app_id).toArray()[0]?.tenant;
     if (owner && owner !== tenant) throw new Error("that app is registered to another tenant");
+    // A removed app keeps the tenant it belonged to: authorisations and pending deliveries are named
+    // by app id, so the id never moves to another tenant.
+    const removedFrom = this.ctx.storage.sql.exec<{ tenant: string }>("SELECT tenant FROM feishu_apps_removed WHERE app_id = ?", app.app_id).toArray()[0]?.tenant;
+    if (removedFrom && removedFrom !== tenant) throw new Error("that app was registered to another tenant");
+    // One chat app per tenant where the caller asks for it (the operator's registration): checked and
+    // written in this one call, so two registrations at once cannot both pass.
+    if (options.only) {
+      const other = this.ctx.storage.sql.exec<{ app_id: string }>("SELECT app_id FROM feishu_apps WHERE tenant = ? AND app_id <> ? LIMIT 1", tenant, app.app_id).toArray()[0]?.app_id;
+      if (other) return { ok: false, registered: other };
+    }
+    this.ctx.storage.sql.exec("DELETE FROM feishu_apps_removed WHERE app_id = ?", app.app_id);
     this.ctx.storage.sql.exec(
       `INSERT INTO feishu_apps (app_id, tenant, app_secret, encrypt_key, verification_token, bot_open_id, transport) VALUES (?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(app_id) DO UPDATE SET app_secret = excluded.app_secret, encrypt_key = excluded.encrypt_key,
@@ -1253,15 +1266,30 @@ export class Registry extends DurableObject<Env> {
       app.bot_open_id ?? null,
       transport,
     );
+    return { ok: true };
   }
 
-  /** Removes a tenant's chat app registration. Events for it are refused from then on. */
-  async removeFeishuApp(tenant: string, appId: string): Promise<{ removed: boolean; transport?: string }> {
+  /**
+   * Removes a tenant's chat app registration that holds nothing live: no long connection, no chat
+   * with listening on or not yet cleared, and no person linked through it. Anything else is refused
+   * with what stands in the way, rather than left behind half retired. Checked and removed in this one
+   * call. The app id stays the tenant's (see `setFeishuApp`).
+   */
+  async removeFeishuApp(tenant: string, appId: string): Promise<{ removed: true } | { removed: false; why: "unknown" | "long_connection" | "listening" | "linked" }> {
     this.#requireTenant(tenant);
-    const row = this.ctx.storage.sql.exec<{ transport: string }>("SELECT transport FROM feishu_apps WHERE tenant = ? AND app_id = ?", tenant, appId).toArray()[0];
-    if (!row) return { removed: false };
-    this.ctx.storage.sql.exec("DELETE FROM feishu_apps WHERE tenant = ? AND app_id = ?", tenant, appId);
-    return { removed: true, transport: row.transport };
+    const sql = this.ctx.storage.sql;
+    const row = sql.exec<{ transport: string }>("SELECT transport FROM feishu_apps WHERE tenant = ? AND app_id = ?", tenant, appId).toArray()[0];
+    if (!row) return { removed: false, why: "unknown" };
+    if (row.transport === "long_connection") return { removed: false, why: "long_connection" };
+    if (sql.exec("SELECT 1 FROM chat_ambient WHERE app_id = ? AND (on_ = 1 OR cleared_gen < gen) LIMIT 1", appId).toArray().length) return { removed: false, why: "listening" };
+    const has = (table: string) => sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", table).toArray().length > 0;
+    const linked =
+      (has("person_links") && sql.exec("SELECT 1 FROM person_links WHERE tenant = ? AND chat IS NOT NULL AND json_extract(chat, '$[0]') = ? LIMIT 1", tenant, appId).toArray().length > 0) ||
+      (has("person_oauth_credentials") && sql.exec("SELECT 1 FROM person_oauth_credentials WHERE tenant = ? AND app = ? LIMIT 1", tenant, appId).toArray().length > 0);
+    if (linked) return { removed: false, why: "linked" };
+    sql.exec("DELETE FROM feishu_apps WHERE tenant = ? AND app_id = ?", tenant, appId);
+    sql.exec("INSERT INTO feishu_apps_removed (app_id, tenant, at) VALUES (?, ?, ?) ON CONFLICT(app_id) DO UPDATE SET tenant = excluded.tenant, at = excluded.at", appId, tenant, Date.now());
+    return { removed: true };
   }
 
   async feishuApp(appId: string): Promise<FeishuApp | null> {
