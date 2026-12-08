@@ -212,6 +212,8 @@ export function OAuthIdentity({ agent, channel, attempt, navigate, onExpired }: 
       }
     } finally { if (!controller.signal.aborted && retryStartAt.current === null) setBusy(false); }
   }
+  // A row that already offers to start linking is the way to try again; a second button for the same action would only compete with it.
+  const rowStarts = view.state === "none" || view.state === "suspended";
   const hasStoredLink = view.state === "linked" || (view.state === "temporarily_unconfirmed" && (view.name || typeof view.time === "number"));
   return <Panel inset title="账号关联">
     {view.state === "loading" && <p className="identity-step" role="status">正在核对账号…</p>}
@@ -231,7 +233,7 @@ export function OAuthIdentity({ agent, channel, attempt, navigate, onExpired }: 
       action={<Button onClick={() => { if (attempt) navigate(accountPage, true); else refresh(value => value + 1); }}>重新开始关联</Button>} />}
     {notice && <div className="identity-problem">
       <span ref={result} role="alert" tabIndex={-1}>{notice}</span>
-      {retry && <Button onClick={() => { if (attempt) navigate(accountPage, true); else refresh(value => value + 1); }}>重新开始关联</Button>}
+      {retry && !rowStarts && <Button onClick={() => { if (attempt) navigate(accountPage, true); else refresh(value => value + 1); }}>重新开始关联</Button>}
     </div>}
   </Panel>;
 }

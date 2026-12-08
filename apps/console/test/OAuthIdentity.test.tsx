@@ -102,16 +102,14 @@ it("copies the exact configured redirect URL and explains unknown delivery", asy
   expect(host.querySelector('button[aria-label="已复制"]')).toBeTruthy();
 });
 
-it("explains a rate-limited start and returns to the account without another POST", async () => {
-  const unlinked = { linking: "available", link: { state: "none" } };
-  reply(unlinked);
+it("explains a rate-limited start under the account row, which keeps its own button as the way to try later", async () => {
+  reply({ linking: "available", link: { state: "none" } });
   await mount(null);
   reply({ error: "limited" }, 429);
   await click("关联飞书账号");
-  expect(host.textContent).toContain("关联请求过于频繁，请稍后再试。");
-  reply(unlinked);
-  await click("重新开始关联");
-  expect(host.textContent).toContain("尚未关联");
+  expect(host.querySelector(".identity-problem")?.textContent).toBe("关联请求过于频繁，请稍后再试。");
+  expect(host.querySelector(".aoa-panel__row")?.textContent).toContain("尚未关联");
+  expect([...host.querySelectorAll("button")].map(b => b.textContent)).toEqual(["关联飞书账号"]);
   expect(fetchMock.mock.calls.filter(([, opts]) => opts?.method === "POST")).toHaveLength(1);
   expect(navigate).not.toHaveBeenCalled();
 });
@@ -205,25 +203,36 @@ it("handles an unknown state without offering to link the account", async () => 
   expect([...host.querySelectorAll("button")].map(b => b.textContent)).not.toContain("关联飞书账号");
 });
 
-it("keeps the account row when a start fails, with the problem and a retry under it, in line with the row", async () => {
-  reply({ linking: "available", link: { state: "none" } });
+it.each([
+  [{ state: "none" }, "尚未关联", "关联飞书账号"],
+  [{ state: "suspended" }, "授权已失效", "重新关联"],
+])("keeps the account row when a start fails (%o), with only the problem under it: the row's own button is the retry", async (link, text, label) => {
+  reply({ linking: "available", link });
   await mount(null);
   reply({ error: "not_ready" }, 503);
-  await click("关联飞书账号");
+  await click(label);
   const row = host.querySelector(".aoa-panel__row");
-  expect(row?.textContent).toContain("飞书账号");
-  expect(row?.textContent).toContain("尚未关联");
+  expect(row?.textContent).toContain(text);
   const problem = host.querySelector(".identity-problem");
   expect(problem?.previousElementSibling).toBe(row);
   expect(problem?.querySelector('[role="alert"]')?.textContent).toBe("这个工作台的聊天渠道还没准备好，请稍后再试。");
-  // The retry is an ordinary button, not the quiet text style.
-  const retry = [...problem!.querySelectorAll("button")].find(b => b.textContent === "重新开始关联");
+  // One action, not two for the same thing.
+  expect(problem?.querySelector("button")).toBeNull();
+  expect([...host.querySelectorAll("button")].map(b => b.textContent)).toEqual([label]);
+  reply({ error: "not_ready" }, 503);
+  await click(label);
+  expect(fetchMock).toHaveBeenCalledTimes(3);
+  expect(host.querySelector(".identity-problem [role=\"alert\"]")).not.toBeNull();
+});
+
+it("offers an ordinary retry button under a problem when the row has no action of its own", async () => {
+  reply(record);
+  await mount();
+  reply({ error: "expired" }, 410);
+  await click("取消");
+  const retry = [...host.querySelectorAll(".identity-problem button")].find(b => b.textContent === "重新开始关联");
   expect(retry?.className).toContain("aoa-btn");
   expect(retry?.className).not.toMatch(/quiet/);
-  reply({ linking: "available", link: { state: "none" } });
-  await click("重新开始关联");
-  expect(host.querySelector(".identity-problem")).toBeNull();
-  expect(host.querySelector(".aoa-panel__row")?.textContent).toContain("尚未关联");
 });
 
 it("says up front when linking cannot work on this deployment, and offers no start", async () => {
