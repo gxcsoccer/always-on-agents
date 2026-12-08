@@ -12,6 +12,9 @@ it("returns members to their own workspace and other visitors to a neutral entry
   expect(agent).toBe("acme");
   expect(workspacePageAgent("/a/acme/missing.js")).toBeUndefined();
   expect(renderToStaticMarkup(<MissingPage workspace={agent} />)).toContain('href="/a/acme"');
+  const placesMissing = renderToStaticMarkup(<MissingPage workspace={agent} places />);
+  expect(placesMissing).toContain('href="/a/acme?places=1"');
+  expect(placesMissing).toContain("查看全部会话");
   const anonymous = renderToStaticMarkup(<MissingPage />);
   expect(anonymous).toContain('href="/"');
   expect(anonymous).not.toContain("acme");

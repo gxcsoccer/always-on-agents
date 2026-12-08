@@ -1,7 +1,7 @@
 import { zhText } from "./zh-text";
 import { Action } from "./ui/controls";
 import { navigationScope, returnToWork, settingsOrigin } from "./settings-navigation";
-import { MissingPage, MissingReturn, missingTitle, missingSummary } from "./MissingPage";
+import { MissingPage, MissingReturn, missingTitle, missingSummary, missingPlacesSummary } from "./MissingPage";
 import { workspacePageAgent, matchConsoleRoute } from "../../../src/web/console-routes";
 import { useMissingWorkCapabilities } from "./use-missing-work-capability";
 import { useWorkBadge } from "./use-work-badge";
@@ -787,8 +787,12 @@ export function App() {
             </p>
           )}
           {agent && (missingAgent || (scopedList && group.lost)) ? (
-            <ListPage headline={missingTitle} summary={missingSummary} toolbar={scopedList ? { navigation } : undefined}>
-              <MissingReturn workspace={agent.id} />
+            <ListPage
+              headline={missingTitle}
+              summary={!missingAgent && scopedList ? missingPlacesSummary : missingSummary}
+              toolbar={scopedList ? { navigation } : undefined}
+            >
+              <MissingReturn workspace={agent.id} places={!missingAgent && scopedList} />
             </ListPage>
           ) : agent && scopedList ? (
             <ListPage headline={group.ready ? (worksPage ? "工作" : "工作流") : null}
@@ -828,7 +832,6 @@ export function App() {
                     retrying: recent.retrying,
                     retry: recent.retry,
                   }}
-                  replacePlace={(id) => navigate(placePath(base, undefined, id), true)}
                   renderGroup={(place, fallback) => (
                     <GroupRoom place={place} fallback={fallback} agent={agent.id} name={agent.name}
                       viewer={viewer.email} params={params} navigation={navigation}

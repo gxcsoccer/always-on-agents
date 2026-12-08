@@ -400,28 +400,28 @@ it("recovers from an initial-load 404 race once the in-flight recent directory r
   expect(host.querySelector("h1")?.textContent).toBe("AI Native");
 });
 
-it("refreshes recent once on a stale sidebar handle and replaces the URL when a new handle is issued", async () => {
-  const stale = { id: "old-id", channel: "feishu_group" as const, name: "AI Native" };
-  const fresh = { id: "new-id", channel: "feishu_group" as const, name: "AI Native" };
-  const retryRecent = vi.fn();
-  const replacePlace = vi.fn();
-  http.mockResolvedValueOnce(Response.json({ error: "unavailable" }, { status: 404 }));
+it("refreshes recent once on a stale sidebar handle, retries only on the same id, and otherwise links to the directory without matching by name", async () => {
+  // Case 1: refreshing recent revives the exact same handle -> retries bindings once and opens the room.
+  const revived = { id: "same-id", channel: "feishu_group" as const, name: "AI Native" };
+  const retryRevived = vi.fn();
+  http
+    .mockResolvedValueOnce(Response.json({ error: "unavailable" }, { status: 404 }))
+    .mockResolvedValueOnce(ok({ place: revived, items: [] }));
   await act(async () =>
     root.render(
       <PlaceView
         agent="acme"
-        placeId={stale.id}
+        placeId={revived.id}
         viewer="member"
         navigation={null}
         expired={expired}
         unavailable={first}
         renderGroup={vi.fn()}
-        replacePlace={replacePlace}
-        recent={{ items: [stale], hasData: true, generation: 1, retry: retryRecent }}
+        recent={{ items: [revived], hasData: true, generation: 1, retry: retryRevived }}
       />,
     ),
   );
-  expect(retryRecent).toHaveBeenCalledTimes(1);
+  expect(retryRevived).toHaveBeenCalledTimes(1);
   expect(host.querySelector(".place-loading")).not.toBeNull();
   expect(host.textContent).not.toContain("找不到这个页面");
 
@@ -429,25 +429,26 @@ it("refreshes recent once on a stale sidebar handle and replaces the URL when a 
     root.render(
       <PlaceView
         agent="acme"
-        placeId={stale.id}
+        placeId={revived.id}
         viewer="member"
         navigation={null}
         expired={expired}
         unavailable={first}
         renderGroup={vi.fn()}
-        replacePlace={replacePlace}
-        recent={{ items: [fresh], hasData: true, generation: 2, retry: retryRecent }}
+        recent={{ items: [revived], hasData: true, generation: 2, retry: retryRevived }}
       />,
     ),
   );
-  expect(replacePlace).toHaveBeenCalledTimes(1);
-  expect(replacePlace).toHaveBeenCalledWith("new-id");
-});
+  expect(http).toHaveBeenCalledTimes(2);
+  expect(host.querySelector("h1")?.textContent).toBe("AI Native");
 
-it("shows MissingPage without looping when a lost place is absent after refresh or the URL handle is unknown", async () => {
-  const stale = { id: "lost-id", channel: "feishu_group" as const, name: "旧群" };
+  // Case 2: a different handle appears with the exact same (channel, name) -> never redirect by name;
+  // fall back to MissingPage linking to the conversation directory.
+  await act(async () => root.unmount());
+  root = createRoot(host);
+  const stale = { id: "old-id", channel: "feishu_group" as const, name: "AI Native" };
+  const sameNameOther = { id: "other-id", channel: "feishu_group" as const, name: "AI Native" };
   const retryRecent = vi.fn();
-  const replacePlace = vi.fn();
   http.mockResolvedValueOnce(Response.json({ error: "unavailable" }, { status: 404 }));
   await act(async () =>
     root.render(
@@ -459,7 +460,48 @@ it("shows MissingPage without looping when a lost place is absent after refresh 
         expired={expired}
         unavailable={first}
         renderGroup={vi.fn()}
-        replacePlace={replacePlace}
+        recent={{ items: [stale], hasData: true, generation: 1, retry: retryRecent }}
+      />,
+    ),
+  );
+  expect(retryRecent).toHaveBeenCalledTimes(1);
+
+  await act(async () =>
+    root.render(
+      <PlaceView
+        agent="acme"
+        placeId={stale.id}
+        viewer="member"
+        navigation={null}
+        expired={expired}
+        unavailable={first}
+        renderGroup={vi.fn()}
+        recent={{ items: [sameNameOther], hasData: true, generation: 2, retry: retryRecent }}
+      />,
+    ),
+  );
+  expect(http).toHaveBeenCalledTimes(3);
+  expect(retryRecent).toHaveBeenCalledTimes(1);
+  expect(host.textContent).toContain("找不到这个页面");
+  const directoryLink = host.querySelector<HTMLAnchorElement>("a.missing-return");
+  expect(directoryLink?.getAttribute("href")).toBe("/a/acme?places=1");
+  expect(directoryLink?.textContent).toContain("查看全部会话");
+});
+
+it("shows MissingPage without looping when a lost place is absent after refresh or the URL handle is unknown", async () => {
+  const stale = { id: "lost-id", channel: "feishu_group" as const, name: "旧群" };
+  const retryRecent = vi.fn();
+  http.mockResolvedValueOnce(Response.json({ error: "unavailable" }, { status: 404 }));
+  await act(async () =>
+    root.render(
+      <PlaceView
+        agent="acme"
+        placeId={stale.id}
+        viewer="member"
+        navigation={null}
+        expired={expired}
+        unavailable={first}
+        renderGroup={vi.fn()}
         recent={{ items: [stale], hasData: true, generation: 1, retry: retryRecent }}
       />,
     ),
@@ -475,14 +517,13 @@ it("shows MissingPage without looping when a lost place is absent after refresh 
         expired={expired}
         unavailable={first}
         renderGroup={vi.fn()}
-        replacePlace={replacePlace}
         recent={{ items: [], hasData: true, generation: 2, retry: retryRecent }}
       />,
     ),
   );
   expect(host.textContent).toContain("找不到这个页面");
+  expect(host.querySelector<HTMLAnchorElement>("a.missing-return")?.getAttribute("href")).toBe("/a/acme?places=1");
   expect(retryRecent).toHaveBeenCalledTimes(1);
-  expect(replacePlace).not.toHaveBeenCalled();
 
   // An unknown handle not present in the loaded sidebar fails immediately without refreshing recent.
   await act(async () => root.unmount());
@@ -504,6 +545,7 @@ it("shows MissingPage without looping when a lost place is absent after refresh 
     ),
   );
   expect(host.textContent).toContain("找不到这个页面");
+  expect(host.querySelector<HTMLAnchorElement>("a.missing-return")?.getAttribute("href")).toBe("/a/acme?places=1");
   expect(retryBogus).not.toHaveBeenCalled();
 });
 

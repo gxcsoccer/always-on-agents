@@ -288,7 +288,6 @@ export function PlaceView({
   onPlace,
   navigate,
   recent,
-  replacePlace,
 }: {
   agent: string;
   placeId: string;
@@ -300,12 +299,10 @@ export function PlaceView({
   onPlace?: (place: Place | null) => void;
   navigate?: (path: string) => void;
   recent?: RecentDirectoryState;
-  replacePlace?: (id: string) => void;
 }) {
   const [cursor, setCursor] = useState("");
   const [recovery, setRecovery] = useState<{
     phase: "idle" | "refreshing" | "retrying" | "exhausted";
-    known?: Pick<Place, "channel" | "name">;
     baselineGen?: number;
     retryBaselineGen?: number;
   }>({ phase: "idle" });
@@ -323,8 +320,9 @@ export function PlaceView({
     onPlace(place);
     return () => onPlace(null);
   }, [place, placeId, onPlace]);
-  // A sidebar handle can expire or rotate on a place revision bump before the sidebar reloads,
-  // or race against the initial /places?view=recent request on a fresh page load. Recover once.
+  // A sidebar handle can expire before the sidebar reloads, or race against the initial
+  // /places?view=recent request on a fresh page load. Refresh recent once and only retry if
+  // the exact same handle is revived; never guess another room by display name.
   const hasRecent = Boolean(recent);
   const recentItems = recent?.items;
   const recentGeneration = recent?.generation;
@@ -341,9 +339,8 @@ export function PlaceView({
       setRecovery({ phase: "exhausted" });
       return;
     }
-    const known = recentMatch ? { channel: recentMatch.channel, name: recentMatch.name } : undefined;
     if (!recentLoading) recentRetry?.();
-    setRecovery({ phase: "refreshing", known, baselineGen: recentGeneration });
+    setRecovery({ phase: "refreshing", baselineGen: recentGeneration });
   }, [renderGroup, cursor, placeId, read.status, read.retrying, hasRecent, recentMatch, recentLoading, recentRetry, recentGeneration, recovery.phase]);
   useEffect(() => {
     if (recovery.phase !== "refreshing" || !hasRecent) return;
@@ -357,14 +354,8 @@ export function PlaceView({
       readRetry();
       return;
     }
-    const matches = recovery.known && recentItems
-      ? recentItems.filter(
-          (item) => item.channel === recovery.known!.channel && item.name === recovery.known!.name,
-        )
-      : [];
     setRecovery({ phase: "exhausted" });
-    if (matches.length === 1 && replacePlace) replacePlace(matches[0].id);
-  }, [recovery.phase, recovery.baselineGen, recovery.known, hasRecent, recentRetrying, recentGeneration, recentStatus, recentItems, placeId, read.generation, readRetry, replacePlace]);
+  }, [recovery.phase, recovery.baselineGen, hasRecent, recentRetrying, recentGeneration, recentStatus, recentItems, placeId, read.generation, readRetry]);
   useEffect(() => {
     if (recovery.phase !== "retrying") return;
     if (read.retrying || read.generation === recovery.retryBaselineGen) return;
@@ -379,7 +370,7 @@ export function PlaceView({
   if (renderGroup && !cursor) {
     if (recovering) return <PlaceReadState navigation={navigation} read={{ retry: read.retry }} />;
     if (!placeId || read.status === 403 || read.status === 404 || (data && !place))
-      return <MissingPage workspace={agent} navigation={navigation} />;
+      return <MissingPage workspace={agent} places navigation={navigation} />;
     if (!data) return <PlaceReadState navigation={navigation} read={read} />;
   }
   if (place?.channel === "feishu_group" && place.groupMessages && renderGroup)
