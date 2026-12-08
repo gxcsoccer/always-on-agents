@@ -134,8 +134,20 @@ export const feishuConnector: Connector = {
       if (method === "DELETE") await grant.drop(who);
       return json(await grant.status());
     }
-    if (path[0] !== "tenants" || path[2] !== "feishu-apps" || method !== "POST") return undefined;
+    // Removing a tenant's chat app, so that another can be registered in its place.
+    if (path[0] === "tenants" && path[2] === "feishu-apps" && path[3] && path.length === 4 && method === "DELETE") {
+      const result = await registry(env).removeFeishuApp(path[1], path[3]);
+      if (!result.removed) return json({ error: "no such app for this tenant" }, 404);
+      // The connection checks its registration when woken, finds none, and closes.
+      if (result.transport === "long_connection") await env.FEISHU_LINKS.getByName(path[3]).ensure(path[3], true, env.VERSION);
+      return json({ ok: true });
+    }
+    if (path[0] !== "tenants" || path[2] !== "feishu-apps" || path.length !== 3 || method !== "POST") return undefined;
     const app = await body();
+    // One chat app per tenant: account linking needs to know which bot a person is reached through.
+    // Replacing an app means removing the old registration first.
+    const registered = (await registry(env).feishuAppsOf(path[1])).filter((each) => each !== String(app.app_id ?? ""));
+    if (registered.length) return json({ error: `this tenant already has a Feishu app (${registered[0]}): remove it first (DELETE /v1/admin/tenants/${path[1]}/feishu-apps/${registered[0]})` }, 409);
     await registry(env).setFeishuApp(path[1], {
       app_id: String(app.app_id ?? ""),
       app_secret: String(app.app_secret ?? ""),

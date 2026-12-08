@@ -1255,6 +1255,15 @@ export class Registry extends DurableObject<Env> {
     );
   }
 
+  /** Removes a tenant's chat app registration. Events for it are refused from then on. */
+  async removeFeishuApp(tenant: string, appId: string): Promise<{ removed: boolean; transport?: string }> {
+    this.#requireTenant(tenant);
+    const row = this.ctx.storage.sql.exec<{ transport: string }>("SELECT transport FROM feishu_apps WHERE tenant = ? AND app_id = ?", tenant, appId).toArray()[0];
+    if (!row) return { removed: false };
+    this.ctx.storage.sql.exec("DELETE FROM feishu_apps WHERE tenant = ? AND app_id = ?", tenant, appId);
+    return { removed: true, transport: row.transport };
+  }
+
   async feishuApp(appId: string): Promise<FeishuApp | null> {
     const row = this.ctx.storage.sql.exec("SELECT * FROM feishu_apps WHERE app_id = ?", appId).toArray()[0] as unknown as FeishuApp | undefined;
     return row ? { ...row } : null;
