@@ -33,7 +33,10 @@ export type DirectorySnapshot = {
   work?:import("./channel-directory-works").WorkMark;
 };
 export type PlaceHandle = { parent: string; child: string; rev: number };
+// Pagination snapshots expire quickly; place handles identify URLs and sidebar links across a session
+// without granting access (every read still checks generation, revision, and live membership).
 const lifetime = 15 * 60_000;
+const handleLifetime = 24 * 60 * 60_000;
 
 /** Handles contain no client-readable coordinates. Cursors only evict other cursors of this primary viewer. */
 export class DirectoryPages {
@@ -90,6 +93,19 @@ export class DirectoryPages {
       .toArray()[0];
   }
 
+  /** Slide a handle's expiry forward only after live authorization for this request has passed. */
+  touch(tenant: string, person: string, gen: string, handle: string) {
+    this.sql.exec(
+      `UPDATE directory_handles SET expires=?
+      WHERE tenant=? AND person=? AND generation=? AND handle=?`,
+      Date.now() + handleLifetime,
+      tenant,
+      person,
+      gen,
+      handle,
+    );
+  }
+
   issue(tenant: string, person: string, gen: string, a: Audience, child = "") {
     return this.sql
       .exec<{ handle: string }>(
@@ -102,7 +118,7 @@ export class DirectoryPages {
         child,
         a.revision,
         crypto.randomUUID(),
-        Date.now() + lifetime,
+        Date.now() + handleLifetime,
       )
       .one().handle;
   }

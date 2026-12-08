@@ -252,7 +252,7 @@ export function GroupRoom(props: Props) {
       return <PlaceReadState navigation={navigation} read={latest} message="暂时无法读取群内记录。" />;
     if ((!cursor || latest.status === 404) && props.fallback) return <>{props.fallback}</>;
   }
-  if (lost || unsupported) return <MissingPage workspace={agent} navigation={navigation} />;
+  if (lost || unsupported) return <MissingPage workspace={agent} places navigation={navigation} />;
   if (!available) return <PlaceReadState navigation={navigation} read={history} message="暂时无法读取群内记录。" />;
 
   return (

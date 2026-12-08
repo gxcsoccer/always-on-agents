@@ -1,7 +1,7 @@
 import { zhText } from "./zh-text";
 import { Action } from "./ui/controls";
 import { navigationScope, returnToWork, settingsOrigin } from "./settings-navigation";
-import { MissingPage, MissingReturn, missingTitle, missingSummary } from "./MissingPage";
+import { MissingPage, MissingReturn, missingTitle, missingSummary, missingPlacesSummary } from "./MissingPage";
 import { workspacePageAgent, matchConsoleRoute } from "../../../src/web/console-routes";
 import { useMissingWorkCapabilities } from "./use-missing-work-capability";
 import { useWorkBadge } from "./use-work-badge";
@@ -521,7 +521,8 @@ export function App() {
     refreshIdentity, { active: !inSettings || searchSurface !== null, minInterval: 60_000 },
   );
   const recentChannels = recent.data?.channels ?? [];
-  const recentRooms = workspaceRooms(agent, recentChannels.flatMap(ch => ch.items), id => placePath(base, undefined, id));
+  const recentItems = recentChannels.flatMap(ch => ch.items);
+  const recentRooms = workspaceRooms(agent, recentItems, id => placePath(base, undefined, id));
   const roomPath = (id: string) => placePath(base, directoryCursor, id, directoryChannel);
   // Feishu has one verified private conversation alongside the paged group results.
   const privateRooms = directoryChannel === "feishu_group" && !directoryCursor && !params.has("continue")
@@ -786,8 +787,12 @@ export function App() {
             </p>
           )}
           {agent && (missingAgent || (scopedList && group.lost)) ? (
-            <ListPage headline={missingTitle} summary={missingSummary} toolbar={scopedList ? { navigation } : undefined}>
-              <MissingReturn workspace={agent.id} />
+            <ListPage
+              headline={missingTitle}
+              summary={!missingAgent && scopedList ? missingPlacesSummary : missingSummary}
+              toolbar={scopedList ? { navigation } : undefined}
+            >
+              <MissingReturn workspace={agent.id} places={!missingAgent && scopedList} />
             </ListPage>
           ) : agent && scopedList ? (
             <ListPage headline={group.ready ? (worksPage ? "工作" : "工作流") : null}
@@ -819,6 +824,14 @@ export function App() {
                   navigation={navigation}
                   expired={refreshIdentity}
                   unavailable={() => openDirectory()}
+                  recent={{
+                    items: recentItems,
+                    hasData: Boolean(recent.data),
+                    generation: recent.generation,
+                    status: recent.status,
+                    retrying: recent.retrying,
+                    retry: recent.retry,
+                  }}
                   renderGroup={(place, fallback) => (
                     <GroupRoom place={place} fallback={fallback} agent={agent.id} name={agent.name}
                       viewer={viewer.email} params={params} navigation={navigation}
