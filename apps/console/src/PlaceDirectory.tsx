@@ -38,6 +38,7 @@ type DirectoryState<T> = {
   key: string;
   data?: T;
   verifiedAt?: number;
+  generation?: number;
   status?: number;
   viewerQuota?: boolean;
   retryAt?: number;
@@ -65,6 +66,7 @@ export function useDirectoryPage<T>(
   { active = true, minInterval = 0, timeoutMs }: { active?: boolean; minInterval?: number; timeoutMs?: number } = {},
 ) {
   const lastRead = useRef<{ key: string; revision: number; at: number }>(undefined);
+  const generationRef = useRef(0);
   const key = JSON.stringify([viewer, path]);
   const [state, setState] = useState<DirectoryState<T>>();
   const hasPage = useEffectEvent((readKey: string) => state?.key === readKey && state.data !== undefined);
@@ -124,21 +126,26 @@ export function useDirectoryPage<T>(
       if (timeoutMs && !hasPage(key)) {
         timeout = setTimeout(() => {
           controller.abort();
-          setState({ key, status: 408 });
+          const generation = ++generationRef.current;
+          setState({ key, status: 408, generation });
         }, timeoutMs);
       }
       hasRead = true;
       try {
         const data = await api<T>(path, undefined, controller.signal);
-        if (!controller.signal.aborted) setState({ key, data, verifiedAt });
+        if (!controller.signal.aborted) {
+          const generation = ++generationRef.current;
+          setState({ key, data, verifiedAt, generation });
+        }
       } catch (error) {
         if (controller.signal.aborted) return;
+        const generation = ++generationRef.current;
         const status = error instanceof ApiError ? error.status : 503;
         retryAfter = error instanceof ApiError && status === 429 ? directoryRetryAt(error, Date.now()) : 0;
         const viewerQuota = status === 429 && error instanceof ApiError && error.code === "directory_viewer_quota";
         const requestedPath = path;
         setState((previous) => ({
-          key, status, viewerQuota, retryAt: retryAfter || undefined,
+          key, status, viewerQuota, generation, retryAt: retryAfter || undefined,
           ...(viewerQuota && directoryQuotaSnapshot(previous, key, requestedPath, Date.now())),
         }));
         if (status === 401) expired();
@@ -261,6 +268,15 @@ export function PlaceReadState({ navigation, read, message = "暂时无法读取
   </>;
 }
 
+export type RecentDirectoryState = {
+  items: Place[];
+  hasData: boolean;
+  generation?: number;
+  status?: number;
+  retrying?: boolean;
+  retry: () => void;
+};
+
 export function PlaceView({
   agent,
   placeId,
@@ -271,6 +287,7 @@ export function PlaceView({
   renderGroup,
   onPlace,
   navigate,
+  recent,
 }: {
   agent: string;
   placeId: string;
@@ -281,8 +298,14 @@ export function PlaceView({
   renderGroup?: (place: Place, fallback: ReactNode) => ReactNode;
   onPlace?: (place: Place | null) => void;
   navigate?: (path: string) => void;
+  recent?: RecentDirectoryState;
 }) {
   const [cursor, setCursor] = useState("");
+  const [recovery, setRecovery] = useState<{
+    phase: "idle" | "refreshing" | "retrying" | "exhausted";
+    baselineGen?: number;
+    retryBaselineGen?: number;
+  }>({ phase: "idle" });
   const query = new URLSearchParams({ place: placeId });
   if (cursor) query.set("cursor", cursor);
   const read = useDirectoryPage<BindingsPage>(
@@ -297,9 +320,57 @@ export function PlaceView({
     onPlace(place);
     return () => onPlace(null);
   }, [place, placeId, onPlace]);
+  // A sidebar handle can expire before the sidebar reloads, or race against the initial
+  // /places?view=recent request on a fresh page load. Refresh recent once and only retry if
+  // the exact same handle is revived; never guess another room by display name.
+  const hasRecent = Boolean(recent);
+  const recentItems = recent?.items;
+  const recentGeneration = recent?.generation;
+  const recentStatus = recent?.status;
+  const recentRetrying = recent?.retrying;
+  const recentRetry = recent?.retry;
+  const recentLoading = Boolean(recent && (recent.retrying || (!recent.hasData && !recent.status)));
+  const recentMatch = recentItems?.find((item) => item.id === placeId);
+  const readRetry = read.retry;
+  useEffect(() => {
+    if (!renderGroup || cursor || !placeId || read.status !== 404 || read.retrying || !hasRecent) return;
+    if (recovery.phase !== "idle") return;
+    if (!recentMatch && !recentLoading) {
+      setRecovery({ phase: "exhausted" });
+      return;
+    }
+    if (!recentLoading) recentRetry?.();
+    setRecovery({ phase: "refreshing", baselineGen: recentGeneration });
+  }, [renderGroup, cursor, placeId, read.status, read.retrying, hasRecent, recentMatch, recentLoading, recentRetry, recentGeneration, recovery.phase]);
+  useEffect(() => {
+    if (recovery.phase !== "refreshing" || !hasRecent) return;
+    if (recentRetrying || recentGeneration === recovery.baselineGen) return;
+    if (recentStatus) {
+      setRecovery({ phase: "exhausted" });
+      return;
+    }
+    if (recentItems?.some((item) => item.id === placeId)) {
+      setRecovery({ phase: "retrying", retryBaselineGen: read.generation });
+      readRetry();
+      return;
+    }
+    setRecovery({ phase: "exhausted" });
+  }, [recovery.phase, recovery.baselineGen, hasRecent, recentRetrying, recentGeneration, recentStatus, recentItems, placeId, read.generation, readRetry]);
+  useEffect(() => {
+    if (recovery.phase !== "retrying") return;
+    if (read.retrying || read.generation === recovery.retryBaselineGen) return;
+    setRecovery({ phase: !read.status && place?.id === placeId ? "idle" : "exhausted" });
+  }, [recovery.phase, recovery.retryBaselineGen, read.retrying, read.generation, read.status, place?.id, placeId]);
+  const recovering =
+    Boolean(renderGroup && !cursor && placeId && recent) &&
+    read.status === 404 &&
+    (recovery.phase === "refreshing" ||
+      recovery.phase === "retrying" ||
+      (recovery.phase === "idle" && (Boolean(recentMatch) || recentLoading)));
   if (renderGroup && !cursor) {
+    if (recovering) return <PlaceReadState navigation={navigation} read={{ retry: read.retry }} />;
     if (!placeId || read.status === 403 || read.status === 404 || (data && !place))
-      return <MissingPage workspace={agent} navigation={navigation} />;
+      return <MissingPage workspace={agent} places navigation={navigation} />;
     if (!data) return <PlaceReadState navigation={navigation} read={read} />;
   }
   if (place?.channel === "feishu_group" && place.groupMessages && renderGroup)

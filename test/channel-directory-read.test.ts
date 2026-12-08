@@ -3091,3 +3091,98 @@ it.each(["recover","abandon"] as const)("reports the state of a failing legacy t
     await runInDurableObject(reg,(_,s)=>s.storage.sql.exec("DROP TRIGGER IF EXISTS unavailable_timer_fixture").toArray());
   }
 });
+
+it("keeps issued place handles alive for 24h with sliding renewal after live proof and still refuses expired or revoked handles", async () => {
+  await seen("oc_sliding");
+  provider(() => members(3));
+  const list = await (await get("places")).json<PlacesPage>();
+  const place = list.items.find((item) => item.channel === "feishu_group")!;
+  const readExpiry = () =>
+    runInDurableObject(
+      reg,
+      (_i, s) =>
+        s.storage.sql
+          .exec<{ expires: number }>("SELECT expires FROM directory_handles WHERE tenant=? AND handle=?", tenant, place.id)
+          .toArray()[0]?.expires,
+    );
+  const initialExpiry = await readExpiry();
+  expect(initialExpiry).toBeGreaterThan(Date.now() + 23 * 60 * 60_000);
+
+  // Backdate to 1 minute remaining; an authorized read slides the handle's expiry forward again.
+  const nearlyExpired = Date.now() + 60_000;
+  await runInDurableObject(
+    reg,
+    (_i, s) => void s.storage.sql.exec("UPDATE directory_handles SET expires=? WHERE tenant=? AND handle=?", nearlyExpired, tenant, place.id),
+  );
+  const renewed = await get("bindings?place=" + place.id);
+  expect(renewed.status).toBe(200);
+  expect(await readExpiry()).toBeGreaterThan(Date.now() + 23 * 60 * 60_000);
+
+  // Once expired, resolve() refuses with 404 and does not renew the handle.
+  await runInDurableObject(
+    reg,
+    (_i, s) => void s.storage.sql.exec("UPDATE directory_handles SET expires=? WHERE tenant=? AND handle=?", Date.now() - 1, tenant, place.id),
+  );
+  const stale = await get("bindings?place=" + place.id);
+  expect([stale.status, await stale.json()]).toEqual([404, { error: "unavailable" }]);
+  expect(await readExpiry()).toBeLessThan(Date.now());
+
+  // Re-issue, then lose membership: refusal deletes the handle immediately.
+  const refreshed = await (await get("places")).json<PlacesPage>();
+  const freshId = refreshed.items.find((item) => item.channel === "feishu_group")!.id;
+  expect(freshId).toBe(place.id);
+  provider(() => yes({ items: [{ member_id: "ou_other" }], has_more: false, page_token: "" }));
+  const denied = await get("bindings?place=" + freshId);
+  expect([denied.status, await denied.json()]).toEqual([404, { error: "unavailable" }]);
+  expect(await readExpiry()).toBeUndefined();
+});
+
+it("returns 503 for transient Feishu outage on a valid issued handle while forged or unlinked handles stay 404", async () => {
+  await reg.setConnectorAdmins(tenant, []);
+  await seen("oc_flaky");
+  const cookie = await directoryWebSession(true);
+  provider(() => members(3));
+  const list = await (await get("places", cookie, true)).json<PlacesPage>();
+  const place = list.items.find((item) => item.channel === "feishu_group")!;
+  const beforeExpiry = await runInDurableObject(
+    reg,
+    (_i, s) =>
+      s.storage.sql
+        .exec<{ expires: number }>("SELECT expires FROM directory_handles WHERE tenant=? AND handle=?", tenant, place.id)
+        .one().expires,
+  );
+  const backdated = Date.now() + 60_000;
+  await runInDurableObject(
+    reg,
+    (_i, s) => void s.storage.sql.exec("UPDATE directory_handles SET expires=? WHERE tenant=? AND handle=?", backdated, tenant, place.id),
+  );
+  expect(beforeExpiry).toBeGreaterThan(backdated);
+
+  const calls: string[] = [];
+  provider(() => new Response(null, { status: 503 }), calls);
+  const transient = await get("bindings?place=" + place.id, cookie, true);
+  expect([transient.status, await transient.json()]).toEqual([503, { error: "temporarily_unavailable" }]);
+  // A transient 503 neither deletes nor extends the handle.
+  const afterExpiry = await runInDurableObject(
+    reg,
+    (_i, s) =>
+      s.storage.sql
+        .exec<{ expires: number }>("SELECT expires FROM directory_handles WHERE tenant=? AND handle=?", tenant, place.id)
+        .toArray()[0]?.expires,
+  );
+  expect(afterExpiry).toBe(backdated);
+
+  // Forged UUID still returns 404 without probing any chat endpoint.
+  const beforeCalls = calls.length;
+  const forged = await get("bindings?place=" + crypto.randomUUID(), cookie, true);
+  expect([forged.status, await forged.json()]).toEqual([404, { error: "unavailable" }]);
+  expect(calls.slice(beforeCalls).some((path) => path.includes("/chats/"))).toBe(false);
+
+  // Unlinked viewer loses handle resolution and gets 404 even while Feishu is returning 503.
+  await runInDurableObject(
+    reg,
+    (_i, s) => void s.storage.sql.exec("DELETE FROM person_links WHERE tenant=?", tenant),
+  );
+  const unlinked = await get("bindings?place=" + place.id, cookie, true);
+  expect([unlinked.status, await unlinked.json()]).toEqual([404, { error: "unavailable" }]);
+});
