@@ -27,10 +27,10 @@ const refusal = {
   limited: "关联请求过于频繁，请稍后再试。",
   not_ready: "这个工作台的聊天渠道还没准备好，请稍后再试。",
 } as const;
-type View = { state: "loading" | "none" | "suspended" } |
+type View = { state: "loading" | "none" | "suspended" | "not_configured" } |
   { state: "temporarily_unconfirmed"; name?: string | null; time?: number | null } |
   { state: "linked"; name: string; time?: number | null; generation?: number } |
-  { state: "confirmation"; record: Confirmation } | { state: "error"; message: string };
+  { state: "confirmation"; record: Confirmation } | { state: "unreadable"; message: string };
 
 function accountError(error: unknown) {
   const code = error instanceof ApiError ? error.code ?? "" : "";
@@ -83,8 +83,10 @@ function Unlink({ name, channel, busy, submit }: { name: string; channel: string
   </Popover.Root>;
 }
 
-export function OAuthIdentity({ agent, channel, attempt, navigate, onExpired }: {
+export function OAuthIdentity({ agent, channel, attempt, navigate, onExpired, onLinkChanged }: {
   agent: string; channel: LinkingChannel; attempt: string | null; navigate: (url: string, replace?: boolean) => void; onExpired?: () => void;
+  /** Called after this panel confirmed, cancelled or removed a link, so other views of the same identity read it again. */
+  onLinkChanged?: () => void;
 }) {
   const [view, setView] = useState<View>({ state: "loading" });
   const [busy, setBusy] = useState(false);
@@ -92,10 +94,11 @@ export function OAuthIdentity({ agent, channel, attempt, navigate, onExpired }: 
   const request = useRef<AbortController | null>(null);
   const retryStartAt = useRef<number | null>(null);
   const navigationTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  // A problem with an action is shown under the row it concerns; the row itself stays.
   const [notice, setNotice] = useState("");
-  const result = useRef<HTMLParagraphElement>(null);
-  const errorMessage = view.state === "error" ? view.message : notice;
-  useEffect(() => { if (errorMessage) result.current?.focus(); }, [errorMessage]);
+  const [retry, setRetry] = useState(false);
+  const result = useRef<HTMLSpanElement>(null);
+  useEffect(() => { if (notice) result.current?.focus(); }, [notice]);
   function resumeStart() {
     if (retryStartAt.current === null || document.hidden || Date.now() < retryStartAt.current) return;
     clearTimeout(navigationTimer.current);
@@ -113,6 +116,7 @@ export function OAuthIdentity({ agent, channel, attempt, navigate, onExpired }: 
     retryStartAt.current = null;
     setBusy(false);
     setNotice("");
+    setRetry(false);
     setView({ state: "loading" });
     let retry: ReturnType<typeof setTimeout> | undefined;
     async function read() {
@@ -127,6 +131,10 @@ export function OAuthIdentity({ agent, channel, attempt, navigate, onExpired }: 
         const { data, headers } = await apiResponse<WebIdentityResponse>(identity, undefined, controller.signal);
         if (controller.signal.aborted) return;
         if (data.linking !== "available") throw new Error("Identity unavailable");
+        if (data.oauth === "not_configured" && data.link?.state !== "linked" && data.link?.state !== "temporarily_unconfirmed") {
+          setView({ state: "not_configured" });
+          return;
+        }
         const link = data.link;
         if (link?.state === "linked") {
           const generation = identityGeneration(headers.get("ETag"));
@@ -145,7 +153,7 @@ export function OAuthIdentity({ agent, channel, attempt, navigate, onExpired }: 
       void read().catch(error => {
         if (controller.signal.aborted) return;
         if (error instanceof ApiError && error.status === 401) onExpired?.();
-        setView({ state: "error", message: accountError(error) });
+        setView({ state: "unreadable", message: accountError(error) });
       });
     }
     function onPageShow(event: PageTransitionEvent) {
@@ -168,6 +176,7 @@ export function OAuthIdentity({ agent, channel, attempt, navigate, onExpired }: 
   async function act(action: "start" | "confirm" | "cancel" | "unlink") {
     if (busy || retryStartAt.current !== null) return;
     setNotice("");
+    setRetry(false);
     setBusy(true);
     const controller = new AbortController();
     request.current?.abort();
@@ -186,10 +195,12 @@ export function OAuthIdentity({ agent, channel, attempt, navigate, onExpired }: 
         }
       } else if (action === "unlink" && view.state === "linked" && view.generation) {
         await api(identity + "/unlink", { generation: view.generation }, controller.signal);
+        onLinkChanged?.();
         if (!controller.signal.aborted) refresh(value => value + 1);
       } else if ((action === "confirm" || action === "cancel") && attempt) {
         const result = await api<{ok: boolean; state: string}>(oauth + action, { attempt }, controller.signal);
         if (!result.ok || result.state !== (action === "cancel" ? "cancelled" : "linked")) throw new Error("Unexpected account status");
+        onLinkChanged?.();
         if (!controller.signal.aborted) navigate(accountPage, true);
       }
     } catch (error) {
@@ -198,10 +209,15 @@ export function OAuthIdentity({ agent, channel, attempt, navigate, onExpired }: 
         if (action === "unlink" && error instanceof ApiError && error.status === 412) refresh(value => value + 1);
         else if (action === "unlink" && (!(error instanceof ApiError) || error.status >= 500)) {
           setNotice("不确定有没有解除成功，请稍后刷新看看。");
-        } else setView({ state: "error", message: accountError(error) });
+        } else {
+          setNotice(accountError(error));
+          setRetry(true);
+        }
       }
     } finally { if (!controller.signal.aborted && retryStartAt.current === null) setBusy(false); }
   }
+  // A row that already offers to start linking is the way to try again; a second button for the same action would only compete with it.
+  const rowStarts = view.state === "none" || view.state === "suspended";
   const hasStoredLink = view.state === "linked" || (view.state === "temporarily_unconfirmed" && (view.name || typeof view.time === "number"));
   return <Panel inset title="账号关联">
     {view.state === "loading" && <p className="identity-step" role="status">正在核对账号…</p>}
@@ -216,8 +232,13 @@ export function OAuthIdentity({ agent, channel, attempt, navigate, onExpired }: 
       action={view.state === "temporarily_unconfirmed" ? undefined : view.generation ? <Unlink name={view.name} channel={channel.display_name} busy={busy} submit={() => void act("unlink")} /> :
         <Button onClick={() => refresh(value => value + 1)}>重新核对关联</Button>} />}
     {view.state === "confirmation" && <ConfirmationCard record={view.record} channel={channel.display_name} busy={busy} confirm={() => void act("confirm")} cancel={() => void act("cancel")} />}
-    {errorMessage && <p className="identity-problem" ref={result} role="alert" tabIndex={-1}>{errorMessage}</p>}
-    {view.state === "error" && <div className="identity-actions"><Button variant="quiet" onClick={() => { if (attempt) navigate(accountPage, true); else refresh(value => value + 1); }}>重新开始关联</Button></div>}
+    {view.state === "not_configured" && <PanelRow title={title} description="账号关联暂时不可用，需要管理员完成配置。" />}
+    {view.state === "unreadable" && <PanelRow title={title} description={<span role="alert">{view.message}</span>}
+      action={<Button onClick={() => { if (attempt) navigate(accountPage, true); else refresh(value => value + 1); }}>重新开始关联</Button>} />}
+    {notice && <div className="identity-problem">
+      <span ref={result} role="alert" tabIndex={-1}>{notice}</span>
+      {retry && !rowStarts && <Button onClick={() => { if (attempt) navigate(accountPage, true); else refresh(value => value + 1); }}>重新开始关联</Button>}
+    </div>}
   </Panel>;
 }
 

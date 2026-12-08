@@ -5,6 +5,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { handleWeb } from "../src/web/http";
 import { IdentityOAuthState } from "../src/person-links/oauth-state";
+import { IdentityOAuth } from "../src/person-links/oauth";
 import { oauthCallback } from "../src/person-links/oauth-http";
 import { env, exports } from "cloudflare:workers";
 import type { Env } from "../src/env";
@@ -909,4 +910,28 @@ it("returns a failed authorization to the workspace proven by the browser sessio
   const failed = await callback(url + "&tenant=ignored", f.me.cookie);
   expect(failed.status).toBe(502);
   expect(await failed.text()).toContain('href="' + account + '"');
+});
+
+it("tells someone who would have to start linking, up front, while this deployment cannot complete a sign-in", async () => {
+  const f = await flow("identity-start-ready");
+  const status = async () => {
+    const response = await request("web/agents/" + f.tenant + "/identity", undefined, f.me.cookie);
+    expect(response.status).toBe(200);
+    return response.json();
+  };
+  // The app is registered but its organization is not known yet: a sign-in could not finish here.
+  expect(await status()).toEqual({ linking: "available", oauth: "not_configured", link: { state: "none" }, linked_entry_kinds: [] });
+  expect((await (await f.start()).json() as { error: string }).error).toBe("not_ready");
+  await f.verify(f.org);
+  expect(await status()).toEqual({ linking: "available", link: { state: "none" }, linked_entry_kinds: [] });
+  // Without the credential keys it cannot either, and the report does not say which part is missing.
+  await runInDurableObject(reg(), async (_, ctx) => {
+    const links = new PersonLinks(ctx.storage);
+    expect(await new IdentityOAuth(ctx.storage, env as unknown as Env, links).configured(f.tenant)).toBe(true);
+    for (const keys of [undefined, "{"]) {
+      const without = new IdentityOAuth(ctx.storage, { ...env, PERSON_LINK_TOKEN_KEYS: keys } as unknown as Env, links);
+      expect(await without.configured(f.tenant)).toBe(false);
+    }
+    expect(await new IdentityOAuth(ctx.storage, { ...env, PUBLIC_ORIGIN: "" } as unknown as Env, links).configured(f.tenant)).toBe(false);
+  });
 });

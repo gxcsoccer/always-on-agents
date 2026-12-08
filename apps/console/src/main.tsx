@@ -6,6 +6,7 @@ import { workspacePageAgent, matchConsoleRoute } from "../../../src/web/console-
 import { useMissingWorkCapabilities } from "./use-missing-work-capability";
 import { useWorkBadge } from "./use-work-badge";
 import type { Place, PlaceSearch, PlacesPage, RecentPlaces } from "../../../src/channel-directory-types";
+import type { WebIdentityResponse } from "../../../src/person-identity";
 import {
   PlaceView,
   PlaceLoading,
@@ -561,6 +562,12 @@ export function App() {
   const configuration = useWorkFeed<ChannelConfig>(canManage && agent && oauthChannel && inSettings
     ? "agents/" + encodeURIComponent(agent.id) + "/identity/oauth/" + encodeURIComponent(oauthChannel.id) + "/config" : null, refreshIdentity, undefined, false);
   const managedChannel = !configuration.error && configuration.data?.redirect_uri ? oauthChannel : undefined;
+  const ownIdentity = useWorkFeed<WebIdentityResponse>(agent && oauthChannel ? "agents/" + encodeURIComponent(agent.id) + "/identity" : null,
+    refreshIdentity, undefined, false);
+  const ownLink = ownIdentity.data?.link?.state;
+  // Only while starting a link would work: when it cannot be configured from here, there is nothing to act on in the sidebar.
+  const linkChannel = oauthChannel && ownIdentity.data?.linking === "available" && ownIdentity.data.oauth !== "not_configured" &&
+    (ownLink === "none" || ownLink === "pending" || ownLink === "suspended") ? oauthChannel : undefined;
   useEffect(() => {
     if (viewer && !invite && path === "/" && viewer.agents.length) {
       const last = viewer.agents.find((a) => a.id === localStorage.getItem("aoa.last-agent"));
@@ -650,6 +657,7 @@ export function App() {
       area={area}
       returnAddress={returnToWork(history.state?.settingsOrigin, viewer.navigationScope, agent?.id)}
       managedChannel={managedChannel}
+      linkChannel={linkChannel}
       membersPage={membersPage}
       key={viewer.email + "/" + base}
       path={placeId ? placePath(base, undefined, placeId) : directoryRoute ? address : path.replace(/\/$/, "")}
@@ -974,7 +982,8 @@ export function App() {
               {accountSettings && agent && oauthChannel && !validCallback && <Panel inset title="账号关联"><PanelRow title="这次关联请求已过期。" action={<Button onClick={() => navigate(base + "/settings/account", true)}>重新开始关联</Button>} /></Panel>}
               {accountSettings && agent && oauthChannel && validCallback && <OAuthIdentity
                 key={viewer.email + "/" + agent.id + "/" + (params.get("identity_attempt") ?? "")}
-                channel={oauthChannel} agent={agent.id} onExpired={refreshIdentity} attempt={params.get("identity_attempt")} navigate={navigate} />}
+                channel={oauthChannel} agent={agent.id} onExpired={refreshIdentity} attempt={params.get("identity_attempt")} navigate={navigate}
+                onLinkChanged={ownIdentity.refresh} />}
               {accountSettings && agent && !oauthChannel && (
                 <ChatIdentityPanel
                   configuredChannels={channelNames}

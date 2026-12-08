@@ -4,7 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { GitHubSettings } from "../src/ChannelAccess";
 import { workspaceRooms } from "../src/workspace";
 import { SidebarToggle } from "../src/components/SidebarToggle";
-import { WorkspaceSidebar } from "../src/components/WorkspaceSidebar";
+import { linkPromptLabel, WorkspaceSidebar } from "../src/components/WorkspaceSidebar";
 
 const agent = { id: "acme", name: "Acme", role: "member", chat_channels: [] } satisfies import("../src/workspace").Agent;
 let host: HTMLDivElement;
@@ -307,4 +307,27 @@ it("marks the web all-conversations row, not 对话, as current on the web direc
   await render(base);
   expect(host.querySelector('[aria-label="对话"]')?.getAttribute("aria-current")).toBe("page");
   expect(host.querySelector('[aria-label="全部 3 个会话 ›"]')?.getAttribute("aria-current")).toBeNull();
+});
+
+it("shows the way to link a chat account under that channel until the account is linked", async () => {
+  const navigate = vi.fn();
+  const base = "/a/acme";
+  const linkable = { id: "feishu", display_name: "飞书" };
+  const render = (linkChannel?: typeof linkable) => act(() => root.render(
+    <WorkspaceSidebar viewer={{ email: "owner@example.invalid", agents: [agent] }} agent={agent} area="chat"
+      returnAddress={base} path={base} compact={false} rooms={[]} waitingCount={0} works={[]}
+      directory={{ retry: vi.fn() }} linkChannel={linkChannel}
+      openDirectory={vi.fn()} expand={vi.fn()} navigate={navigate} />,
+  ));
+  await render(linkable);
+  // The channel is listed even with no conversations, so the way in has a place.
+  expect(host.querySelector('[aria-label="飞书"]')).not.toBeNull();
+  const prompt = host.querySelector<HTMLButtonElement>('[aria-label="' + linkPromptLabel("飞书") + '"]')!;
+  expect(prompt).not.toBeNull();
+  expect(prompt.closest(".sidebar-subtree")).not.toBeNull();
+  expect(prompt.hasAttribute("data-muted")).toBe(true);
+  await act(async () => prompt.click());
+  expect(navigate).toHaveBeenCalledWith(base + "/settings/account?section=identity");
+  await render(undefined);
+  expect(host.querySelector('[aria-label="' + linkPromptLabel("飞书") + '"]')).toBeNull();
 });

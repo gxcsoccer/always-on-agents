@@ -3,6 +3,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { App } from "../src/main";
 import { OAuthChannelSettings, OAuthIdentity } from "../src/OAuthIdentity";
+import { linkPromptLabel } from "../src/components/WorkspaceSidebar";
 
 const channel = { id: "feishu", display_name: "飞书", linking: "oauth" } as const;
 const base = "/v1/web/agents/w/identity/oauth/feishu/";
@@ -102,16 +103,14 @@ it("copies the exact configured redirect URL and explains unknown delivery", asy
   expect(host.querySelector('button[aria-label="已复制"]')).toBeTruthy();
 });
 
-it("explains a rate-limited start and returns to the account without another POST", async () => {
-  const unlinked = { linking: "available", link: { state: "none" } };
-  reply(unlinked);
+it("explains a rate-limited start under the account row, which keeps its own button as the way to try later", async () => {
+  reply({ linking: "available", link: { state: "none" } });
   await mount(null);
   reply({ error: "limited" }, 429);
   await click("关联飞书账号");
-  expect(host.textContent).toContain("关联请求过于频繁，请稍后再试。");
-  reply(unlinked);
-  await click("重新开始关联");
-  expect(host.textContent).toContain("尚未关联");
+  expect(host.querySelector(".identity-problem")?.textContent).toBe("关联请求过于频繁，请稍后再试。");
+  expect(host.querySelector(".aoa-panel__row")?.textContent).toContain("尚未关联");
+  expect([...host.querySelectorAll("button")].map(b => b.textContent)).toEqual(["关联飞书账号"]);
   expect(fetchMock.mock.calls.filter(([, opts]) => opts?.method === "POST")).toHaveLength(1);
   expect(navigate).not.toHaveBeenCalled();
 });
@@ -200,7 +199,50 @@ it("handles an unknown state without offering to link the account", async () => 
   reply({ linking: "available", link: { state: "unexpected" } });
   await mount(null);
   expect(host.querySelector('[role="alert"]')?.textContent).toBe("暂时无法读取账号关联。");
-  expect(host.textContent).not.toContain("关联飞书账号");
+  // The row stays, so the page still says what this is about, but it offers no way to start linking.
+  expect(host.querySelector(".aoa-panel__title")?.textContent).toBe("飞书账号");
+  expect([...host.querySelectorAll("button")].map(b => b.textContent)).not.toContain("关联飞书账号");
+});
+
+it.each([
+  [{ state: "none" }, "尚未关联", "关联飞书账号"],
+  [{ state: "suspended" }, "授权已失效", "重新关联"],
+])("keeps the account row when a start fails (%o), with only the problem under it: the row's own button is the retry", async (link, text, label) => {
+  reply({ linking: "available", link });
+  await mount(null);
+  reply({ error: "not_ready" }, 503);
+  await click(label);
+  const row = host.querySelector(".aoa-panel__row");
+  expect(row?.textContent).toContain(text);
+  const problem = host.querySelector(".identity-problem");
+  expect(problem?.previousElementSibling).toBe(row);
+  expect(problem?.querySelector('[role="alert"]')?.textContent).toBe("这个工作台的聊天渠道还没准备好，请稍后再试。");
+  // One action, not two for the same thing.
+  expect(problem?.querySelector("button")).toBeNull();
+  expect([...host.querySelectorAll("button")].map(b => b.textContent)).toEqual([label]);
+  reply({ error: "not_ready" }, 503);
+  await click(label);
+  expect(fetchMock).toHaveBeenCalledTimes(3);
+  expect(host.querySelector(".identity-problem [role=\"alert\"]")).not.toBeNull();
+});
+
+it("offers an ordinary retry button under a problem when the row has no action of its own", async () => {
+  reply(record);
+  await mount();
+  reply({ error: "expired" }, 410);
+  await click("取消");
+  const retry = [...host.querySelectorAll(".identity-problem button")].find(b => b.textContent === "重新开始关联");
+  expect(retry?.className).toContain("aoa-btn");
+  expect(retry?.className).not.toMatch(/quiet/);
+});
+
+it("says up front when linking cannot work on this deployment, and offers no start", async () => {
+  reply({ linking: "available", oauth: "not_configured", link: { state: "none" }, linked_entry_kinds: [] });
+  await mount(null);
+  expect(host.querySelector(".aoa-panel__title")?.textContent).toBe("飞书账号");
+  expect(host.querySelector(".aoa-panel__note")?.textContent).toBe("账号关联暂时不可用，需要管理员完成配置。");
+  expect(host.querySelectorAll("button")).toHaveLength(0);
+  expect(host.textContent).not.toContain("稍后再试");
 });
 
 it.each(["timeout", "pageshow"])("unlocks the start after %s", async reason => {
@@ -312,5 +354,57 @@ it("recovers the channel settings action on the overview and uses the configured
     expect(http.mock.calls.filter(([url]) => url.endsWith("/config"))).toHaveLength(2);
     await click("查看渠道设置");
     expect(location.pathname).toBe("/a/acme/settings/channels/feishu");
+  } finally { history.replaceState(null, "", "/"); }
+});
+
+function linkingSession(identity: () => object) {
+  vi.spyOn(crypto.subtle, "digest").mockResolvedValue(new ArrayBuffer(32));
+  const http = vi.fn(async (url: string, init?: RequestInit) => {
+    if (url.endsWith("/session")) return Response.json({ email: "lin@example.invalid", agents: [{
+      id: "acme", name: "Acme", role: "member", chat_channels: [channel],
+    }] });
+    if (url.endsWith("/agents/acme/identity")) return Response.json(identity());
+    if (url.includes("/confirmation?")) return Response.json(record);
+    if (url.endsWith("/oauth/feishu/confirm") && init?.method === "POST") return Response.json({ ok: true, state: "linked" });
+    return Response.json({ items: [], channels: [], works: [], messages: [] });
+  });
+  vi.stubGlobal("fetch", http);
+  return http;
+}
+const prompt = () => host.querySelector('[aria-label="' + linkPromptLabel("飞书") + '"]');
+
+it("stops showing the sidebar way to link once the account is linked in the same tab", async () => {
+  let link: object = { state: "none" };
+  linkingSession(() => ({ linking: "available", link, linked_entry_kinds: [] }));
+  history.replaceState(null, "", "/a/acme");
+  try {
+    await act(async () => root.render(<App />));
+    expect(prompt()).not.toBeNull();
+    await act(async () => (prompt() as HTMLElement).click());
+    expect(location.pathname + location.search).toBe("/a/acme/settings/account?section=identity");
+    // The provider sends the person back with an attempt to confirm.
+    await act(async () => { history.pushState(null, "", "/a/acme/settings/account?identity_channel=feishu&identity_attempt=sample"); dispatchEvent(new PopStateEvent("popstate")); });
+    expect(host.textContent).toContain("确认关联这两个账号？");
+    link = { state: "linked", display_name: "阿澄", linked_at: 1, generation: "g1" };
+    await click("确认关联");
+    expect(host.textContent).toContain("阿澄");
+    await click("回到工作");
+    expect(location.pathname).toBe("/a/acme");
+    expect(prompt()).toBeNull();
+  } finally { history.replaceState(null, "", "/"); }
+});
+
+it("shows no sidebar way to link while linking cannot be configured here; the account page says why", async () => {
+  linkingSession(() => ({ linking: "available", oauth: "not_configured", link: { state: "none" }, linked_entry_kinds: [] }));
+  history.replaceState(null, "", "/a/acme");
+  try {
+    await act(async () => root.render(<App />));
+    expect(host.textContent).toContain("对话");
+    expect(prompt()).toBeNull();
+    history.replaceState(null, "", "/a/acme/settings/account?section=identity");
+    await act(async () => root.unmount());
+    root = createRoot(host);
+    await act(async () => root.render(<App />));
+    expect(host.querySelector("main")?.textContent).toContain("账号关联暂时不可用，需要管理员完成配置。");
   } finally { history.replaceState(null, "", "/"); }
 });
