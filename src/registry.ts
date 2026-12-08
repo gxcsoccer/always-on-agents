@@ -1248,7 +1248,7 @@ export class Registry extends DurableObject<Env> {
     if (removedFrom && removedFrom !== tenant) throw new Error("that app was registered to another tenant");
     // One chat app per tenant where the caller asks for it (the operator's registration): checked and
     // written in this one call, so two registrations at once cannot both pass.
-    if (options.only) {
+    if (options.only && !owner) {
       const other = this.ctx.storage.sql.exec<{ app_id: string }>("SELECT app_id FROM feishu_apps WHERE tenant = ? AND app_id <> ? LIMIT 1", tenant, app.app_id).toArray()[0]?.app_id;
       if (other) return { ok: false, registered: other };
     }

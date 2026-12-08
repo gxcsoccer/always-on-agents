@@ -108,4 +108,15 @@ describe("a tenant's chat app registration", () => {
     expect((await answer.json()).reason).toBe("linked");
     expect(await registry().feishuAppsOf(org)).toEqual(["cli_reg_linked"]);
   });
+
+  it("still updates an app a workspace already has when it has two from before the limit", async () => {
+    const org = await tenant();
+    await registry().setFeishuApp(org, { app_id: "cli_reg_old_long", app_secret: "secret", transport: "long_connection" });
+    await registry().setFeishuApp(org, { app_id: "cli_reg_old_kept", app_secret: "secret", encrypt_key: "key" });
+    // The long-connection one cannot be removed as it is; turned into a webhook app, it can.
+    expect((await admin("DELETE", `tenants/${org}/feishu-apps/cli_reg_old_long`)).status).toBe(409);
+    expect((await admin("POST", `tenants/${org}/feishu-apps`, app("cli_reg_old_long"))).status).toBe(200);
+    expect((await admin("DELETE", `tenants/${org}/feishu-apps/cli_reg_old_long`)).status).toBe(200);
+    expect(await registry().feishuAppsOf(org)).toEqual(["cli_reg_old_kept"]);
+  });
 });
