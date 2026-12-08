@@ -521,7 +521,8 @@ export function App() {
     refreshIdentity, { active: !inSettings || searchSurface !== null, minInterval: 60_000 },
   );
   const recentChannels = recent.data?.channels ?? [];
-  const recentRooms = workspaceRooms(agent, recentChannels.flatMap(ch => ch.items), id => placePath(base, undefined, id));
+  const recentItems = recentChannels.flatMap(ch => ch.items);
+  const recentRooms = workspaceRooms(agent, recentItems, id => placePath(base, undefined, id));
   const roomPath = (id: string) => placePath(base, directoryCursor, id, directoryChannel);
   // Feishu has one verified private conversation alongside the paged group results.
   const privateRooms = directoryChannel === "feishu_group" && !directoryCursor && !params.has("continue")
@@ -819,6 +820,15 @@ export function App() {
                   navigation={navigation}
                   expired={refreshIdentity}
                   unavailable={() => openDirectory()}
+                  recent={{
+                    items: recentItems,
+                    hasData: Boolean(recent.data),
+                    generation: recent.generation,
+                    status: recent.status,
+                    retrying: recent.retrying,
+                    retry: recent.retry,
+                  }}
+                  replacePlace={(id) => navigate(placePath(base, undefined, id), true)}
                   renderGroup={(place, fallback) => (
                     <GroupRoom place={place} fallback={fallback} agent={agent.id} name={agent.name}
                       viewer={viewer.email} params={params} navigation={navigation}

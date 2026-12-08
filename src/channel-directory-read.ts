@@ -273,13 +273,43 @@ export class DirectoryReads {
       audience.filter((a) => a.channel === "feishu_group").length > groupCap
     )
       return pending();
+    const linkedSource = () =>
+      handle?.child
+        ? this.index
+            .sourceWindow(
+              tenant,
+              parseScope(audience[0].owner).id,
+              audience[0].realm,
+              snapshot.at,
+            )
+            .find((s) => s.version === handle.child)
+        : undefined;
+    const source = linkedSource();
+    if (handle?.child && !source) return miss();
     const admitted: { a: Audience; name: string; since: number }[] = [];
     let unknown = false;
     for (const a of audience) {
       const proof = await this.proof(a, viewer, false, budget);
       if (budget.exhausted) return pending();
       if (proof.visibility !== true) {
-        if (handle) return miss();
+        if (handle) {
+          if (proof.visibility === "unknown") {
+            const live = this.index.sql
+              .exec<{ revision: number }>("SELECT revision FROM directory_places WHERE place=? AND active=1", a.place)
+              .toArray()[0];
+            return (await stillCurrent()) &&
+              live?.revision === a.revision &&
+              Boolean(this.pages.resolve(tenant, person, gen, q.place!)) &&
+              (!handle.child || Boolean(linkedSource()))
+              ? unavailable()
+              : miss();
+          }
+          if (proof.visibility === false && chat?.realm === a.realm) {
+            this.pages.revoke(tenant, person, a.place);
+            this.index.groupHistory().boundary(a.place, entryKey(chat), Date.now());
+          }
+          return miss();
+        }
         if (proof.visibility === "unknown") unknown = true;
         if (proof.visibility === false && chat?.realm === a.realm) {
           this.pages.revoke(tenant, person, a.place);
@@ -295,19 +325,7 @@ export class DirectoryReads {
     }
     if (badge && unknown) return pending();
     // A linked source handle has its own lifecycle. Never substitute every item in its parent group.
-    const linkedSource = () =>
-      handle?.child
-        ? this.index
-            .sourceWindow(
-              tenant,
-              parseScope(audience[0].owner).id,
-              audience[0].realm,
-              snapshot.at,
-            )
-            .find((s) => s.version === handle.child)
-        : undefined;
-    const source = linkedSource();
-    if (handle?.child && !source) return miss();
+    if (handle?.child && !linkedSource()) return miss();
     const people = [person, ...(viewer.linked ? [entryKey(viewer.linked.entry)] : [])];
     const badgeKey = JSON.stringify([tenant, gen]);
     const fingerprint = () =>
@@ -420,6 +438,7 @@ export class DirectoryReads {
       for (const { item, subject } of group) item.requesterName = labels.get(subject) ?? null;
     }
     if (names.size && (!(await stillCurrent()) || !audiencesCurrent())) return miss();
+    if (q.place !== null) this.pages.touch(tenant, person, gen, q.place);
     const nextCursor = hasMore
       ? this.pages.save(tenant, person, gen, q, { ...snapshot, work: marks })
       : undefined;
@@ -474,13 +493,22 @@ export class DirectoryReads {
     if (q.route === "workflows") {
       const a = window[0];
       if (!handle || !a || !q.place) return miss();
-      const proof = await this.proof(a, viewer, false, budget);
-      if (proof.visibility !== true) return miss();
       // Source handles have their own lifecycle. A parent group's definitions do not belong to a repository.
       const currentSource = () =>
         !handle.child || this.index.sources(tenant, parseScope(a.owner).id, a.realm, snapshot.at)
           .some((source) => source.version === handle.child);
       if (!currentSource()) return miss();
+      const proof = await this.proof(a, viewer, false, budget);
+      if (budget.exhausted) return limited("directory_proof_limited");
+      if (proof.visibility === "unknown") {
+        return (await stillCurrent()) &&
+          this.pages.resolve(tenant, person, gen, q.place) &&
+          eligible("", 1, a.place)[0]?.revision === a.revision &&
+          currentSource()
+          ? unavailable()
+          : miss();
+      }
+      if (proof.visibility !== true) return miss();
       const page = handle.child
         ? { rows: [], incomplete: false }
         : await this.env.BRAIN.getByName(a.owner).consoleWorkflows(
@@ -489,6 +517,7 @@ export class DirectoryReads {
           );
       if (!(await stillCurrent()) || !this.pages.resolve(tenant, person, gen, q.place) ||
           eligible("", 1, a.place)[0]?.revision !== a.revision || !currentSource()) return miss();
+      this.pages.touch(tenant, person, gen, q.place);
       const rows = page.rows.filter((row) => "scope" in row);
       const items = rows.slice(0, q.limit);
       snapshot.guards[a.place] = a.revision;
@@ -515,16 +544,18 @@ export class DirectoryReads {
         : { items: [], before: null, ceiling: 0 };
       const proof = await membership();
       if (budget.exhausted) return limited("directory_proof_limited");
+      const currentPage = async () => (await stillCurrent()) && history.since(a.place, key) === since &&
+        this.pages.resolve(tenant, person, gen, q.place!) && eligible("", 1, a.place)[0]?.revision === a.revision;
       if (proof.visibility !== true) {
+        if (proof.visibility === "unknown") return (await currentPage()) ? unavailable() : miss();
         if (proof.visibility === false) {
           history.boundary(a.place, key, Date.now());
           this.pages.revoke(tenant, person, a.place);
         }
         return miss();
       }
-      const currentPage = async () => (await stillCurrent()) && history.since(a.place, key) === since &&
-        this.pages.resolve(tenant, person, gen, q.place!) && eligible("", 1, a.place)[0]?.revision === a.revision;
       if (!(await currentPage())) return miss();
+      this.pages.touch(tenant, person, gen, q.place!);
       const senders = data.items.flatMap(row => row.sender ? [row.sender] : []);
       const names = memberNames(proof.members ?? [], senders, tenant, a.realm);
       const admitted = history.start(a.place, key, Date.now());
@@ -624,7 +655,20 @@ export class DirectoryReads {
         if (trackGroupHistory && proof.visibility === false && chat?.realm === a.realm)
           this.index.groupHistory().boundary(a.place, entryKey(chat), Date.now());
       }
-      if (!allowed && handle) return miss();
+      if (!allowed && handle) {
+        const currentSource =
+          !handle.child ||
+          (a.channel === "feishu_group" &&
+            this.index
+              .sources(tenant, parseScope(a.owner).id, a.realm, snapshot.at)
+              .some((s) => s.version === handle.child));
+        return live?.revision === a.revision &&
+          proof.visibility === "unknown" &&
+          Boolean(this.pages.resolve(tenant, person, gen, q.place!)) &&
+          currentSource
+          ? unavailable()
+          : miss();
+      }
       if (
         live?.revision === a.revision &&
         q.place === null &&
@@ -649,6 +693,7 @@ export class DirectoryReads {
           name: repo ?? proof.name,
         });
         if (q.place !== null) {
+          this.pages.touch(tenant, person, gen, q.place);
           scopedPlace = placeFor(q.place, source?.repo);
           if (groupMessages && q.route === "bindings" && scopedPlace.channel === "feishu_group" && chat?.realm === a.realm)
             scopedPlace.groupMessages = true;
