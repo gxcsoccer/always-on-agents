@@ -134,16 +134,31 @@ export const feishuConnector: Connector = {
       if (method === "DELETE") await grant.drop(who);
       return json(await grant.status());
     }
-    if (path[0] !== "tenants" || path[2] !== "feishu-apps" || method !== "POST") return undefined;
+    // Removing a tenant's chat app that holds nothing live, so that another can be registered in its place.
+    if (path[0] === "tenants" && path[2] === "feishu-apps" && path[3] && path.length === 4 && method === "DELETE") {
+      const result = await registry(env).removeFeishuApp(path[1], path[3]);
+      if (result.removed) return json({ ok: true });
+      if (result.why === "unknown") return json({ error: "no such app for this tenant" }, 404);
+      const why = {
+        long_connection: "the app is reached over a long connection: register it as a webhook app first",
+        listening: "listening is on, or not yet cleared, in a chat of this app: turn it off first (POST /v1/admin/feishu-apps/:app/ambient {\"allowed\":false})",
+        linked: "people are linked through this app: it cannot be removed",
+      }[result.why];
+      return json({ error: why, reason: result.why }, 409);
+    }
+    if (path[0] !== "tenants" || path[2] !== "feishu-apps" || path.length !== 3 || method !== "POST") return undefined;
     const app = await body();
-    await registry(env).setFeishuApp(path[1], {
+    // One chat app per tenant: account linking needs to know which bot a person is reached through.
+    // Replacing an app means removing the old registration first.
+    const written = await registry(env).setFeishuApp(path[1], {
       app_id: String(app.app_id ?? ""),
       app_secret: String(app.app_secret ?? ""),
       encrypt_key: app.encrypt_key ? String(app.encrypt_key) : undefined,
       verification_token: app.verification_token ? String(app.verification_token) : undefined,
       bot_open_id: app.bot_open_id ? String(app.bot_open_id) : undefined,
       transport: app.transport === undefined ? undefined : app.transport,
-    });
+    }, { only: true });
+    if (!written.ok) return json({ error: `this tenant already has a Feishu app (${written.registered}): remove it first (DELETE /v1/admin/tenants/${path[1]}/feishu-apps/${written.registered})` }, 409);
     // Over the long connection there is nothing for Feishu to call; we connect to it instead.
     if (app.transport === "long_connection") {
       return json({ ok: true, transport: "long_connection", link: await env.FEISHU_LINKS.getByName(String(app.app_id)).ensure(String(app.app_id), true, env.VERSION) });
