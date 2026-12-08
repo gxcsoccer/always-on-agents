@@ -4,7 +4,6 @@
   --aoa-canvas: #F3F3F1;
   --aoa-panel: #FCFCFB;
   --aoa-sidebar: rgb(247 247 245 / 88%);
-  --aoa-sidebar-solid: #F7F7F5;
   --aoa-hover: #F1F0EF;
   --aoa-selected: #E9E8E6;
   --aoa-line: #DAD9D6;
@@ -128,7 +127,6 @@
     --aoa-canvas: #131519;
     --aoa-panel: #18191B;
     --aoa-sidebar: rgb(22 23 26 / 88%);
-    --aoa-sidebar-solid: #16171A;
     --aoa-hover: #212225;
     --aoa-selected: #272A2D;
     --aoa-line: #2E3135;
@@ -161,7 +159,6 @@
     --aoa-canvas: #131519;
     --aoa-panel: #18191B;
     --aoa-sidebar: rgb(22 23 26 / 88%);
-    --aoa-sidebar-solid: #16171A;
     --aoa-hover: #212225;
     --aoa-selected: #272A2D;
     --aoa-line: #2E3135;
