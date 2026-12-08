@@ -6,7 +6,9 @@ const firstLine = (value) => String(value ?? "").split(/\r?\n/, 1)[0].slice(0, 4
 
 const mode = process.env.CONNECTOR_DECLARATIONS;
 const declarations = mode ? "CONNECTOR_DECLARATIONS=" + quote(mode) + " " : "";
-const prefix = declarations + (process.env.TEAM_WORKFLOWS ? "TEAM_WORKFLOWS=" + quote(process.env.TEAM_WORKFLOWS) + " " : "");
+const workflows = process.env.TEAM_WORKFLOWS ? "TEAM_WORKFLOWS=" + quote(process.env.TEAM_WORKFLOWS) + " " : "";
+const outcomes = process.env.RUN_OUTCOMES ? "RUN_OUTCOMES=" + quote(process.env.RUN_OUTCOMES) + " " : "";
+const prefix = declarations + workflows + outcomes;
 const reproduceFile = file => prefix + "pnpm exec vitest run " + quote(file.relativeModuleId);
 
 export default class TestSummary {
@@ -44,7 +46,7 @@ export default class TestSummary {
         for (const error of suite.errors()) add(suite.fullName || file.relativeModuleId, error, command);
       }
     }
-    for (const error of unhandledErrors) add("Unhandled error", error, prefix + "pnpm test");
+    for (const error of unhandledErrors) add("Unhandled error", error, prefix + "pnpm test:workers");
 
     if (!failures) return;
     const blocks = entries.map((entry) => entry.split("\n").map((line) => "    " + line).join("\n"));

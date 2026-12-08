@@ -4,26 +4,59 @@ on:
   push:
     branches: [main, github-integration]
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  # Cancel superseded PR runs and superseded pushes on non-main branches (e.g. github-integration)
+  # so runners focus on the latest tip. Keep main and manual workflow_dispatch runs queued.
+  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('{0}-{1}', github.event_name, github.ref) }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.event_name != 'workflow_dispatch' }}
 
 # A PR run checks GitHub's synthetic merge. Its first parent is the exact
 # integration snapshot in that checkout, even if the PR event payload is older.
 env:
-  AOA_STYLE_BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event.before }}
+  AOA_STYLE_BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || (github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000' && github.event.before || 'HEAD') }}
 
 permissions:
   contents: read
 
 jobs:
-  check:
+  changes:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 5
+    outputs:
+      run_static: ${{ steps.classify.outputs.run_static }}
+      run_workers: ${{ steps.classify.outputs.run_workers }}
+      full_matrix: ${{ steps.classify.outputs.full_matrix }}
+      matrix: ${{ steps.classify.outputs.matrix }}
+      reason: ${{ steps.classify.outputs.reason }}
     steps:
       - uses: actions/checkout@v4
         with:
+          # Depth 2 on pull_request fetches both parents of GitHub's synthetic merge commit
+          # so `git diff HEAD^1 HEAD` works without cloning full history.
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Classify changed paths and CI matrix
+        id: classify
+        env:
+          PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+        run: node .github/ci/classify-changes.mjs
+
+  static-and-console:
+    needs: changes
+    if: needs.changes.outputs.run_static == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # check:styles compares apps/console/src against AOA_STYLE_BASE (merge-base).
           fetch-depth: 0
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
-        id: node
         with:
           node-version: 22
           cache: pnpm
@@ -33,27 +66,43 @@ jobs:
       - run: pnpm console:build
       # brand/spec/moon.css and design/nsh-theme.json are generated from design/tokens.json
       - run: node design/build-tokens.mjs --check
+      - run: pnpm --filter @aoa/console test
 
-      - name: Restore the previous test cache for observation
+  check:
+    needs: changes
+    if: needs.changes.outputs.run_workers == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        id: node
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+
+      - name: Restore the previous Workers test cache for observation
         id: restore
         continue-on-error: true
         uses: actions/cache/restore@v4
         with:
           path: node_modules/.vite/task-cache
-          key: vp-test-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.node.outputs.node-version }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: vp-workers-test-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.node.outputs.node-version }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            vp-test-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.node.outputs.node-version }}-
+            vp-workers-test-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.node.outputs.node-version }}-
 
-      - name: Predict whether the full suite would hit
+      - name: Predict whether the Workers suite would hit
         id: probe
         timeout-minutes: 2
         continue-on-error: true
         run: |
-          pnpm --silent tasks --dry-run --json ci-test > "$RUNNER_TEMP/vp-plan.json"
-          status=$(jq -er '.plan["ci-test"].steps | select(length == 1) | .[0].cache.status | strings' "$RUNNER_TEMP/vp-plan.json")
+          pnpm --silent tasks --dry-run --json workers-test > "$RUNNER_TEMP/vp-plan.json"
+          status=$(jq -er '.plan["workers-test"].steps | select(length == 1) | .[0].cache.status | strings' "$RUNNER_TEMP/vp-plan.json")
           echo "status=$status" >> "$GITHUB_OUTPUT"
 
-      - name: Run pnpm test
+      - name: Run pnpm test:workers
         id: suite
         env:
           CACHE_STATUS: ${{ steps.probe.outputs.status }}
@@ -63,15 +112,15 @@ jobs:
           echo "Predicted test cache status: ${CACHE_STATUS:-unavailable}" | tee -a "$GITHUB_STEP_SUMMARY"
           code=0
           if [[ -z "$CACHE_STATUS" || "$CACHE_STATUS" == hit ]]; then
-            pnpm test || code=$?
+            pnpm test:workers || code=$?
           else
             # Seed a fresh entry. Even if the plan was stale, this run must execute Vitest.
             if [[ -d node_modules/.vite/task-cache ]]; then
               mv node_modules/.vite/task-cache "$RUNNER_TEMP/previous-vp-test-cache"
             fi
-            pnpm tasks ci-test || code=$?
+            pnpm tasks workers-test || code=$?
           fi
-          echo "Full test command on \`$GITHUB_SHA\` exited with \`$code\`. Elapsed: ${SECONDS}s. Re-run with \`pnpm test\`." | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "Workers test command on \`$GITHUB_SHA\` exited with \`$code\`. Elapsed: ${SECONDS}s. Re-run with \`pnpm test:workers\`." | tee -a "$GITHUB_STEP_SUMMARY"
           exit "$code"
 
       - name: Save the freshly tested result for future observations
@@ -84,63 +133,31 @@ jobs:
 
   connector-declarations:
     name: check (${{ matrix.job || matrix.declarations }})
+    needs: changes
+    if: needs.changes.outputs.run_workers == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
       fail-fast: false
-      matrix:
-        # Each job matches a switch combination a deployment may run. The rollout stages in
-        # docs/deploy/connector-workflow-rollout.md map as follows:
-        #   stage 1 (compare)             github-*-shadow jobs
-        #   stage 2 (serve reads)         github-read
-        #   stage 3a (serve writes)       github-read,github-write
-        #   stage 3b/LIVE                 github-read,github-write,github-triggers
-        #   stage 4, #407 round 0         team-workflows-live (LIVE + shadow)
-        #   #407 round 1                  run-outcomes-shadow (LIVE + shadow + record)
-        #   (workflows shadow alone)      team-workflows
-        #   stage 5 (dispatch)            team-workflows-dispatch
-        #   stage 6 (dispatch + record)   run-outcomes
-        # A combination needs its own job here before a deployment turns it on (CONTRIBUTING.md).
-        include:
-          - declarations: github-read
-          - declarations: github-read-shadow
-          - declarations: github-write-shadow
-          - declarations: github-read,github-write
-          - declarations: github-triggers-shadow
-          - declarations: github-triggers
-          - declarations: github-read,github-write,github-triggers
-          - job: team-workflows
-            workflows: shadow
-          - job: team-workflows-live
-            declarations: github-read,github-write,github-triggers
-            workflows: shadow
-          - job: team-workflows-dispatch
-            declarations: github-read,github-write,github-triggers
-            workflows: dispatch
-          - job: run-outcomes-shadow
-            declarations: github-read,github-write,github-triggers
-            workflows: shadow
-            outcomes: record
-          - job: run-outcomes
-            declarations: github-read,github-write,github-triggers
-            workflows: dispatch
-            outcomes: record
+      # Switch combinations are defined in .github/ci/classify-changes.mjs (MATRIX_COMBINATIONS).
+      # Ordinary Workers PRs run the 2 core rollout combinations (run-outcomes-shadow, run-outcomes)
+      # alongside the default-off `check` job; pushes to main/github-integration, workflow_dispatch,
+      # PR label `full-matrix`, and PRs touching flag/rollout/CI wiring run all 12 combinations.
+      matrix: ${{ fromJSON(needs.changes.outputs.matrix) }}
     env:
       CONNECTOR_DECLARATIONS: ${{ matrix.declarations }}
       TEAM_WORKFLOWS: ${{ matrix.workflows }}
       RUN_OUTCOMES: ${{ matrix.outcomes }}
     steps:
       - name: Record the local reproduction command
-        run: echo "Re-run with \`${CONNECTOR_DECLARATIONS:+CONNECTOR_DECLARATIONS=$CONNECTOR_DECLARATIONS }${TEAM_WORKFLOWS:+TEAM_WORKFLOWS=$TEAM_WORKFLOWS }${RUN_OUTCOMES:+RUN_OUTCOMES=$RUN_OUTCOMES }pnpm check\`." >> "$GITHUB_STEP_SUMMARY"
+        run: echo "Re-run with \`${CONNECTOR_DECLARATIONS:+CONNECTOR_DECLARATIONS=$CONNECTOR_DECLARATIONS }${TEAM_WORKFLOWS:+TEAM_WORKFLOWS=$TEAM_WORKFLOWS }${RUN_OUTCOMES:+RUN_OUTCOMES=$RUN_OUTCOMES }pnpm test:workers\`." >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - run: pnpm check
+      - run: pnpm test:workers
         env:
           TMPDIR: /dev/shm
