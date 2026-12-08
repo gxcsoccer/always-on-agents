@@ -1,6 +1,12 @@
 import { directoryLimits, type DirectoryPilot } from "./channel-directory-config";
 import type { MembershipBudget } from "./connectors/feishu-api";
 
+/** Overridable in tests so directory quota pacing exercises the rolling second without wall-clock sleeps. */
+export const directoryBudgetClock = {
+  now: () => Date.now(),
+  wait: (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)),
+};
+
 /** All workers and tabs share the tenant registry. Reservation and timestamp insertion are synchronous. */
 export class DirectoryQuota {
   constructor(private sql: SqlStorage) {
@@ -8,7 +14,7 @@ export class DirectoryQuota {
       CREATE INDEX IF NOT EXISTS directory_quota_window ON directory_quota(tenant,kind,at);`);
   }
 
-  start(tenant: string, seat: string, now = Date.now()) {
+  start(tenant: string, seat: string, now = directoryBudgetClock.now()) {
     this.sql.exec("DELETE FROM directory_quota WHERE tenant=? AND at<=?", tenant, now - 60_000);
     const row = this.sql
       .exec<{ minute: number; burst: number }>(
@@ -28,7 +34,7 @@ export class DirectoryQuota {
   physical(
     tenant: string,
     seat: string,
-    now = Date.now(),
+    now = directoryBudgetClock.now(),
     caps: Pick<DirectoryPilot, "callsPerMinute" | "callsPerSecond"> = {},
   ): "deny" | number {
     // The tenant aggregate is conservative even when it has more than one Feishu app.
@@ -73,7 +79,7 @@ export class PageCallBudget {
 
   tryOptionalRead(): boolean {
     if (this.exhausted || this.readCalls + Number(this.includingToken && this.tokenReserved) >= this.maxReads) return false;
-    if (this.quota.physical(this.tenant, this.seat, Date.now(), this.caps) !== 0) return false;
+    if (this.quota.physical(this.tenant, this.seat, directoryBudgetClock.now(), this.caps) !== 0) return false;
     this.readCalls++;
     return true;
   }
@@ -106,13 +112,13 @@ export class PageCallBudget {
         if (kind === "token") this.tokenReserved = true;
         else this.readCalls++;
         for (;;) {
-          const wait = this.quota.physical(this.tenant, this.seat, Date.now(), this.caps);
+          const wait = this.quota.physical(this.tenant, this.seat, directoryBudgetClock.now(), this.caps);
           if (wait === "deny" || this.exhausted) {
             this.exhausted = true;
             throw Error("Directory call budget");
           }
           if (wait === 0) return;
-          await new Promise((resolve) => setTimeout(resolve, wait));
+          await directoryBudgetClock.wait(wait);
         }
       },
     };
