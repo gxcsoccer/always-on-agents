@@ -601,7 +601,7 @@ a.template-record:hover {
   color: var(--aoa-secondary);
 }
 .trace-fold,
-.trace-call-head {
+.trace-call-head:not(:last-child) {
   border-bottom: 1px solid var(--aoa-line);
 }
 .trace-call + .trace-call {

@@ -212,3 +212,45 @@ it("keeps a failed send step with summary visible in partial runs and aligns mul
     vi.unstubAllGlobals();
   }
 });
+
+it("does not duplicate the reply row when a localized receipt step accompanies a delivery receipt", async () => {
+  const host = document.createElement("main");
+  host.getBoundingClientRect = () => new DOMRect(0, 0, 1200, 800);
+  document.body.append(host);
+  const root = createRoot(host);
+  const start = 1796505600000;
+  const run = { turn_id: "localized-receipt", scope: "web" };
+  const panel = {
+    ...run,
+    outcome: "delivered",
+    reason_code: "channel_accepted",
+    requested_by: { label: "你", ref: "self" },
+    origin: { kind: "chat" },
+    repository: null,
+    started_at: start,
+    ended_at: start + 9000,
+    steps: [
+      { title: "receive", stage: "inbound", state: "done", duration_ms: 0, detail_hidden: true, summary: null, evidence: [], started_at: start, ended_at: start, trace_id: "t", span_id: "s1" },
+      { title: "思考", stage: "assistant", state: "done", duration_ms: 3000, detail_hidden: false, summary: "接着：发出回复", evidence: [], started_at: start + 1000, ended_at: start + 4000, trace_id: "t", span_id: "s2" },
+      { title: "发出回复", stage: "receipt", state: "done", duration_ms: 0, detail_hidden: false, summary: "渠道已接收", evidence: [], started_at: start + 9000, ended_at: start + 9000, trace_id: "t", span_id: "s3" },
+    ],
+    not_reached: [],
+    deliveries: [{ outbound_ref: "11", receipt: { channel: "web", state: "accepted", at: start + 9000 }, attempts: [] }],
+    can: { stop: false },
+    root_trace_id: "t",
+  };
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("matchMedia", () => ({ matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn() }));
+  vi.stubGlobal("fetch", async () => Response.json(panel));
+  try {
+    await act(async () => root.render(<RunDetails agent="acme" target={run} works={[]} close={vi.fn()} onExpired={vi.fn()} now={start + 10000} />));
+    const rows = Array.from(host.querySelectorAll(".detail-records .template-record"), el => el.textContent ?? "");
+    expect(rows).toHaveLength(3);
+    expect(rows.filter(text => text.startsWith("发出回复"))).toHaveLength(1);
+    expect(rows[2]).toContain("网页 · 渠道已接收");
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
+});

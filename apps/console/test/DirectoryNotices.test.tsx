@@ -44,3 +44,26 @@ it.each([
   expect(main).not.toBeNull();
   expect(main.textContent?.includes(LINE)).toBe(shown);
 });
+
+it.each([
+  [true, "还没找到可查看的仓库，可以继续查找。", false],
+  [false, "这里还没有可查看的仓库。", true],
+] as const)("distinguishes an unfinished empty GitHub directory scan from a finished empty one (canContinue=%s)", async (canContinue, expected, claimsNone) => {
+  vi.stubGlobal("fetch", async (input: string) => {
+    const url = new URL(input, "http://fixture.invalid");
+    if (url.pathname.endsWith("/session")) return Response.json({ email: "owner@example.invalid", agents: [agent] });
+    if (url.pathname.endsWith("/places")) {
+      if (url.searchParams.get("view") === "recent") return Response.json({ channels: [], notices: ["large_groups_omitted"] });
+      return Response.json({ items: [], canContinue, notices: ["large_groups_omitted"] });
+    }
+    return Response.json({ items: [], works: [], channels: [] });
+  });
+  vi.spyOn(crypto.subtle, "digest").mockResolvedValue(new ArrayBuffer(32));
+  history.replaceState(null, "", "/a/acme?places=1&channel=github");
+  await act(() => root.render(<App />));
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+  const text = host.querySelector("main")?.textContent ?? "";
+  expect(text).toContain(expected);
+  expect(text.includes("这里还没有可查看的仓库。")).toBe(claimsNone);
+  expect(text.includes("继续查找")).toBe(canContinue);
+});

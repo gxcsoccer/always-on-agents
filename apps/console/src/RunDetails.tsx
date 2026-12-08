@@ -140,7 +140,7 @@ export function RunDetails({
   const steps = visible?.steps.filter(
     step =>
       step.title !== "receive" &&
-      (step.title !== "send" ||
+      ((step.stage !== "receipt" && step.title !== "send") ||
         (step.state === "problem" && !step.detail_hidden && Boolean(step.summary))) &&
       (step.title !== "process work" ||
         step.state !== "done" ||
