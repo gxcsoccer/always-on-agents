@@ -37,7 +37,7 @@ import type { WorkSummary } from "../work";
 import { DirectoryNotice, DirectoryScope, type DirectoryRead } from "../PlaceDirectory";
 
 /** The sidebar row that leads an unlinked viewer to account linking. One place, so its wording changes in one line. */
-export const linkPromptLabel = (channel: string) => `关联${channel}账号后显示你的私聊 ›`;
+export const linkPromptLabel = (channel: string) => `关联个人${channel}账号 ›`;
 
 const ignoreExpiry = () => {};
 
