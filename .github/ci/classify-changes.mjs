@@ -126,6 +126,7 @@ export const FULL_MATRIX_EXACT_FILES = new Set([
   "wrangler.jsonc",
   "test/entry.ts",
   "test/setup.ts",
+  "test/setup-unit.ts",
   "test/wrangler.jsonc",
   "src/env.ts",
   "src/run-panel.ts",

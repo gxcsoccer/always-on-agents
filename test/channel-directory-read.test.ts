@@ -15,7 +15,7 @@ import { BrainStore } from "../src/brain/store";
 import { Registry } from "../src/registry";
 import { projectBindings } from "../src/brain/directory-bindings";
 import { ChannelDirectoryIndex, entryKey, originKey, type DirectoryOrigin } from "../src/channel-directory-index";
-import { DirectoryQuota, PageCallBudget } from "../src/channel-directory-budget";
+import { DirectoryQuota, PageCallBudget, directoryBudgetClock } from "../src/channel-directory-budget";
 import { personInChat, chatFactsFor } from "../src/connectors/feishu-api";
 import { directoryFixtures } from "./fixtures/channel-directory";
 import { APP, setupGithubWorld, someone } from "./github-world";
@@ -36,7 +36,7 @@ const member = { issuer: "feishu", realm, subject: "ou_one" },
 const reg = env.REGISTRY.getByName("global");
 async function exhaustViewerStarts(agent: string, seat: string) {
   await runInDurableObject(reg, (_i, state) => {
-    const quota = new DirectoryQuota(state.storage.sql), now = Date.now();
+    const quota = new DirectoryQuota(state.storage.sql), now = directoryBudgetClock.now();
     state.storage.sql.exec("DELETE FROM directory_quota WHERE tenant=? AND seat=? AND kind='start'", agent, seat);
     for (let i = 0; i < 20; i++) expect(quota.start(agent, seat, now - 20_000 + i * 1000)).toBe(true);
   });
@@ -107,7 +107,15 @@ const members = (size: number) =>
     has_more: size > 100,
     page_token: size > 100 ? "next" : "",
   });
+const realBudgetClock = { now: directoryBudgetClock.now, wait: directoryBudgetClock.wait };
+let budgetClockOffset = 0;
 beforeEach(async () => {
+  // Keep every SQL quota check active while advancing the rolling-second wait virtually instead of sleeping 1s per burst.
+  budgetClockOffset = 0;
+  directoryBudgetClock.now = () => Date.now() + budgetClockOffset;
+  directoryBudgetClock.wait = async (ms) => {
+    budgetClockOffset += ms;
+  };
   await runInDurableObject(reg, (_i, s) => {
     // Workers in this test file share one registry. Clear just this pilot's previous fixtures.
     const db = s.storage.sql;
@@ -135,7 +143,11 @@ beforeEach(async () => {
   await reg.setFeishuApp(tenant, { app_id: app, app_secret: "fixture", transport: "long_connection" });
   await reg.saveFeishuToken(app, "token", Date.now() + 3_600_000);
 });
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  directoryBudgetClock.now = realBudgetClock.now;
+  directoryBudgetClock.wait = realBudgetClock.wait;
+  vi.unstubAllGlobals();
+});
 
 async function directoryWebSession(linked: boolean, agent = tenant) {
   const hash = await digest(token);
@@ -1601,12 +1613,24 @@ it("allows twenty starts per rolling minute and six per second independently for
 });
 
 it("paces a shared rolling second and reports Retry-After on provider throttling", async () => {
-  await runInDurableObject(reg, (_i, s) => {
+  const waits: number[] = [];
+  const previousWait = directoryBudgetClock.wait;
+  directoryBudgetClock.wait = async (ms) => {
+    waits.push(ms);
+    await previousWait(ms);
+  };
+  await runInDurableObject(reg, async (_i, s) => {
     const q = new DirectoryQuota(s.storage.sql);
     for (let i = 0; i < 5; i++) expect(q.physical("other", i % 2 ? "a" : "b", 1000)).toBe(0);
     expect(q.physical("other", "b", 1000)).toBe(1000);
     for (let i = 0; i < 48; i++) expect(q.physical("minute", "a", Math.floor(i / 5) * 1000)).toBe(0);
     expect(q.physical("minute", "a", 10000)).toBe("deny");
+    const budget = new PageCallBudget(q, "paced", "a", {}, 6);
+    const proof = budget.group();
+    for (let i = 0; i < 6; i++) await proof.reserve("read");
+    expect(waits).toHaveLength(1);
+    expect(waits[0]).toBeGreaterThan(0);
+    expect(waits[0]).toBeLessThanOrEqual(1000);
   });
   await seen("oc_limited");
   provider(() => Response.json({ code: 999 }, { status: 429 }));
