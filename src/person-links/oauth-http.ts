@@ -21,8 +21,9 @@ const headers = {
 };
 const accountPage = (tenant: string) => "/a/" + encodeURIComponent(tenant) + "/settings/account";
 
-export function oauthResult(result: { ok: boolean; error?: keyof typeof refusalText }, tenant: string) {
+export function oauthResult(result: { ok: boolean; error?: keyof typeof refusalText; why?: string }, tenant: string) {
   const error = result.error;
+  if (error && typeof result.why === "string") console.log(JSON.stringify({ identity_link_not_ready: result.why }));
   return Response.json(
     error ? { error, message: refusalText[error], restart_url: accountPage(tenant) } : result,
     {

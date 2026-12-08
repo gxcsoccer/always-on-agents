@@ -20,6 +20,12 @@ export const refusalText = {
 } as const;
 type Reason = keyof typeof refusalText;
 const refuse = (error: Reason) => ({ ok: false as const, error });
+/** Which readiness check failed, as a fixed word: no ids, names or secrets, so operators can tell the causes apart. */
+const notReady = (why: string) => {
+  console.log(JSON.stringify({ identity_link_not_ready: why }));
+  // Carried back to the Worker, which logs it where request logs are visible; error responses never include it.
+  return { ...refuse("not_ready"), why };
+};
 type App = { app_id: string; app_secret: string };
 type Proof = {
   generation: number;
@@ -109,9 +115,10 @@ export class IdentityOAuth {
   }
   async start(tenant: string, session: string, installation?: string) {
     const redirect = redirectUri(this.env);
-    if (!redirect || !this.live(tenant)) return refuse("not_ready");
+    if (!redirect) return notReady("no_redirect");
+    if (!this.live(tenant)) return notReady("switched_off");
     const owner = this.links.webUser(tenant, session);
-    if (!owner) return refuse("not_ready");
+    if (!owner) return notReady("no_web_member");
     if (!this.links.oauthRate("start", session, tenant)) return refuse("limited");
     const apps = this.sql
       .exec<{ app_id: string }>(
@@ -121,19 +128,20 @@ export class IdentityOAuth {
         installation ?? null,
       )
       .toArray();
-    if (apps.length !== 1) return refuse("not_ready");
+    if (apps.length !== 1) return notReady(apps.length ? "several_apps" : "no_app");
     const app = apps[0].app_id;
     const org = pinnedOrganization(this.sql, tenant, app);
-    if (!org) return refuse("not_ready");
+    if (!org) return notReady(org === "" ? "organization_conflict" : "organization_unknown");
     // Retiring an old generation also invalidates attempts. Do it before issuing the new one.
     this.links.retireUnrenewableOAuth(tenant, owner.person);
     try {
       await IdentityTokenKeys.load(this.env);
     } catch {
-      return refuse("not_ready");
+      return notReady("keys_unavailable");
     }
     const attempt = await this.attempts.start(tenant, session, { app, org });
-    if (!attempt || pinnedOrganization(this.sql, tenant, app) !== org) return refuse("not_ready");
+    if (!attempt) return notReady("attempt_refused");
+    if (pinnedOrganization(this.sql, tenant, app) !== org) return notReady("organization_changed");
     this.prepare();
     const params = new URLSearchParams({
       response_type: "code",
