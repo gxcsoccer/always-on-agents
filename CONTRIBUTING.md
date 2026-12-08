@@ -8,22 +8,30 @@ Thank you for considering a contribution. This project is small and its most imp
 
 ```bash
 pnpm install
-pnpm check        # typecheck, then the whole suite
+pnpm check          # styles, typecheck, then console + Workers suites
+pnpm check:console  # fast path for console/design-only changes
 ```
 
 The suite runs inside the Workers runtime with the model and the sandbox container replaced by stand-ins, so it needs no Docker, keys or network. To run the agent locally you also need a Docker-compatible runtime and a model API key; see the [README](README.md).
 
 ### Optional local test cache
 
-With Node 22 (22.18+), 24 (24.11+), or 26 and newer, `pnpm tasks ci-test` runs the Workers suite and caches successful results. The first invocation downloads the pinned Vite+ task runner. Use `pnpm --silent tasks --dry-run --json ci-test` to inspect the cache decision, or `pnpm test` for a fresh run. Type checking remains part of `pnpm check`.
+With Node 22 (22.18+), 24 (24.11+), or 26 and newer, `pnpm tasks workers-test`, `pnpm tasks console-test`, and `pnpm tasks ci-test` run the Workers, console, or combined test suites and cache successful results. The first invocation downloads the pinned Vite+ task runner. Use `pnpm --silent tasks --dry-run --json workers-test` (or `console-test` / `ci-test`) to inspect the cache decision, or `pnpm test:workers` / `pnpm test` for a fresh run. `workers-test` ignores console-only UI and design edits except the modules imported at runtime by root `src/` or `test/`, and keys on `CONNECTOR_DECLARATIONS`, `TEAM_WORKFLOWS`, and `RUN_OUTCOMES`. Type checking remains part of `pnpm check` and `pnpm check:console`.
 
-GitHub Actions records the predicted cache status in the check job summary and executes the full suite each time. Failed cases include a local reproduction command. The restore and save steps show the cost of transporting the cache.
+### CI tiers and rollout combinations
 
-CI also runs the full suite with `github-read`, `github-read-shadow`, `github-write-shadow`, `github-read,github-write`, `github-triggers-shadow`, `github-triggers` and `github-read,github-write,github-triggers`. Each job fails on an unexpected connector shadow mismatch. To reproduce a job, use its exact binding, for example `CONNECTOR_DECLARATIONS=github-read,github-write pnpm check`.
+GitHub Actions cancels superseded PR runs and superseded pushes on non-`main` branches (`concurrency`), while keeping `main` and manual `workflow_dispatch` runs queued. A fast `changes` job classifies each run (`.github/ci/classify-changes.mjs`):
 
-A deployment may only turn on a combination of `CONNECTOR_DECLARATIONS`, `TEAM_WORKFLOWS` and `RUN_OUTCOMES` that has its own CI job. Each switch can pass on its own and still fail in combination with the others. If a rollout needs a combination that CI doesn't run, add the job to `.github/workflows/ci.yml` first, and say which deployed combination it matches.
+- **Docs-only PRs** skip both `static-and-console` and Workers suites.
+- **Console/design-only PRs** (not touching console modules imported at runtime by root `src/` or `test/`) run `static-and-console` only and skip Workers suites.
+- **Ordinary Workers PRs** run `static-and-console` once, the default-off `check` Workers job, and the two core rollout combinations (`run-outcomes-shadow` and `run-outcomes`).
+- **Full matrix runs** — every push to `github-integration` or `main`, manual `workflow_dispatch`, PRs labeled `full-matrix`, and PRs touching flag, rollout, workflow, or CI wiring — run `static-and-console`, default-off `check`, and all 12 switch combinations defined in `MATRIX_COMBINATIONS` in `.github/ci/classify-changes.mjs`.
 
-A pull request's checks only cover the base it was built on. Pushes to the integration branch run CI too. After merging pull requests there, wait for the run on the new tip to complete green before the next merge. Otherwise, before merging, confirm that the pull request's base is the current tip. A deploy candidate is always a tip whose run on that exact commit has completed green, verified through the API.
+The `check` job records the predicted `workers-test` cache status in its summary and executes the Workers suite fresh each time. Failed cases include a local reproduction command with the exact flags, for example `CONNECTOR_DECLARATIONS=github-read,github-write pnpm test:workers` (or `pnpm check` to include styles and typecheck). Each connector job fails on an unexpected shadow mismatch.
+
+A deployment may only turn on a combination of `CONNECTOR_DECLARATIONS`, `TEAM_WORKFLOWS` and `RUN_OUTCOMES` that has its own CI job. Each switch can pass on its own and still fail in combination with the others. If a rollout needs a combination that CI doesn't run, add it to `MATRIX_COMBINATIONS` in `.github/ci/classify-changes.mjs` first, and say which deployed combination it matches.
+
+A pull request's checks only cover the base it was built on. Pushes to the integration branch run the full CI matrix too. After merging pull requests there, wait for the run on the new tip to complete green before the next merge. Otherwise, before merging, confirm that the pull request's base is the current tip. A deploy candidate is always a tip whose full-matrix run on that exact commit has completed green, verified through the API.
 
 ### Timing Workers tests
 
@@ -47,7 +55,7 @@ The drill boots the old Worker, the candidate and the old Worker again over the 
 
 ## Before you open a pull request
 
-- `pnpm check` passes, and exits with status 0. A run in which every test passes can still fail (an unhandled error does that); look at the exit status, not only the count.
+- `pnpm check` passes and exits with status 0 (or `pnpm check:console` for console/design-only changes that do not touch modules imported by root `test/`). A run in which every test passes can still fail (an unhandled error does that); look at the exit status, not only the count.
 - New behaviour has a test. For anything that decides whether an action is allowed, test the refusals as well as the approvals.
 - The documentation says what the code now does. English and Chinese versions are kept side by side (`*.md` and `*.zh-CN.md`); please update both, or say in the pull request which one you could not.
 
@@ -70,7 +78,7 @@ Tests replace the network. Some faults have appeared only on a deployment, for e
 
 ## Console interaction changes
 
-Run `pnpm console:verify-controls` with Ego Lite and its Chromium browser available locally. The check builds the console, serves a local sample workspace and exercises control states in light and dark themes at desktop and phone widths. The headless Workers CI runner does not install Ego Lite. Record the commit, command and exit status in the PR alongside `pnpm check`. Use the sample workspace for screenshots.
+Run `pnpm console:verify-controls` with Ego Lite and its Chromium browser available locally. The check builds the console, serves a local sample workspace and exercises control states in light and dark themes at desktop and phone widths. The headless Workers CI runner does not install Ego Lite. Record the commit, command and exit status in the PR alongside `pnpm check:console` (or `pnpm check`). Use the sample workspace for screenshots.
 
 ## Reporting bugs and proposing changes
 
