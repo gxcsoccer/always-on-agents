@@ -502,7 +502,7 @@ blockquote {
   inset: 0 auto 0 0;
   width: min(85vw, var(--aoa-layout-drawer));
   z-index: var(--aoa-z-overlay);
-  background: var(--aoa-sidebar);
+  background: var(--aoa-canvas);
   border-right: 1px solid var(--aoa-line);
 }
 .overlay {
@@ -1324,6 +1324,7 @@ blockquote {
   min-height: 0;
   width: 100%;
   border: 0;
+  background: var(--aoa-canvas);
 }
 /* Compact header row: workspace switcher hugs its label on the left; sidebar toggle anchors on the right. */
 .aoa-sidebar[data-compact="false"] .aoa-sidebar__head {

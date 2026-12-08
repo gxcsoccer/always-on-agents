@@ -6,6 +6,7 @@ import { workspacePageAgent, matchConsoleRoute } from "../../../src/web/console-
 import { useMissingWorkCapabilities } from "./use-missing-work-capability";
 import { useWorkBadge } from "./use-work-badge";
 import type { Place, PlaceSearch, PlacesPage, RecentPlaces } from "../../../src/channel-directory-types";
+import type { WebIdentityResponse } from "../../../src/person-identity";
 import {
   PlaceView,
   PlaceLoading,
@@ -561,6 +562,12 @@ export function App() {
   const configuration = useWorkFeed<ChannelConfig>(canManage && agent && oauthChannel && inSettings
     ? "agents/" + encodeURIComponent(agent.id) + "/identity/oauth/" + encodeURIComponent(oauthChannel.id) + "/config" : null, refreshIdentity, undefined, false);
   const managedChannel = !configuration.error && configuration.data?.redirect_uri ? oauthChannel : undefined;
+  const ownIdentity = useWorkFeed<WebIdentityResponse>(agent && oauthChannel ? "agents/" + encodeURIComponent(agent.id) + "/identity" : null,
+    refreshIdentity, undefined, false);
+  const ownLink = ownIdentity.data?.link?.state;
+  // Only while starting a link would work: when it cannot be configured from here, there is nothing to act on in the sidebar.
+  const linkChannel = oauthChannel && ownIdentity.data?.linking === "available" && ownIdentity.data.oauth !== "not_configured" &&
+    (ownLink === "none" || ownLink === "pending" || ownLink === "suspended") ? oauthChannel : undefined;
   useEffect(() => {
     if (viewer && !invite && path === "/" && viewer.agents.length) {
       const last = viewer.agents.find((a) => a.id === localStorage.getItem("aoa.last-agent"));
@@ -650,6 +657,7 @@ export function App() {
       area={area}
       returnAddress={returnToWork(history.state?.settingsOrigin, viewer.navigationScope, agent?.id)}
       managedChannel={managedChannel}
+      linkChannel={linkChannel}
       membersPage={membersPage}
       key={viewer.email + "/" + base}
       path={placeId ? placePath(base, undefined, placeId) : directoryRoute ? address : path.replace(/\/$/, "")}
@@ -697,7 +705,8 @@ export function App() {
   const validChannel = !!(canManage && oauthChannel && oauthChannel.id === route?.id);
   const channelMissing = channelSettings && (!validChannel || configuration.status === 403 || configuration.status === 404 ||
     (!configuration.error && !!configuration.data && !managedChannel));
-  const pageHasHeading = Boolean(directoryIndex || channelMissing || workflowsPage || githubSettings || authorizations || settingsHome || accountSettings || (membersPage && canManage) || (worksPage && (workId || workList.headline)));
+  const channelReady = Boolean(channelSettings && managedChannel && managedChannel.id === route?.id && configuration.data);
+  const pageHasHeading = Boolean(directoryIndex || channelMissing || channelReady || workflowsPage || githubSettings || authorizations || settingsHome || accountSettings || (membersPage && canManage) || (worksPage && (workId || workList.headline)));
   const directoryHeadline = searchTerm
     ? "查找会话 · " + searchTerm
     : directoryChannel === "github"
@@ -829,11 +838,17 @@ export function App() {
                 )}
                 {!searchTerm && directory.data && !rooms.length && !directory.status && !directory.data.incomplete && (
                   <p className="detail-note">
-                    {directoryChannel === "github"
-                      ? "这里还没有可查看的仓库。"
-                      : directoryChannel === "webhook"
-                        ? "这里还没有可查看的来源。"
-                        : "这里还没有可查看的会话。"}
+                    {directory.data.canContinue
+                      ? directoryChannel === "github"
+                        ? "还没找到可查看的仓库，可以继续查找。"
+                        : directoryChannel === "webhook"
+                          ? "还没找到可查看的来源，可以继续查找。"
+                          : "还没找到可查看的会话，可以继续查找。"
+                      : directoryChannel === "github"
+                        ? "这里还没有可查看的仓库。"
+                        : directoryChannel === "webhook"
+                          ? "这里还没有可查看的来源。"
+                          : "这里还没有可查看的会话。"}
                   </p>
                 )}
                 {rooms.map((room) => (
@@ -877,8 +892,13 @@ export function App() {
               works={works}
             />
           ) : agent && channelSettings ? (
-            <FormPage aria-labelledby="workspace-title" contentClassName="workspace-settings-page">
-              {managedChannel && managedChannel.id === route.id && configuration.data ? <OAuthChannelSettings channel={managedChannel} config={configuration.data} /> :
+            <FormPage
+              aria-labelledby={channelReady ? undefined : "workspace-title"}
+              headline={channelReady ? managedChannel!.display_name : undefined}
+              summary={channelReady ? `查看${managedChannel!.display_name}渠道状态与账号关联配置。` : undefined}
+              contentClassName="workspace-settings-page"
+            >
+              {channelReady ? <OAuthChannelSettings channel={managedChannel!} config={configuration.data!} /> :
                 channelMissing ? <MissingPage workspace={agent.id} /> :
                 configuration.error ? <PanelRow title="现在查不了，请稍后再试。" action={<Button onClick={configuration.refresh}>再查一次</Button>} /> :
                 <p role="status">正在读取渠道设置…</p>}
@@ -962,7 +982,8 @@ export function App() {
               {accountSettings && agent && oauthChannel && !validCallback && <Panel inset title="账号关联"><PanelRow title="这次关联请求已过期。" action={<Button onClick={() => navigate(base + "/settings/account", true)}>重新开始关联</Button>} /></Panel>}
               {accountSettings && agent && oauthChannel && validCallback && <OAuthIdentity
                 key={viewer.email + "/" + agent.id + "/" + (params.get("identity_attempt") ?? "")}
-                channel={oauthChannel} agent={agent.id} onExpired={refreshIdentity} attempt={params.get("identity_attempt")} navigate={navigate} />}
+                channel={oauthChannel} agent={agent.id} onExpired={refreshIdentity} attempt={params.get("identity_attempt")} navigate={navigate}
+                onLinkChanged={ownIdentity.refresh} />}
               {accountSettings && agent && !oauthChannel && (
                 <ChatIdentityPanel
                   configuredChannels={channelNames}

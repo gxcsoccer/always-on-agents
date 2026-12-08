@@ -9,7 +9,8 @@
 .identity-actions { display:flex; align-items:center; flex-wrap:wrap; gap:var(--aoa-space-2); margin-top:var(--aoa-space-4); }
 .identity-time { margin-right:auto; color:var(--aoa-secondary); font:var(--aoa-type-caption); font-variant-numeric:tabular-nums; }
 .aoa .identity-step .run-facts { margin:var(--aoa-space-4) 0; }
-.identity-problem { padding:0 var(--aoa-space-4) var(--aoa-space-3); }
+/* Under the row it concerns, on the settings row's own inset, so the text and any action line up with the row title. */
+.aoa .identity-problem { display:flex; align-items:center; flex-wrap:wrap; gap:var(--aoa-space-2) var(--aoa-space-4); margin:0; padding:0 var(--aoa-space-5) var(--aoa-space-4); }
 
 @media (max-width:450px) {
   .identity-code-row { gap:var(--aoa-space-1); }

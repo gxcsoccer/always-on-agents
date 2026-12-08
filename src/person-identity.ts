@@ -42,7 +42,11 @@ export const chatIssuers = ["feishu"] as const;
 export type ChatIssuer = (typeof chatIssuers)[number];
 
 /** Personal, ID-free response for GET /v1/web/agents/{agent}/identity. Pending expiry is Unix milliseconds. */
-export type WebIdentityResponse = { linking: "unavailable" | "available" } & (
+/**
+ * `oauth: "not_configured"` appears while someone would have to start linking and this deployment cannot complete
+ * a provider sign-in yet (server configuration). It says nothing about which part is missing.
+ */
+export type WebIdentityResponse = { linking: "unavailable" | "available"; oauth?: "not_configured" } & (
   | { link: { state: "none" }; linked_entry_kinds: [] }
   | { link: { state: "temporarily_unconfirmed"; display_name?: string | null; linked_at?: number | null }; linked_entry_kinds: [] }
   | { link: { state: "suspended"; reason: "reconnect_required" }; linked_entry_kinds: [] }

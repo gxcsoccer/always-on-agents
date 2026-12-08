@@ -2120,12 +2120,13 @@ it("GET /v1/web/agents/{agent}/identity reports unavailable, none, pending, then
   });
   const { web, dm, base, issue, tenant } = await setupLink("identity-acceptance");
   try {
+    // This fixture links by code in a direct message; a provider sign-in could not finish here, and the report says so.
     expect(await status(tenant, web.cookie)).toEqual({
-      linking: "available", link: { state: "none" }, linked_entry_kinds: [],
+      linking: "available", oauth: "not_configured", link: { state: "none" }, linked_entry_kinds: [],
     });
     const code = await issue(web.cookie);
     expect(await status(tenant, web.cookie)).toEqual({
-      linking: "available", link: { state: "pending", expires_at: code.expires_at }, linked_entry_kinds: [],
+      linking: "available", oauth: "not_configured", link: { state: "pending", expires_at: code.expires_at }, linked_entry_kinds: [],
     });
     await dm("/link " + code.code);
     await runDurableObjectAlarm(registry(env as unknown as Env));
