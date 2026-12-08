@@ -46,7 +46,7 @@ it.each([
 });
 
 it.each([
-  [true, "这一批暂未找到可查看的仓库，可继续查找。", false],
+  [true, "还没找到可查看的仓库，可以继续查找。", false],
   [false, "这里还没有可查看的仓库。", true],
 ] as const)("distinguishes an unfinished empty GitHub directory scan from a finished empty one (canContinue=%s)", async (canContinue, expected, claimsNone) => {
   vi.stubGlobal("fetch", async (input: string) => {

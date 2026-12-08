@@ -29,7 +29,11 @@ const put = (name, value, darkValue) => {
 // colour: the sidebar is translucent so the light field shows through (DESIGN.md §3.1)
 for (const [k, t] of entries(T.color)) {
   const d = t.$extensions?.[DARK];
-  if (k === 'sidebar') put(k, rgba(t.$value, 0.88), d && rgba(d, 0.88));
+  if (k === 'sidebar') {
+    put(k, rgba(t.$value, 0.88), d && rgba(d, 0.88));
+    // the same colour, opaque: for surfaces drawn over content, such as the narrow-screen drawer
+    put('sidebar-solid', hex(t.$value), d && hex(d));
+  }
   else put(k === 'secondary' ? 'secondary' : k, hex(t.$value), d && hex(d));
 }
 put('focus', 'var(--aoa-accent-dot)');

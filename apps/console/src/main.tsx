@@ -832,10 +832,10 @@ export function App() {
                   <p className="detail-note">
                     {directory.data.canContinue
                       ? directoryChannel === "github"
-                        ? "这一批暂未找到可查看的仓库，可继续查找。"
+                        ? "还没找到可查看的仓库，可以继续查找。"
                         : directoryChannel === "webhook"
-                          ? "这一批暂未找到可查看的来源，可继续查找。"
-                          : "这一批暂未找到可查看的会话，可继续查找。"
+                          ? "还没找到可查看的来源，可以继续查找。"
+                          : "还没找到可查看的会话，可以继续查找。"
                       : directoryChannel === "github"
                         ? "这里还没有可查看的仓库。"
                         : directoryChannel === "webhook"
