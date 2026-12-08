@@ -20,12 +20,12 @@ With Node 22 (22.18+), 24 (24.11+), or 26 and newer, `pnpm tasks workers-test`, 
 
 ### CI tiers and rollout combinations
 
-GitHub Actions cancels superseded PR runs and superseded pushes on non-`main` branches (`concurrency`), while keeping `main` and manual `workflow_dispatch` runs queued. A fast `changes` job classifies each run (`.github/ci/classify-changes.mjs`):
+GitHub Actions cancels superseded PR runs and superseded pushes on non-`main` branches (`concurrency`), while keeping `main`, `merge_group`, and manual `workflow_dispatch` runs queued (`merge_group` is wired so GitHub Merge Queue works automatically if the repository moves to a GitHub Organization, where native Merge Queue is available). A fast `changes` job classifies each run (`.github/ci/classify-changes.mjs`):
 
 - **Docs-only PRs** skip both `static-and-console` and Workers suites.
 - **Console/design-only PRs** (not touching console modules imported at runtime by root `src/` or `test/`) run `static-and-console` only and skip Workers suites.
 - **Ordinary Workers PRs** run `static-and-console` once, the default-off `check` Workers job, and the two core rollout combinations (`run-outcomes-shadow` and `run-outcomes`).
-- **Full matrix runs** — every push to `github-integration` or `main`, manual `workflow_dispatch`, PRs labeled `full-matrix`, and PRs touching flag, rollout, workflow, or CI wiring — run `static-and-console`, default-off `check`, and all 12 switch combinations defined in `MATRIX_COMBINATIONS` in `.github/ci/classify-changes.mjs`.
+- **Full matrix runs** — every push to `github-integration` or `main`, `merge_group`, manual `workflow_dispatch`, PRs labeled `full-matrix`, and PRs touching flag, rollout, workflow, or CI wiring — run `static-and-console`, default-off `check`, and all 12 switch combinations defined in `MATRIX_COMBINATIONS` in `.github/ci/classify-changes.mjs`.
 
 The `check` job records the predicted `workers-test` cache status in its summary and executes the Workers suite fresh each time. Failed cases include a local reproduction command with the exact flags, for example `CONNECTOR_DECLARATIONS=github-read,github-write pnpm test:workers` (or `pnpm check` to include styles and typecheck). Each connector job fails on an unexpected shadow mismatch.
 

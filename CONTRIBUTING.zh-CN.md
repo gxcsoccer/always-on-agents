@@ -20,12 +20,12 @@ pnpm check:console  # 仅改控制台或设计资产时的快速检查
 
 ### CI 分层与灰度组合矩阵
 
-GitHub Actions 通过 `concurrency` 自动取消同一 PR 上已被新提交覆盖的旧运行以及非 `main` 分支上被覆盖的旧推送，同时保持 `main` 分支与手动 `workflow_dispatch` 排队不取消。前置的 `changes` 任务（`.github/ci/classify-changes.mjs`）会按改动路径决定本次 CI 范围：
+GitHub Actions 通过 `concurrency` 自动取消同一 PR 上已被新提交覆盖的旧运行以及非 `main` 分支上被覆盖的旧推送，同时保持 `main`、`merge_group` 与手动 `workflow_dispatch` 排队不取消（已预接 `merge_group`，未来如迁移到支持原生 Merge Queue 的 GitHub Organization 可直接启用）。前置的 `changes` 任务（`.github/ci/classify-changes.mjs`）会按改动路径决定本次 CI 范围：
 
 - **纯文档 PR**：跳过 `static-and-console` 与 Workers 测试套件。
 - **纯控制台/设计 PR**（不涉及根 `src/` 或 `test/` 运行时引用的控制台模块）：仅运行 `static-and-console`，跳过 Workers 测试套件。
 - **普通 Workers PR**：运行一次 `static-and-console`、默认关闭开关的 `check` 任务，以及两个核心灰度组合（`run-outcomes-shadow` 和 `run-outcomes`）。
-- **全量矩阵运行**：向 `github-integration` 或 `main` 的每次推送、手动触发 `workflow_dispatch`、带有 `full-matrix` 标签的 PR，以及触及开关/灰度/工作流/CI 基础设施文件的 PR，都会运行 `static-and-console`、默认 `check` 以及 `.github/ci/classify-changes.mjs` 中 `MATRIX_COMBINATIONS` 定义的全部 12 个组合。
+- **全量矩阵运行**：向 `github-integration` 或 `main` 的每次推送、`merge_group`、手动触发 `workflow_dispatch`、带有 `full-matrix` 标签的 PR，以及触及开关/灰度/工作流/CI 基础设施文件的 PR，都会运行 `static-and-console`、默认 `check` 以及 `.github/ci/classify-changes.mjs` 中 `MATRIX_COMBINATIONS` 定义的全部 12 个组合。
 
 `check` 任务会在检查摘要中记录预计是否命中 `workers-test` 缓存，每次仍实跑 Workers 测试。失败用例附有带完整开关变量的本地复现命令，例如 `CONNECTOR_DECLARATIONS=github-read,github-write pnpm test:workers`（或 `pnpm check` 一并运行样式与类型检查）。连接器对照出现意外差异时，对应任务会失败。
 
