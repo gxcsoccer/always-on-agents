@@ -11,12 +11,14 @@ import {
 } from "../connectors/github-capabilities";
 import { registry, type WatchKind } from "../registry";
 import type { GuidedFeature } from "../connectors/github-guidance";
-import type { Env } from "../env";
+import { workflowOntologyActive, type Env } from "../env";
 import type { Scope } from "../events";
 import type { Frozen } from "../connectors/declarations";
 import type { WorkflowActor, WorkSpec } from "./workflow-definition";
 import { scheduledTurns, type ChatDraft } from "./workflow-chat-view";
-import { standsInChat } from "../connectors/feishu-docs";
+import { chatIs, standsInChat } from "../connectors/feishu-docs";
+import { chatFactsFor } from "../connectors/feishu-api";
+import { linkAddress, linkName } from "../connectors/github-link";
 
 export type ChatSource = {
   actor: WorkflowActor;
@@ -42,7 +44,41 @@ export type InspectFailureReason =
   | "chat_link_unverified"
   | "personal_grant_missing"
   | "unsupported_event";
-export type InspectResult = Evidence | { guidance: string } | { blocked: InspectFailureReason };
+export type InspectResult = Evidence | { guidance: string } | { linkGuidance: string } | { blocked: InspectFailureReason };
+
+async function startChatLinkGuidance(
+  env: Env,
+  source: ChatSource,
+  repo: string,
+  repoId: number,
+  language: "en" | "zh-CN",
+): Promise<string | undefined> {
+  const { scope, origin } = source;
+  if (scope.kind !== "chat") return undefined;
+  const named: { name?: string } = {};
+  let internal = false;
+  try {
+    internal = chatIs(await chatFactsFor(env, origin.app_id, scope.id, named), origin.tenant_key) === "internal";
+  } catch {
+    internal = false;
+  }
+  if (!internal || !named.name?.trim()) return undefined;
+  const invited = await registry(env)
+    .inviteChatLink(linkName(), "link", scope.tenant, scope.id, repo, {
+      app_id: origin.app_id,
+      tenant_key: origin.tenant_key,
+      chat_name: named.name,
+      session_key: source.session,
+      repo_id: repoId,
+    })
+    .catch(() => undefined);
+  if (!invited || typeof invited !== "object") return undefined;
+  const url = linkAddress(env, invited.id);
+  if (!url) return undefined;
+  return language === "zh-CN"
+    ? `目标仓库 ${repo} 是私有仓库，在群聊中创建工作流前需先由仓库管理员确认把本群与该仓库绑定。\n\n请点此确认绑定（24 小时内有效，可转发给仓库管理员）：\n${url}\n\n确认完成后告诉我继续即可。`
+    : `Repository ${repo} is private and must be verified-linked to this group chat before creating a workflow here.\n\nA repository administrator can confirm the link (valid for 24 hours):\n${url}\n\nOnce confirmed, tell me to continue.`;
+}
 
 export async function inspectGithub(
   env: Env,
@@ -60,6 +96,10 @@ export async function inspectGithub(
   // A private title or preview may only leave the repository for a verified linked group
   // or the verified setter's own private conversation.
   if (scope.kind === "chat" && identity.kind !== "public" && identity.kind !== "chat-bound") {
+    if (guide && workflowOntologyActive(env)) {
+      const linkGuidance = await startChatLinkGuidance(env, source, repo, bound.id, draft.language);
+      if (linkGuidance) return { linkGuidance };
+    }
     return { blocked: "private_repo_not_linked_to_chat" };
   }
   const needsWrite = draft.tools.some((t) => !["github_read", "github_api"].includes(t));
