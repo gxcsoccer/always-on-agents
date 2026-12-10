@@ -40,7 +40,7 @@ import { guidanceEnabled } from "../connectors/github-capabilities";
 import { DurableObject } from "cloudflare:workers";
 
 import { DeliveryVoid } from "../connectors/types";
-import { placeKind, shows, unshown, amend, aside, closeInvitation, currentRevision, immutableInbox, holds, canRevisit, deliver, direct, offeredFor, pictures, quoted, received, standingOf, saysWhoWrites, stillIs, toolsOf, toolsOn, trusts, unreceived, wanted, writes } from "../connectors";
+import { placeKind, settled, shows, unshown, amend, aside, closeInvitation, currentRevision, immutableInbox, holds, canRevisit, deliver, direct, offeredFor, pictures, quoted, received, standingOf, saysWhoWrites, stillIs, toolsOf, toolsOn, trusts, unreceived, wanted, writes } from "../connectors";
 import { webMessages, webQuote, webSessionKey, ensureWebTimeline } from "../web/history";
 import type { WithheldReason } from "../run-panel";
 import { workSpan } from "../work-trace";
@@ -226,7 +226,8 @@ export class BrainAgent extends DurableObject<Env> {
       enqueue: (key,source,text) => {
         const session = this.#store.rows<{id:string}>("SELECT id FROM sessions WHERE session_key=? ORDER BY rowid DESC LIMIT 1",source.session)[0];
         if (!session) throw Error("Missing workflow session");
-        this.#outbox.enqueue(key,session.id,null,text,undefined,undefined,{target:source.target,authored:true});
+        const normalized = settled(source.scope, source.session, JSON.parse(source.target));
+        this.#outbox.enqueue(key,session.id,null,text,undefined,undefined,{target:normalized ? JSON.stringify(normalized) : source.target,authored:true});
       },
       stillShown: async (event, subject, text) => await deliveredReplyText(this.env,this.#store.scope(),{data:JSON.parse(event.data ?? "{}")},subject,text) === text,
       revisit: async e => {

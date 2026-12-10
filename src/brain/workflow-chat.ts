@@ -676,6 +676,18 @@ export class WorkflowChat {
             "Ask whether the person wants to change the unavailable triggers. Wait for a separate choice before showing a revised preview.",
         };
     }
+    const unknownTools = draft.tools.filter(
+      (key) => !skill?.bundle.declarations.some((d) => d.kind === "tool" && d.key === key),
+    );
+    if (unknownTools.length)
+      return {
+        clarify:
+          ontologyOn && language === "zh-CN"
+            ? `当前工作流暂不支持所请求的能力（${unknownTools.join("、")}），已保持现有配置不变。目前 GitHub 工作流支持：只读查看仓库与 PR 内容（只读评审）、在 PR/Issue 发表普通总评论（暂不支持自动发代码行内 inline 评论）、增删标签或指派人，以及需逐次人工批准的正式评审/合并操作。请用友好清晰的大白话向用户说明暂不支持的部分，给出最接近的可行替代方案（例如先用 PR 普通总评论 + 群内摘要，或继续保持只在群里汇报），并询问用户希望如何调整。`
+            : ontologyOn
+              ? `The requested workflow capability (${unknownTools.join(", ")}) is not supported yet, so nothing was changed. GitHub workflows currently support read-only inspection, general PR/issue comments (not automated inline line-by-line review comments yet), label/assignee updates, and per-action approved formal reviews/merges. Reply warmly in plain language explaining the limitation, suggest the closest supported alternative (e.g. a general PR summary comment plus a group summary, or keeping read-only group reports), and ask how they want to proceed.`
+              : "A requested workflow tool is unavailable. Explain the gap and ask which supported effects are wanted.",
+      };
     const missing = draft.events.filter(
       (key) => !skill?.bundle.declarations.some((d) => d.kind === "trigger" && d.source === "event" && d.key === key),
     );
@@ -683,8 +695,8 @@ export class WorkflowChat {
       ? {
           guidance:
             language === "zh-CN"
-              ? "当前连接器还不支持所请求的事件。可以选择已支持的事件，或指定一个定时检查，再确认新的预览。"
-              : "This connector does not support the requested event. Choose a supported event or specify a scheduled check, then confirm the revised preview.",
+              ? `当前工作流暂不支持所请求的触发事件（${missing.join("、")}），所以没有改动现有配置。目前支持由新建/更新 PR、PR 评审、Issue、CI 检查或定时计划触发；如果你希望换成其中一种触发方式，告诉我即可为你生成新预览。`
+              : `This connector does not yet support the requested trigger event (${missing.join(", ")}), so nothing was changed. Supported triggers include PR open/state/review, issues, CI checks, or a recurring schedule—let me know which alternative you prefer and I will prepare a new preview.`,
         }
       : await (this.ports.inspect ?? inspectGithub)(this.env, source, draft, defaultLimits(playbook).windowMs, true);
     if (!proof || !this.source(event)) return unavailable;
@@ -748,11 +760,6 @@ export class WorkflowChat {
         ontologyLinkIds: draft.ontologyLinkIds ?? [],
       });
     }
-    if (draft.tools.some((key) => !skill?.bundle.declarations.some((d) => d.kind === "tool" && d.key === key)))
-      return {
-        clarify:
-          "A requested workflow tool is unavailable. Explain the gap and ask which supported effects are wanted.",
-      };
     const input = { repository: draft.repository };
     const triggers: WorkSpec["plan"]["triggers"] = draft.events.map((key) => ({
       definition: pin("trigger", key),

@@ -384,8 +384,8 @@ export class WorkflowRuntime {
             event: fact.event,
             trigger: fact.trigger,
             number: fact.number,
-            head: fact.head,
-            revision: fact.key,
+            ...(fact.head ? { headSha: fact.head } : {}),
+            eventId: fact.key,
             at: fact.occurred,
             ...(owners.length ? { codeowners: owners } : {}),
           });

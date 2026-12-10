@@ -575,8 +575,14 @@ export async function handleGithubWebhook(request: Request, env: Env): Promise<R
   if (env.TEAM_WORKFLOWS === "dispatch" && installation && typeof repoName === "string" &&
       /^[\w.-]+\/[\w.-]+$/.test(repoName) && Number.isSafeInteger(payload.repository?.id)) {
     const ci = ciSignal(type, payload);
-    const fact = opened ? { trigger: "watch." + opened.kind, revision: ["opened",opened.kind,opened.object_id], occurred: opened.opened_at, number: opened.number } :
-      update ? { trigger: "watch." + update.watch, revision: ["update",update.event_key], occurred: update.at, number: update.number } :
+    const prHead =
+      type === "pull_request" &&
+      typeof payload.pull_request?.head?.sha === "string" &&
+      /^[0-9a-f]{40,64}$/i.test(payload.pull_request.head.sha)
+        ? payload.pull_request.head.sha
+        : undefined;
+    const fact = opened ? { trigger: "watch." + opened.kind, revision: ["opened",opened.kind,opened.object_id], occurred: opened.opened_at, number: opened.number, ...(prHead ? { head: prHead } : {}) } :
+      update ? { trigger: "watch." + update.watch, revision: ["update",update.event_key], occurred: update.at, number: update.number, ...(prHead ? { head: prHead } : {}) } :
       ci ? { trigger: "ci." + ci.source, revision: [ci.source,ci.object,ci.head,ci.context,ci.attempt,ci.state,ci.revision],
         occurred: Date.parse(ci.revision), head: ci.head } : undefined;
     const facts = fact ? [fact] : [];

@@ -345,7 +345,45 @@ describe("Workflow Ontology MVP: vertical chat -> 0-token filter -> dispatch -> 
     expect(modelCalls.length).toBe(callsBeforeWebhooks + 1);
     const workflowPrompt = JSON.stringify(modelCalls[modelCalls.length - 1]);
     expect(workflowPrompt).toContain("alice-dev");
+    expect(workflowPrompt).toContain("headSha");
+    expect(workflowPrompt).toContain("13".repeat(20));
+    expect(workflowPrompt).toContain("eventId");
+    expect(workflowPrompt).not.toContain('\\"revision\\"');
     expect(workflowPrompt).not.toContain("Sensitive title must not enter WorkflowFact");
+
+    // Unattended workflow output posts as a standalone group message without quoting the old "同意" message_id.
+    const wfOutbox = await rowsOf(chat.stub, "SELECT target FROM outbox WHERE idem LIKE 'workflow:%' ORDER BY id DESC LIMIT 1");
+    expect(wfOutbox).toHaveLength(1);
+    expect(JSON.parse(String(wfOutbox[0].target))).toEqual({
+      connector: "feishu",
+      address: { app_id: "cli_gh", chat_id: "oc_group_ontology" },
+    });
+
+    // Requesting an unsupported workflow capability (e.g. inline PR comments) explains alternatives warmly and leaves the active workflow untouched.
+    model.replies(
+      [
+        call("team_workflow", {
+          operation: "edit",
+          workflowName: "Main PR review",
+          playbook: "custom",
+          repository: PUBLIC,
+          markdown: "评审并在 PR 行内评论。",
+          events: ["watch.pr"],
+          filters: null,
+          schedule: null,
+          timeZone: null,
+          stopWhen: null,
+          tools: ["github_read", "review.inline_comment"],
+          language: "zh-CN",
+        }),
+      ],
+      [say("目前还不支持自动发 PR 行内评论，可先改为 PR 普通评论加群摘要。")],
+    );
+    await chat.saysViaFeishu("帮我改成在 PR 里发 inline 评论");
+    const lastModelInput = JSON.stringify(modelCalls[modelCalls.length - 1]);
+    expect(lastModelInput).toContain("暂不支持所请求的能力");
+    expect(lastModelInput).toContain("review.inline_comment");
+    expect(lastModelInput).toContain("普通总评论");
 
     // 5. Flag-off rollback check: switching WORKFLOW_ONTOLOGY to "off" cleanly pauses ontology-backed jobs
     // with pauseReason = "ontology_disabled" while keeping workflow state auditable.
