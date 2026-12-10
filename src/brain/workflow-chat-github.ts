@@ -9,7 +9,7 @@ import {
   watchRequirements,
   type Capability,
 } from "../connectors/github-capabilities";
-import { registry, type WatchKind } from "../registry";
+import { linkSubject, registry, type WatchKind } from "../registry";
 import type { GuidedFeature } from "../connectors/github-guidance";
 import { workflowOntologyActive, type Env } from "../env";
 import type { Scope } from "../events";
@@ -48,15 +48,21 @@ export type InspectFailureReason =
   | "personal_grant_missing"
   | "unsupported_event"
   | "upstream_unavailable";
-export type InspectResult = Evidence | { guidance: string } | { linkGuidance: string } | { blocked: InspectFailureReason };
+export type LinkWait = {
+  subject: string;
+  condition: string;
+  until: number;
+  interaction: string;
+  repository: string;
+};
+export type InspectResult = Evidence | { guidance: string } | { linkWait: LinkWait } | { blocked: InspectFailureReason };
 
-async function startChatLinkGuidance(
+async function startChatLinkWait(
   env: Env,
   source: ChatSource,
   repo: string,
   repoId: number,
-  language: "en" | "zh-CN",
-): Promise<string | undefined> {
+): Promise<LinkWait | undefined> {
   const { scope, origin } = source;
   if (scope.kind !== "chat") return undefined;
   const named: { name?: string } = {};
@@ -77,11 +83,14 @@ async function startChatLinkGuidance(
     })
     .catch(() => undefined);
   if (!invited || typeof invited !== "object") return undefined;
-  const url = linkAddress(env, invited.id);
-  if (!url) return undefined;
-  return language === "zh-CN"
-    ? `目标仓库 ${repo} 是私有仓库，在群聊中创建工作流前需先由仓库管理员确认把本群与该仓库绑定。\n\n请点此确认绑定（24 小时内有效，可转发给仓库管理员）：\n${url}\n\n确认完成后告诉我继续即可。`
-    : `Repository ${repo} is private and must be verified-linked to this group chat before creating a workflow here.\n\nA repository administrator can confirm the link (valid for 24 hours):\n${url}\n\nOnce confirmed, tell me to continue.`;
+  if (!linkAddress(env, invited.id)) return undefined;
+  return {
+    subject: linkSubject(repo),
+    condition: `github|link|${repo}`,
+    until: invited.until,
+    interaction: `github.link.${invited.id}`,
+    repository: repo,
+  };
 }
 
 export async function inspectGithub(
@@ -110,8 +119,8 @@ export async function inspectGithub(
   // or the verified setter's own private conversation.
   if (scope.kind === "chat" && identity.kind !== "public" && identity.kind !== "chat-bound") {
     if (guide && workflowOntologyActive(env)) {
-      const linkGuidance = await startChatLinkGuidance(env, source, repo, bound.id, draft.language);
-      if (linkGuidance) return { linkGuidance };
+      const linkWait = await startChatLinkWait(env, source, repo, bound.id);
+      if (linkWait) return { linkWait };
     }
     return { blocked: "private_repo_not_linked_to_chat" };
   }

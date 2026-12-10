@@ -688,14 +688,7 @@ export class WorkflowChat {
         }
       : await (this.ports.inspect ?? inspectGithub)(this.env, source, draft, defaultLimits(playbook).windowMs, true);
     if (!proof || !this.source(event)) return unavailable;
-    if ("linkGuidance" in proof) {
-      const idem = "workflow-link:" + (await digest([request, actor]));
-      this.ports.send(idem, event, proof.linkGuidance);
-      return {
-        guidance:
-          "A repository link confirmation message was sent to the chat. Finish this turn without sending another message; once confirmed, the person can continue creating the workflow.",
-      };
-    }
+    if ("linkWait" in proof) return { linkWait: proof.linkWait };
     if ("blocked" in proof) return block(proof.blocked, draft.repository);
     if ("guidance" in proof) {
       const idem = "workflow-guidance:" + (await digest([request, actor]));

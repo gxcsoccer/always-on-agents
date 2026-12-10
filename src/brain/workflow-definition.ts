@@ -14,7 +14,7 @@ export function defaultLimits(kind: PlaybookClass): WorkLimits {
   if (!["prReview", "ciFollowUp", "issueTriage", "releaseNotes", "custom"].includes(kind)) throw Error("unknown playbook class");
   const review = kind === "prReview" || kind === "ciFollowUp";
   const custom = kind === "custom";
-  return { dailyTokens: review ? 1_000_000 : custom ? 300_000 : 200_000, windowMs: review ? 10_000 : 1_000, batch: 32, queue: 256,
+  return { dailyTokens: review || custom ? 1_000_000 : 200_000, windowMs: review ? 10_000 : 1_000, batch: 32, queue: 256,
     hops: 3, previewMs: 900_000, stepsPerTurn: 8, repairsPerFailure: 1, activeTurns: 1 };
 }
 export type SkillPin = { id: string; revision: number; digest: string };

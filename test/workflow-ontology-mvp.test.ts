@@ -13,6 +13,7 @@ import { handleGithubWebhook } from "../src/connectors/github";
 import { BrainStore } from "../src/brain/store";
 import { WorkflowChat } from "../src/brain/workflow-chat";
 import {
+  PRIVATE,
   PUBLIC,
   TENANT,
   registry,
@@ -360,5 +361,101 @@ describe("Workflow Ontology MVP: vertical chat -> 0-token filter -> dispatch -> 
       "SELECT json_extract(value,'$.active.state') AS state, json_extract(value,'$.pauseReason') AS pauseReason FROM team_workflows WHERE kind='definition'",
     );
     expect(pausedDefs).toEqual([{ state: "paused", pauseReason: "ontology_disabled" }]);
+  }, 20000);
+
+  it("auto-resumes workflow preview after private repo chat-link confirmation without a second user message", async () => {
+    if (env.TEAM_WORKFLOWS !== "dispatch" || env.WORKFLOW_ONTOLOGY !== "active") return;
+
+    const repository = world.repos.get(PRIVATE)!;
+    const chat = someone().at("oc_group_link_resume");
+    const prevBase = (env as unknown as Record<string, string | undefined>).PUBLIC_BASE_URL;
+    (env as unknown as Record<string, string | undefined>).PUBLIC_BASE_URL = "https://aoa.test";
+    try {
+      world.readHook = (path) => {
+        if (path === "/app/installations/77") {
+          return Response.json({ events: ["pull_request"], permissions: { pull_requests: "read", contents: "read" } });
+        }
+        if (path === "/repos/" + PRIVATE) {
+          return Response.json({ id: repository.id, full_name: PRIVATE, private: true, visibility: "private" });
+        }
+        return undefined;
+      };
+
+      model.replies(
+        [
+          call("team_workflow", {
+            operation: "create",
+            workflowName: "Private PR review",
+            playbook: "custom",
+            repository: PRIVATE,
+            markdown: "只读评审 acme/core 的非草稿 PR。",
+            events: ["watch.pr"],
+            filters: [{ field: "draft", op: "eq", value: false }],
+            schedule: null,
+            timeZone: null,
+            stopWhen: "每次评审完结束",
+            tools: ["github_read"],
+            language: "zh-CN",
+          }),
+        ],
+        [say("")],
+      );
+      await chat.saysViaFeishu("帮我建一个 acme/core 非草稿 PR 只读评审工作流");
+
+      // Continuation waits on github|link|acme/core and native link invitation card is sent.
+      const waiting = await rowsOf(
+        chat.stub,
+        "SELECT id, status, tool, condition, interaction FROM continuations",
+      );
+      expect(waiting).toHaveLength(1);
+      expect(waiting[0]).toMatchObject({
+        status: "waiting",
+        tool: "team_workflow",
+        condition: `github|link|${PRIVATE}`,
+      });
+      const interaction = String(waiting[0].interaction);
+      expect(interaction).toMatch(/^github\.link\./);
+      const linkId = interaction.slice("github.link.".length);
+      expect(chat.cards().length).toBeGreaterThanOrEqual(1);
+      expect(chat.heard().some((s) => s.includes("Private PR review"))).toBe(false);
+
+      // Repo admin confirms the chat-repo link; Brain wakes automatically and delivers the preview with zero extra LLM calls.
+      const callsBeforeConfirm = modelCalls.length;
+      const settled = await registry().settleChatLinkPressed(linkId, {
+        repo_id: repository.id,
+        installation: "77",
+        login: "repo-admin",
+      });
+      expect(settled?.outcome).toBe("linked");
+      await chat.stub.conditionReported("feishu", `github-link:${PRIVATE}`, `linked:${linkId}`);
+      await vi.waitFor(
+        async () => {
+          await wake(chat.stub);
+          expect(chat.heard().some((s) => s.includes("Private PR review"))).toBe(true);
+        },
+        { interval: 120, timeout: 7500 },
+      );
+
+      expect(modelCalls.length).toBe(callsBeforeConfirm);
+      const after = await rowsOf(chat.stub, "SELECT status FROM continuations WHERE id = ?", waiting[0].id);
+      expect(after).toEqual([{ status: "done" }]);
+
+      // User replies "同意" directly to the auto-resumed preview and activates the workflow.
+      const [delivery] = await rowsOf(
+        chat.stub,
+        "SELECT status, json_extract(receipt,'$.subject') AS subject FROM outbox WHERE idem LIKE 'workflow-preview:%'",
+      );
+      expect(delivery.status).toBe("sent");
+      model.replies([call("team_workflow", { operation: "answer" })], [say(JSON.stringify({ decision: "approve" }))], [say("")]);
+      await chat.saysViaFeishu("同意", String(delivery.subject).slice("feishu:message:".length));
+      const defs = await rowsOf(
+        chat.stub,
+        "SELECT json_extract(value,'$.active.state') AS state, json_extract(value,'$.active.generation') AS generation FROM team_workflows WHERE kind='definition'",
+      );
+      expect(defs).toEqual([{ state: "active", generation: 1 }]);
+    } finally {
+      if (prevBase === undefined) delete (env as unknown as Record<string, string | undefined>).PUBLIC_BASE_URL;
+      else (env as unknown as Record<string, string | undefined>).PUBLIC_BASE_URL = prevBase;
+    }
   }, 20000);
 });

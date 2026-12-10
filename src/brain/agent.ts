@@ -2395,6 +2395,16 @@ export class BrainAgent extends DurableObject<Env> {
                     "SELECT id, json_extract(value,'$.active.state') AS state, json_extract(value,'$.pauseReason') AS pause_reason FROM team_workflows WHERE kind='definition'",
                   )
                 : [],
+              batches: this.#store.rows<{ name: string }>("SELECT name FROM sqlite_master WHERE type='table' AND name='workflow_batches'").length
+                ? this.#store.rows<{ id: string; generation: number; state: string; steps: number; due: number }>(
+                    "SELECT id, generation, state, steps, due FROM workflow_batches ORDER BY rowid DESC LIMIT 6",
+                  )
+                : [],
+              usage: this.#store.rows<{ name: string }>("SELECT name FROM sqlite_master WHERE type='table' AND name='workflow_marks'").length
+                ? this.#store.rows<{ binding: string; day: string; value: string }>(
+                    "SELECT binding, key AS day, value FROM workflow_marks WHERE kind='usage' ORDER BY key DESC LIMIT 6",
+                  )
+                : [],
             },
           }
         : {}),
