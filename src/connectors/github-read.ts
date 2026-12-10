@@ -215,7 +215,7 @@ function askedOf(args: Record<string, unknown>): ReadAsked | string {
     return Number.isSafeInteger(number) && number > 0 ? { what, number } : "say which issue or pull request, by its number";
   }
   if (what === "file") {
-    const path = String(args.path ?? "").trim().replace(/^\/+/, "");
+    const path = String(args.path ?? "").trim().replace(/^\/+|\/+$/g, "");
     if (path.split("/").some((part) => part === "..")) return "give the file's path within the repository";
     const ref = typeof args.ref === "string" && args.ref.trim() ? args.ref.trim() : undefined;
     return { what, path, ...(ref ? { ref } : {}) };

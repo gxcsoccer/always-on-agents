@@ -73,6 +73,17 @@ export function missingPinnedTools(catalog: Catalog, spec: WorkSpec): Declaratio
     return !(decl?.kind === "tool" && decl.tier === spec.effects[i]);
   });
 }
+const WORKFLOW_TOOL_HINTS: Record<string, string> = {
+  github_read:
+    'Read GitHub repository data. Use what="reviewers" with PR number to list changed files (files[]) and CODEOWNERS; what="file" with path and ref (e.g. headSha) to read a file or list a directory; what="issue" with number to read PR/issue description and comments; what="ci" with number for check runs; what="search" with query to search issues/PRs.',
+  github_api:
+    "Read a repository GitHub REST API resource (GET only). Pass repo and canonical path starting with /repos/owner/name/ (e.g. /repos/owner/name/pulls/{number}/files).",
+  github_comment:
+    "Post a regular comment on a GitHub issue or pull request. Pass repo, number, and markdown body.",
+};
+export function workflowToolDescription(tool: ReturnType<typeof pinnedTools>[number]): string {
+  return WORKFLOW_TOOL_HINTS[tool.pin.key] ?? tool.decl.description.en;
+}
 export async function invokeWorkflowTool(
   host: WorkflowToolHost,
   tool: ReturnType<typeof pinnedTools>[number],

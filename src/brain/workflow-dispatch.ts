@@ -17,6 +17,7 @@ import {
   missingPinnedTools,
   pinnedTools,
   strictParameters,
+  workflowToolDescription,
   type WorkflowToolHost,
 } from "./workflow-tools";
 
@@ -361,7 +362,7 @@ export class WorkflowDispatcher {
                 type: "function",
                 strict: true,
                 name: t.name,
-                description: t.decl.description.en,
+                description: workflowToolDescription(t),
                 parameters: strictParameters(t.decl.input),
               });
           const instructions =

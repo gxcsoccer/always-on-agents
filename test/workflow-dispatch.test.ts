@@ -78,7 +78,7 @@ async function fixture(storage: DurableObjectStorage) {
     remaining = 100_000,
     delivered = true,
     reads = 0;
-  const requests: { input: Item[]; tools: { name: string }[]; instructions: string }[] = [],
+  const requests: { input: Item[]; tools: { name: string; description: string }[]; instructions: string }[] = [],
     sent: string[] = [];
   const outputs: Item[][] = [];
   vi.stubGlobal("fetch", async (url: RequestInfo | URL, init?: RequestInit) => {
@@ -251,6 +251,8 @@ describe("opt-in workflow dispatch", () => {
         const req = f.requests.at(-1)!;
         expect(req.instructions).toContain((await f.owner.read(f.actor, pin))!.revision.markdown);
         expect(req.tools.map((t) => t.name)).toEqual(["tool_0"]);
+        expect(req.tools[0].description).toContain('what="reviewers"');
+        expect(req.tools[0].description).toContain("files[]");
         expect(req).toHaveProperty("max_output_tokens", 4096);
         expect(f.queue(pin.id).mark("usage", new Date().toISOString().slice(0, 10))).toBe(13);
       }
