@@ -590,4 +590,53 @@ describe("opt-in workflow dispatch", () => {
       expect(await p.dispatch(id, 1)).toBeUndefined();
       expect(wakes).toEqual([leaseUntil]);
     }));
+  it("pauses with connector_updated instead of running zero-tool turns after a connector digest upgrade", () =>
+    within(async (f) => {
+      const first = await f.activate("pr-review");
+      const second = await f.activate("issue-triage");
+      const p = f.open();
+      expect(await p.receive(first.id, 1, f.event("pr-queued-before-deploy", 0))).toBe("accepted");
+      f.due(first.id);
+
+      // Simulate connector adapter digest upgrade (e.g. github-adapter-digest.ts changed on deploy).
+      const originalCatalog = f.host.catalog;
+      f.host.catalog = {
+        ...originalCatalog,
+        bundles: originalCatalog.bundles.map((b) => ({ ...b, digest: "upgraded-" + b.digest })),
+      };
+
+      // Queued batch in dispatch() must fail closed, suspend as connector_updated, and make zero LLM calls.
+      expect(await p.dispatch(first.id, 1)).toBe("connector_updated");
+      expect(f.requests).toHaveLength(0);
+      expect(f.sent).toHaveLength(0);
+      expect(
+        f.storage.sql
+          .exec("SELECT json_extract(value,'$.active.state') AS s, json_extract(value,'$.pauseReason') AS r FROM team_workflows WHERE kind='definition' AND id=?", first.id)
+          .one(),
+      ).toEqual({ s: "paused", r: "connector_updated" });
+
+      // Fresh arrival in receive() must also suspend immediately without enqueueing or spending tokens.
+      expect(await p.receive(second.id, 1, f.event("issue-after-deploy", 2))).toBe("connector_updated");
+      expect(f.requests).toHaveLength(0);
+      expect(
+        f.storage.sql
+          .exec("SELECT json_extract(value,'$.active.state') AS s, json_extract(value,'$.pauseReason') AS r FROM team_workflows WHERE kind='definition' AND id=?", second.id)
+          .one(),
+      ).toEqual({ s: "paused", r: "connector_updated" });
+
+      // Restore matching digest and verify write-only workflow skips model calls when github-write flag is off.
+      f.host.catalog = originalCatalog;
+      const writeOnly = await f.activate("pr-review", undefined, [f.pin("github_comment")]);
+      const readOnlyEnv: Env = { ...f.config, CONNECTOR_DECLARATIONS: "github-read" };
+      const pReadOnly = teamWorkflowDispatcher(readOnlyEnv, f.storage, f.tenant, f.host)!;
+      expect(await pReadOnly.receive(writeOnly.id, 1, f.event("pr-write-flag-off", 0))).toBe("accepted");
+      f.due(writeOnly.id);
+      expect(await pReadOnly.dispatch(writeOnly.id, 1)).toBe("tools_unavailable");
+      expect(f.requests).toHaveLength(0);
+      expect(
+        f.storage.sql
+          .exec("SELECT json_extract(value,'$.active.state') AS s FROM team_workflows WHERE kind='definition' AND id=?", writeOnly.id)
+          .one().s,
+      ).toBe("active");
+    }));
 });

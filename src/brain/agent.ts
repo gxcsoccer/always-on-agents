@@ -227,7 +227,7 @@ export class BrainAgent extends DurableObject<Env> {
         const session = this.#store.rows<{id:string}>("SELECT id FROM sessions WHERE session_key=? ORDER BY rowid DESC LIMIT 1",source.session)[0];
         if (!session) throw Error("Missing workflow session");
         const normalized = settled(source.scope, source.session, JSON.parse(source.target));
-        this.#outbox.enqueue(key,session.id,null,text,undefined,undefined,{target:normalized ? JSON.stringify(normalized) : source.target,authored:true});
+        this.#outbox.enqueue(key,session.id,null,text,undefined,undefined,{target:normalized ? JSON.stringify(normalized) : source.target,authored:!key.startsWith("workflow-notice:")});
       },
       stillShown: async (event, subject, text) => await deliveredReplyText(this.env,this.#store.scope(),{data:JSON.parse(event.data ?? "{}")},subject,text) === text,
       revisit: async e => {

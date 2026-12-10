@@ -10,6 +10,7 @@ import type { ReminderGrant, ToolContext } from "../connectors/types";
 import { activeWorkflow, suspendActiveWorkflow, teamWorkflowDispatcher } from "./team-workflows";
 import type { DispatchHost, WorkflowSignal } from "./workflow-dispatch";
 import type { WorkSpec, WorkflowHost } from "./workflow-definition";
+import { missingPinnedTools } from "./workflow-tools";
 import type { ChatSource } from "./workflow-chat-github";
 import type { ChatDraft } from "./workflow-chat-view";
 import { WorkflowEffectReceipts } from "./workflow-effect-receipts";
@@ -174,6 +175,21 @@ export class WorkflowRuntime {
     const ontologyBacked = Boolean(draft.filters?.length || draft.playbook === "custom" || draft.ontologyLinkIds?.length);
     if (ontologyBacked && !workflowOntologyActive(this.env)) {
       await suspendActiveWorkflow(this.env, this.storage, source.actor.tenant, base, job.id, job.generation, "ontology_disabled");
+      this.store.sql.exec("DELETE FROM workflow_jobs WHERE id=? AND generation=?", job.id, job.generation);
+      return;
+    }
+    const stalePins = missingPinnedTools(base.catalog, spec);
+    if (stalePins.length > 0) {
+      console.log(
+        JSON.stringify({
+          workflow_pins_stale: true,
+          phase: "runtime",
+          id: job.id,
+          generation: job.generation,
+          missing: stalePins.map((p) => `${p.connector}:${p.key}`),
+        }),
+      );
+      await suspendActiveWorkflow(this.env, this.storage, source.actor.tenant, base, job.id, job.generation, "connector_updated");
       this.store.sql.exec("DELETE FROM workflow_jobs WHERE id=? AND generation=?", job.id, job.generation);
       return;
     }

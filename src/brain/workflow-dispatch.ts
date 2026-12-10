@@ -12,7 +12,13 @@ import { sameValue, type WorkflowHost } from "./workflow-definition";
 import { TurnRuns } from "./turn-runs";
 import { WorkflowQueue, type DeliveryReceipt, type Envelope } from "./workflow-queue";
 import { reserveWorkflowCall, type WorkerCeiling } from "./workflow-budget";
-import { invokeWorkflowTool, pinnedTools, strictParameters, type WorkflowToolHost } from "./workflow-tools";
+import {
+  invokeWorkflowTool,
+  missingPinnedTools,
+  pinnedTools,
+  strictParameters,
+  type WorkflowToolHost,
+} from "./workflow-tools";
 
 type Source =
   | { kind: "event"; matches: VerifiedEvent[]; logical: string }
@@ -87,6 +93,20 @@ export class WorkflowDispatcher {
         : [];
     });
     if (!matches.length || (source.kind === "event" && !source.logical)) return;
+    const stalePins = missingPinnedTools(this.host.catalog, live.spec);
+    if (stalePins.length > 0) {
+      console.log(
+        JSON.stringify({
+          workflow_pins_stale: true,
+          phase: "receive",
+          id,
+          generation,
+          missing: stalePins.map((p) => `${p.connector}:${p.key}`),
+        }),
+      );
+      await this.lifecycle.suspend(id, generation, "connector_updated");
+      return "connector_updated";
+    }
     const q = this.queue(id);
     if (cause && (!cause.receipt || !Number.isSafeInteger(cause.hops) || cause.hops < 0)) return;
     if (cause?.origin === id && cause.exactEcho && q.mark("effect", cause.receipt)) return "echo";
@@ -142,8 +162,30 @@ export class WorkflowDispatcher {
     if (this.env.TEAM_WORKFLOWS !== "dispatch") return;
     const live = this.lifecycle.active(id);
     if (!live || live.generation !== generation) return;
-    const spec = live.spec,
-      q = this.queue(id),
+    const spec = live.spec;
+    const stalePins = missingPinnedTools(this.host.catalog, spec);
+    if (stalePins.length > 0) {
+      console.log(
+        JSON.stringify({
+          workflow_pins_stale: true,
+          phase: "dispatch",
+          id,
+          generation,
+          missing: stalePins.map((p) => `${p.connector}:${p.key}`),
+        }),
+      );
+      await this.lifecycle.suspend(id, generation, "connector_updated");
+      return "connector_updated";
+    }
+    const tools = pinnedTools(this.host.catalog, spec).filter(
+      (t) =>
+        t.pin.connector === "github" && (t.decl.tier === "read" || githubWriteMode(this.env) === "github-write"),
+    );
+    if (spec.plan.allowedTools.length > 0 && tools.length === 0) {
+      console.log(JSON.stringify({ workflow_tools_unavailable: true, phase: "dispatch", id, generation }));
+      return "tools_unavailable";
+    }
+    const q = this.queue(id),
       claim = q.claim(generation, Date.now());
     await this.wakeNext(q, generation);
     if (!claim) return;
@@ -153,10 +195,6 @@ export class WorkflowDispatcher {
     this.turns?.decide(run,"deciding","input_admitted");
     const state = () => q.held(turn, lease);
     const release = (status: "done" | "parked" | "sealed") => q.release(turn, lease, status);
-    const tools = pinnedTools(this.host.catalog, spec).filter(
-      (t) =>
-        t.pin.connector === "github" && (t.decl.tier === "read" || githubWriteMode(this.env) === "github-write"),
-    );
     // The recheck belongs to every model call, tool use and delivery, including after a restart.
     const visible = async () => {
       if (!valid()) return;

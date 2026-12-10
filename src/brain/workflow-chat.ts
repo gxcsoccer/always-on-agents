@@ -391,6 +391,20 @@ export class WorkflowChat {
             this.ports.enqueue("workflow-hop:"+JSON.stringify([id,receipt.generation]),{...source,target:JSON.stringify(original)},text);
           }
         }
+        if (reason === "connector_updated" && this.env.TEAM_WORKFLOWS === "dispatch") {
+          const original = settled(source.scope, source.session, JSON.parse(source.target));
+          if (original && this.ports.enqueue) {
+            const text =
+              draft.language === "zh-CN"
+                ? `「${draft.name}」已自动暂停：GitHub 连接器版本已更新，原授权工具摘要已失效，避免在缺少工具的情况下空跑。如需继续，请发「恢复工作流 ${draft.name}」重新确认预览即可。`
+                : `“${draft.name}” paused automatically because the GitHub connector version was updated and its pinned tools need re-confirmation. Ask to resume “${draft.name}” and confirm the fresh preview to continue.`;
+            this.ports.enqueue(
+              "workflow-notice:" + JSON.stringify(["connector_updated", id, receipt.generation]),
+              { ...source, target: JSON.stringify(original) },
+              text,
+            );
+          }
+        }
         const context = {source:{...source,actor:spec.setter},draft:{...draft,markdown:""}};
         if (receipt.state === "active") this.store.setMeta("workflow-chat-context:"+id,JSON.stringify(context));
         if (receipt.state === "stopped") this.store.sql.exec("DELETE FROM meta WHERE key IN (?,?,?,?)","workflow-missing-notice:"+id,"workflow-chat-context:"+id,"workflow-grant-prompt:"+id,"workflow-grant-notices:"+id);
