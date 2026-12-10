@@ -35,22 +35,33 @@ export async function member(env: Env, source: ChatSource) {
         (await standsInChat(env, origin.app_id, scope.id, actor.entry.subject, origin.tenant_key)) === "yes";
 }
 type Evidence = { grant: Frozen; estimate: WorkSpec["estimate"] };
+export type InspectFailureReason =
+  | "not_chat_member"
+  | "repo_not_connected"
+  | "private_repo_not_linked_to_chat"
+  | "chat_link_unverified"
+  | "personal_grant_missing"
+  | "unsupported_event";
+export type InspectResult = Evidence | { guidance: string } | { blocked: InspectFailureReason };
+
 export async function inspectGithub(
   env: Env,
   source: ChatSource,
   draft: ChatDraft,
   windowMs: number,
   guide: boolean,
-): Promise<Evidence | { guidance: string } | undefined> {
+): Promise<InspectResult | undefined> {
   const { scope, actor, origin } = source;
   const repo = draft.repository;
-  if (!(await member(env, source))) return;
+  if (!(await member(env, source))) return { blocked: "not_chat_member" };
   const bound = await repositoryOf(env, scope.tenant, repo, "viewer");
-  if (typeof bound !== "object") return;
+  if (typeof bound !== "object") return { blocked: "repo_not_connected" };
   const identity = await readingIdentity(env, scope, repo, bound);
   // A private title or preview may only leave the repository for a verified linked group
   // or the verified setter's own private conversation.
-  if (scope.kind === "chat" && identity.kind !== "public" && identity.kind !== "chat-bound") return;
+  if (scope.kind === "chat" && identity.kind !== "public" && identity.kind !== "chat-bound") {
+    return { blocked: "private_repo_not_linked_to_chat" };
+  }
   const needsWrite = draft.tools.some((t) => !["github_read", "github_api"].includes(t));
   const resource = String(bound.id);
   const common = {
@@ -69,7 +80,7 @@ export async function inspectGithub(
       open_id: actor.entry.subject,
     });
     const sees = await env.GITHUB_GRANTS.getByName(name).sees(repo, bound.id);
-    if (typeof sees !== "object" || (needsWrite && !sees.push)) return;
+    if (typeof sees !== "object" || (needsWrite && !sees.push)) return { blocked: "personal_grant_missing" };
     grant = {
       ...common,
       kind: "personalOAuth",
@@ -86,7 +97,7 @@ export async function inspectGithub(
       grant: identity.link.under,
       generation: identity.link.under,
     };
-  else return;
+  else return { blocked: "chat_link_unverified" };
 
   const installed =
     draft.events.length && bound.installation ? await installationState(env, bound.installation) : undefined;
@@ -101,7 +112,7 @@ export async function inspectGithub(
       : Object.hasOwn(CAPABILITIES, key)
         ? CAPABILITIES[key as Capability]
         : undefined;
-    if (!needs || !("event" in needs) || !needs.event) return;
+    if (!needs || !("event" in needs) || !needs.event) return { blocked: "unsupported_event" };
     const state =
       installed?.state === "ok"
         ? await readiness(needs, installed, () => (setup ??= appSetup(env)))

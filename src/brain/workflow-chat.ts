@@ -19,7 +19,7 @@ import { WorkflowRuntime } from "./workflow-runtime";
 import { teamWorkflowOwner } from "./team-workflows";
 import { defaultLimits, sameValue, type WorkSpec, type WorkflowHost } from "./workflow-definition";
 import { interpretReply } from "../connectors/github-ci-approval";
-import { inspectGithub, member, type ChatSource } from "./workflow-chat-github";
+import { inspectGithub, member, type ChatSource, type InspectFailureReason } from "./workflow-chat-github";
 import {
   playbooks,
   renderWorkflow,
@@ -78,6 +78,43 @@ function parts(body: string, ref: string) {
     from = end;
   }
   return chunks.map((text, i) => ({ text, idem: i === chunks.length - 1 ? prefix : prefix + ":" + i }));
+}
+
+function blockedGuidance(
+  reason: InspectFailureReason | "message_edited" | "draft_failed" | "preview_failed",
+  language: "en" | "zh-CN",
+): { clarify: string; reason: string } {
+  const zh = language === "zh-CN";
+  const text: Record<typeof reason, string> = {
+    message_edited: zh
+      ? "原消息发送后被编辑或撤回，系统按防篡改规则停止创建。请直接重新发送一条新消息（不要原地编辑）。"
+      : "The original message was edited or recalled after sending. Ask the person to send a fresh message without editing it.",
+    not_chat_member: zh
+      ? "未能核实发起人在当前对话中的成员身份，请确认机器人仍在群内且发起人为本组织成员。"
+      : "Could not verify the requester's membership in this conversation.",
+    repo_not_connected: zh
+      ? "无法验证目标仓库：请确认使用完整仓库名（owner/repo），并且 GitHub App 已安装且可访问该仓库。"
+      : "Could not verify the target repository. Confirm the full owner/repo name and that the GitHub App is installed on it.",
+    private_repo_not_linked_to_chat: zh
+      ? "目标仓库是私有仓库，在群聊中创建工作流前需先完成「本群 ↔ 仓库」的已验证绑定（否则私有内容不可出库到未绑定群）。可先在群里绑定该仓库，或改在与机器人的私聊中创建。"
+      : "This private repository is not yet linked to this group chat. Link the repository to this chat with a verified binding first, or create the workflow in a direct message.",
+    chat_link_unverified: zh
+      ? "本群的仓库绑定记录缺少已验证的 GitHub App 安装凭据（repo_id / installation），请在群里重新发起一次仓库绑定确认。"
+      : "This chat's repository link lacks verified GitHub App installation metadata. Re-link the repository in this chat.",
+    personal_grant_missing: zh
+      ? "当前操作需要发起人本人的有效 GitHub 账号授权（且具备所需仓库权限），请先完成个人 GitHub 授权后再试。"
+      : "This workflow requires an active personal GitHub authorization with sufficient repository permissions.",
+    unsupported_event: zh
+      ? "请求的触发事件当前不被 GitHub 能力配置支持，请换用已支持的事件（如 watch.pr、watch.issue）或定时计划。"
+      : "The requested trigger event is not supported by the GitHub capability configuration.",
+    draft_failed: zh
+      ? "工作流草稿校验未通过（可能因权限范围不匹配），请稍后重试或联系管理员检查日志。"
+      : "Workflow draft validation failed.",
+    preview_failed: zh
+      ? "工作流预览生成未通过（权限或触发绑定校验失败），请检查仓库安装权限与群绑定后重试。"
+      : "Workflow preview validation failed (grant or trigger binding check).",
+  };
+  return { clarify: text[reason], reason };
 }
 
 export class WorkflowChat {
@@ -389,13 +426,15 @@ export class WorkflowChat {
 
   async use(event: InboxRow, call: string, words: WorkflowWords) {
     const source = this.source(event);
-    if (
-      !source ||
-      !isOn(this.env, "github") ||
-      !(await (this.ports.member ?? member)(this.env, source)) ||
-      (this.ports.revisit && !(await this.ports.revisit(event)))
-    )
-      return unavailable;
+    const ontologyOn = workflowOntologyActive(this.env);
+    const reqLang: "en" | "zh-CN" = words.language ?? (/[\u3400-\u9fff]/u.test(event.text ?? "") ? "zh-CN" : "en");
+    const block = (reason: InspectFailureReason | "message_edited" | "draft_failed" | "preview_failed", repo?: string) => {
+      console.log(JSON.stringify({ workflow_chat_blocked: reason, scope: source?.scope.kind ?? "unknown", repo: repo ?? null }));
+      return ontologyOn ? blockedGuidance(reason, reqLang) : unavailable;
+    };
+    if (!source || !isOn(this.env, "github")) return unavailable;
+    if (!(await (this.ports.member ?? member)(this.env, source))) return block("not_chat_member");
+    if (this.ports.revisit && !(await this.ports.revisit(event))) return block("message_edited");
     this.tables();
     const { actor } = source,
       c = await catalog();
@@ -459,7 +498,6 @@ export class WorkflowChat {
     }
     if (!["create", "edit", "takeover", "resume"].includes(words.operation)) return unclear;
     if (old && !(await this.visible(source, old))) return unavailable;
-    const ontologyOn = workflowOntologyActive(this.env);
     const playbook = words.playbook ?? old?.playbook;
     const validPlaybook = !!playbook && (Object.hasOwn(playbooks, playbook) || (ontologyOn && playbook === "custom"));
     if (!validPlaybook || (old && old.playbook !== playbook)) return unclear;
@@ -608,6 +646,7 @@ export class WorkflowChat {
         }
       : await (this.ports.inspect ?? inspectGithub)(this.env, source, draft, defaultLimits(playbook).windowMs, true);
     if (!proof || !this.source(event)) return unavailable;
+    if ("blocked" in proof) return block(proof.blocked, draft.repository);
     if ("guidance" in proof) {
       const idem = "workflow-guidance:" + (await digest([request, actor]));
       return this.store.transaction(() => {
@@ -709,7 +748,7 @@ export class WorkflowChat {
       ));
     if (candidate && current && (await owner.read(actor, candidate))?.revision.markdown !== markdown)
       candidate = await owner.edit(actor, candidate, markdown);
-    if (!candidate) return unavailable;
+    if (!candidate) return block("draft_failed", draft.repository);
     const preview = await owner.preview(
       actor,
       candidate,
@@ -717,7 +756,7 @@ export class WorkflowChat {
       plan,
       words.operation !== "takeover",
     );
-    if (!preview || !this.source(event)) return unavailable;
+    if (!preview || !this.source(event)) return block("preview_failed", draft.repository);
     const body = renderWorkflow(name, preview.spec, language, this.env.TEAM_WORKFLOWS!, draft);
     return this.store.transaction(() => {
       const id = candidate.id;
