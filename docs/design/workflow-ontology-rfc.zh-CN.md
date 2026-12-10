@@ -181,7 +181,7 @@ flowchart TD
 按照「先跑通风险最高的端到端垂直闭环，再横向扩面」的原则，Phase 1 首期已直接在主仓特性开关 `WORKFLOW_ONTOLOGY` 后落地 **垂直 MVP（Tracer Bullet）**：
 
 - **核心模块**：`src/ontology/{types,filters,links-store,linker}.ts`（6 类非身份关系、代码层硬拦 `same_person` 与 `untrusted_external`、0-Token 路由过滤与 `irDigest`、Registry DO 关系与在线反馈表、默认分支 `.github/CODEOWNERS` 只读发现）。
-- **主仓最小侵入桥接**：`src/env.ts`（`WORKFLOW_ONTOLOGY` 开关）、`src/registry.ts`（`upsertOntologyLinks / listOntologyLinks / recordOntologyFeedback`）、`src/workflow-events.ts` 与 `src/connectors/github.ts`（非 PII `routing?: { draft, baseRef, action, conclusion }` 仅开关开启时填充）、`src/brain/{workflow-definition,tools,runner,workflow-chat-view,workflow-chat,workflow-runtime,team-workflows,agent}.ts`（`playbook: "custom"`、自动定位本群已绑定仓库、人话预览与自然回复「同意」升级 `proposed → verified`、0-Token 预过滤与 `workflow_filter_skips`、开关关闭后自动暂停 `ontology_disabled`）。
+- **主仓最小侵入桥接**：`src/env.ts`（`WORKFLOW_ONTOLOGY` 开关）、`src/registry.ts`（`upsertOntologyLinks / listOntologyLinks / recordOntologyFeedback`）、`src/workflow-events.ts` 与 `src/connectors/github.ts`（非 PII `routing?: { draft, baseRef, action, conclusion }` 仅开关开启时填充）、`src/brain/{workflow-definition,tools,runner,run-tools,workflow-chat-view,workflow-chat-github,workflow-chat,workflow-dispatch,workflow-runtime,team-workflows,agent}.ts`（`playbook: "custom"`、自动定位本群已绑定仓库、私有库绑定确认后通过 `github|link|<repo>` 自动续跑出预览、人话预览与自然回复「同意」升级 `proposed → verified`、0-Token 预过滤与 `workflow_filter_skips`、上游瞬时故障三态容错、开关关闭后自动暂停 `ontology_disabled`）。
 - **后续增量扩展（MVP 验收之后）**：① 在 `eval/` 扩充 `>= 100` 条跨渠道 Linker 标注库；② 按 §4 D3 在 Console 补齐可选高级视图与草稿 MCP 端点；③ 进入 Phase 2 通用外部 MCP 与 Scoped Ephemeral MCP Gateway。
 
 ### 5.4 端到端验证与定量评价标准（E1–E8 门禁）
@@ -205,14 +205,15 @@ flowchart TD
 
 ## 6. 附录：主仓验证与本地 Spike 复现命令
 
-基线提交 `c1d4c6c0` 之上：垂直 MVP 代码与验收脚本已进入主仓工作树；早期探索脚本与原始报告仍保留在本地未提交目录 `spike/workflow-ontology/`：
+基线提交 `c1d4c6c0` 之上（分支 `feat/workflow-ontology-mvp`，已验证至 `36f18362`）：垂直 MVP 代码、线上 Dogfood 修复与验收脚本已进入主仓；早期探索脚本与原始报告仍保留在本地未提交目录 `spike/workflow-ontology/`：
 
-| 验证 / 探索项 | 复现命令（基线提交 `c1d4c6c0`） | 退出码 | 外部服务真实/模拟说明 | 产物 / 测试入口 |
+| 验证 / 探索项 | 复现命令（`feat/workflow-ontology-mvp` `36f18362`） | 退出码 | 外部服务真实/模拟说明 | 产物 / 测试入口 |
 | --- | --- | ---: | --- | --- |
-| 主仓垂直 MVP Workers 单测（双态） | `pnpm exec vitest run test/workflow-ontology-mvp.test.ts` 与 `TEAM_WORKFLOWS=dispatch WORKFLOW_ONTOLOGY=active pnpm exec vitest run test/workflow-ontology-mvp.test.ts` | `0` | Workers 运行时 + 真实 DO SQLite；模型与外部 HTTP 为测试夹具 | `test/workflow-ontology-mvp.test.ts`（双态 5/5 PASS） |
-| 既有工作流全套 flag-on 回归 | `TEAM_WORKFLOWS=dispatch WORKFLOW_ONTOLOGY=active pnpm exec vitest run test/workflow-ontology-mvp.test.ts test/workflow-chat.test.ts test/workflow-chat-integration.test.ts test/workflow-dispatch.test.ts test/team-workflows.test.ts` | `0` | Workers 运行时 + 真实 DO SQLite；模型与外部 HTTP 为测试夹具 | 5 文件 38/38 PASS（0 回归） |
-| 全仓样式、类型与单测门禁 | `pnpm check` | `0` | 本地风格/边界检查 + Console 测试 + 完整 Workers 运行时测试套件 | 120 文件 5,219+ tests PASS（0 失败） |
-| 实时端到端 8 门禁验收（E1–E8） | `pnpm e2e workflow-ontology-mvp` | `0` | 真实 `wrangler dev` + DO SQLite 跨重启 + 真实 `OPENAI_API_KEY`；GitHub/飞书 REST 由 `e2e/standins.mjs` 模拟 | `e2e/workflow-ontology-mvp.mjs`（**8/8 gates PASS**, 40s） |
+| 主仓垂直 MVP Workers 单测（双态） | `pnpm exec vitest run test/workflow-ontology-mvp.test.ts` 与 `TEAM_WORKFLOWS=dispatch WORKFLOW_ONTOLOGY=active pnpm exec vitest run test/workflow-ontology-mvp.test.ts` | `0` | Workers 运行时 + 真实 DO SQLite；模型与外部 HTTP 为测试夹具 | `test/workflow-ontology-mvp.test.ts`（6/6 PASS，含绑定后自动续跑） |
+| 既有工作流全套 flag-on 回归 | `TEAM_WORKFLOWS=dispatch WORKFLOW_ONTOLOGY=active pnpm exec vitest run test/workflow-ontology-mvp.test.ts test/workflow-chat.test.ts test/workflow-chat-integration.test.ts test/workflow-dispatch.test.ts test/team-workflows.test.ts` | `0` | Workers 运行时 + 真实 DO SQLite；模型与外部 HTTP 为测试夹具 | 5 文件 41/41 PASS（0 回归） |
+| 全仓样式、类型与单测门禁 | `pnpm check` | `0` | 本地风格/边界检查 + Console 测试 + 完整 Workers 运行时测试套件 | 120 文件 5,221+ tests PASS（0 失败） |
+| 实时端到端 8 门禁验收（E1–E8） | `pnpm e2e workflow-ontology-mvp` | `0` | 真实 `wrangler dev` + DO SQLite 跨重启 + 真实 `OPENAI_API_KEY`；GitHub/飞书 REST 由 `e2e/standins.mjs` 模拟 | `e2e/workflow-ontology-mvp.mjs`（**8/8 gates PASS**, 51s） |
+| 全真生产环境 Dogfood（GitHub + 飞书） | 部署 `36f18362`（`TEAM_WORKFLOWS=dispatch`、`WORKFLOW_ONTOLOGY=active`）连接真实私有库与真实飞书群 | `0` | **100% 真实** Cloudflare Workers、DO SQLite、GitHub Webhook/API、飞书长连接机器人与 `gpt-6.2-sol` | 草稿与关单 0-Token 过滤（`draft:eq` / `action:in`）；非草稿 PR 约 35s 完成评审并命中 `.github/CODEOWNERS` 负责人 |
 | 18 案例泛化基准（Spike） | `CONCURRENCY=6 RUNS=1 node spike/workflow-ontology/run.mjs eval` | `0` | 真实模型 `gpt-6.2-sol`；9 类异构资产为本地结构化快照 | `spike/workflow-ontology/eval/results/latest-report.{md,json}` |
 | 标准 Extension Kit 互通（Spike） | `node spike/workflow-ontology/run.mjs verify-kit` | `0` | 真实本地 Stdio/HTTP MCP 进程 + 真实 `codex-cli 0.174.0`（本机 `claude 2.1.340` 因 OAuth 过期未通过） | `spike/workflow-ontology/extension-kit/results/harness-verify-report.{md,json}` |
 | 42 服务器 / 1,230 工具压测（Spike） | `node spike/workflow-ontology/run.mjs stress-1230` | `0` | 真实模型 `gpt-6.2-sol`；42 个公开 MCP 工具目录从本地 `earendil-works/pi` 仓库只读加载 | `spike/workflow-ontology/eval/results/stress-1230-report.{md,json}` |
