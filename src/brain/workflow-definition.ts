@@ -37,6 +37,8 @@ export interface WorkflowHost {
   validProbe: BindingOwnerPorts["validProbe"];
   // Check current grants and rights for the exact destination, tools and resources of this spec.
   stands(spec: WorkSpec, resource?: string): Promise<boolean>;
+  // Optional tri-state standing check so transient upstream outages defer retry instead of falsely revoking.
+  standsState?(spec: WorkSpec, resource?: string): Promise<"holds" | "revoked" | "unknown">;
   canControl(actor: WorkflowActor, spec: WorkSpec): Promise<boolean>;
   shown(preview: string, digest: string): Promise<{ message: string; place: string; at: number } | undefined>;
   beforeConfirm?(spec: WorkSpec): Promise<void>;

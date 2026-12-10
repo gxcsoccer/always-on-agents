@@ -59,6 +59,10 @@ export class WorkflowDispatcher {
     if (this.env.RUN_OUTCOMES === "record") this.turns ??= new TurnRuns(this.storage.sql);
     return new WorkflowQueue(this.storage, this.tenant, id, this.turns);
   }
+  private async checkStands(spec: DisplayedWorkflow, resource?: string): Promise<"holds" | "revoked" | "unknown"> {
+    if (this.host.standsState) return this.host.standsState(spec, resource);
+    return (await this.host.stands(spec, resource)) ? "holds" : "revoked";
+  }
   async receive(id: string, generation: number, ref: string) {
     if (this.env.TEAM_WORKFLOWS !== "dispatch") return;
     const signal = await this.host.signal(ref);
@@ -91,9 +95,14 @@ export class WorkflowDispatcher {
       await this.lifecycle.suspend(id, generation, "hop_limit");
       return "hop_limit";
     }
-    const allowed = await this.host.stands(live.spec, signal.resource);
+    const standing = await this.checkStands(live.spec, signal.resource);
     if (this.lifecycle.active(id)?.generation !== generation) return;
-    if (!allowed) {
+    if (standing === "unknown") {
+      console.log(JSON.stringify({ workflow_stands: "unknown", phase: "receive", id, generation, resource: signal.resource }));
+      return "unavailable";
+    }
+    if (standing === "revoked") {
+      console.log(JSON.stringify({ workflow_stands: "revoked", phase: "receive", id, generation, resource: signal.resource }));
       await this.lifecycle.suspend(id, generation, "grant_revoked");
       return "revoked";
     }
@@ -145,16 +154,32 @@ export class WorkflowDispatcher {
     // The recheck belongs to every model call, tool use and delivery, including after a restart.
     const visible = async () => {
       if (!valid()) return;
-      if (!(await this.host.stands(spec))) {
+      const specStanding = await this.checkStands(spec);
+      if (specStanding === "unknown") {
+        console.log(JSON.stringify({ workflow_stands: "unknown", phase: "dispatch", id, generation }));
+        return;
+      }
+      if (specStanding === "revoked") {
+        console.log(JSON.stringify({ workflow_stands: "revoked", phase: "dispatch", id, generation }));
         await this.lifecycle.suspend(id, generation, "grant_revoked");
         return;
       }
       const members: Envelope[] = [],
         evidence: Projection[] = [];
+      const checkedResources = new Set<string>();
       for (const e of q.members(turn)) {
-        if (!(await this.host.stands(spec, e.resource))) {
-          await this.lifecycle.suspend(id, generation, "grant_revoked");
-          return;
+        if (!checkedResources.has(e.resource)) {
+          checkedResources.add(e.resource);
+          const resStanding = await this.checkStands(spec, e.resource);
+          if (resStanding === "unknown") {
+            console.log(JSON.stringify({ workflow_stands: "unknown", phase: "dispatch_member", id, generation, resource: e.resource }));
+            return;
+          }
+          if (resStanding === "revoked") {
+            console.log(JSON.stringify({ workflow_stands: "revoked", phase: "dispatch_member", id, generation, resource: e.resource }));
+            await this.lifecycle.suspend(id, generation, "grant_revoked");
+            return;
+          }
         }
         const projection = await this.host.project(spec, e);
         if (projection) {

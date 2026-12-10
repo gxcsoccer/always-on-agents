@@ -19,7 +19,7 @@ import { WorkflowRuntime } from "./workflow-runtime";
 import { teamWorkflowOwner } from "./team-workflows";
 import { defaultLimits, sameValue, type WorkSpec, type WorkflowHost } from "./workflow-definition";
 import { interpretReply } from "../connectors/github-ci-approval";
-import { inspectGithub, member, type ChatSource, type InspectFailureReason } from "./workflow-chat-github";
+import { inspectGithub, member, memberStatus, type ChatSource, type InspectFailureReason } from "./workflow-chat-github";
 import {
   playbooks,
   renderWorkflow,
@@ -107,6 +107,9 @@ function blockedGuidance(
     unsupported_event: zh
       ? "请求的触发事件当前不被 GitHub 能力配置支持，请换用已支持的事件（如 watch.pr、watch.issue）或定时计划。"
       : "The requested trigger event is not supported by the GitHub capability configuration.",
+    upstream_unavailable: zh
+      ? "暂时无法联系 GitHub 或飞书服务核验权限，请稍后重试。"
+      : "GitHub or Feishu could not be reached to verify permissions just now. Please try again shortly.",
     draft_failed: zh
       ? "工作流草稿校验未通过（可能因权限范围不匹配），请稍后重试或联系管理员检查日志。"
       : "Workflow draft validation failed.",
@@ -349,12 +352,14 @@ export class WorkflowChat {
         return grants.length === 1 ? grants[0].resource : undefined;
       },
       validProbe: () => false,
-      stands: async (spec) => {
+      standsState: async (spec) => {
         if (!inPlace(spec.setter) || spec.plan.destination.place !== actor.place || !isOn(this.env, "github"))
-          return false;
-        const now = await evidence(spec.setter, draft, spec.revision.limits.windowMs);
-        return !!now && sameValue(spec.grants, [now.grant]);
+          return "revoked";
+        const res = await inspect(this.env, { ...source, actor: spec.setter }, draft, spec.revision.limits.windowMs, false);
+        if (res && "blocked" in res && res.blocked === "upstream_unavailable") return "unknown";
+        return res && "grant" in res && sameValue(spec.grants, [res.grant]) ? "holds" : "revoked";
       },
+      stands: async (spec) => (await host.standsState!(spec)) === "holds",
       canControl: async (a, spec) => {
         if (!inPlace(a) || spec.setter.place !== actor.place || !(await access(a))) return false;
         if (sameValue(a.entry, spec.setter.entry)) return true;
@@ -436,7 +441,13 @@ export class WorkflowChat {
       return ontologyOn ? blockedGuidance(reason, reqLang) : unavailable;
     };
     if (!source || !isOn(this.env, "github")) return unavailable;
-    if (!(await (this.ports.member ?? member)(this.env, source))) return block("not_chat_member");
+    const membership = this.ports.member
+      ? (await this.ports.member(this.env, source))
+        ? "yes"
+        : "no"
+      : await memberStatus(this.env, source);
+    if (membership === "unknown") return block("upstream_unavailable");
+    if (membership !== "yes") return block("not_chat_member");
     if (this.ports.revisit && !(await this.ports.revisit(event))) return block("message_edited");
     this.tables();
     const { actor } = source,

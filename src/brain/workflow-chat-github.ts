@@ -27,14 +27,17 @@ export type ChatSource = {
   session: string;
   target: string;
 };
-export async function member(env: Env, source: ChatSource) {
+export async function memberStatus(env: Env, source: ChatSource): Promise<"yes" | "no" | "unknown"> {
   const { scope, actor, origin } = source;
   const app = await registry(env).feishuApp(origin.app_id);
-  if (!app || app.tenant !== scope.tenant) return false;
-  return scope.kind === "user"
-    ? scope.id === actor.entry.subject
-    : scope.kind === "chat" &&
-        (await standsInChat(env, origin.app_id, scope.id, actor.entry.subject, origin.tenant_key)) === "yes";
+  if (!app || app.tenant !== scope.tenant) return "no";
+  if (scope.kind === "user") return scope.id === actor.entry.subject ? "yes" : "no";
+  if (scope.kind !== "chat") return "no";
+  const status = await standsInChat(env, origin.app_id, scope.id, actor.entry.subject, origin.tenant_key);
+  return status === "yes" ? "yes" : status === "unknown" ? "unknown" : "no";
+}
+export async function member(env: Env, source: ChatSource) {
+  return (await memberStatus(env, source)) === "yes";
 }
 type Evidence = { grant: Frozen; estimate: WorkSpec["estimate"] };
 export type InspectFailureReason =
@@ -43,7 +46,8 @@ export type InspectFailureReason =
   | "private_repo_not_linked_to_chat"
   | "chat_link_unverified"
   | "personal_grant_missing"
-  | "unsupported_event";
+  | "unsupported_event"
+  | "upstream_unavailable";
 export type InspectResult = Evidence | { guidance: string } | { linkGuidance: string } | { blocked: InspectFailureReason };
 
 async function startChatLinkGuidance(
@@ -89,10 +93,15 @@ export async function inspectGithub(
 ): Promise<InspectResult | undefined> {
   const { scope, actor, origin } = source;
   const repo = draft.repository;
-  if (!(await member(env, source))) return { blocked: "not_chat_member" };
-  const bound = await repositoryOf(env, scope.tenant, repo, "viewer");
+  const membership = await memberStatus(env, source);
+  if (membership === "unknown") return { blocked: "upstream_unavailable" };
+  if (membership !== "yes") return { blocked: "not_chat_member" };
+  let bound = await repositoryOf(env, scope.tenant, repo, "viewer");
+  if (bound === "unknown") bound = await repositoryOf(env, scope.tenant, repo, "viewer");
+  if (bound === "unknown") return { blocked: "upstream_unavailable" };
   if (typeof bound !== "object") return { blocked: "repo_not_connected" };
   const identity = await readingIdentity(env, scope, repo, bound);
+  if (identity.kind === "undetermined") return { blocked: "upstream_unavailable" };
   // A private title or preview may only leave the repository for a verified linked group
   // or the verified setter's own private conversation.
   if (scope.kind === "chat" && identity.kind !== "public" && identity.kind !== "chat-bound") {
@@ -120,6 +129,7 @@ export async function inspectGithub(
       open_id: actor.entry.subject,
     });
     const sees = await env.GITHUB_GRANTS.getByName(name).sees(repo, bound.id);
+    if (sees === "later" || sees === "unreachable") return { blocked: "upstream_unavailable" };
     if (typeof sees !== "object" || (needsWrite && !sees.push)) return { blocked: "personal_grant_missing" };
     grant = {
       ...common,
@@ -139,8 +149,11 @@ export async function inspectGithub(
     };
   else return { blocked: "chat_link_unverified" };
 
-  const installed =
+  let installed =
     draft.events.length && bound.installation ? await installationState(env, bound.installation) : undefined;
+  if (installed?.state === "unknown" && bound.installation)
+    installed = await installationState(env, bound.installation);
+  if (!guide && installed?.state === "unknown") return { blocked: "upstream_unavailable" };
   let setup: ReturnType<typeof appSetup> | undefined;
   const gaps: string[] = [],
     features: GuidedFeature[] = [];

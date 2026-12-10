@@ -543,4 +543,33 @@ describe("opt-in workflow dispatch", () => {
         f.requests[1].input.filter((i) => i.type === "function_call_output").map((i) => JSON.parse(i.output)),
       ).toEqual(Array(2).fill({ error: "unavailable" }));
     }));
+  it("defers retry without revoking on transient upstream standing errors and delivers after recovery", () =>
+    within(async (f) => {
+      const { id } = await f.activate("pr-review");
+      const p = f.open();
+      let state: "holds" | "revoked" | "unknown" = "unknown";
+      f.host.standsState = async () => state;
+      const ev = f.event("pr-transient", 0);
+      expect(await p.receive(id, 1, ev)).toBe("unavailable");
+      expect(f.requests).toHaveLength(0);
+      state = "holds";
+      expect(await p.receive(id, 1, ev)).toBe("accepted");
+      f.due(id);
+      // Simulate transient 503 during dispatch: must fail-closed, stay active, seal for retry.
+      state = "unknown";
+      expect(await p.dispatch(id, 1)).toBeUndefined();
+      expect(f.requests).toHaveLength(0);
+      expect(f.sent).toHaveLength(0);
+      expect(f.storage.sql.exec("SELECT json_extract(value,'$.active.state') AS s FROM team_workflows WHERE kind='definition' AND id=?", id).one().s).toBe("active");
+      // Once upstream recovers, the sealed batch dispatches and delivers cleanly.
+      state = "holds";
+      f.due(id);
+      expect(await p.dispatch(id, 1)).toBe("delivered");
+      expect(f.requests).toHaveLength(1);
+      expect(f.sent).toHaveLength(1);
+      // Genuine revocation still suspends immediately with grant_revoked.
+      state = "revoked";
+      expect(await p.receive(id, 1, f.event("pr-revoked", 0))).toBe("revoked");
+      expect(f.storage.sql.exec("SELECT json_extract(value,'$.active.state') AS s, json_extract(value,'$.pauseReason') AS r FROM team_workflows WHERE kind='definition' AND id=?", id).one()).toEqual({ s: "paused", r: "grant_revoked" });
+    }));
 });

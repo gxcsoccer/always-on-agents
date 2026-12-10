@@ -317,6 +317,7 @@ export class WorkflowRuntime {
         job.started,
         job.cursor,
       );
+      let deferredPoll: number | undefined;
       for (const { seq, fact, cause } of events) {
         if (!this.live(job)) return;
         if (
@@ -380,13 +381,18 @@ export class WorkflowRuntime {
               ],
             },
           };
-          await dispatcher.receive(job.id, job.generation, evidence);
+          const received = await dispatcher.receive(job.id, job.generation, evidence);
+          if (received === "unavailable") {
+            deferredPoll = now + 30_000;
+            break;
+          }
         }
         update("cursor", seq);
       }
-      update("poll", events.length === 32 ? now : now + heartbeat);
+      update("poll", deferredPoll ?? (events.length === 32 ? now : now + heartbeat));
     }
     if (job.tick !== null && job.tick <= now && draft.schedule) {
+      let deferredTick: number | undefined;
       const index = spec.bindings.findIndex((b) => b.source === "schedule");
       if (index >= 0) {
         const evidence = JSON.stringify({
@@ -399,9 +405,10 @@ export class WorkflowRuntime {
           evidence,
           source: { kind: "schedule", due: job.tick, index, pin: spec.bindings[index].definition },
         };
-        await dispatcher.receive(job.id, job.generation, evidence);
+        const received = await dispatcher.receive(job.id, job.generation, evidence);
+        if (received === "unavailable") deferredTick = now + 30_000;
       }
-      update("tick", nextWorkflowTick(draft.schedule, draft.timeZone!, now));
+      update("tick", deferredTick ?? nextWorkflowTick(draft.schedule, draft.timeZone!, now));
     }
     if (job.drain !== null && job.drain <= now) {
       // Keep a crash recovery alarm until the queue owner has durably finished or parked this batch.
