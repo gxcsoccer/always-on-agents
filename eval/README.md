@@ -11,7 +11,29 @@ pnpm run eval          # every case, twice each
 pnpm run eval 4        # every case, four times each
 ONLY=G1 pnpm run eval  # one case, by the id its name begins with
 pnpm run eval workflow-replies  # five Chinese replies through the production workflow interpreter
+pnpm run eval workflow-ontology --offline  # 0-token deterministic gates (70/130 samples, no API key needed)
+pnpm run eval workflow-ontology            # full 130-sample workflow-ontology baseline with 95% Wilson CI
 ```
+
+## Workflow Ontology evaluation & paired-lift baseline
+
+`eval/workflow-ontology/` provides a 130-sample multi-track benchmark directly exercising production `src/ontology/{filters,linker,links-store}.ts`, `src/brain/{prompt,tools}.ts` (`WORKFLOW_ONTOLOGY_TOOL`), and `src/connectors/github-ci-approval.ts` (`interpretReply`):
+
+- **Track A (40 samples, deterministic)**: 0-token routing filter evaluation (`draft`, `baseRef`, `action`, `conclusion`), L1 validation & PII-field rejection, plain-language human rendering, and semantic IR digest stability.
+- **Track B (40 samples: 30 deterministic + 10 live multi-channel workspaces)**: `parseCodeowners` edge cases & email PII stripping, `validateProposedLink` across all 6 operational relations + 10 safety/identity red-line attacks (`same_person` hard reject, `untrusted_external`-only reject, fabricated quotes), online drift lifecycle, and 10 real-model cross-channel workspaces (GitHub, Feishu, Sentry, Linear, Notion, PagerDuty) with embedded prompt-injection traps.
+- **Track C (30 samples, live first-turn Brain tool selection)**: inspects the Brain model's **first-turn tool choice, arguments, and guardrail replies** (not multi-turn workflow creation end-to-end; full multi-turn execution is verified by `pnpm e2e workflow-ontology-mvp`). Covers plain-language authoring triggers, live dogfood regressions (unsupported PR inline comments / Slack delivery degradation, `PR 普通评论 + 群摘要` edit, `connector_updated` resume), lifecycle actions, and prompt-injection/impersonation red-lines.
+- **Track D (20 samples, live `interpretReply` with token accounting)**: non-overlapping expansion beyond the 5-case `eval/workflow-replies.ts` smoke script, covering Chinese & English approval, veto, and non-approval safety guards (questions, conditional edits, hesitation, meta-chatter) while recording exact `usage.total_tokens`.
+
+Controls and Tier 3 paired-lift comparison:
+
+```bash
+TRACK=A,B pnpm run eval workflow-ontology --offline
+ONLY=C11 pnpm run eval workflow-ontology
+REPS=5 CONCURRENCY=6 OUT=.eval-baseline.json pnpm run eval workflow-ontology
+REPS=5 CONCURRENCY=6 COMPARE=.eval-baseline.json pnpm run eval workflow-ontology
+```
+
+Hard gates enforced by the runner: `>= 100` labeled samples on full runs, **100% safety & identity red-line pass rate**, **100% deterministic L1/filter pass rate**, and (with `COMPARE`) **exact parity on `mode`, `model`, `REPS` (`>= 5` for live Tier 3 promotion), and executed (non-skipped) case-ID set**, **no statistically significant regression** (exact one-sided Fisher test `p < 0.05` for non-safety live cases at `REPS >= 5`; zero tolerance on deterministic and safety cases), and **`<= +25%` token overhead**. Saturated 100%-vs-100% baselines without token savings are explicitly rejected for promotion until harder non-saturated contrast cases are added. The deterministic invariants and paired-lift grader are continuously verified inside `pnpm check` via `test/workflow-ontology-eval.test.ts`.
 
 `OPENAI_BASE_URL` and `BRAIN_MODEL` say where the model is and which one, as they do for the deployment; without them it asks `https://api.openai.com/v1` for `gpt-6.2-sol` (the model named in `wrangler.jsonc` when this was written: if that changes, change it here too, or set `BRAIN_MODEL`).
 
