@@ -132,6 +132,12 @@ export class WorkflowDispatcher {
     if (due !== undefined) await this.host.wake(queue.binding, generation, due);
   }
 
+  async rearm(id: string, generation: number) {
+    if (this.env.TEAM_WORKFLOWS !== "dispatch") return;
+    if (this.lifecycle.active(id)?.generation !== generation) return;
+    await this.wakeNext(this.queue(id), generation);
+  }
+
   async dispatch(id: string, generation: number) {
     if (this.env.TEAM_WORKFLOWS !== "dispatch") return;
     const live = this.lifecycle.active(id);
@@ -139,8 +145,8 @@ export class WorkflowDispatcher {
     const spec = live.spec,
       q = this.queue(id),
       claim = q.claim(generation, Date.now());
-    if (!claim) return;
     await this.wakeNext(q, generation);
+    if (!claim) return;
     const { id: turn, lease } = claim;
     const valid = () => this.lifecycle.active(id)?.generation === generation && !!q.held(turn, lease);
     const run = this.turns?.from("workflow",turn);

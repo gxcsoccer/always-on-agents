@@ -572,4 +572,22 @@ describe("opt-in workflow dispatch", () => {
       expect(await p.receive(id, 1, f.event("pr-revoked", 0))).toBe("revoked");
       expect(f.storage.sql.exec("SELECT json_extract(value,'$.active.state') AS s, json_extract(value,'$.pauseReason') AS r FROM team_workflows WHERE kind='definition' AND id=?", id).one()).toEqual({ s: "paused", r: "grant_revoked" });
     }));
+  it("re-arms wake when dispatch cannot yet claim an active lease or open batch", () =>
+    within(async (f) => {
+      const { id } = await f.activate("pr-review");
+      const wakes: number[] = [];
+      f.host.wake = async (_b, _g, at) => void wakes.push(at);
+      const p = f.open();
+      await p.receive(id, 1, f.event("pr-delayed", 0));
+      wakes.length = 0;
+      // Batch is still within its coalescing window (claim returns undefined): wake must still be re-armed.
+      expect(await p.dispatch(id, 1)).toBeUndefined();
+      expect(wakes).toHaveLength(1);
+      // Simulate an extended running lease that has not expired yet: wake must re-arm for lease expiry.
+      const leaseUntil = Date.now() + 90_000;
+      f.storage.sql.exec("UPDATE workflow_batches SET state='running', until_at=? WHERE binding=?", leaseUntil, id);
+      wakes.length = 0;
+      expect(await p.dispatch(id, 1)).toBeUndefined();
+      expect(wakes).toEqual([leaseUntil]);
+    }));
 });

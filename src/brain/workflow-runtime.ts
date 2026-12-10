@@ -436,7 +436,16 @@ export class WorkflowRuntime {
       }
       update("tick", deferredTick ?? nextWorkflowTick(draft.schedule, draft.timeZone!, now));
     }
-    if (job.drain !== null && job.drain <= now) {
+    let drain = job.drain;
+    if (drain === null) {
+      await dispatcher.rearm(job.id, job.generation);
+      drain = this.store.rows<{ drain: number | null }>(
+        "SELECT drain FROM workflow_jobs WHERE id=? AND generation=?",
+        job.id,
+        job.generation,
+      )[0]?.drain ?? null;
+    }
+    if (drain !== null && drain <= now) {
       // Keep a crash recovery alarm until the queue owner has durably finished or parked this batch.
       update("drain", null);
       try {
