@@ -107,7 +107,9 @@ export function renderWorkflow(
     .map((g) =>
       g.kind === "anonymous"
         ? zh
-          ? "公开只读"
+          ? plain
+            ? "公开只读"
+            : "公开读取"
           : "public read"
         : g.kind === "personalOAuth"
           ? plain
