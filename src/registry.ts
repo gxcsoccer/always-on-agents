@@ -12,6 +12,8 @@ import type { ConnectorViewer } from "./connector-viewer";
 import { directoryPilot, directoryPilots } from "./channel-directory-config";
 import { ChannelDirectoryIndex, type DirectoryChange } from "./channel-directory-index";
 import { WorkflowEvents, type WorkflowEffect, type WorkflowFact } from "./workflow-events";
+import { OntologyLinksStore } from "./ontology/links-store";
+import type { LinkStatus, OnlineFeedbackEvent, OperationalRelation, ProposedLinkInput } from "./ontology/types";
 import type { Entry } from "./connectors/declarations";
 /**
  * The tenant registry: who the tenants are, which API key belongs to which tenant, and how external
@@ -32,7 +34,7 @@ import { PersonLinks } from "./person-links/store";
 import { sendToPerson } from "./connectors/feishu-api";
 import type { ViewerLink, WebIdentityResponse } from "./person-identity";
 import { WEB_SCHEMA, SESSION_SECONDS, randomToken, digest, webViewer, claimOwner, pendingOwner } from "./web/accounts";
-import type { Env } from "./env";
+import { workflowOntologyEnabled, type Env } from "./env";
 import type { Mentioned, Opened, SetterEvent, Update } from "./connectors/github-watch";
 import { GithubGuidance, type RepoSetup, type GuidedFeature, type SetupRequester } from "./connectors/github-guidance";
 import { guidanceEnabled, type Readiness } from "./connectors/github-capabilities";
@@ -239,6 +241,21 @@ export class Registry extends DurableObject<Env> {
   readWorkflowEvents(tenant: string, resource: number, installation: string, brain: string, keys: string[], since: number, after: number) {
     if (this.env.TEAM_WORKFLOWS !== "dispatch" || !brain.startsWith(tenant + ":")) return [];
     return new WorkflowEvents(this.ctx.storage.sql).read(tenant,resource,installation,brain,keys,since,after);
+  }
+  upsertOntologyLinks(tenant: string, inputs: ProposedLinkInput[], rawSourceByCallId?: Record<string, string>) {
+    if (!workflowOntologyEnabled(this.env)) return { accepted: [], rejected: [] };
+    const map = rawSourceByCallId ? new Map(Object.entries(rawSourceByCallId)) : undefined;
+    return new OntologyLinksStore(this.ctx.storage.sql).upsertProposed(tenant, inputs, Date.now(), map);
+  }
+  listOntologyLinks(tenant: string, filter?: { relation?: OperationalRelation; to?: string; from?: string; statuses?: LinkStatus[] }) {
+    if (!workflowOntologyEnabled(this.env)) return [];
+    return new OntologyLinksStore(this.ctx.storage.sql).list(tenant, filter);
+  }
+  recordOntologyFeedback(tenant: string, events: OnlineFeedbackEvent[]) {
+    if (!workflowOntologyEnabled(this.env)) {
+      return { totalObservations: 0, acceptedAsIsCount: 0, overrideOrFailureCount: 0, onlineAcceptRate: 1, staleLinksTriggered: [] };
+    }
+    return new OntologyLinksStore(this.ctx.storage.sql).recordFeedback(tenant, events);
   }
 
   workflowWatchVolume(tenant: string, repository: string, id: number, kinds: string[], windowMs: number) {

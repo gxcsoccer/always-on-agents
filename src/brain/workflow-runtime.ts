@@ -1,4 +1,5 @@
-import type { Env } from "../env";
+import { workflowOntologyActive, type Env } from "../env";
+import { evaluateRoutingFilters } from "../ontology/filters";
 import { hex } from "../connectors/github-grant";
 import { scopeName } from "../events";
 import { operationKey } from "../connectors/github-authority-shadow";
@@ -6,7 +7,7 @@ import type { OperationRequest } from "../connectors/github-operation";
 import { registry } from "../registry";
 import type { BindingReceipt } from "../connectors/declarations";
 import type { ReminderGrant, ToolContext } from "../connectors/types";
-import { activeWorkflow, teamWorkflowDispatcher } from "./team-workflows";
+import { activeWorkflow, suspendActiveWorkflow, teamWorkflowDispatcher } from "./team-workflows";
 import type { DispatchHost, WorkflowSignal } from "./workflow-dispatch";
 import type { WorkflowHost } from "./workflow-definition";
 import type { ChatSource } from "./workflow-chat-github";
@@ -71,6 +72,9 @@ export class WorkflowRuntime {
     );
     this.store.sql.exec(
       "CREATE TABLE IF NOT EXISTS workflow_output(key TEXT PRIMARY KEY,job TEXT NOT NULL,generation INTEGER NOT NULL)",
+    );
+    this.store.sql.exec(
+      "CREATE TABLE IF NOT EXISTS workflow_filter_skips(id TEXT NOT NULL,generation INTEGER NOT NULL,seq INTEGER NOT NULL,reason TEXT NOT NULL,at INTEGER NOT NULL,PRIMARY KEY(id,generation,seq))",
     );
   }
   changed(id: string, receipt: BindingReceipt, source: ChatSource, draft: ChatDraft) {
@@ -167,6 +171,12 @@ export class WorkflowRuntime {
     }
     const spec = active.spec,
       base = await this.ports.build(source, draft);
+    const ontologyBacked = Boolean(draft.filters?.length || draft.playbook === "custom" || draft.ontologyLinkIds?.length);
+    if (ontologyBacked && !workflowOntologyActive(this.env)) {
+      await suspendActiveWorkflow(this.env, this.storage, source.actor.tenant, base, job.id, job.generation, "ontology_disabled");
+      this.store.sql.exec("DELETE FROM workflow_jobs WHERE id=? AND generation=?", job.id, job.generation);
+      return;
+    }
     const grant = spec.grants[0],
       repoId = Number(grant.resource);
     const installation = JSON.parse(grant.basisRevision)[1];
@@ -314,6 +324,34 @@ export class WorkflowRuntime {
           fact.repositoryId === repoId &&
           fact.installation === installation
         ) {
+          if (workflowOntologyActive(this.env) && draft.filters?.length) {
+            const evalRes = evaluateRoutingFilters(draft.filters, fact.routing);
+            if (!evalRes.passed) {
+              this.store.sql.exec(
+                "INSERT OR IGNORE INTO workflow_filter_skips(id,generation,seq,reason,at) VALUES(?,?,?,?,?)",
+                job.id,
+                job.generation,
+                seq,
+                evalRes.failed ? `${evalRes.failed.field}:${evalRes.failed.op}` : "missing_routing",
+                now,
+              );
+              update("cursor", seq);
+              continue;
+            }
+          }
+          const owners = workflowOntologyActive(this.env)
+            ? (
+                await registry(this.env).listOntologyLinks(source.actor.tenant, {
+                  relation: "owns",
+                  to: `github:repo/${draft.repository}`,
+                  statuses: ["verified", "proposed"],
+                })
+              ).map((l) => ({
+                path: l.scopeNote ?? "*",
+                owner: l.from.replace(/^github:user\//, ""),
+                status: l.status,
+              }))
+            : [];
           const evidence = JSON.stringify({
             repository: fact.repository,
             event: fact.event,
@@ -322,6 +360,7 @@ export class WorkflowRuntime {
             head: fact.head,
             revision: fact.key,
             at: fact.occurred,
+            ...(owners.length ? { codeowners: owners } : {}),
           });
           admitted = {
             ...(cause && {cause}),

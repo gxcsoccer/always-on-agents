@@ -1,5 +1,7 @@
 /** A verified GitHub fact. Object identities and a logical revision are sufficient
  * to wake a workflow; titles, bodies, authors and credentials stay at the provider. */
+import type { RoutingFact } from "./ontology/types";
+
 export type WorkflowCause = { origin: string; receipt: string; hops: number; exactEcho: boolean };
 export type WorkflowEffect = Pick<WorkflowCause, "origin" | "receipt" | "hops">;
 export type WorkflowFact = {
@@ -13,6 +15,8 @@ export type WorkflowFact = {
   providerRef?: string;
   number?: number;
   head?: string;
+  /** Strictly non-PII structural routing attributes populated only when WORKFLOW_ONTOLOGY is enabled. */
+  routing?: RoutingFact;
 };
 
 export class WorkflowEvents {

@@ -2,6 +2,8 @@ import type { Catalog } from "../connectors/declarations/compile";
 import type { DeclarationRef } from "../connectors/declarations";
 import type { BoundTrigger } from "../connector-triggers";
 import type { PlaybookClass, WorkSpec } from "./workflow-definition";
+import { renderFiltersHuman } from "../ontology/filters";
+import type { RoutingFilter } from "../ontology/types";
 
 export const playbooks = {
   prReview: "pr-review",
@@ -17,6 +19,7 @@ export type WorkflowWords = {
   repository?: string | null;
   markdown?: string | null;
   events?: string[] | null;
+  filters?: RoutingFilter[] | null;
   schedule?: string | null;
   timeZone?: string | null;
   tools?: string[] | null;
@@ -29,6 +32,10 @@ export type ChatDraft = {
   repository: string;
   markdown: string;
   events: string[];
+  filters?: RoutingFilter[];
+  ontologyLinkIds?: string[];
+  ontologyNotes?: string[];
+  irDigest?: string;
   schedule: string | null;
   timeZone: string | null;
   tools: string[];
@@ -70,6 +77,7 @@ export function renderWorkflow(
   spec: WorkSpec & { bindings: BoundTrigger[] },
   language: ChatDraft["language"],
   mode: string,
+  extras?: Pick<ChatDraft, "filters" | "ontologyNotes">,
 ) {
   const zh = language === "zh-CN";
   const line = (en: string, cn: string, value: string) => (zh ? cn + "：" : en + ": ") + value;
@@ -104,6 +112,8 @@ export function renderWorkflow(
     spec.revision.markdown,
     line("Scope / resources", "范围 / 仓库", (zh ? "本对话 · " : "this conversation · ") + repos.join(", ")),
     line("Triggers", "触发条件", triggers),
+    extras?.filters?.length ? line("Filters (0-token)", "筛选条件", renderFiltersHuman(extras.filters, language)) : "",
+    extras?.ontologyNotes?.length ? line("Context links", "自动关联依据", extras.ontologyNotes.join(zh ? "；" : "; ")) : "",
     line(
       "Destination",
       "发送到",

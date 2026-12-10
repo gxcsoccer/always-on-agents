@@ -4,7 +4,10 @@ import { digest } from "../connectors/declarations/content";
 import { feishuWorkflowChannel, workflowDelivery, workflowStanding } from "../connectors/feishu-workflow-channel";
 import { DeliveryVoid, isOn, settled } from "../connectors";
 import type { Ctx } from "../connectors/declarations";
-import { teamWorkflowsEnabled, type Env } from "../env";
+import { teamWorkflowsEnabled, workflowOntologyActive, type Env } from "../env";
+import { computeWorkflowIrDigest, validateRoutingFilters } from "../ontology/filters";
+import { discoverRepoOwnershipLinks } from "../ontology/linker";
+import type { RoutingFilter } from "../ontology/types";
 import { registry } from "../registry";
 import { scopeName } from "../events";
 import { placeOf } from "./reminders";
@@ -290,7 +293,7 @@ export class WorkflowChat {
     const host: WorkflowHost = {
       catalog: c,
       bundledClass: (ref) =>
-        (Object.keys(playbooks) as ChatDraft["playbook"][]).find(
+        (Object.keys(playbooks) as (keyof typeof playbooks)[]).find(
           (k) => playbooks[k] === ref.key && ref.connector === "github",
         ),
       access: async (a, s, intent) => s.ref === actor.place && intent !== "quota" && (await access(a)),
@@ -456,22 +459,80 @@ export class WorkflowChat {
     }
     if (!["create", "edit", "takeover", "resume"].includes(words.operation)) return unclear;
     if (old && !(await this.visible(source, old))) return unavailable;
+    const ontologyOn = workflowOntologyActive(this.env);
     const playbook = words.playbook ?? old?.playbook;
-    if (!playbook || !Object.hasOwn(playbooks, playbook) || (old && old.playbook !== playbook)) return unclear;
+    const validPlaybook = !!playbook && (Object.hasOwn(playbooks, playbook) || (ontologyOn && playbook === "custom"));
+    if (!validPlaybook || (old && old.playbook !== playbook)) return unclear;
     const language = words.language ?? old?.language ?? (/[\u3400-\u9fff]/u.test(event.text ?? "") ? "zh-CN" : "en");
     const skill = c.bundles.find((b) => b.bundle.connector === "github");
-    const template = skill?.bundle.declarations.find((d) => d.kind === "skill" && d.key === playbooks[playbook]);
+    const bundledKey = playbook !== "custom" ? playbooks[playbook] : undefined;
+    const template = bundledKey ? skill?.bundle.declarations.find((d) => d.kind === "skill" && d.key === bundledKey) : undefined;
     const markdown =
       words.markdown ??
       old?.markdown ??
       (template?.kind === "skill" && skill ? skill.files[template.files[language]] : "");
+    let resolvedRepo = (words.repository ?? old?.repository ?? "").toLowerCase();
+    const ontologyLinkIds: string[] = [...(old?.ontologyLinkIds ?? [])];
+    const ontologyNotes: string[] = [];
+    if (ontologyOn && !resolvedRepo && source.scope.kind === "chat") {
+      const linked = await registry(this.env).chatRepos(actor.tenant, source.scope.id);
+      if (linked.length === 1) {
+        resolvedRepo = linked[0].repo.toLowerCase();
+        const saved = await registry(this.env).upsertOntologyLinks(actor.tenant, [
+          {
+            from: `github:repo/${resolvedRepo}`,
+            relation: "reports_to_channel",
+            to: `feishu:group/${source.scope.id}`,
+            confidence: 0.98,
+            discoveredBy: "deterministic_host",
+            evidence: [
+              {
+                toolCallId: `chat_repo_link:${source.scope.id}:${linked[0].version}`,
+                toolName: "registry_chat_repos",
+                trustLevel: "trusted_internal",
+                quote: `verified chat_repo_link ${resolvedRepo} (version ${linked[0].version})`,
+              },
+            ],
+          },
+        ]);
+        for (const l of saved.accepted) {
+          if (!ontologyLinkIds.includes(l.id)) ontologyLinkIds.push(l.id);
+        }
+        ontologyNotes.push(
+          language === "zh-CN"
+            ? `自动定位本群已绑定仓库 ${resolvedRepo}`
+            : `resolved linked repository ${resolvedRepo} from this chat`,
+        );
+      } else if (linked.length > 1) {
+        const list = linked.map((r) => r.repo).join(", ");
+        return {
+          clarify:
+            language === "zh-CN"
+              ? `本群绑定了多个仓库（${list}），请先说明要针对哪一个仓库设置工作流。`
+              : `This chat is linked to multiple repositories (${list}). Ask which repository this workflow should target.`,
+        };
+      }
+    }
+    let filters: RoutingFilter[] | undefined =
+      words.filters === null || words.filters === undefined ? old?.filters : words.filters;
+    if (filters !== undefined) {
+      if (!ontologyOn) filters = undefined;
+      else {
+        const check = validateRoutingFilters(filters);
+        if (!check.ok) return { clarify: `Invalid routing filters: ${check.errors.join("; ")}` };
+        if (!filters.length) filters = undefined;
+      }
+    }
     const draft: ChatDraft = {
       name,
       playbook,
       language,
-      repository: (words.repository ?? old?.repository ?? "").toLowerCase(),
+      repository: resolvedRepo,
       markdown,
       events: words.events ?? old?.events ?? [],
+      ...(filters ? { filters } : {}),
+      ...(ontologyLinkIds.length ? { ontologyLinkIds } : {}),
+      ...(ontologyNotes.length ? { ontologyNotes } : {}),
       schedule: words.schedule === "" ? null : (words.schedule ?? old?.schedule ?? null),
       timeZone: words.timeZone ?? old?.timeZone ?? null,
       tools: words.tools ?? old?.tools ?? ["github_read"],
@@ -563,6 +624,48 @@ export class WorkflowChat {
         return { guidance: "Setup guidance was queued in the conversation. Wait for the person's separate choice." };
       });
     }
+    if (ontologyOn && "grant" in proof) {
+      const repoId = Number(proof.grant.resource);
+      let installation: string | undefined;
+      try {
+        const parsed = JSON.parse(proof.grant.basisRevision);
+        if (Array.isArray(parsed) && typeof parsed[1] === "string") installation = parsed[1];
+      } catch {
+        // Non-JSON basisRevision (e.g. anonymous/personal grant or unit-test stub).
+      }
+      const discovered =
+        Number.isSafeInteger(repoId) && repoId > 0 && !this.ports.inspect
+          ? await discoverRepoOwnershipLinks(this.env, actor.tenant, draft.repository, repoId, installation)
+          : [];
+      for (const l of discovered) {
+        if (!ontologyLinkIds.includes(l.id)) ontologyLinkIds.push(l.id);
+      }
+      if (discovered.length) {
+        const summary = discovered
+          .slice(0, 4)
+          .map((l) => `${l.scopeNote ?? "*"} → @${l.from.replace(/^github:user\//, "")}`)
+          .join(", ");
+        ontologyNotes.push(
+          language === "zh-CN"
+            ? `从默认分支 CODEOWNERS 识别模块负责人：${summary}`
+            : `module owners from default-branch CODEOWNERS: ${summary}`,
+        );
+      }
+      if (ontologyLinkIds.length) draft.ontologyLinkIds = ontologyLinkIds;
+      if (ontologyNotes.length) draft.ontologyNotes = ontologyNotes;
+      draft.irDigest = await computeWorkflowIrDigest({
+        playbook: draft.playbook,
+        repository: draft.repository,
+        events: draft.events,
+        schedule: draft.schedule,
+        timeZone: draft.timeZone,
+        filters: draft.filters ?? [],
+        tools: draft.tools,
+        markdown: draft.markdown,
+        stopWhen: draft.stopWhen,
+        ontologyLinkIds: draft.ontologyLinkIds ?? [],
+      });
+    }
     if (draft.tools.some((key) => !skill?.bundle.declarations.some((d) => d.kind === "tool" && d.key === key)))
       return {
         clarify:
@@ -602,7 +705,7 @@ export class WorkflowChat {
         playbook,
         markdown,
         request,
-        !words.markdown && template ? { bundle: pin("skill", playbooks[playbook]), language } : undefined,
+        !words.markdown && template && bundledKey ? { bundle: pin("skill", bundledKey), language } : undefined,
       ));
     if (candidate && current && (await owner.read(actor, candidate))?.revision.markdown !== markdown)
       candidate = await owner.edit(actor, candidate, markdown);
@@ -615,7 +718,7 @@ export class WorkflowChat {
       words.operation !== "takeover",
     );
     if (!preview || !this.source(event)) return unavailable;
-    const body = renderWorkflow(name, preview.spec, language, this.env.TEAM_WORKFLOWS!);
+    const body = renderWorkflow(name, preview.spec, language, this.env.TEAM_WORKFLOWS!, draft);
     return this.store.transaction(() => {
       const id = candidate.id;
       this.store.sql.exec("INSERT OR IGNORE INTO workflow_chat_names VALUES (?,?,?)", id, actor.place, name);
@@ -699,8 +802,19 @@ export class WorkflowChat {
     const done = await owner.confirm(p.ref, p.hash, String(event.id));
     if (!done && !(await owner.declined(source.actor, p.ref))) return unclear;
     this.store.sql.exec("UPDATE workflow_chat_previews SET closed=? WHERE ref=?", done ? 2 : 1, p.ref);
+    if (done && workflowOntologyActive(this.env) && draft.ontologyLinkIds?.length) {
+      await registry(this.env).recordOntologyFeedback(
+        source.actor.tenant,
+        draft.ontologyLinkIds.map((linkId) => ({
+          at: Date.now(),
+          linkId,
+          kind: "accepted_as_is" as const,
+          actor: source.actor.entry.subject,
+        })),
+      );
+    }
     return done
-      ? { confirmed: true, name: draft.name, ...done, shadow: this.env.TEAM_WORKFLOWS === "shadow" }
+      ? { confirmed: true, name: draft.name, ...(draft.irDigest ? { irDigest: draft.irDigest } : {}), ...done, shadow: this.env.TEAM_WORKFLOWS === "shadow" }
       : { declined: true };
   }
   private channelContext(source: ChatSource, call: string): Ctx {

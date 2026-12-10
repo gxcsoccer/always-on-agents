@@ -1,0 +1,134 @@
+/**
+ * Read-only, non-identity operational Linker for verified repositories.
+ *
+ * Discovers `owns` relationships from trusted default-branch ownership files (`.github/CODEOWNERS`)
+ * using the repository's read-only installation token, validates every proposal through
+ * `validateProposedLink`, and stores accepted `proposed` edges in the Registry DO.
+ *
+ * Security invariants:
+ *  - NEVER reads or trusts public issue/PR comments as link evidence.
+ *  - NEVER infers or emits `same_person` links (strictly reserved for `person_links`).
+ *  - Uses `redirect: "manual"` per Workers runtime / CI fetch rules.
+ */
+
+import type { Env } from "../env";
+import { githubFetch } from "../connectors/github-call";
+import { githubTokenFor } from "../connectors/github-app";
+import { registry } from "../registry";
+import type { OntologyLink, ProposedLinkInput } from "./types";
+
+const API = "https://api.github.com";
+const CODEOWNERS_PATHS = [".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS"] as const;
+
+export interface CodeownerRule {
+  pattern: string;
+  owners: string[];
+  line: string;
+}
+
+/** Deterministic parser for standard GitHub CODEOWNERS syntax (extracts @handles only; ignores emails to avoid PII). */
+export function parseCodeowners(content: string): CodeownerRule[] {
+  const rules: CodeownerRule[] = [];
+  for (const rawLine of content.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const withoutComment = trimmed.replace(/\s+#.*$/, "").trim();
+    const parts = withoutComment.split(/\s+/);
+    if (parts.length < 2) continue;
+    const pattern = parts[0];
+    const owners = parts
+      .slice(1)
+      .filter((tok) => /^@[a-zA-Z0-9][a-zA-Z0-9._/-]*$/.test(tok))
+      .map((tok) => tok.slice(1).toLowerCase());
+    if (owners.length > 0) {
+      rules.push({ pattern, owners: [...new Set(owners)], line: withoutComment.slice(0, 180) });
+    }
+  }
+  return rules;
+}
+
+function decodeGithubBase64(b64: string): string {
+  const clean = b64.replace(/\s+/g, "");
+  const bin = atob(clean);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new TextDecoder().decode(bytes);
+}
+
+/**
+ * Reads default-branch CODEOWNERS (trusted_internal) for a verified repository and persists
+ * grounded `owns` operational links in the Registry DO. Fails softly on 404/network issues.
+ */
+export async function discoverRepoOwnershipLinks(
+  env: Env,
+  tenant: string,
+  repo: string,
+  repoId: number,
+  installation?: string,
+): Promise<OntologyLink[]> {
+  const normalizedRepo = repo.toLowerCase();
+  const tok = installation ? await githubTokenFor(env, tenant, normalizedRepo, "read", installation, repoId) : undefined;
+  const headers: Record<string, string> = {
+    accept: "application/vnd.github+json",
+    "user-agent": "always-on-agents",
+    "x-github-api-version": "2022-11-28",
+  };
+  if (tok?.token) headers.authorization = `Bearer ${tok.token}`;
+
+  let foundPath: string | undefined;
+  let content: string | undefined;
+  for (const path of CODEOWNERS_PATHS) {
+    try {
+      const res = await githubFetch(
+        `${API}/repos/${normalizedRepo}/contents/${path}`,
+        { method: "GET", headers, redirect: "manual" },
+        { entry: "brain", credential: tok ? "installation" : "anonymous" },
+      );
+      if (res.status !== 200) continue;
+      const body = (await res.json()) as { content?: string; encoding?: string };
+      if (typeof body.content === "string" && body.encoding === "base64") {
+        content = decodeGithubBase64(body.content);
+        foundPath = path;
+        break;
+      }
+      if (typeof body.content === "string") {
+        content = body.content;
+        foundPath = path;
+        break;
+      }
+    } catch {
+      /* best-effort discovery; never blocks workflow creation */
+    }
+  }
+
+  if (!content || !foundPath) return [];
+  const rules = parseCodeowners(content);
+  if (!rules.length) return [];
+
+  const toolCallId = `codeowners:${normalizedRepo}:${foundPath}`;
+  const proposals: ProposedLinkInput[] = [];
+  for (const rule of rules.slice(0, 12)) {
+    for (const owner of rule.owners.slice(0, 4)) {
+      proposals.push({
+        from: `github:user/${owner}`,
+        relation: "owns",
+        to: `github:repo/${normalizedRepo}`,
+        scopeNote: rule.pattern,
+        confidence: 0.95,
+        discoveredBy: "deterministic_host",
+        evidence: [
+          {
+            toolCallId,
+            toolName: "github_read_codeowners",
+            trustLevel: "trusted_internal",
+            quote: rule.line,
+          },
+        ],
+      });
+    }
+  }
+
+  const rawMap: Record<string, string> = { [toolCallId]: content };
+  const result = await registry(env).upsertOntologyLinks(tenant, proposals, rawMap);
+  return result.accepted;
+}

@@ -64,6 +64,19 @@ export function activeWorkflow(storage: Store, tenant: string, id: string) {
   return !def.deleted && def.active?.state === "active" ? def.active : undefined;
 }
 
+export async function suspendActiveWorkflow(
+  env: Pick<Env, "TEAM_WORKFLOWS">,
+  storage: Store,
+  tenant: string,
+  host: WorkflowHost,
+  id: string,
+  generation: number,
+  reason: string,
+) {
+  if (env.TEAM_WORKFLOWS !== "dispatch") return;
+  await new Definitions(storage, tenant, host).suspend(id, generation, reason);
+}
+
 // Used by the Brain after matching the installed grant to the paused definition.
 export async function restoreWorkflowBinding(storage: Store, tenant: string, host: WorkflowHost, previous: NonNullable<WorkflowDefinition["active"]>,
   spec: WorkSpec, valid: () => boolean, committed: () => void) {

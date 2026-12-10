@@ -2381,6 +2381,23 @@ export class BrainAgent extends DurableObject<Env> {
         spent: this.#watch.spent(),
         let_go: Object.fromEntries(this.#store.rows<{ name: string; n: number }>("SELECT name, n FROM watch_counts").map((each) => [each.name, each.n])),
       },
+      ...(teamWorkflowsEnabled(this.env)
+        ? {
+            workflow_ontology: {
+              filter_skips: this.#store.rows<{ name: string }>("SELECT name FROM sqlite_master WHERE type='table' AND name='workflow_filter_skips'").length
+                ? this.#store.rows<{ reason: string; n: number }>("SELECT reason, COUNT(*) AS n FROM workflow_filter_skips GROUP BY reason ORDER BY reason")
+                : [],
+              jobs: this.#store.rows<{ name: string }>("SELECT name FROM sqlite_master WHERE type='table' AND name='workflow_jobs'").length
+                ? this.#store.rows<{ id: string; generation: number; cursor: number }>("SELECT id, generation, cursor FROM workflow_jobs")
+                : [],
+              definitions: this.#store.rows<{ name: string }>("SELECT name FROM sqlite_master WHERE type='table' AND name='team_workflows'").length
+                ? this.#store.rows<{ id: string; state: string | null; pause_reason: string | null }>(
+                    "SELECT id, json_extract(value,'$.active.state') AS state, json_extract(value,'$.pauseReason') AS pause_reason FROM team_workflows WHERE kind='definition'",
+                  )
+                : [],
+            },
+          }
+        : {}),
       // What was heard where listening is on: whether it is, and how much is kept. Counts only, never words.
       listening: this.#side.state() ? { on: this.#side.state()!.on, gen: this.#side.state()!.gen, retention_ms: this.#side.state()!.retention_ms } : null,
       heard: this.#side.counts(),

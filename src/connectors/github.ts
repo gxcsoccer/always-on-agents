@@ -18,7 +18,8 @@ import { isCommitId } from "../git-object-id";
 import { readDecision } from "../brain/approval";
 import { githubFetch } from "./github-call";
 import { MENTION, prose } from "./markdown";
-import type { Env } from "../env";
+import { workflowOntologyEnabled, type Env } from "../env";
+import type { RoutingFact } from "../ontology/types";
 import { ciSignal, ciPull, CI_EVENTS, CI_PR_ACTIONS } from "./github-ci-events";
 import { CI_STATE,ciCallback,ciConfirm,ciVisitPage } from "./github-ci-visit";
 import { ciComment } from "./github-ci-approval";
@@ -585,6 +586,20 @@ export async function handleGithubWebhook(request: Request, env: Env): Promise<R
       facts.push({ trigger, revision: fact?.revision ?? [direct.source_id,String(direct.data!.revision)],
         occurred:Number(direct.data!.revision), number:Number(direct.data!.number) });
     }
+    const routing: RoutingFact | undefined = workflowOntologyEnabled(env)
+      ? (() => {
+          const out: RoutingFact = {};
+          if (typeof payload.action === "string") out.action = payload.action;
+          if (type === "pull_request" && payload.pull_request && typeof payload.pull_request === "object") {
+            if (typeof payload.pull_request.draft === "boolean") out.draft = payload.pull_request.draft;
+            if (typeof payload.pull_request.base?.ref === "string") out.baseRef = payload.pull_request.base.ref;
+          }
+          if (type === "check_run" && typeof payload.check_run?.conclusion === "string") {
+            out.conclusion = payload.check_run.conclusion;
+          }
+          return Object.keys(out).length ? out : undefined;
+        })()
+      : undefined;
     for (const item of facts) {
       if (!Number.isFinite(item.occurred)) continue;
       const { revision, ...fields } = item;
@@ -593,7 +608,7 @@ export async function handleGithubWebhook(request: Request, env: Env): Promise<R
       const providerRef = type === "issue_comment" && payload.action === "created" && Number.isSafeInteger(payload.comment?.id) ? "comment:"+payload.comment.id :
         type === "pull_request_review" && payload.action === "submitted" && Number.isSafeInteger(payload.review?.id) ? "review:"+payload.review.id :
         ci ? "commit:"+ci.head : undefined;
-      await registry(env).recordWorkflowEvent(tenant, { ...fields, ...(providerRef && {providerRef}), key: await digest(revision), event:type,
+      await registry(env).recordWorkflowEvent(tenant, { ...fields, ...(providerRef && {providerRef}), ...(routing && {routing}), key: await digest(revision), event:type,
         repository:repoName.toLowerCase(), repositoryId:payload.repository.id, installation });
     }
   }

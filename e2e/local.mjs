@@ -17,6 +17,7 @@ import { mentionCI } from "./github-mention.mjs";
 import { setterWatch } from "./rystic-setter-watch.mjs";
 import { mentionLocations } from "./rystic-mentions.mjs";
 import { triageWithRystic } from "./rystic-triage.mjs";
+import { workflowOntologyMvp } from "./workflow-ontology-mvp.mjs";
 import { APP_WEBHOOK_SECRET, ORG, PERSON_API, standins } from "./standins.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -67,16 +68,16 @@ for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => (
  * for Feishu and GitHub): the same Worker through e2e/entry.ts, which sends those services' calls to
  * them, with what the person-facing GitHub parts need set for this run, and no sandbox container.
  */
-async function start(stood, tries = 3, { app = false, sandbox = app } = {}) {
+async function start(stood, tries = 3, { app = false, sandbox = app, extraVars = {}, persistDir, keepState = false } = {}) {
   if (process.env.E2E_BASE && !stood) {
     const given = new URL(process.env.E2E_BASE);
     if (!["127.0.0.1", "localhost", "[::1]"].includes(given.hostname)) throw new Error("E2E_BASE has to be this machine (127.0.0.1, localhost or [::1])");
     return { base: given.origin, stop: () => undefined };
   }
   const port = await freePort();
-  const state = mkdtempSync(join(tmpdir(), "aoa-e2e-"));
+  const state = persistDir ?? mkdtempSync(join(tmpdir(), "aoa-e2e-"));
   const through = stood
-    ? ["e2e/entry.ts", ...(sandbox ? [] : ["--enable-containers=false"]), ...Object.entries({ ...stood.vars, ...(app ? stood.appVars() : {}), E2E_STANDINS: stood.origin, PUBLIC_ORIGIN: PUBLIC, GRANTS_KEY: randomBytes(24).toString("hex") }).flatMap(([key, value]) => ["--var", `${key}:${value}`])]
+    ? ["e2e/entry.ts", ...(sandbox ? [] : ["--enable-containers=false"]), ...Object.entries({ ...stood.vars, ...(app ? stood.appVars() : {}), E2E_STANDINS: stood.origin, PUBLIC_ORIGIN: PUBLIC, GRANTS_KEY: randomBytes(24).toString("hex"), ...extraVars }).flatMap(([key, value]) => ["--var", `${key}:${value}`])]
     : [];
   // (A port of its own for the inspector too: two runs at once otherwise both take the default one.)
   const child = spawn("pnpm", ["exec", "wrangler", "dev", ...through, "--local", "--ip", "127.0.0.1", "--port", String(port), "--inspector-port", String(await freePort()), "--persist-to", state], { cwd: root, stdio: ["ignore", "pipe", "pipe"], detached: true });
@@ -88,7 +89,7 @@ async function start(stood, tries = 3, { app = false, sandbox = app } = {}) {
     try {
       process.kill(-child.pid, "SIGTERM");
     } catch {}
-    rmSync(state, { recursive: true, force: true });
+    if (!keepState) rmSync(state, { recursive: true, force: true });
   };
   started.push(stop);
   const base = `http://127.0.0.1:${port}`;
@@ -99,7 +100,7 @@ async function start(stood, tries = 3, { app = false, sandbox = app } = {}) {
       // again on other ports, a few times, and said so; anything else stops here.
       if (/Address already in use/.test(log) && tries > 1) {
         console.error(`(the Worker could not start: a port was taken; trying again on others)`);
-        return start(stood, tries - 1, { app, sandbox });
+        return start(stood, tries - 1, { app, sandbox, extraVars, persistDir, keepState });
       }
       throw new Error(`the Worker stopped while starting:\n${log.slice(-2000)}`);
     }
@@ -192,9 +193,9 @@ async function feishu(base, stood) {
     const account = stood.person(openId, githubAccount);
     const own = `oc_dm_${name}_${tenant.slice(4)}`;
     let lastScope;
-    const says = async (text, { chat, mention = Boolean(chat) } = {}) => {
+    const says = async (text, { chat, mention = Boolean(chat), parentId } = {}) => {
       const id = `om_${randomBytes(6).toString("hex")}`;
-      const message = { message_id: id, chat_id: chat ?? own, chat_type: chat ? "group" : "p2p", message_type: "text", create_time: String(Date.now()), content: JSON.stringify({ text: mention ? `@_user_1 ${text}` : text }), mentions: mention ? [{ key: "@_user_1", id: { open_id: "ou_e2e_bot" }, name: "Agent", mentioned_type: "bot" }] : [] };
+      const message = { message_id: id, chat_id: chat ?? own, chat_type: chat ? "group" : "p2p", message_type: "text", create_time: String(Date.now()), ...(parentId ? { parent_id: parentId } : {}), content: JSON.stringify({ text: mention ? `@_user_1 ${text}` : text }), mentions: mention ? [{ key: "@_user_1", id: { open_id: "ou_e2e_bot" }, name: "Agent", mentioned_type: "bot" }] : [] };
       stood.state.sourceMessages.set(id, { ...message, msg_type: "text", body: { content: message.content }, update_time: message.create_time, updated: false,
         mentions: message.mentions.map(m => ({ ...m, id: m.id.open_id, id_type: "open_id" })) });
       const delivered = await deliver("im.message.receive_v1", {
@@ -801,6 +802,17 @@ const scenarios = {
       return { ok, waiting: waiting?.map((each) => `${each.kind}:${each.status}`), told: told?.text, card: Boolean(card), card_names_nothing: !leaked, changed, started: started?.text, active: active.map((each) => `${each.kind}:${each.status}`), delivered, said: said?.text };
     },
   },
+  // Vertical MVP & 8-gate quantitative evaluation (E1–E8) for WORKFLOW_ONTOLOGY.
+  "workflow-ontology-mvp": {
+    needs: [],
+    stood: true,
+    app: true,
+    sandbox: false,
+    customWorker: true,
+    async run(_base, stood) {
+      return workflowOntologyMvp({ stood, start, feishu, local, vars, mark, sleep });
+    },
+  },
   // Waiting on outside test applications (see docs/local-runtime-e2e.zh-CN.md): reported as such until they are set up.
   "two-issues": { needs: ["feishu", "github"] },
   "group-context": { needs: ["feishu"] },
@@ -833,9 +845,9 @@ if (stood && asked.length === 1 && ["rystic-mentions", "rystic-setter-watch", "r
 const { base } = runnable.some((name) => !scenarios[name].stood) ? await start() : { base: "" };
 const throughStandins = stood && runnable.some((name) => scenarios[name].stood && !scenarios[name].app) ? await start(stood) : { base: "" };
 // (Lent through the App's installations, with the sandbox container: a Worker of its own.)
-const throughApp = stood && runnable.some((name) => scenarios[name].app && scenarios[name].sandbox !== false) ? await start(stood, 3, { app: true }) : { base: "" };
+const throughApp = stood && runnable.some((name) => scenarios[name].app && scenarios[name].sandbox !== false && !scenarios[name].customWorker) ? await start(stood, 3, { app: true }) : { base: "" };
 // (Through the App, but with no sandbox to start: for scenarios that do no work in one.)
-const throughAppAlone = stood && runnable.some((name) => scenarios[name].app && scenarios[name].sandbox === false) ? await start(stood, 3, { app: true, sandbox: false }) : { base: "" };
+const throughAppAlone = stood && runnable.some((name) => scenarios[name].app && scenarios[name].sandbox === false && !scenarios[name].customWorker) ? await start(stood, 3, { app: true, sandbox: false }) : { base: "" };
 for (const name of chosen) {
   const scenario = scenarios[name];
   const missing = scenario.needs.filter((each) => !have.has(each));

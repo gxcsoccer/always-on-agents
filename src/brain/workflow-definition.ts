@@ -5,15 +5,16 @@ import type { BindingOwnerPorts, TriggerProposal } from "./synthetic-work";
 
 export type WorkScope = { kind: "team" | "group" | "repo"; ref: string };
 export type WorkflowActor = { tenant: string; entry: Entry; place: string };
-export type PlaybookClass = "prReview" | "ciFollowUp" | "issueTriage" | "releaseNotes";
+export type PlaybookClass = "prReview" | "ciFollowUp" | "issueTriage" | "releaseNotes" | "custom";
 export type WorkLimits = {
   dailyTokens: number; windowMs: number; batch: number; queue: number; hops: number; previewMs: number;
   stepsPerTurn: number; repairsPerFailure: number; activeTurns: 1;
 };
 export function defaultLimits(kind: PlaybookClass): WorkLimits {
-  if (!["prReview", "ciFollowUp", "issueTriage", "releaseNotes"].includes(kind)) throw Error("unknown playbook class");
+  if (!["prReview", "ciFollowUp", "issueTriage", "releaseNotes", "custom"].includes(kind)) throw Error("unknown playbook class");
   const review = kind === "prReview" || kind === "ciFollowUp";
-  return { dailyTokens: review ? 1_000_000 : 200_000, windowMs: review ? 10_000 : 1_000, batch: 32, queue: 256,
+  const custom = kind === "custom";
+  return { dailyTokens: review ? 1_000_000 : custom ? 300_000 : 200_000, windowMs: review ? 10_000 : 1_000, batch: 32, queue: 256,
     hops: 3, previewMs: 900_000, stepsPerTurn: 8, repairsPerFailure: 1, activeTurns: 1 };
 }
 export type SkillPin = { id: string; revision: number; digest: string };
