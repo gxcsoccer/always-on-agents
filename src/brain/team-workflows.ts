@@ -281,21 +281,36 @@ class Definitions {
   }
 
   async confirm(ref: string, hash: string, event: string) {
+    const reject = (step: string, extra?: Record<string, unknown>) => {
+      console.log(JSON.stringify({ workflow_confirm_reject: step, ...(extra ?? {}) }));
+      return undefined;
+    };
     const shown = this.get<PreviewRecord>("preview", ref);
-    if (!shown || !event || shown.proposal !== hash) return;
+    if (!shown || !event || shown.proposal !== hash) return reject("preview_record_mismatch", { hasShown: !!shown });
     const { spec } = shown;
     const reply = await this.host.reply(event);
     if (!reply || !sameValue(reply.actor, spec.setter) ||
-        !await this.access(reply.actor, spec.revision.scope, "edit")) return;
+        !await this.access(reply.actor, spec.revision.scope, "edit")) return reject("reply_or_actor_mismatch", { hasReply: !!reply });
     const delivered = await this.host.shown(ref, hash);
     if (!delivered?.message || delivered.place !== reply.actor.place || reply.parent !== delivered.message ||
         !Number.isFinite(reply.at) || !Number.isFinite(delivered.at) || delivered.at < shown.issued ||
-        reply.at < delivered.at || reply.at >= shown.expires || reply.at > Date.now()) return;
+        reply.at < delivered.at || reply.at >= shown.expires || reply.at > Date.now()) {
+      return reject("shown_or_time_window", {
+        hasDelivered: !!delivered?.message,
+        samePlace: delivered?.place === reply.actor.place,
+        sameParent: reply.parent === delivered?.message,
+        deliveredAfterIssued: delivered ? delivered.at >= shown.issued : false,
+        replyAfterDelivered: delivered ? reply.at >= delivered.at : false,
+        replyBeforeExpires: reply.at < shown.expires,
+        replyNotFuture: reply.at <= Date.now(),
+        skewMs: reply.at - Date.now(),
+      });
+    }
     const prior = this.get<{ ref: string; receipt: BindingReceipt }>("confirmation", event);
     if (prior) return prior.ref === ref ? prior.receipt : undefined;
-    if (Date.now() >= shown.expires || this.get<Definition>("definition",spec.revision.pin.id)?.preview !== ref) return;
+    if (Date.now() >= shown.expires || this.get<Definition>("definition",spec.revision.pin.id)?.preview !== ref) return reject("expired_or_replaced");
     const decision = await this.host.readReply(ref, reply.text);
-    if (Date.now() >= shown.expires || this.host.currentReply?.(event) === false) return;
+    if (Date.now() >= shown.expires || this.host.currentReply?.(event) === false) return reject("expired_or_not_current_after_read");
     if (decision === "deny") {
       this.storage.transactionSync(() => {
         const def = this.get<Definition>("definition", spec.revision.pin.id);
@@ -305,14 +320,14 @@ class Definitions {
       });
       return;
     }
-    if (decision !== "allow") return;
+    if (decision !== "allow") return reject("decision_not_allow", { decision: decision ?? null });
     const accepted = this.get<{ ref: string; receipt: BindingReceipt }>("confirmation", event);
     if (accepted) return accepted.ref === ref ? accepted.receipt : undefined;
     const current = this.get<Definition>("definition", spec.revision.pin.id);
-    if (!current || current.deleted || current.preview !== ref || (current.active && !await this.host.canControl(reply.actor, current.active.spec))) return;
+    if (!current || current.deleted || current.preview !== ref || (current.active && !await this.host.canControl(reply.actor, current.active.spec))) return reject("current_def_mismatch");
     await this.host.beforeConfirm?.(spec);
-    if (!await this.host.stands(spec)) return;
-    return this.bindings(spec).confirmWorkflow(bindingAuthority(spec), ref, shown.binding.digest, event, shown.binding.workflowDigest, receipt => {
+    if (!await this.host.stands(spec)) return reject("stands_failed");
+    const confirmed = await this.bindings(spec).confirmWorkflow(bindingAuthority(spec), ref, shown.binding.digest, event, shown.binding.workflowDigest, receipt => {
       const pin = spec.revision.pin;
       const def = this.get<Definition>("definition", pin.id);
       if (!def || def.deleted || def.preview !== ref || !sameValue(def.candidate, pin) ||
@@ -323,6 +338,8 @@ class Definitions {
       this.put("confirmation", event, { ref, receipt });
       return true;
     });
+    if (!confirmed) return reject("binding_confirm_failed");
+    return confirmed;
   }
 
   async restoreGrant(previous: Active, spec: WorkSpec, valid: () => boolean, committed: () => void) {

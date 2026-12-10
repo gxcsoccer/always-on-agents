@@ -151,7 +151,10 @@ export class WorkflowChat {
 
   private async readReply(question: string, words: string) {
     if (this.ports.readReply) return this.ports.readReply(question, words);
-    const result = await interpretReply(this.env, question, [], words, "workflow").catch(() => "unreadable");
+    const result = await interpretReply(this.env, question, [], words, "workflow").catch((err) => {
+      console.log(JSON.stringify({ workflow_read_reply_error: String(err).slice(0, 200) }));
+      return "unreadable" as const;
+    });
     if (result === "approve") return "allow" as const;
     if (result === "veto" || result === "stop") return "deny" as const;
   }
@@ -461,7 +464,15 @@ export class WorkflowChat {
       request,
     )[0];
     if (control?.result) return JSON.parse(control.result);
-    if ((words.operation === "create") === !!existing) return unclear;
+    if ((words.operation === "create") === !!existing) {
+      if (ontologyOn && words.operation === "create" && existing) {
+        return {
+          clarify:
+            "A workflow with that name already exists in this conversation. Call operation 'edit' with the same workflowName to generate a fresh preview.",
+        };
+      }
+      return unclear;
+    }
     const prior = existing && this.last(existing.id);
     const old: ChatDraft | undefined = prior && JSON.parse(prior.draft);
     if (existing && !old) return unclear;
@@ -846,25 +857,45 @@ export class WorkflowChat {
     }
   }
   private async answer(event: InboxRow, source: ChatSource, c: Catalog) {
+    const ontologyOn = workflowOntologyActive(this.env);
+    const fail = (step: string, extra?: Record<string, unknown>) => {
+      console.log(JSON.stringify({ workflow_answer_reject: step, ...(extra ?? {}) }));
+      return ontologyOn ? { ...unclear, diagnostic: step } : unclear;
+    };
     const rows = this.store.rows<Preview>(
       "SELECT * FROM workflow_chat_previews WHERE place=? AND closed=0 AND expires>?",
       source.actor.place,
       Date.now(),
     );
     const matches = rows.filter((p) => this.tied(event, p));
-    if (matches.length !== 1) return unclear;
+    if (matches.length !== 1) {
+      const data = JSON.parse(event.data ?? "{}") as { replies_to?: string; replied_directly?: boolean; written_at?: number };
+      return fail(rows.length === 0 ? "no_open_preview" : "preview_not_tied", {
+        openCount: rows.length,
+        matchedCount: matches.length,
+        hasRepliesTo: Boolean(data.replies_to),
+        repliedDirectly: Boolean(data.replied_directly),
+        sentStatus: rows.map((p) => {
+          const d = this.sent(p);
+          return {
+            hasSent: Boolean(d),
+            sameReplyTarget: Boolean(d && data.replies_to === d.message),
+            afterDelivered: Boolean(d && typeof data.written_at === "number" && data.written_at >= d.at),
+          };
+        }),
+      });
+    }
     const p = matches[0],
       draft: ChatDraft = JSON.parse(p.draft);
     const initial = this.event(p.source);
-    if (
-      !initial ||
-      !this.source(initial) ||
-      (this.ports.revisit && (!(await this.ports.revisit(initial)) || !(await this.ports.revisit(event))))
-    )
-      return unclear;
+    if (!initial || !this.source(initial)) return fail("initial_source_missing");
+    if (this.ports.revisit) {
+      if (!(await this.ports.revisit(initial))) return fail("revisit_initial_failed");
+      if (!(await this.ports.revisit(event))) return fail("revisit_event_failed");
+    }
     const owner = this.owner(source, c, draft, { answer: event, ref: p.ref });
     const done = await owner.confirm(p.ref, p.hash, String(event.id));
-    if (!done && !(await owner.declined(source.actor, p.ref))) return unclear;
+    if (!done && !(await owner.declined(source.actor, p.ref))) return fail("confirm_rejected");
     this.store.sql.exec("UPDATE workflow_chat_previews SET closed=? WHERE ref=?", done ? 2 : 1, p.ref);
     if (done && workflowOntologyActive(this.env) && draft.ontologyLinkIds?.length) {
       await registry(this.env).recordOntologyFeedback(
