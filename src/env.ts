@@ -26,6 +26,8 @@ export interface Env {
   OPENAI_API_KEY: string;
   /** "shadow" owns passive definitions; "dispatch" also admits verified events and ticks. */
   TEAM_WORKFLOWS?: string;
+  /** "off" (default) | "shadow" | "active": ontology-driven workflow filters, custom playbooks and read-only operational linking. */
+  WORKFLOW_ONTOLOGY?: string;
   RUN_OUTCOMES?: string;
   /** Per-agent console directory pilot configuration. Absence leaves native paths alone. */
   CONSOLE_CHANNEL_DIRECTORY?: string;
@@ -91,6 +93,8 @@ export interface Env {
 }
 
 export const teamWorkflowsEnabled = (env: Pick<Env,"TEAM_WORKFLOWS">) => env.TEAM_WORKFLOWS === "shadow" || env.TEAM_WORKFLOWS === "dispatch";
+export const workflowOntologyEnabled = (env: Pick<Env,"WORKFLOW_ONTOLOGY">) => env.WORKFLOW_ONTOLOGY === "shadow" || env.WORKFLOW_ONTOLOGY === "active";
+export const workflowOntologyActive = (env: Pick<Env,"WORKFLOW_ONTOLOGY">) => env.WORKFLOW_ONTOLOGY === "active";
 
 export function timerStopEnabled(env: Pick<Env, "CONSOLE_TIMER_STOP">, tenant: string) {
   return !!tenant && (env.CONSOLE_TIMER_STOP ?? "").split(/[\s,]+/).includes(tenant);

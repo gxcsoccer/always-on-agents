@@ -138,6 +138,30 @@ export const WORKFLOW_TOOL = tool("team_workflow",
     schedule:{...nullable("string"),description:"Five-field cron, e.g. 0 9 * * 1-5. Empty string removes a schedule, null keeps it."},
     timeZone:nullable("string"), tools:{type:["array","null"],items:{type:"string"},description:"Declared GitHub tool keys. Use only capabilities requested by the person."},
     stopWhen:nullable("string"), language:{type:["string","null"],enum:["en","zh-CN",null]} });
+
+export const WORKFLOW_ONTOLOGY_TOOL = tool("team_workflow",
+  "Manage persistent team workflows in this conversation. Create, edit, takeover and resume produce a plain-language preview sent by the host (no cards or jargon). Finish that turn without sending another message. If the person does not name a repository in a linked group chat, pass repository: null so the host resolves the chat's verified linked repository and CODEOWNERS automatically. Put deterministic conditions like non-draft or base branch into `filters` (0-token pre-filtering). Use playbook \"custom\" for custom instructions outside the 4 bundled templates. For a reply to a preview call answer: the host reads the person's actual message. Never supply their decision, identity, grants, quota or destination. If the person asks for an unsupported workflow capability (such as automated PR inline line-by-line review comments or an unavailable channel/action), keep existing workflows unchanged and reply warmly in plain language: clearly state what is not supported yet and why, offer the closest supported alternatives (e.g. posting a general PR comment via github_comment plus a group summary, or keeping read-only group reports; mention personal GitHub authorization if writes are needed), and ask which option they prefer.",
+  { operation: {type:"string",enum:workflowOps}, workflowName: nullable("string"),
+    playbook: {type:["string","null"],enum:["prReview","ciFollowUp","issueTriage","releaseNotes","custom",null]},
+    repository: nullable("string"), markdown: {...nullable("string"), description:"Exact requested instructions. Null keeps the bundled or existing instructions."},
+    events:{type:["array","null"],items:{type:"string"},description:"Declared event keys, e.g. watch.pr, watch.pr.review, watch.issue, ci.check_run. Null keeps current triggers; [] explicitly removes them."},
+    filters:{
+      type:["array","null"],
+      description:"Optional 0-token structural routing filters evaluated before waking the model. Supported fields: draft (boolean, eq/neq), baseRef (string, eq/neq/in), action (string, eq/neq/in), conclusion (string, eq/neq/in). Null keeps existing filters; [] clears them.",
+      items:{
+        type:"object",
+        additionalProperties:false,
+        required:["field","op","value"],
+        properties:{
+          field:{type:"string",enum:["draft","baseRef","action","conclusion"]},
+          op:{type:"string",enum:["eq","neq","in"]},
+          value:{anyOf:[{type:"boolean"},{type:"string"},{type:"array",items:{type:"string"}}]},
+        },
+      },
+    },
+    schedule:{...nullable("string"),description:"Five-field cron, e.g. 0 9 * * 1-5. Empty string removes a schedule, null keeps it."},
+    timeZone:nullable("string"), tools:{type:["array","null"],items:{type:"string"},description:"Declared GitHub tool keys. Supported: github_read (read PRs/issues/files), github_comment (general PR/issue comment, not inline line comments), labels.add/labels.remove, assignees.add/assignees.remove, review.approve/review.request_changes/pull.merge/issue.state (require per-action approval). Pass null or [\"github_read\"] when only reading is needed."},
+    stopWhen:nullable("string"), language:{type:["string","null"],enum:["en","zh-CN",null]} });
 /** A connector's tool, as the model is told about it. */
 export function describeTool(name: string, description: string, properties: Record<string, unknown>): ToolDefinition {
   return tool(name, description, properties);
@@ -363,7 +387,8 @@ function route(host: ToolHost, call: ToolCall, a: Record<string, any>): unknown 
     case "team_workflow":
       if (!host.workflow || !workflowOps.includes(a.operation) ||
           ["workflowName","playbook","repository","markdown","schedule","timeZone","stopWhen","language"].some(k => a[k] != null && typeof a[k] !== "string") ||
-          ["events","tools"].some(k => a[k] != null && (!Array.isArray(a[k]) || !a[k].every((v: unknown) => typeof v === "string"))))
+          ["events","tools"].some(k => a[k] != null && (!Array.isArray(a[k]) || !a[k].every((v: unknown) => typeof v === "string"))) ||
+          (a.filters != null && !Array.isArray(a.filters)))
         throw Error("invalid or unavailable workflow operation");
       return host.workflow(call.call_id, { ...a, name: a.workflowName } as WorkflowWords);
     case "set_timer":

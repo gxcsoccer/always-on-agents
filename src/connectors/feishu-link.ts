@@ -102,7 +102,8 @@ export class FeishuLink extends DurableObject<Env> {
     this.ctx.storage.kv.put("app_id", appId);
     if (fresh) this.#note({ failures: 0, retry_at: undefined, trouble: undefined, trouble_code: undefined });
     const alarm = await this.ctx.storage.getAlarm();
-    if (fresh || alarm === null || alarm > Date.now() + WATCH_MS) await this.ctx.storage.setAlarm(Date.now() + 100);
+    const now = Date.now();
+    if (fresh || alarm === null || alarm < now - WATCH_MS || alarm > now + WATCH_MS) await this.ctx.storage.setAlarm(now + 100);
     await this.#noticeVersion(caller);
     return { connected: this.#open() };
   }

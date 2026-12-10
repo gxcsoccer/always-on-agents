@@ -12,7 +12,13 @@ import { sameValue, type WorkflowHost } from "./workflow-definition";
 import { TurnRuns } from "./turn-runs";
 import { WorkflowQueue, type DeliveryReceipt, type Envelope } from "./workflow-queue";
 import { reserveWorkflowCall, type WorkerCeiling } from "./workflow-budget";
-import { invokeWorkflowTool, pinnedTools, strictParameters, type WorkflowToolHost } from "./workflow-tools";
+import {
+  invokeWorkflowTool,
+  missingPinnedTools,
+  pinnedTools,
+  strictParameters,
+  type WorkflowToolHost,
+} from "./workflow-tools";
 
 type Source =
   | { kind: "event"; matches: VerifiedEvent[]; logical: string }
@@ -59,6 +65,10 @@ export class WorkflowDispatcher {
     if (this.env.RUN_OUTCOMES === "record") this.turns ??= new TurnRuns(this.storage.sql);
     return new WorkflowQueue(this.storage, this.tenant, id, this.turns);
   }
+  private async checkStands(spec: DisplayedWorkflow, resource?: string): Promise<"holds" | "revoked" | "unknown"> {
+    if (this.host.standsState) return this.host.standsState(spec, resource);
+    return (await this.host.stands(spec, resource)) ? "holds" : "revoked";
+  }
   async receive(id: string, generation: number, ref: string) {
     if (this.env.TEAM_WORKFLOWS !== "dispatch") return;
     const signal = await this.host.signal(ref);
@@ -83,6 +93,20 @@ export class WorkflowDispatcher {
         : [];
     });
     if (!matches.length || (source.kind === "event" && !source.logical)) return;
+    const stalePins = missingPinnedTools(this.host.catalog, live.spec);
+    if (stalePins.length > 0) {
+      console.log(
+        JSON.stringify({
+          workflow_pins_stale: true,
+          phase: "receive",
+          id,
+          generation,
+          missing: stalePins.map((p) => `${p.connector}:${p.key}`),
+        }),
+      );
+      await this.lifecycle.suspend(id, generation, "connector_updated");
+      return "connector_updated";
+    }
     const q = this.queue(id);
     if (cause && (!cause.receipt || !Number.isSafeInteger(cause.hops) || cause.hops < 0)) return;
     if (cause?.origin === id && cause.exactEcho && q.mark("effect", cause.receipt)) return "echo";
@@ -91,9 +115,14 @@ export class WorkflowDispatcher {
       await this.lifecycle.suspend(id, generation, "hop_limit");
       return "hop_limit";
     }
-    const allowed = await this.host.stands(live.spec, signal.resource);
+    const standing = await this.checkStands(live.spec, signal.resource);
     if (this.lifecycle.active(id)?.generation !== generation) return;
-    if (!allowed) {
+    if (standing === "unknown") {
+      console.log(JSON.stringify({ workflow_stands: "unknown", phase: "receive", id, generation, resource: signal.resource }));
+      return "unavailable";
+    }
+    if (standing === "revoked") {
+      console.log(JSON.stringify({ workflow_stands: "revoked", phase: "receive", id, generation, resource: signal.resource }));
       await this.lifecycle.suspend(id, generation, "grant_revoked");
       return "revoked";
     }
@@ -123,38 +152,78 @@ export class WorkflowDispatcher {
     if (due !== undefined) await this.host.wake(queue.binding, generation, due);
   }
 
+  async rearm(id: string, generation: number) {
+    if (this.env.TEAM_WORKFLOWS !== "dispatch") return;
+    if (this.lifecycle.active(id)?.generation !== generation) return;
+    await this.wakeNext(this.queue(id), generation);
+  }
+
   async dispatch(id: string, generation: number) {
     if (this.env.TEAM_WORKFLOWS !== "dispatch") return;
     const live = this.lifecycle.active(id);
     if (!live || live.generation !== generation) return;
-    const spec = live.spec,
-      q = this.queue(id),
+    const spec = live.spec;
+    const stalePins = missingPinnedTools(this.host.catalog, spec);
+    if (stalePins.length > 0) {
+      console.log(
+        JSON.stringify({
+          workflow_pins_stale: true,
+          phase: "dispatch",
+          id,
+          generation,
+          missing: stalePins.map((p) => `${p.connector}:${p.key}`),
+        }),
+      );
+      await this.lifecycle.suspend(id, generation, "connector_updated");
+      return "connector_updated";
+    }
+    const tools = pinnedTools(this.host.catalog, spec).filter(
+      (t) =>
+        t.pin.connector === "github" && (t.decl.tier === "read" || githubWriteMode(this.env) === "github-write"),
+    );
+    if (spec.plan.allowedTools.length > 0 && tools.length === 0) {
+      console.log(JSON.stringify({ workflow_tools_unavailable: true, phase: "dispatch", id, generation }));
+      return "tools_unavailable";
+    }
+    const q = this.queue(id),
       claim = q.claim(generation, Date.now());
-    if (!claim) return;
     await this.wakeNext(q, generation);
+    if (!claim) return;
     const { id: turn, lease } = claim;
     const valid = () => this.lifecycle.active(id)?.generation === generation && !!q.held(turn, lease);
     const run = this.turns?.from("workflow",turn);
     this.turns?.decide(run,"deciding","input_admitted");
     const state = () => q.held(turn, lease);
     const release = (status: "done" | "parked" | "sealed") => q.release(turn, lease, status);
-    const tools = pinnedTools(this.host.catalog, spec).filter(
-      (t) =>
-        t.pin.connector === "github" && (t.decl.tier === "read" || githubWriteMode(this.env) === "github-write"),
-    );
     // The recheck belongs to every model call, tool use and delivery, including after a restart.
     const visible = async () => {
       if (!valid()) return;
-      if (!(await this.host.stands(spec))) {
+      const specStanding = await this.checkStands(spec);
+      if (specStanding === "unknown") {
+        console.log(JSON.stringify({ workflow_stands: "unknown", phase: "dispatch", id, generation }));
+        return;
+      }
+      if (specStanding === "revoked") {
+        console.log(JSON.stringify({ workflow_stands: "revoked", phase: "dispatch", id, generation }));
         await this.lifecycle.suspend(id, generation, "grant_revoked");
         return;
       }
       const members: Envelope[] = [],
         evidence: Projection[] = [];
+      const checkedResources = new Set<string>();
       for (const e of q.members(turn)) {
-        if (!(await this.host.stands(spec, e.resource))) {
-          await this.lifecycle.suspend(id, generation, "grant_revoked");
-          return;
+        if (!checkedResources.has(e.resource)) {
+          checkedResources.add(e.resource);
+          const resStanding = await this.checkStands(spec, e.resource);
+          if (resStanding === "unknown") {
+            console.log(JSON.stringify({ workflow_stands: "unknown", phase: "dispatch_member", id, generation, resource: e.resource }));
+            return;
+          }
+          if (resStanding === "revoked") {
+            console.log(JSON.stringify({ workflow_stands: "revoked", phase: "dispatch_member", id, generation, resource: e.resource }));
+            await this.lifecycle.suspend(id, generation, "grant_revoked");
+            return;
+          }
         }
         const projection = await this.host.project(spec, e);
         if (projection) {

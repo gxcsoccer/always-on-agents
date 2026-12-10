@@ -1570,11 +1570,57 @@ export class RunTools {
       },
 
       workflow: async (call, words) => {
+        const carried = this.#b.requests.continuationOf(run.id);
         const asker = this.#b.actingFor(run.id), basis = this.#b.requests.basis(run.id);
+        const resumedWorkflow = carried?.status === "resuming" && carried.tool === "team_workflow" && carried.call_id === call && carried.person === asker?.person;
         if (!asker || asker.delegated || this.#b.outside.has(run.id) || !this.#b.mayUse(run.id, "team_workflow") ||
-            !this.#b.workflow || basis.length !== 1 || this.#b.soleAsker(run.id) !== asker.person ||
-            this.#b.requests.continuationOf(run.id) || this.#b.following(run.id)) throw Error("This workflow needs the person's own current message.");
-        return this.#b.workflow(basis[0], call, words);
+            !this.#b.workflow || basis.length !== 1 || (!resumedWorkflow && this.#b.soleAsker(run.id) !== asker.person) ||
+            (carried && !resumedWorkflow) || this.#b.following(run.id)) throw Error("This workflow needs the person's own current message.");
+        if (!carried && this.#s.rows("SELECT 1 FROM continuations WHERE id = ?", call).length > 0) {
+          this.#s.sql.exec("UPDATE runs SET closed = 'waited' WHERE id = ? AND closed IS NULL", run.id);
+          return { waiting: true, request: call, note: WAITING_NOTE };
+        }
+        const effectiveWords = resumedWorkflow
+          ? (() => {
+              const raw = JSON.parse(carried.args) as Record<string, unknown>;
+              return { ...raw, name: raw.workflowName } as WorkflowWords;
+            })()
+          : words;
+        const result = await this.#b.workflow(basis[0], call, effectiveWords);
+        if (typeof result === "object" && result !== null && "linkWait" in result && !carried) {
+          const wait = (result as { linkWait: { subject: string; condition: string; until: number; interaction: string } }).linkWait;
+          const { name, ...rest } = words as WorkflowWords & Record<string, unknown>;
+          const storedArgs = { ...rest, ...(name !== undefined ? { workflowName: name } : {}) };
+          const kept = this.#b.requests.wait(
+            run,
+            {
+              connector: asker.connector,
+              person: asker.person,
+              origin: asker.origin,
+              events: { said: basis.map((each) => each.id), recent: [] },
+            },
+            call,
+            "team_workflow",
+            {
+              on: "link",
+              subject: wait.subject,
+              condition: wait.condition,
+              generation: 0,
+              until: wait.until,
+              interaction: wait.interaction,
+              request: storedArgs,
+            },
+          );
+          this.#s.sql.exec("UPDATE runs SET closed = 'waited' WHERE id = ? AND closed IS NULL", run.id);
+          return kept;
+        }
+        if (resumedWorkflow && typeof result === "object" && result !== null && (result as { previewQueued?: unknown }).previewQueued === true) {
+          this.#s.transaction(() => {
+            this.#s.sql.exec("UPDATE runs SET closed = 'settled' WHERE id = ?", run.id);
+            this.#b.requests.endRequest(carried.id, "done", "workflow preview queued");
+          });
+        }
+        return result;
       },
       setTimer: (callId, delaySeconds, note, repeat, stopAfterReminding = false, reads = [], acts = [], probe) => {
         const save = (triggers?: GithubTriggers) => {

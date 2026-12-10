@@ -40,7 +40,7 @@ import { guidanceEnabled } from "../connectors/github-capabilities";
 import { DurableObject } from "cloudflare:workers";
 
 import { DeliveryVoid } from "../connectors/types";
-import { placeKind, shows, unshown, amend, aside, closeInvitation, currentRevision, immutableInbox, holds, canRevisit, deliver, direct, offeredFor, pictures, quoted, received, standingOf, saysWhoWrites, stillIs, toolsOf, toolsOn, trusts, unreceived, wanted, writes } from "../connectors";
+import { placeKind, settled, shows, unshown, amend, aside, closeInvitation, currentRevision, immutableInbox, holds, canRevisit, deliver, direct, offeredFor, pictures, quoted, received, standingOf, saysWhoWrites, stillIs, toolsOf, toolsOn, trusts, unreceived, wanted, writes } from "../connectors";
 import { webMessages, webQuote, webSessionKey, ensureWebTimeline } from "../web/history";
 import type { WithheldReason } from "../run-panel";
 import { workSpan } from "../work-trace";
@@ -226,7 +226,8 @@ export class BrainAgent extends DurableObject<Env> {
       enqueue: (key,source,text) => {
         const session = this.#store.rows<{id:string}>("SELECT id FROM sessions WHERE session_key=? ORDER BY rowid DESC LIMIT 1",source.session)[0];
         if (!session) throw Error("Missing workflow session");
-        this.#outbox.enqueue(key,session.id,null,text,undefined,undefined,{target:source.target,authored:true});
+        const normalized = settled(source.scope, source.session, JSON.parse(source.target));
+        this.#outbox.enqueue(key,session.id,null,text,undefined,undefined,{target:normalized ? JSON.stringify(normalized) : source.target,authored:!key.startsWith("workflow-notice:")});
       },
       stillShown: async (event, subject, text) => await deliveredReplyText(this.env,this.#store.scope(),{data:JSON.parse(event.data ?? "{}")},subject,text) === text,
       revisit: async e => {
@@ -2381,6 +2382,33 @@ export class BrainAgent extends DurableObject<Env> {
         spent: this.#watch.spent(),
         let_go: Object.fromEntries(this.#store.rows<{ name: string; n: number }>("SELECT name, n FROM watch_counts").map((each) => [each.name, each.n])),
       },
+      ...(teamWorkflowsEnabled(this.env)
+        ? {
+            workflow_ontology: {
+              filter_skips: this.#store.rows<{ name: string }>("SELECT name FROM sqlite_master WHERE type='table' AND name='workflow_filter_skips'").length
+                ? this.#store.rows<{ reason: string; n: number }>("SELECT reason, COUNT(*) AS n FROM workflow_filter_skips GROUP BY reason ORDER BY reason")
+                : [],
+              jobs: this.#store.rows<{ name: string }>("SELECT name FROM sqlite_master WHERE type='table' AND name='workflow_jobs'").length
+                ? this.#store.rows<{ id: string; generation: number; cursor: number }>("SELECT id, generation, cursor FROM workflow_jobs")
+                : [],
+              definitions: this.#store.rows<{ name: string }>("SELECT name FROM sqlite_master WHERE type='table' AND name='team_workflows'").length
+                ? this.#store.rows<{ id: string; state: string | null; pause_reason: string | null }>(
+                    "SELECT id, json_extract(value,'$.active.state') AS state, json_extract(value,'$.pauseReason') AS pause_reason FROM team_workflows WHERE kind='definition'",
+                  )
+                : [],
+              batches: this.#store.rows<{ name: string }>("SELECT name FROM sqlite_master WHERE type='table' AND name='workflow_batches'").length
+                ? this.#store.rows<{ id: string; generation: number; state: string; steps: number; due: number }>(
+                    "SELECT id, generation, state, steps, due FROM workflow_batches ORDER BY rowid DESC LIMIT 6",
+                  )
+                : [],
+              usage: this.#store.rows<{ name: string }>("SELECT name FROM sqlite_master WHERE type='table' AND name='workflow_marks'").length
+                ? this.#store.rows<{ binding: string; day: string; value: string }>(
+                    "SELECT binding, key AS day, value FROM workflow_marks WHERE kind='usage' ORDER BY key DESC LIMIT 6",
+                  )
+                : [],
+            },
+          }
+        : {}),
       // What was heard where listening is on: whether it is, and how much is kept. Counts only, never words.
       listening: this.#side.state() ? { on: this.#side.state()!.on, gen: this.#side.state()!.gen, retention_ms: this.#side.state()!.retention_ms } : null,
       heard: this.#side.counts(),

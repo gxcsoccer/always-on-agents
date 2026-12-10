@@ -59,6 +59,7 @@ const workerDefines = {
 const workerBindings = {
   CONNECTOR_DECLARATIONS: githubDispatchBinding,
   TEAM_WORKFLOWS: process.env.TEAM_WORKFLOWS ?? "",
+  WORKFLOW_ONTOLOGY: process.env.WORKFLOW_ONTOLOGY ?? "",
   RUN_OUTCOMES: process.env.RUN_OUTCOMES ?? "",
 };
 

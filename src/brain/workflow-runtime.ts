@@ -1,4 +1,5 @@
-import type { Env } from "../env";
+import { workflowOntologyActive, type Env } from "../env";
+import { evaluateRoutingFilters } from "../ontology/filters";
 import { hex } from "../connectors/github-grant";
 import { scopeName } from "../events";
 import { operationKey } from "../connectors/github-authority-shadow";
@@ -6,9 +7,10 @@ import type { OperationRequest } from "../connectors/github-operation";
 import { registry } from "../registry";
 import type { BindingReceipt } from "../connectors/declarations";
 import type { ReminderGrant, ToolContext } from "../connectors/types";
-import { activeWorkflow, teamWorkflowDispatcher } from "./team-workflows";
+import { activeWorkflow, suspendActiveWorkflow, teamWorkflowDispatcher } from "./team-workflows";
 import type { DispatchHost, WorkflowSignal } from "./workflow-dispatch";
-import type { WorkflowHost } from "./workflow-definition";
+import type { WorkSpec, WorkflowHost } from "./workflow-definition";
+import { missingPinnedTools } from "./workflow-tools";
 import type { ChatSource } from "./workflow-chat-github";
 import type { ChatDraft } from "./workflow-chat-view";
 import { WorkflowEffectReceipts } from "./workflow-effect-receipts";
@@ -71,6 +73,9 @@ export class WorkflowRuntime {
     );
     this.store.sql.exec(
       "CREATE TABLE IF NOT EXISTS workflow_output(key TEXT PRIMARY KEY,job TEXT NOT NULL,generation INTEGER NOT NULL)",
+    );
+    this.store.sql.exec(
+      "CREATE TABLE IF NOT EXISTS workflow_filter_skips(id TEXT NOT NULL,generation INTEGER NOT NULL,seq INTEGER NOT NULL,reason TEXT NOT NULL,at INTEGER NOT NULL,PRIMARY KEY(id,generation,seq))",
     );
   }
   changed(id: string, receipt: BindingReceipt, source: ChatSource, draft: ChatDraft) {
@@ -167,6 +172,27 @@ export class WorkflowRuntime {
     }
     const spec = active.spec,
       base = await this.ports.build(source, draft);
+    const ontologyBacked = Boolean(draft.filters?.length || draft.playbook === "custom" || draft.ontologyLinkIds?.length);
+    if (ontologyBacked && !workflowOntologyActive(this.env)) {
+      await suspendActiveWorkflow(this.env, this.storage, source.actor.tenant, base, job.id, job.generation, "ontology_disabled");
+      this.store.sql.exec("DELETE FROM workflow_jobs WHERE id=? AND generation=?", job.id, job.generation);
+      return;
+    }
+    const stalePins = missingPinnedTools(base.catalog, spec);
+    if (stalePins.length > 0) {
+      console.log(
+        JSON.stringify({
+          workflow_pins_stale: true,
+          phase: "runtime",
+          id: job.id,
+          generation: job.generation,
+          missing: stalePins.map((p) => `${p.connector}:${p.key}`),
+        }),
+      );
+      await suspendActiveWorkflow(this.env, this.storage, source.actor.tenant, base, job.id, job.generation, "connector_updated");
+      this.store.sql.exec("DELETE FROM workflow_jobs WHERE id=? AND generation=?", job.id, job.generation);
+      return;
+    }
     const grant = spec.grants[0],
       repoId = Number(grant.resource);
     const installation = JSON.parse(grant.basisRevision)[1];
@@ -186,9 +212,25 @@ export class WorkflowRuntime {
       };
     };
     let admitted: WorkflowSignal | undefined;
+    // Within a single visible() check (spec -> member resource -> historical tool results -> immediate tool context),
+    // avoid repeating identical single-repo inspectGithub roundtrips; reset on every fresh visible() entry or I/O step.
+    let verifiedSpec = false;
+    const freshStanding = async (s: WorkSpec, resource?: string): Promise<"holds" | "revoked" | "unknown"> => {
+      if (base.standsState) return base.standsState(s, resource);
+      return (await base.stands(s, resource)) ? "holds" : "revoked";
+    };
     const host: DispatchHost = {
       ...base,
+      standsState: async (s, resource) => {
+        if (resource !== undefined && verifiedSpec && resource === grant.resource && this.live(job)) return "holds";
+        verifiedSpec = false;
+        const result = await freshStanding(s, resource);
+        if (resource === undefined && result === "holds" && this.live(job)) verifiedSpec = true;
+        return result;
+      },
+      stands: async (s, resource) => (await host.standsState!(s, resource)) === "holds",
       wake: async (_id, _generation, at) => {
+        verifiedSpec = false;
         this.store.sql.exec(
           "UPDATE workflow_jobs SET drain=min(coalesce(drain,?),?) WHERE id=? AND generation=?",
           at,
@@ -197,7 +239,10 @@ export class WorkflowRuntime {
           job.generation,
         );
       },
-      signal: async (ref) => (admitted?.evidence === ref ? admitted : undefined),
+      signal: async (ref) => {
+        verifiedSpec = false;
+        return admitted?.evidence === ref ? admitted : undefined;
+      },
       matches: (s, _index, fact) =>
         s.setter.tenant === source.scope.tenant && fact.resource === grant.resource && this.live(job),
       project: async (_spec, envelope) => {
@@ -209,13 +254,15 @@ export class WorkflowRuntime {
           ? { key: "ci:" + grant.resource, tokens: s.revision.limits.dailyTokens }
           : undefined,
       available: async (_s, pin) => this.live(job) && spec.plan.allowedTools.some((t) => t.key === pin.key),
-      mayShowResult: async (s) => this.live(job) && (await base.stands(s)),
+      mayShowResult: async (s) => this.live(job) && (verifiedSpec || (await freshStanding(s)) === "holds"),
       context: async ({ args, call, pin, members }) => {
+        const holds = verifiedSpec || (await freshStanding(spec)) === "holds";
+        verifiedSpec = false;
         if (
           typeof args.repo !== "string" ||
           args.repo.toLowerCase() !== draft.repository ||
           !this.live(job) ||
-          !(await base.stands(spec))
+          !holds
         )
           return;
         if (installation && grant.grant && ["github_comment","review.approve","review.request_changes","commit.signed","pull.merge"].includes(pin.key))
@@ -263,6 +310,7 @@ export class WorkflowRuntime {
         return { context, grant };
       },
       deliver: async (_s, key, text) => {
+        verifiedSpec = false;
         if (!this.live(job)) return { state: "refused" };
         this.store.transaction(() => {
           this.store.sql.exec("INSERT OR IGNORE INTO workflow_output VALUES(?,?,?)", key, job.id, job.generation);
@@ -270,8 +318,12 @@ export class WorkflowRuntime {
         });
         return delivery(key);
       },
-      readDelivery: async (_s, key) => delivery(key),
+      readDelivery: async (_s, key) => {
+        verifiedSpec = false;
+        return delivery(key);
+      },
       toolReceipt: async (_spec, pin, call) => {
+        verifiedSpec = false;
         if (pin.key === "github_comment") return this.effects.comment(call);
         const id = "gh-op:" + (await hex(JSON.stringify([this.store.scopeName(), call])));
         const row = this.store.rows<{ proposal: string }>(
@@ -307,6 +359,7 @@ export class WorkflowRuntime {
         job.started,
         job.cursor,
       );
+      let deferredPoll: number | undefined;
       for (const { seq, fact, cause } of events) {
         if (!this.live(job)) return;
         if (
@@ -314,14 +367,43 @@ export class WorkflowRuntime {
           fact.repositoryId === repoId &&
           fact.installation === installation
         ) {
+          if (workflowOntologyActive(this.env) && draft.filters?.length) {
+            const evalRes = evaluateRoutingFilters(draft.filters, fact.routing);
+            if (!evalRes.passed) {
+              this.store.sql.exec(
+                "INSERT OR IGNORE INTO workflow_filter_skips(id,generation,seq,reason,at) VALUES(?,?,?,?,?)",
+                job.id,
+                job.generation,
+                seq,
+                evalRes.failed ? `${evalRes.failed.field}:${evalRes.failed.op}` : "missing_routing",
+                now,
+              );
+              update("cursor", seq);
+              continue;
+            }
+          }
+          const owners = workflowOntologyActive(this.env)
+            ? (
+                await registry(this.env).listOntologyLinks(source.actor.tenant, {
+                  relation: "owns",
+                  to: `github:repo/${draft.repository}`,
+                  statuses: ["verified", "proposed"],
+                })
+              ).map((l) => ({
+                path: l.scopeNote ?? "*",
+                owner: l.from.replace(/^github:user\//, ""),
+                status: l.status,
+              }))
+            : [];
           const evidence = JSON.stringify({
             repository: fact.repository,
             event: fact.event,
             trigger: fact.trigger,
             number: fact.number,
-            head: fact.head,
-            revision: fact.key,
+            ...(fact.head ? { headSha: fact.head } : {}),
+            eventId: fact.key,
             at: fact.occurred,
+            ...(owners.length ? { codeowners: owners } : {}),
           });
           admitted = {
             ...(cause && {cause}),
@@ -341,13 +423,18 @@ export class WorkflowRuntime {
               ],
             },
           };
-          await dispatcher.receive(job.id, job.generation, evidence);
+          const received = await dispatcher.receive(job.id, job.generation, evidence);
+          if (received === "unavailable") {
+            deferredPoll = now + 30_000;
+            break;
+          }
         }
         update("cursor", seq);
       }
-      update("poll", events.length === 32 ? now : now + heartbeat);
+      update("poll", deferredPoll ?? (events.length === 32 ? now : now + heartbeat));
     }
     if (job.tick !== null && job.tick <= now && draft.schedule) {
+      let deferredTick: number | undefined;
       const index = spec.bindings.findIndex((b) => b.source === "schedule");
       if (index >= 0) {
         const evidence = JSON.stringify({
@@ -360,11 +447,21 @@ export class WorkflowRuntime {
           evidence,
           source: { kind: "schedule", due: job.tick, index, pin: spec.bindings[index].definition },
         };
-        await dispatcher.receive(job.id, job.generation, evidence);
+        const received = await dispatcher.receive(job.id, job.generation, evidence);
+        if (received === "unavailable") deferredTick = now + 30_000;
       }
-      update("tick", nextWorkflowTick(draft.schedule, draft.timeZone!, now));
+      update("tick", deferredTick ?? nextWorkflowTick(draft.schedule, draft.timeZone!, now));
     }
-    if (job.drain !== null && job.drain <= now) {
+    let drain = job.drain;
+    if (drain === null) {
+      await dispatcher.rearm(job.id, job.generation);
+      drain = this.store.rows<{ drain: number | null }>(
+        "SELECT drain FROM workflow_jobs WHERE id=? AND generation=?",
+        job.id,
+        job.generation,
+      )[0]?.drain ?? null;
+    }
+    if (drain !== null && drain <= now) {
       // Keep a crash recovery alarm until the queue owner has durably finished or parked this batch.
       update("drain", null);
       try {

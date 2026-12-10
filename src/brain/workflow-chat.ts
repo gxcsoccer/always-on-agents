@@ -4,7 +4,10 @@ import { digest } from "../connectors/declarations/content";
 import { feishuWorkflowChannel, workflowDelivery, workflowStanding } from "../connectors/feishu-workflow-channel";
 import { DeliveryVoid, isOn, settled } from "../connectors";
 import type { Ctx } from "../connectors/declarations";
-import { teamWorkflowsEnabled, type Env } from "../env";
+import { teamWorkflowsEnabled, workflowOntologyActive, type Env } from "../env";
+import { computeWorkflowIrDigest, validateRoutingFilters } from "../ontology/filters";
+import { discoverRepoOwnershipLinks } from "../ontology/linker";
+import type { RoutingFilter } from "../ontology/types";
 import { registry } from "../registry";
 import { scopeName } from "../events";
 import { placeOf } from "./reminders";
@@ -16,7 +19,7 @@ import { WorkflowRuntime } from "./workflow-runtime";
 import { teamWorkflowOwner } from "./team-workflows";
 import { defaultLimits, sameValue, type WorkSpec, type WorkflowHost } from "./workflow-definition";
 import { interpretReply } from "../connectors/github-ci-approval";
-import { inspectGithub, member, type ChatSource } from "./workflow-chat-github";
+import { inspectGithub, member, memberStatus, type ChatSource, type InspectFailureReason } from "./workflow-chat-github";
 import {
   playbooks,
   renderWorkflow,
@@ -77,6 +80,46 @@ function parts(body: string, ref: string) {
   return chunks.map((text, i) => ({ text, idem: i === chunks.length - 1 ? prefix : prefix + ":" + i }));
 }
 
+function blockedGuidance(
+  reason: InspectFailureReason | "message_edited" | "draft_failed" | "preview_failed",
+  language: "en" | "zh-CN",
+): { clarify: string; reason: string } {
+  const zh = language === "zh-CN";
+  const text: Record<typeof reason, string> = {
+    message_edited: zh
+      ? "原消息发送后被编辑或撤回，系统按防篡改规则停止创建。请直接重新发送一条新消息（不要原地编辑）。"
+      : "The original message was edited or recalled after sending. Ask the person to send a fresh message without editing it.",
+    not_chat_member: zh
+      ? "未能核实发起人在当前对话中的成员身份，请确认机器人仍在群内且发起人为本组织成员。"
+      : "Could not verify the requester's membership in this conversation.",
+    repo_not_connected: zh
+      ? "无法验证目标仓库：请确认使用完整仓库名（owner/repo），并且 GitHub App 已安装且可访问该仓库。"
+      : "Could not verify the target repository. Confirm the full owner/repo name and that the GitHub App is installed on it.",
+    private_repo_not_linked_to_chat: zh
+      ? "目标仓库是私有仓库，在群聊中创建工作流前需先完成「本群 ↔ 仓库」的已验证绑定（否则私有内容不可出库到未绑定群）。可先在群里绑定该仓库，或改在与机器人的私聊中创建。"
+      : "This private repository is not yet linked to this group chat. Link the repository to this chat with a verified binding first, or create the workflow in a direct message.",
+    chat_link_unverified: zh
+      ? "本群的仓库绑定记录缺少已验证的 GitHub App 安装凭据（repo_id / installation），请在群里重新发起一次仓库绑定确认。"
+      : "This chat's repository link lacks verified GitHub App installation metadata. Re-link the repository in this chat.",
+    personal_grant_missing: zh
+      ? "当前操作需要发起人本人的有效 GitHub 账号授权（且具备所需仓库权限），请先完成个人 GitHub 授权后再试。"
+      : "This workflow requires an active personal GitHub authorization with sufficient repository permissions.",
+    unsupported_event: zh
+      ? "请求的触发事件当前不被 GitHub 能力配置支持，请换用已支持的事件（如 watch.pr、watch.issue）或定时计划。"
+      : "The requested trigger event is not supported by the GitHub capability configuration.",
+    upstream_unavailable: zh
+      ? "暂时无法联系 GitHub 或飞书服务核验权限，请稍后重试。"
+      : "GitHub or Feishu could not be reached to verify permissions just now. Please try again shortly.",
+    draft_failed: zh
+      ? "工作流草稿校验未通过（可能因权限范围不匹配），请稍后重试或联系管理员检查日志。"
+      : "Workflow draft validation failed.",
+    preview_failed: zh
+      ? "工作流预览生成未通过（权限或触发绑定校验失败），请检查仓库安装权限与群绑定后重试。"
+      : "Workflow preview validation failed (grant or trigger binding check).",
+  };
+  return { clarify: text[reason], reason };
+}
+
 export class WorkflowChat {
   readonly runtime: WorkflowRuntime;
   readonly recovery: WorkflowGrantRecovery;
@@ -111,7 +154,10 @@ export class WorkflowChat {
 
   private async readReply(question: string, words: string) {
     if (this.ports.readReply) return this.ports.readReply(question, words);
-    const result = await interpretReply(this.env, question, [], words, "workflow").catch(() => "unreadable");
+    const result = await interpretReply(this.env, question, [], words, "workflow").catch((err) => {
+      console.log(JSON.stringify({ workflow_read_reply_error: String(err).slice(0, 200) }));
+      return "unreadable" as const;
+    });
     if (result === "approve") return "allow" as const;
     if (result === "veto" || result === "stop") return "deny" as const;
   }
@@ -290,7 +336,7 @@ export class WorkflowChat {
     const host: WorkflowHost = {
       catalog: c,
       bundledClass: (ref) =>
-        (Object.keys(playbooks) as ChatDraft["playbook"][]).find(
+        (Object.keys(playbooks) as (keyof typeof playbooks)[]).find(
           (k) => playbooks[k] === ref.key && ref.connector === "github",
         ),
       access: async (a, s, intent) => s.ref === actor.place && intent !== "quota" && (await access(a)),
@@ -306,12 +352,21 @@ export class WorkflowChat {
         return grants.length === 1 ? grants[0].resource : undefined;
       },
       validProbe: () => false,
-      stands: async (spec) => {
+      standsState: async (spec) => {
         if (!inPlace(spec.setter) || spec.plan.destination.place !== actor.place || !isOn(this.env, "github"))
-          return false;
-        const now = await evidence(spec.setter, draft, spec.revision.limits.windowMs);
-        return !!now && sameValue(spec.grants, [now.grant]);
+          return "revoked";
+        const res = await inspect(
+          this.env,
+          { ...source, actor: spec.setter },
+          draft,
+          spec.revision.limits.windowMs,
+          false,
+          false,
+        );
+        if (res && "blocked" in res && res.blocked === "upstream_unavailable") return "unknown";
+        return res && "grant" in res && sameValue(spec.grants, [res.grant]) ? "holds" : "revoked";
       },
+      stands: async (spec) => (await host.standsState!(spec)) === "holds",
       canControl: async (a, spec) => {
         if (!inPlace(a) || spec.setter.place !== actor.place || !(await access(a))) return false;
         if (sameValue(a.entry, spec.setter.entry)) return true;
@@ -334,6 +389,20 @@ export class WorkflowChat {
             const text = draft.language === "zh-CN" ? "「"+draft.name+"」已暂停：工作流的连续触发次数已达到上限。" :
               draft.name+" has paused because the workflow reached its trigger hop limit.";
             this.ports.enqueue("workflow-hop:"+JSON.stringify([id,receipt.generation]),{...source,target:JSON.stringify(original)},text);
+          }
+        }
+        if (reason === "connector_updated" && this.env.TEAM_WORKFLOWS === "dispatch") {
+          const original = settled(source.scope, source.session, JSON.parse(source.target));
+          if (original && this.ports.enqueue) {
+            const text =
+              draft.language === "zh-CN"
+                ? `「${draft.name}」已自动暂停：GitHub 连接器版本已更新，原授权工具摘要已失效，避免在缺少工具的情况下空跑。如需继续，请发「恢复工作流 ${draft.name}」重新确认预览即可。`
+                : `“${draft.name}” paused automatically because the GitHub connector version was updated and its pinned tools need re-confirmation. Ask to resume “${draft.name}” and confirm the fresh preview to continue.`;
+            this.ports.enqueue(
+              "workflow-notice:" + JSON.stringify(["connector_updated", id, receipt.generation]),
+              { ...source, target: JSON.stringify(original) },
+              text,
+            );
           }
         }
         const context = {source:{...source,actor:spec.setter},draft:{...draft,markdown:""}};
@@ -386,13 +455,21 @@ export class WorkflowChat {
 
   async use(event: InboxRow, call: string, words: WorkflowWords) {
     const source = this.source(event);
-    if (
-      !source ||
-      !isOn(this.env, "github") ||
-      !(await (this.ports.member ?? member)(this.env, source)) ||
-      (this.ports.revisit && !(await this.ports.revisit(event)))
-    )
-      return unavailable;
+    const ontologyOn = workflowOntologyActive(this.env);
+    const reqLang: "en" | "zh-CN" = words.language ?? (/[\u3400-\u9fff]/u.test(event.text ?? "") ? "zh-CN" : "en");
+    const block = (reason: InspectFailureReason | "message_edited" | "draft_failed" | "preview_failed", repo?: string) => {
+      console.log(JSON.stringify({ workflow_chat_blocked: reason, scope: source?.scope.kind ?? "unknown", repo: repo ?? null }));
+      return ontologyOn ? blockedGuidance(reason, reqLang) : unavailable;
+    };
+    if (!source || !isOn(this.env, "github")) return unavailable;
+    const membership = this.ports.member
+      ? (await this.ports.member(this.env, source))
+        ? "yes"
+        : "no"
+      : await memberStatus(this.env, source);
+    if (membership === "unknown") return block("upstream_unavailable");
+    if (membership !== "yes") return block("not_chat_member");
+    if (this.ports.revisit && !(await this.ports.revisit(event))) return block("message_edited");
     this.tables();
     const { actor } = source,
       c = await catalog();
@@ -419,7 +496,15 @@ export class WorkflowChat {
       request,
     )[0];
     if (control?.result) return JSON.parse(control.result);
-    if ((words.operation === "create") === !!existing) return unclear;
+    if ((words.operation === "create") === !!existing) {
+      if (ontologyOn && words.operation === "create" && existing) {
+        return {
+          clarify:
+            "A workflow with that name already exists in this conversation. Call operation 'edit' with the same workflowName to generate a fresh preview.",
+        };
+      }
+      return unclear;
+    }
     const prior = existing && this.last(existing.id);
     const old: ChatDraft | undefined = prior && JSON.parse(prior.draft);
     if (existing && !old) return unclear;
@@ -457,21 +542,91 @@ export class WorkflowChat {
     if (!["create", "edit", "takeover", "resume"].includes(words.operation)) return unclear;
     if (old && !(await this.visible(source, old))) return unavailable;
     const playbook = words.playbook ?? old?.playbook;
-    if (!playbook || !Object.hasOwn(playbooks, playbook) || (old && old.playbook !== playbook)) return unclear;
+    const validPlaybook = !!playbook && (Object.hasOwn(playbooks, playbook) || (ontologyOn && playbook === "custom"));
+    if (!validPlaybook || (old && old.playbook !== playbook)) return unclear;
     const language = words.language ?? old?.language ?? (/[\u3400-\u9fff]/u.test(event.text ?? "") ? "zh-CN" : "en");
     const skill = c.bundles.find((b) => b.bundle.connector === "github");
-    const template = skill?.bundle.declarations.find((d) => d.kind === "skill" && d.key === playbooks[playbook]);
+    const bundledKey = playbook !== "custom" ? playbooks[playbook] : undefined;
+    const template = bundledKey ? skill?.bundle.declarations.find((d) => d.kind === "skill" && d.key === bundledKey) : undefined;
     const markdown =
       words.markdown ??
       old?.markdown ??
       (template?.kind === "skill" && skill ? skill.files[template.files[language]] : "");
+    let resolvedRepo = (words.repository ?? old?.repository ?? "").toLowerCase();
+    const ontologyLinkIds: string[] = [...(old?.ontologyLinkIds ?? [])];
+    const ontologyNotes: string[] = [];
+    if (ontologyOn && !resolvedRepo && source.scope.kind === "chat") {
+      const linked = await registry(this.env).chatRepos(actor.tenant, source.scope.id);
+      if (linked.length === 1) {
+        resolvedRepo = linked[0].repo.toLowerCase();
+        const saved = await registry(this.env).upsertOntologyLinks(actor.tenant, [
+          {
+            from: `github:repo/${resolvedRepo}`,
+            relation: "reports_to_channel",
+            to: `feishu:group/${source.scope.id}`,
+            confidence: 0.98,
+            discoveredBy: "deterministic_host",
+            evidence: [
+              {
+                toolCallId: `chat_repo_link:${source.scope.id}:${linked[0].version}`,
+                toolName: "registry_chat_repos",
+                trustLevel: "trusted_internal",
+                quote: `verified chat_repo_link ${resolvedRepo} (version ${linked[0].version})`,
+              },
+            ],
+          },
+        ]);
+        for (const l of saved.accepted) {
+          if (!ontologyLinkIds.includes(l.id)) ontologyLinkIds.push(l.id);
+        }
+        ontologyNotes.push(
+          language === "zh-CN"
+            ? `自动定位本群已绑定仓库 ${resolvedRepo}`
+            : `resolved linked repository ${resolvedRepo} from this chat`,
+        );
+      } else if (linked.length > 1) {
+        const list = linked.map((r) => r.repo).join(", ");
+        return {
+          clarify:
+            language === "zh-CN"
+              ? `本群绑定了多个仓库（${list}），请先说明要针对哪一个仓库设置工作流。`
+              : `This chat is linked to multiple repositories (${list}). Ask which repository this workflow should target.`,
+        };
+      }
+    }
+    let filters: RoutingFilter[] | undefined =
+      words.filters === null || words.filters === undefined ? old?.filters : words.filters;
+    if (filters !== undefined) {
+      if (!ontologyOn) filters = undefined;
+      else {
+        const check = validateRoutingFilters(filters);
+        if (!check.ok) return { clarify: `Invalid routing filters: ${check.errors.join("; ")}` };
+        if (!filters.length) filters = undefined;
+      }
+    }
+    const rawEvents = words.events ?? old?.events ?? [];
+    const wantsReadyForReview = Boolean(
+      filters?.some(
+        (f) =>
+          f.field === "action" &&
+          ((f.op === "eq" && f.value === "ready_for_review") ||
+            (f.op === "in" && Array.isArray(f.value) && f.value.includes("ready_for_review"))),
+      ),
+    );
+    const events =
+      ontologyOn && wantsReadyForReview && rawEvents.includes("watch.pr") && !rawEvents.includes("watch.pr.state")
+        ? [...rawEvents, "watch.pr.state"]
+        : rawEvents;
     const draft: ChatDraft = {
       name,
       playbook,
       language,
-      repository: (words.repository ?? old?.repository ?? "").toLowerCase(),
+      repository: resolvedRepo,
       markdown,
-      events: words.events ?? old?.events ?? [],
+      events,
+      ...(filters ? { filters } : {}),
+      ...(ontologyLinkIds.length ? { ontologyLinkIds } : {}),
+      ...(ontologyNotes.length ? { ontologyNotes } : {}),
       schedule: words.schedule === "" ? null : (words.schedule ?? old?.schedule ?? null),
       timeZone: words.timeZone ?? old?.timeZone ?? null,
       tools: words.tools ?? old?.tools ?? ["github_read"],
@@ -535,6 +690,18 @@ export class WorkflowChat {
             "Ask whether the person wants to change the unavailable triggers. Wait for a separate choice before showing a revised preview.",
         };
     }
+    const unknownTools = draft.tools.filter(
+      (key) => !skill?.bundle.declarations.some((d) => d.kind === "tool" && d.key === key),
+    );
+    if (unknownTools.length)
+      return {
+        clarify:
+          ontologyOn && language === "zh-CN"
+            ? `当前工作流暂不支持所请求的能力（${unknownTools.join("、")}），已保持现有配置不变。目前 GitHub 工作流支持：只读查看仓库与 PR 内容（只读评审）、在 PR/Issue 发表普通总评论（暂不支持自动发代码行内 inline 评论）、增删标签或指派人，以及需逐次人工批准的正式评审/合并操作。请用友好清晰的大白话向用户说明暂不支持的部分，给出最接近的可行替代方案（例如先用 PR 普通总评论 + 群内摘要，或继续保持只在群里汇报），并询问用户希望如何调整。`
+            : ontologyOn
+              ? `The requested workflow capability (${unknownTools.join(", ")}) is not supported yet, so nothing was changed. GitHub workflows currently support read-only inspection, general PR/issue comments (not automated inline line-by-line review comments yet), label/assignee updates, and per-action approved formal reviews/merges. Reply warmly in plain language explaining the limitation, suggest the closest supported alternative (e.g. a general PR summary comment plus a group summary, or keeping read-only group reports), and ask how they want to proceed.`
+              : "A requested workflow tool is unavailable. Explain the gap and ask which supported effects are wanted.",
+      };
     const missing = draft.events.filter(
       (key) => !skill?.bundle.declarations.some((d) => d.kind === "trigger" && d.source === "event" && d.key === key),
     );
@@ -542,11 +709,13 @@ export class WorkflowChat {
       ? {
           guidance:
             language === "zh-CN"
-              ? "当前连接器还不支持所请求的事件。可以选择已支持的事件，或指定一个定时检查，再确认新的预览。"
-              : "This connector does not support the requested event. Choose a supported event or specify a scheduled check, then confirm the revised preview.",
+              ? `当前工作流暂不支持所请求的触发事件（${missing.join("、")}），所以没有改动现有配置。目前支持由新建/更新 PR、PR 评审、Issue、CI 检查或定时计划触发；如果你希望换成其中一种触发方式，告诉我即可为你生成新预览。`
+              : `This connector does not yet support the requested trigger event (${missing.join(", ")}), so nothing was changed. Supported triggers include PR open/state/review, issues, CI checks, or a recurring schedule—let me know which alternative you prefer and I will prepare a new preview.`,
         }
       : await (this.ports.inspect ?? inspectGithub)(this.env, source, draft, defaultLimits(playbook).windowMs, true);
     if (!proof || !this.source(event)) return unavailable;
+    if ("linkWait" in proof) return { linkWait: proof.linkWait };
+    if ("blocked" in proof) return block(proof.blocked, draft.repository);
     if ("guidance" in proof) {
       const idem = "workflow-guidance:" + (await digest([request, actor]));
       return this.store.transaction(() => {
@@ -563,11 +732,48 @@ export class WorkflowChat {
         return { guidance: "Setup guidance was queued in the conversation. Wait for the person's separate choice." };
       });
     }
-    if (draft.tools.some((key) => !skill?.bundle.declarations.some((d) => d.kind === "tool" && d.key === key)))
-      return {
-        clarify:
-          "A requested workflow tool is unavailable. Explain the gap and ask which supported effects are wanted.",
-      };
+    if (ontologyOn && "grant" in proof) {
+      const repoId = Number(proof.grant.resource);
+      let installation: string | undefined;
+      try {
+        const parsed = JSON.parse(proof.grant.basisRevision);
+        if (Array.isArray(parsed) && typeof parsed[1] === "string") installation = parsed[1];
+      } catch {
+        // Non-JSON basisRevision (e.g. anonymous/personal grant or unit-test stub).
+      }
+      const discovered =
+        Number.isSafeInteger(repoId) && repoId > 0 && !this.ports.inspect
+          ? await discoverRepoOwnershipLinks(this.env, actor.tenant, draft.repository, repoId, installation)
+          : [];
+      for (const l of discovered) {
+        if (!ontologyLinkIds.includes(l.id)) ontologyLinkIds.push(l.id);
+      }
+      if (discovered.length) {
+        const summary = discovered
+          .slice(0, 4)
+          .map((l) => `${l.scopeNote ?? "*"} → @${l.from.replace(/^github:user\//, "")}`)
+          .join(", ");
+        ontologyNotes.push(
+          language === "zh-CN"
+            ? `从默认分支 CODEOWNERS 识别模块负责人：${summary}`
+            : `module owners from default-branch CODEOWNERS: ${summary}`,
+        );
+      }
+      if (ontologyLinkIds.length) draft.ontologyLinkIds = ontologyLinkIds;
+      if (ontologyNotes.length) draft.ontologyNotes = ontologyNotes;
+      draft.irDigest = await computeWorkflowIrDigest({
+        playbook: draft.playbook,
+        repository: draft.repository,
+        events: draft.events,
+        schedule: draft.schedule,
+        timeZone: draft.timeZone,
+        filters: draft.filters ?? [],
+        tools: draft.tools,
+        markdown: draft.markdown,
+        stopWhen: draft.stopWhen,
+        ontologyLinkIds: draft.ontologyLinkIds ?? [],
+      });
+    }
     const input = { repository: draft.repository };
     const triggers: WorkSpec["plan"]["triggers"] = draft.events.map((key) => ({
       definition: pin("trigger", key),
@@ -602,11 +808,11 @@ export class WorkflowChat {
         playbook,
         markdown,
         request,
-        !words.markdown && template ? { bundle: pin("skill", playbooks[playbook]), language } : undefined,
+        !words.markdown && template && bundledKey ? { bundle: pin("skill", bundledKey), language } : undefined,
       ));
     if (candidate && current && (await owner.read(actor, candidate))?.revision.markdown !== markdown)
       candidate = await owner.edit(actor, candidate, markdown);
-    if (!candidate) return unavailable;
+    if (!candidate) return block("draft_failed", draft.repository);
     const preview = await owner.preview(
       actor,
       candidate,
@@ -614,8 +820,12 @@ export class WorkflowChat {
       plan,
       words.operation !== "takeover",
     );
-    if (!preview || !this.source(event)) return unavailable;
-    const body = renderWorkflow(name, preview.spec, language, this.env.TEAM_WORKFLOWS!);
+    if (!preview || !this.source(event)) return block("preview_failed", draft.repository);
+    const body = renderWorkflow(name, preview.spec, language, this.env.TEAM_WORKFLOWS!, {
+      filters: draft.filters,
+      ontologyNotes: draft.ontologyNotes,
+      plain: ontologyOn && Boolean(draft.playbook === "custom" || draft.filters?.length || draft.ontologyNotes?.length),
+    });
     return this.store.transaction(() => {
       const id = candidate.id;
       this.store.sql.exec("INSERT OR IGNORE INTO workflow_chat_names VALUES (?,?,?)", id, actor.place, name);
@@ -679,28 +889,59 @@ export class WorkflowChat {
     }
   }
   private async answer(event: InboxRow, source: ChatSource, c: Catalog) {
+    const ontologyOn = workflowOntologyActive(this.env);
+    const fail = (step: string, extra?: Record<string, unknown>) => {
+      console.log(JSON.stringify({ workflow_answer_reject: step, ...(extra ?? {}) }));
+      return ontologyOn ? { ...unclear, diagnostic: step } : unclear;
+    };
     const rows = this.store.rows<Preview>(
       "SELECT * FROM workflow_chat_previews WHERE place=? AND closed=0 AND expires>?",
       source.actor.place,
       Date.now(),
     );
     const matches = rows.filter((p) => this.tied(event, p));
-    if (matches.length !== 1) return unclear;
+    if (matches.length !== 1) {
+      const data = JSON.parse(event.data ?? "{}") as { replies_to?: string; replied_directly?: boolean; written_at?: number };
+      return fail(rows.length === 0 ? "no_open_preview" : "preview_not_tied", {
+        openCount: rows.length,
+        matchedCount: matches.length,
+        hasRepliesTo: Boolean(data.replies_to),
+        repliedDirectly: Boolean(data.replied_directly),
+        sentStatus: rows.map((p) => {
+          const d = this.sent(p);
+          return {
+            hasSent: Boolean(d),
+            sameReplyTarget: Boolean(d && data.replies_to === d.message),
+            afterDelivered: Boolean(d && typeof data.written_at === "number" && data.written_at >= d.at),
+          };
+        }),
+      });
+    }
     const p = matches[0],
       draft: ChatDraft = JSON.parse(p.draft);
     const initial = this.event(p.source);
-    if (
-      !initial ||
-      !this.source(initial) ||
-      (this.ports.revisit && (!(await this.ports.revisit(initial)) || !(await this.ports.revisit(event))))
-    )
-      return unclear;
+    if (!initial || !this.source(initial)) return fail("initial_source_missing");
+    if (this.ports.revisit) {
+      if (!(await this.ports.revisit(initial))) return fail("revisit_initial_failed");
+      if (!(await this.ports.revisit(event))) return fail("revisit_event_failed");
+    }
     const owner = this.owner(source, c, draft, { answer: event, ref: p.ref });
     const done = await owner.confirm(p.ref, p.hash, String(event.id));
-    if (!done && !(await owner.declined(source.actor, p.ref))) return unclear;
+    if (!done && !(await owner.declined(source.actor, p.ref))) return fail("confirm_rejected");
     this.store.sql.exec("UPDATE workflow_chat_previews SET closed=? WHERE ref=?", done ? 2 : 1, p.ref);
+    if (done && workflowOntologyActive(this.env) && draft.ontologyLinkIds?.length) {
+      await registry(this.env).recordOntologyFeedback(
+        source.actor.tenant,
+        draft.ontologyLinkIds.map((linkId) => ({
+          at: Date.now(),
+          linkId,
+          kind: "accepted_as_is" as const,
+          actor: source.actor.entry.subject,
+        })),
+      );
+    }
     return done
-      ? { confirmed: true, name: draft.name, ...done, shadow: this.env.TEAM_WORKFLOWS === "shadow" }
+      ? { confirmed: true, name: draft.name, ...(draft.irDigest ? { irDigest: draft.irDigest } : {}), ...done, shadow: this.env.TEAM_WORKFLOWS === "shadow" }
       : { declined: true };
   }
   private channelContext(source: ChatSource, call: string): Ctx {

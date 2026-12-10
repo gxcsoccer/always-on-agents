@@ -64,6 +64,15 @@ export function pinnedTools(catalog: Catalog, spec: WorkSpec) {
     return decl?.kind === "tool" && decl.tier === spec.effects[i] ? [{ pin, decl, name: "tool_" + i }] : [];
   });
 }
+export function missingPinnedTools(catalog: Catalog, spec: WorkSpec): DeclarationRef[] {
+  return spec.plan.allowedTools.filter((pin, i) => {
+    const bundle = catalog.bundles.find((b) => b.digest === pin.digest && b.bundle.connector === pin.connector);
+    const decl = bundle?.bundle.declarations.find(
+      (d) => d.kind === "tool" && d.key === pin.key && d.revision === pin.revision,
+    );
+    return !(decl?.kind === "tool" && decl.tier === spec.effects[i]);
+  });
+}
 export async function invokeWorkflowTool(
   host: WorkflowToolHost,
   tool: ReturnType<typeof pinnedTools>[number],

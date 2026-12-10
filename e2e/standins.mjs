@@ -135,12 +135,19 @@ export async function standins() {
         return json(res, { code: 0, data: { items: [state.sourceMessages.get(m[1])] } });
       }
       if (req.method === "POST" && path === "/im/v1/messages") {
-        state.sent.push({ to: given.receive_id, type: given.msg_type, content: JSON.parse(given.content ?? "{}"), text: words(given.msg_type, JSON.parse(given.content ?? "{}")) });
-        return json(res, { code: 0, data: { message_id: `om_sent_${state.sent.length}` } });
+        const id = `om_sent_${state.sent.length + 1}`;
+        const now = String(Date.now());
+        state.sent.push({ id, to: given.receive_id, type: given.msg_type, content: JSON.parse(given.content ?? "{}"), text: words(given.msg_type, JSON.parse(given.content ?? "{}")) });
+        state.sourceMessages.set(id, { message_id: id, chat_id: given.receive_id, msg_type: given.msg_type, body: { content: given.content ?? "{}" }, create_time: now, update_time: now, updated: false, deleted: false });
+        return json(res, { code: 0, data: { message_id: id } });
       }
       if (req.method === "POST" && (m = /^\/im\/v1\/messages\/([^/]+)\/reply$/.exec(path))) {
-        state.sent.push({ to: `reply:${m[1]}`, type: given.msg_type, content: JSON.parse(given.content ?? "{}"), text: words(given.msg_type, JSON.parse(given.content ?? "{}")) });
-        return json(res, { code: 0, data: { message_id: `om_sent_${state.sent.length}` } });
+        const id = `om_sent_${state.sent.length + 1}`;
+        const now = String(Date.now());
+        const parent = state.sourceMessages.get(m[1]);
+        state.sent.push({ id, to: `reply:${m[1]}`, type: given.msg_type, content: JSON.parse(given.content ?? "{}"), text: words(given.msg_type, JSON.parse(given.content ?? "{}")) });
+        state.sourceMessages.set(id, { message_id: id, ...(parent?.chat_id ? { chat_id: parent.chat_id } : {}), parent_id: m[1], msg_type: given.msg_type, body: { content: given.content ?? "{}" }, create_time: now, update_time: now, updated: false, deleted: false });
+        return json(res, { code: 0, data: { message_id: id } });
       }
       if (path === "/ephemeral/v1/send") {
         state.sent.push({ to: `only:${given.chat_id}:${given.open_id}`, type: given.msg_type, content: given.card, text: JSON.stringify(given.card) });
@@ -226,8 +233,42 @@ export async function standins() {
     if (world?.app && !(own[2] === "/issues" && credential.kind === "user" && reads(world, credential))) {
       if (credential.kind === "unknown") return json(res, { message: "Bad credentials" }, 401);
       if (!reads(world, credential)) return json(res, { message: "Not Found" }, 404);
-      if (!own[2]) return json(res, { id: world.id, private: world.private, full_name: world.full_name, owner: { id: 9001 }, created_at: "2020-01-01T00:00:00Z", permissions: { pull: true, push: false, admin: false } });
-      if (/^\/(issues|pulls)(\/\d+(\/comments)?)?$/.test(own[2])) return json(res, own[2].match(/\d+$/) ? { message: "Not Found" } : [], own[2].match(/\d+$/) ? 404 : 200);
+      if (!own[2]) return json(res, { id: world.id, private: world.private, visibility: world.private ? "private" : "public", full_name: world.full_name, default_branch: "main", owner: { id: 9001 }, created_at: "2020-01-01T00:00:00Z", permissions: { pull: true, push: false, admin: false } });
+      let m;
+      if ((m = /^\/contents\/(.+)$/.exec(own[2]))) {
+        const content = world.files?.get(decodeURIComponent(m[1]));
+        if (content === undefined) return json(res, { message: "Not Found" }, 404);
+        return json(res, { type: "file", path: decodeURIComponent(m[1]), encoding: "base64", content: Buffer.from(content, "utf8").toString("base64"), size: Buffer.byteLength(content, "utf8") });
+      }
+      if ((m = /^\/pulls\/(\d+)(\/files|\/reviews|\/requested_reviewers|\/comments)?$/.exec(own[2]))) {
+        const pr = world.pulls?.get(Number(m[1]));
+        if (!pr) return json(res, { message: "Not Found" }, 404);
+        if (m[2] === "/files") return json(res, pr.files ?? []);
+        if (m[2] === "/reviews") return json(res, pr.reviews ?? []);
+        if (m[2] === "/requested_reviewers") return json(res, { users: pr.requested_reviewers ?? [], teams: [] });
+        if (m[2] === "/comments") return json(res, pr.comments ?? []);
+        return json(res, pr);
+      }
+      if ((m = /^\/issues\/(\d+)(\/comments)?$/.exec(own[2]))) {
+        const pr = world.pulls?.get(Number(m[1]));
+        if (pr) {
+          if (m[2] === "/comments") return json(res, pr.comments ?? []);
+          return json(res, {
+            id: pr.id,
+            number: pr.number,
+            title: pr.title,
+            body: pr.body,
+            state: pr.state ?? "open",
+            draft: Boolean(pr.draft),
+            user: pr.user ?? { login: "e2e-author", type: "User" },
+            html_url: `https://github.com/${world.full_name}/pull/${pr.number}`,
+            pull_request: { url: `https://api.github.com/repos/${world.full_name}/pulls/${pr.number}` },
+            created_at: pr.created_at ?? "2026-12-10T00:00:00Z",
+          });
+        }
+        return json(res, m[2] ? [] : { message: "Not Found" }, m[2] ? 200 : 404);
+      }
+      if (/^\/(issues|pulls)$/.test(own[2])) return json(res, [...(world.pulls?.values() ?? [])]);
       return json(res, { message: "Not Found" }, 404);
     }
     // A repository a chat watches (made with `watchedRepo`), read by anyone, by its name or by its number, and what was opened in it.
@@ -311,7 +352,7 @@ export async function standins() {
      * installation it is under) or public; its README holds `mark`, so what the work read can be told from what it says.
      */
     appRepo(name, { private: hidden, members = [], installation, mark }) {
-      const repo = { id: 2000 + state.repos.size, name: name.toLowerCase(), full_name: name, private: hidden, members: new Set(members), installation, app: true };
+      const repo = { id: 2000 + state.repos.size, name: name.toLowerCase(), full_name: name, private: hidden, members: new Set(members), installation, app: true, files: new Map(), pulls: new Map() };
       state.repos.set(repo.name, repo);
       if (installation) {
         if (!state.installations.has(installation)) state.installations.set(installation, new Set());

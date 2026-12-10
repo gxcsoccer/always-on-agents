@@ -543,4 +543,100 @@ describe("opt-in workflow dispatch", () => {
         f.requests[1].input.filter((i) => i.type === "function_call_output").map((i) => JSON.parse(i.output)),
       ).toEqual(Array(2).fill({ error: "unavailable" }));
     }));
+  it("defers retry without revoking on transient upstream standing errors and delivers after recovery", () =>
+    within(async (f) => {
+      const { id } = await f.activate("pr-review");
+      const p = f.open();
+      let state: "holds" | "revoked" | "unknown" = "unknown";
+      f.host.standsState = async () => state;
+      const ev = f.event("pr-transient", 0);
+      expect(await p.receive(id, 1, ev)).toBe("unavailable");
+      expect(f.requests).toHaveLength(0);
+      state = "holds";
+      expect(await p.receive(id, 1, ev)).toBe("accepted");
+      f.due(id);
+      // Simulate transient 503 during dispatch: must fail-closed, stay active, seal for retry.
+      state = "unknown";
+      expect(await p.dispatch(id, 1)).toBeUndefined();
+      expect(f.requests).toHaveLength(0);
+      expect(f.sent).toHaveLength(0);
+      expect(f.storage.sql.exec("SELECT json_extract(value,'$.active.state') AS s FROM team_workflows WHERE kind='definition' AND id=?", id).one().s).toBe("active");
+      // Once upstream recovers, the sealed batch dispatches and delivers cleanly.
+      state = "holds";
+      f.due(id);
+      expect(await p.dispatch(id, 1)).toBe("delivered");
+      expect(f.requests).toHaveLength(1);
+      expect(f.sent).toHaveLength(1);
+      // Genuine revocation still suspends immediately with grant_revoked.
+      state = "revoked";
+      expect(await p.receive(id, 1, f.event("pr-revoked", 0))).toBe("revoked");
+      expect(f.storage.sql.exec("SELECT json_extract(value,'$.active.state') AS s, json_extract(value,'$.pauseReason') AS r FROM team_workflows WHERE kind='definition' AND id=?", id).one()).toEqual({ s: "paused", r: "grant_revoked" });
+    }));
+  it("re-arms wake when dispatch cannot yet claim an active lease or open batch", () =>
+    within(async (f) => {
+      const { id } = await f.activate("pr-review");
+      const wakes: number[] = [];
+      f.host.wake = async (_b, _g, at) => void wakes.push(at);
+      const p = f.open();
+      await p.receive(id, 1, f.event("pr-delayed", 0));
+      wakes.length = 0;
+      // Batch is still within its coalescing window (claim returns undefined): wake must still be re-armed.
+      expect(await p.dispatch(id, 1)).toBeUndefined();
+      expect(wakes).toHaveLength(1);
+      // Simulate an extended running lease that has not expired yet: wake must re-arm for lease expiry.
+      const leaseUntil = Date.now() + 90_000;
+      f.storage.sql.exec("UPDATE workflow_batches SET state='running', until_at=? WHERE binding=?", leaseUntil, id);
+      wakes.length = 0;
+      expect(await p.dispatch(id, 1)).toBeUndefined();
+      expect(wakes).toEqual([leaseUntil]);
+    }));
+  it("pauses with connector_updated instead of running zero-tool turns after a connector digest upgrade", () =>
+    within(async (f) => {
+      const first = await f.activate("pr-review");
+      const second = await f.activate("issue-triage");
+      const p = f.open();
+      expect(await p.receive(first.id, 1, f.event("pr-queued-before-deploy", 0))).toBe("accepted");
+      f.due(first.id);
+
+      // Simulate connector adapter digest upgrade (e.g. github-adapter-digest.ts changed on deploy).
+      const originalCatalog = f.host.catalog;
+      f.host.catalog = {
+        ...originalCatalog,
+        bundles: originalCatalog.bundles.map((b) => ({ ...b, digest: "upgraded-" + b.digest })),
+      };
+
+      // Queued batch in dispatch() must fail closed, suspend as connector_updated, and make zero LLM calls.
+      expect(await p.dispatch(first.id, 1)).toBe("connector_updated");
+      expect(f.requests).toHaveLength(0);
+      expect(f.sent).toHaveLength(0);
+      expect(
+        f.storage.sql
+          .exec("SELECT json_extract(value,'$.active.state') AS s, json_extract(value,'$.pauseReason') AS r FROM team_workflows WHERE kind='definition' AND id=?", first.id)
+          .one(),
+      ).toEqual({ s: "paused", r: "connector_updated" });
+
+      // Fresh arrival in receive() must also suspend immediately without enqueueing or spending tokens.
+      expect(await p.receive(second.id, 1, f.event("issue-after-deploy", 2))).toBe("connector_updated");
+      expect(f.requests).toHaveLength(0);
+      expect(
+        f.storage.sql
+          .exec("SELECT json_extract(value,'$.active.state') AS s, json_extract(value,'$.pauseReason') AS r FROM team_workflows WHERE kind='definition' AND id=?", second.id)
+          .one(),
+      ).toEqual({ s: "paused", r: "connector_updated" });
+
+      // Restore matching digest and verify write-only workflow skips model calls when github-write flag is off.
+      f.host.catalog = originalCatalog;
+      const writeOnly = await f.activate("pr-review", undefined, [f.pin("github_comment")]);
+      const readOnlyEnv: Env = { ...f.config, CONNECTOR_DECLARATIONS: "github-read" };
+      const pReadOnly = teamWorkflowDispatcher(readOnlyEnv, f.storage, f.tenant, f.host)!;
+      expect(await pReadOnly.receive(writeOnly.id, 1, f.event("pr-write-flag-off", 0))).toBe("accepted");
+      f.due(writeOnly.id);
+      expect(await pReadOnly.dispatch(writeOnly.id, 1)).toBe("tools_unavailable");
+      expect(f.requests).toHaveLength(0);
+      expect(
+        f.storage.sql
+          .exec("SELECT json_extract(value,'$.active.state') AS s FROM team_workflows WHERE kind='definition' AND id=?", writeOnly.id)
+          .one().s,
+      ).toBe("active");
+    }));
 });

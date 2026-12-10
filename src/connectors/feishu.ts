@@ -740,14 +740,27 @@ export async function deliveredReplyText(env: Env, scope: Scope, event: { data?:
   if (typeof got === "string") return;
   const { found } = got;
   const { updated, created, validTimes } = messageTimes(found);
-  if (!validTimes || found.updated !== false || updated !== created) return;
+  if (!validTimes) return;
   if (scope.kind === "chat" && found.chat_id !== undefined && found.chat_id !== scope.id) return;
+  const extractBody = () => {
+    try {
+      const content = JSON.parse(found.body?.content ?? "{}");
+      return found.msg_type === "text" && typeof content.text === "string" ? content.text as string
+        : found.msg_type === "post" ? flat(content) : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  if (found.updated !== false || updated !== created) {
+    // Feishu flips updated=true and bumps update_time on non-edit metadata changes (replies, reactions, URL previews).
+    // When we hold the exact visibleText baseline, verify byte-for-byte equality against the live message body.
+    if (visibleText === null) return;
+    return extractBody() === visibleText ? visibleText : undefined;
+  }
   // An unchanged unrestricted delivery already has its exact visible text in the receipt ledger.
   if (visibleText !== null) return visibleText;
   if (scope.kind === "chat" && found.chat_id !== scope.id) return;
-  const content = JSON.parse(found.body?.content ?? "{}");
-  return found.msg_type === "text" && typeof content.text === "string" ? content.text as string
-    : found.msg_type === "post" ? flat(content) : undefined;
+  return extractBody();
 }
 
 /** Re-read the held message through its original app. Only comparable evidence can settle a reported update. */

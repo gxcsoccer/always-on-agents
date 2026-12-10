@@ -9,14 +9,16 @@ import {
   watchRequirements,
   type Capability,
 } from "../connectors/github-capabilities";
-import { registry, type WatchKind } from "../registry";
+import { linkSubject, registry, type WatchKind } from "../registry";
 import type { GuidedFeature } from "../connectors/github-guidance";
-import type { Env } from "../env";
+import { workflowOntologyActive, type Env } from "../env";
 import type { Scope } from "../events";
 import type { Frozen } from "../connectors/declarations";
 import type { WorkflowActor, WorkSpec } from "./workflow-definition";
 import { scheduledTurns, type ChatDraft } from "./workflow-chat-view";
-import { standsInChat } from "../connectors/feishu-docs";
+import { chatIs, standsInChat } from "../connectors/feishu-docs";
+import { chatFactsFor } from "../connectors/feishu-api";
+import { linkAddress, linkName } from "../connectors/github-link";
 
 export type ChatSource = {
   actor: WorkflowActor;
@@ -25,32 +27,103 @@ export type ChatSource = {
   session: string;
   target: string;
 };
-export async function member(env: Env, source: ChatSource) {
+export async function memberStatus(env: Env, source: ChatSource): Promise<"yes" | "no" | "unknown"> {
   const { scope, actor, origin } = source;
   const app = await registry(env).feishuApp(origin.app_id);
-  if (!app || app.tenant !== scope.tenant) return false;
-  return scope.kind === "user"
-    ? scope.id === actor.entry.subject
-    : scope.kind === "chat" &&
-        (await standsInChat(env, origin.app_id, scope.id, actor.entry.subject, origin.tenant_key)) === "yes";
+  if (!app || app.tenant !== scope.tenant) return "no";
+  if (scope.kind === "user") return scope.id === actor.entry.subject ? "yes" : "no";
+  if (scope.kind !== "chat") return "no";
+  const status = await standsInChat(env, origin.app_id, scope.id, actor.entry.subject, origin.tenant_key);
+  return status === "yes" ? "yes" : status === "unknown" ? "unknown" : "no";
+}
+export async function member(env: Env, source: ChatSource) {
+  return (await memberStatus(env, source)) === "yes";
 }
 type Evidence = { grant: Frozen; estimate: WorkSpec["estimate"] };
+export type InspectFailureReason =
+  | "not_chat_member"
+  | "repo_not_connected"
+  | "private_repo_not_linked_to_chat"
+  | "chat_link_unverified"
+  | "personal_grant_missing"
+  | "unsupported_event"
+  | "upstream_unavailable";
+export type LinkWait = {
+  subject: string;
+  condition: string;
+  until: number;
+  interaction: string;
+  repository: string;
+};
+export type InspectResult = Evidence | { guidance: string } | { linkWait: LinkWait } | { blocked: InspectFailureReason };
+
+async function startChatLinkWait(
+  env: Env,
+  source: ChatSource,
+  repo: string,
+  repoId: number,
+): Promise<LinkWait | undefined> {
+  const { scope, origin } = source;
+  if (scope.kind !== "chat") return undefined;
+  const named: { name?: string } = {};
+  let internal = false;
+  try {
+    internal = chatIs(await chatFactsFor(env, origin.app_id, scope.id, named), origin.tenant_key) === "internal";
+  } catch {
+    internal = false;
+  }
+  if (!internal || !named.name?.trim()) return undefined;
+  const invited = await registry(env)
+    .inviteChatLink(linkName(), "link", scope.tenant, scope.id, repo, {
+      app_id: origin.app_id,
+      tenant_key: origin.tenant_key,
+      chat_name: named.name,
+      session_key: source.session,
+      repo_id: repoId,
+    })
+    .catch(() => undefined);
+  if (!invited || typeof invited !== "object") return undefined;
+  if (!linkAddress(env, invited.id)) return undefined;
+  return {
+    subject: linkSubject(repo),
+    condition: `github|link|${repo}`,
+    until: invited.until,
+    interaction: `github.link.${invited.id}`,
+    repository: repo,
+  };
+}
+
 export async function inspectGithub(
   env: Env,
   source: ChatSource,
   draft: ChatDraft,
   windowMs: number,
   guide: boolean,
-): Promise<Evidence | { guidance: string } | undefined> {
+  needEstimate = true,
+): Promise<InspectResult | undefined> {
   const { scope, actor, origin } = source;
   const repo = draft.repository;
-  if (!(await member(env, source))) return;
-  const bound = await repositoryOf(env, scope.tenant, repo, "viewer");
-  if (typeof bound !== "object") return;
-  const identity = await readingIdentity(env, scope, repo, bound);
+  const membership = await memberStatus(env, source);
+  if (membership === "unknown") return { blocked: "upstream_unavailable" };
+  if (membership !== "yes") return { blocked: "not_chat_member" };
+  let bound = await repositoryOf(env, scope.tenant, repo, "viewer");
+  if (bound === "unknown") bound = await repositoryOf(env, scope.tenant, repo, "viewer");
+  if (bound === "unknown") return { blocked: "upstream_unavailable" };
+  if (typeof bound !== "object") return { blocked: "repo_not_connected" };
+  const [identity, initialInstalled] = await Promise.all([
+    readingIdentity(env, scope, repo, bound),
+    draft.events.length && bound.installation ? installationState(env, bound.installation) : Promise.resolve(undefined),
+  ]);
+  if (identity.kind === "undetermined") return { blocked: "upstream_unavailable" };
   // A private title or preview may only leave the repository for a verified linked group
   // or the verified setter's own private conversation.
-  if (scope.kind === "chat" && identity.kind !== "public" && identity.kind !== "chat-bound") return;
+  if (scope.kind === "chat" && identity.kind !== "public" && identity.kind !== "chat-bound") {
+    if (guide && workflowOntologyActive(env)) {
+      const linkWait = await startChatLinkWait(env, source, repo, bound.id);
+      if (linkWait) return { linkWait };
+    }
+    return { blocked: "private_repo_not_linked_to_chat" };
+  }
   const needsWrite = draft.tools.some((t) => !["github_read", "github_api"].includes(t));
   const resource = String(bound.id);
   const common = {
@@ -69,7 +142,8 @@ export async function inspectGithub(
       open_id: actor.entry.subject,
     });
     const sees = await env.GITHUB_GRANTS.getByName(name).sees(repo, bound.id);
-    if (typeof sees !== "object" || (needsWrite && !sees.push)) return;
+    if (sees === "later" || sees === "unreachable") return { blocked: "upstream_unavailable" };
+    if (typeof sees !== "object" || (needsWrite && !sees.push)) return { blocked: "personal_grant_missing" };
     grant = {
       ...common,
       kind: "personalOAuth",
@@ -86,10 +160,12 @@ export async function inspectGithub(
       grant: identity.link.under,
       generation: identity.link.under,
     };
-  else return;
+  else return { blocked: "chat_link_unverified" };
 
-  const installed =
-    draft.events.length && bound.installation ? await installationState(env, bound.installation) : undefined;
+  let installed = initialInstalled;
+  if (installed?.state === "unknown" && bound.installation)
+    installed = await installationState(env, bound.installation);
+  if (!guide && installed?.state === "unknown") return { blocked: "upstream_unavailable" };
   let setup: ReturnType<typeof appSetup> | undefined;
   const gaps: string[] = [],
     features: GuidedFeature[] = [];
@@ -101,7 +177,7 @@ export async function inspectGithub(
       : Object.hasOwn(CAPABILITIES, key)
         ? CAPABILITIES[key as Capability]
         : undefined;
-    if (!needs || !("event" in needs) || !needs.event) return;
+    if (!needs || !("event" in needs) || !needs.event) return { blocked: "unsupported_event" };
     const state =
       installed?.state === "ok"
         ? await readiness(needs, installed, () => (setup ??= appSetup(env)))
@@ -136,6 +212,12 @@ export async function inspectGithub(
           : "These triggers are unavailable or unverified. Check the app installation’s permissions and subscribed events for " +
             needs +
             ". You can separately request a scheduled check and review its new preview and cost.",
+    };
+  }
+  if (!needEstimate) {
+    return {
+      grant,
+      estimate: { turnsPerDay: null, basis: "" },
     };
   }
   const scheduled = draft.schedule ? scheduledTurns(draft.schedule)! : 0;
