@@ -355,7 +355,14 @@ export class WorkflowChat {
       standsState: async (spec) => {
         if (!inPlace(spec.setter) || spec.plan.destination.place !== actor.place || !isOn(this.env, "github"))
           return "revoked";
-        const res = await inspect(this.env, { ...source, actor: spec.setter }, draft, spec.revision.limits.windowMs, false);
+        const res = await inspect(
+          this.env,
+          { ...source, actor: spec.setter },
+          draft,
+          spec.revision.limits.windowMs,
+          false,
+          false,
+        );
         if (res && "blocked" in res && res.blocked === "upstream_unavailable") return "unknown";
         return res && "grant" in res && sameValue(spec.grants, [res.grant]) ? "holds" : "revoked";
       },

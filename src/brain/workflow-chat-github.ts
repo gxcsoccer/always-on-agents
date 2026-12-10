@@ -90,6 +90,7 @@ export async function inspectGithub(
   draft: ChatDraft,
   windowMs: number,
   guide: boolean,
+  needEstimate = true,
 ): Promise<InspectResult | undefined> {
   const { scope, actor, origin } = source;
   const repo = draft.repository;
@@ -100,7 +101,10 @@ export async function inspectGithub(
   if (bound === "unknown") bound = await repositoryOf(env, scope.tenant, repo, "viewer");
   if (bound === "unknown") return { blocked: "upstream_unavailable" };
   if (typeof bound !== "object") return { blocked: "repo_not_connected" };
-  const identity = await readingIdentity(env, scope, repo, bound);
+  const [identity, initialInstalled] = await Promise.all([
+    readingIdentity(env, scope, repo, bound),
+    draft.events.length && bound.installation ? installationState(env, bound.installation) : Promise.resolve(undefined),
+  ]);
   if (identity.kind === "undetermined") return { blocked: "upstream_unavailable" };
   // A private title or preview may only leave the repository for a verified linked group
   // or the verified setter's own private conversation.
@@ -149,8 +153,7 @@ export async function inspectGithub(
     };
   else return { blocked: "chat_link_unverified" };
 
-  let installed =
-    draft.events.length && bound.installation ? await installationState(env, bound.installation) : undefined;
+  let installed = initialInstalled;
   if (installed?.state === "unknown" && bound.installation)
     installed = await installationState(env, bound.installation);
   if (!guide && installed?.state === "unknown") return { blocked: "upstream_unavailable" };
@@ -200,6 +203,12 @@ export async function inspectGithub(
           : "These triggers are unavailable or unverified. Check the app installation’s permissions and subscribed events for " +
             needs +
             ". You can separately request a scheduled check and review its new preview and cost.",
+    };
+  }
+  if (!needEstimate) {
+    return {
+      grant,
+      estimate: { turnsPerDay: null, basis: "" },
     };
   }
   const scheduled = draft.schedule ? scheduledTurns(draft.schedule)! : 0;
