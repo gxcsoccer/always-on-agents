@@ -561,13 +561,26 @@ export class WorkflowChat {
         if (!filters.length) filters = undefined;
       }
     }
+    const rawEvents = words.events ?? old?.events ?? [];
+    const wantsReadyForReview = Boolean(
+      filters?.some(
+        (f) =>
+          f.field === "action" &&
+          ((f.op === "eq" && f.value === "ready_for_review") ||
+            (f.op === "in" && Array.isArray(f.value) && f.value.includes("ready_for_review"))),
+      ),
+    );
+    const events =
+      ontologyOn && wantsReadyForReview && rawEvents.includes("watch.pr") && !rawEvents.includes("watch.pr.state")
+        ? [...rawEvents, "watch.pr.state"]
+        : rawEvents;
     const draft: ChatDraft = {
       name,
       playbook,
       language,
       repository: resolvedRepo,
       markdown,
-      events: words.events ?? old?.events ?? [],
+      events,
       ...(filters ? { filters } : {}),
       ...(ontologyLinkIds.length ? { ontologyLinkIds } : {}),
       ...(ontologyNotes.length ? { ontologyNotes } : {}),
@@ -765,7 +778,11 @@ export class WorkflowChat {
       words.operation !== "takeover",
     );
     if (!preview || !this.source(event)) return block("preview_failed", draft.repository);
-    const body = renderWorkflow(name, preview.spec, language, this.env.TEAM_WORKFLOWS!, draft);
+    const body = renderWorkflow(name, preview.spec, language, this.env.TEAM_WORKFLOWS!, {
+      filters: draft.filters,
+      ontologyNotes: draft.ontologyNotes,
+      plain: ontologyOn && Boolean(draft.playbook === "custom" || draft.filters?.length || draft.ontologyNotes?.length),
+    });
     return this.store.transaction(() => {
       const id = candidate.id;
       this.store.sql.exec("INSERT OR IGNORE INTO workflow_chat_names VALUES (?,?,?)", id, actor.place, name);
