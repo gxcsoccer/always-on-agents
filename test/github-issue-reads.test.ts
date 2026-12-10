@@ -1333,6 +1333,33 @@ describe("reading a repository's issues and files (github_read)", () => {
     expect(JSON.stringify(await endings(alone.stub))).not.toMatch(/时区|listed users/);
   });
 
+  it("strips leading and trailing slashes from github_read file paths so directory reads do not 404", async () => {
+    const ann = await (async (p) => (await authorised(p), p))(someone());
+    world.files.set(`${PUBLIC}:src/billing`, JSON.stringify([{ name: "credit-note.ts", type: "file" }]));
+    const requestedPaths: string[] = [];
+    const existing = globalThis.fetch;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.host === "api.github.com" && url.pathname.includes("/contents/")) {
+        requestedPaths.push(url.pathname);
+        if (url.pathname === `/repos/${PUBLIC}/contents/src/billing`) {
+          return Response.json([{ name: "credit-note.ts", type: "file" }]);
+        }
+        return Response.json({ message: "Not Found" }, { status: 404 });
+      }
+      return existing(input, init);
+    });
+    const alone = ann.at();
+    model.replies([reads({ repo: PUBLIC, what: "file", path: "/src/billing/" })], ...done("目录里只有 credit-note.ts"));
+    await alone.says(`看下 ${PUBLIC} 的 /src/billing/ 目录`);
+    expect(requestedPaths).toEqual([`/repos/${PUBLIC}/contents/src/billing`]);
+    expect(toolOutputs()[0]).toEqual({
+      repo: PUBLIC,
+      path: "src/billing",
+      entries: [{ name: "credit-note.ts", type: "file" }],
+    });
+  });
+
   it("lists, read only, which installations of the App are a tenant's", async () => {
     expect(await (await admin("POST", `tenants/${TENANT}/github-installations`, { installation_id: "4242" })).json()).toEqual({ ok: true });
     const listed = await (await admin("GET", `tenants/${TENANT}/github-installations`)).json();

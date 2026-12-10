@@ -73,6 +73,24 @@ export function missingPinnedTools(catalog: Catalog, spec: WorkSpec): Declaratio
     return !(decl?.kind === "tool" && decl.tier === spec.effects[i]);
   });
 }
+// Reuse the connector's live tool description (matched by connector + key) instead of duplicating
+// tool guidance here or expanding bundle.ts, which keeps short UI labels. Because github-*.ts files
+// are hashed into github-adapter-digest.ts (and thus into pin.digest), reusing the live GitHub tool
+// description keeps the model-facing wording both single-sourced and covered by the pinned digest.
+// Mixed read/write facades (e.g. github_api with effect "act") fall back to the narrower declaration
+// description when pinned as a read-only workflow tool so write routes are not advertised.
+export function workflowToolDescription(tool: ReturnType<typeof pinnedTools>[number]): string {
+  if (tool.pin.connector === "github") {
+    const live = githubPublicTools().find(
+      ({ tool: native, declaration }) =>
+        declaration.keys.includes(tool.pin.key) &&
+        native.name === tool.pin.key &&
+        (tool.decl.tier !== "read" || native.effect === "read"),
+    );
+    if (live?.tool.description) return live.tool.description;
+  }
+  return tool.decl.description.en;
+}
 export async function invokeWorkflowTool(
   host: WorkflowToolHost,
   tool: ReturnType<typeof pinnedTools>[number],

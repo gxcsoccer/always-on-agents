@@ -6,6 +6,8 @@ import type { DispatchHost, WorkflowSignal } from "../src/brain/workflow-dispatc
 import type { PlaybookClass, WorkLimits, WorkPlan, WorkflowActor } from "../src/brain/workflow-definition";
 import { compileCatalog } from "../src/connectors/declarations/compile";
 import { githubRegistration } from "../src/connectors/github-declarations";
+import { githubRead } from "../src/connectors/github-read";
+import { workflowToolDescription } from "../src/brain/workflow-tools";
 import { grantName } from "../src/connectors/github-grant";
 import { GitHubOperations } from "../src/brain/github-operations";
 import { BrainStore } from "../src/brain/store";
@@ -78,7 +80,7 @@ async function fixture(storage: DurableObjectStorage) {
     remaining = 100_000,
     delivered = true,
     reads = 0;
-  const requests: { input: Item[]; tools: { name: string }[]; instructions: string }[] = [],
+  const requests: { input: Item[]; tools: { name: string; description: string }[]; instructions: string }[] = [],
     sent: string[] = [];
   const outputs: Item[][] = [];
   vi.stubGlobal("fetch", async (url: RequestInfo | URL, init?: RequestInit) => {
@@ -251,6 +253,9 @@ describe("opt-in workflow dispatch", () => {
         const req = f.requests.at(-1)!;
         expect(req.instructions).toContain((await f.owner.read(f.actor, pin))!.revision.markdown);
         expect(req.tools.map((t) => t.name)).toEqual(["tool_0"]);
+        expect(req.tools[0].description).toBe(githubRead.description);
+        expect(req.tools[0].description).toContain("`files`");
+        expect(req.tools[0].description).toContain("An empty or partial list does not establish that CI passed");
         expect(req).toHaveProperty("max_output_tokens", 4096);
         expect(f.queue(pin.id).mark("usage", new Date().toISOString().slice(0, 10))).toBe(13);
       }
@@ -365,7 +370,7 @@ describe("opt-in workflow dispatch", () => {
     within(async (f) => {
       const { id } = await f.activate("ci-follow-up"),
         p = f.open();
-      const workerBudget = 4096;
+      const workerBudget = 6144;
       f.worker(workerBudget);
       await p.receive(id, 1, f.event("failed", 1));
       f.due(id);
@@ -639,4 +644,38 @@ describe("opt-in workflow dispatch", () => {
           .one().s,
       ).toBe("active");
     }));
+  it("scopes workflow tool descriptions by connector and effect tier without duplicating live text", async () => {
+    const catalog = await compileCatalog([githubRegistration]);
+    const bundle = catalog.bundles[0];
+    const readDecl = bundle.bundle.declarations.find((d) => d.kind === "tool" && d.key === "github_read")!;
+    const apiDecl = bundle.bundle.declarations.find((d) => d.kind === "tool" && d.key === "github_api")!;
+    if (readDecl.kind !== "tool" || apiDecl.kind !== "tool") throw Error("missing tool declarations");
+
+    // GitHub github_read reuses the full live description (including CI safety caveats and `files`).
+    expect(
+      workflowToolDescription({
+        pin: { connector: "github", key: "github_read", revision: 1, digest: bundle.digest },
+        decl: readDecl,
+        name: "tool_0",
+      }),
+    ).toBe(githubRead.description);
+
+    // Another connector with a colliding key name must never inherit GitHub's description.
+    expect(
+      workflowToolDescription({
+        pin: { connector: "other-connector", key: "github_read", revision: 1, digest: "other-digest" },
+        decl: readDecl,
+        name: "tool_0",
+      }),
+    ).toBe(readDecl.description.en);
+
+    // Read-only github_api must not inherit the mixed read+write chat facade description.
+    expect(
+      workflowToolDescription({
+        pin: { connector: "github", key: "github_api", revision: 1, digest: bundle.digest },
+        decl: apiDecl,
+        name: "tool_0",
+      }),
+    ).toBe(apiDecl.description.en);
+  });
 });
