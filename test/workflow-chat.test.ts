@@ -46,7 +46,7 @@ function conversation(state: DurableObjectState) {
       },
       readReply: async (_question, words) => {
         if (["yes","ok","同意","就按这版"].includes(words)) return "allow";
-        if (words === "no") return "deny";
+        if (["no", "拒绝"].includes(words)) return "deny";
       },
       inspect: async (_env, src, d) => {
         inspectCalls++;
@@ -360,6 +360,7 @@ describe("workflow chat", () => {
         ) => Promise<void>;
       }).handleConnectorBreaking.bind(chat);
 
+      // 1a. Approving the 1-turn recovery preview with ONE "同意" reply resumes immediately (no "恢复工作流" turn!).
       await breakingHandler(job.id, 2, JSON.parse(job.source), JSON.parse(job.config), [
         {
           pin: { connector: "github", key: "github_read", revision: 1, digest: "old" },
@@ -369,18 +370,35 @@ describe("workflow chat", () => {
           liveRevision: 1,
         },
       ]);
-
-      // Deliver the auto-queued 1-turn recovery preview and confirm it with ONE single "同意" reply (no "恢复工作流" turn!).
       const recoveryPreview = await t.show();
       expect(recoveryPreview.body).toContain("风险等级提升");
       expect(recoveryPreview.body).toContain("直接回复本条消息「同意」即可一键恢复");
       const resumed = await chat.use(t.message("a", "同意", recoveryPreview.subject), "call-3", { operation: "answer" });
       expect(resumed).toMatchObject({ confirmed: true, generation: 3 });
 
-      // 2. Non-recoverable breaking change (tool_removed):
-      //    falls back to a single concise pause notice naming the removed tool (no invalid preview queued).
+      // 1b. Declining a 1-turn recovery preview keeps the workflow paused (generation unchanged).
       await chat.use(t.message("a", "pause-2"), "call-pause-2", { operation: "pause", name: create.name });
       await breakingHandler(job.id, 4, JSON.parse(job.source), JSON.parse(job.config), [
+        {
+          pin: { connector: "github", key: "github_read", revision: 1, digest: "old" },
+          reason: "revision_changed",
+          authorizedTier: "read",
+          liveRevision: 2,
+        },
+      ]);
+      const declinedPreview = await t.show();
+      expect(declinedPreview.body).toContain("协议升级");
+      const declined = await chat.use(t.message("a", "拒绝", declinedPreview.subject), "call-3-deny", { operation: "answer" });
+      expect(declined).toMatchObject({ declined: true });
+      const [pausedAfterDecline] = t.store.rows<{ state: string; gen: number }>(
+        "SELECT json_extract(value,'$.active.state') AS state, json_extract(value,'$.active.generation') AS gen FROM team_workflows WHERE kind='definition' AND id=?",
+        job.id,
+      );
+      expect(pausedAfterDecline).toEqual({ state: "paused", gen: 4 });
+
+      // 2. Non-recoverable breaking change (tool_removed):
+      //    falls back to a single concise pause notice naming the removed tool (no invalid preview queued).
+      await breakingHandler(job.id, 5, JSON.parse(job.source), JSON.parse(job.config), [
         {
           pin: { connector: "github", key: "github_read", revision: 1, digest: "old" },
           reason: "tool_removed",

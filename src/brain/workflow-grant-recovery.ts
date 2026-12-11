@@ -194,23 +194,47 @@ export class WorkflowGrantRecovery {
     if (!(await host.access(previous.setter, previous.revision.scope, "edit")))
       return blocked("membership");
     if (def.preview || !sameValue(def.candidate, previous.revision.pin)) return blocked("revision");
-    const nonToolPins = [
-      ...previous.plan.triggers.map((trigger) => trigger.definition),
-      previous.plan.destination.channel,
-    ];
+    const resolveCompatPin = <T extends WorkSpec["plan"]["allowedTools"][number]>(
+      kind: "tool" | "trigger" | "channel",
+      pin: T,
+    ): T | undefined => {
+      const live = host.catalog.bundles.find(
+        (bundle) =>
+          bundle.bundle.connector === pin.connector &&
+          bundle.bundle.declarations.some(
+            (decl) =>
+              decl.kind === kind &&
+              decl.key === pin.key &&
+              decl.revision === pin.revision &&
+              (kind !== "channel" ||
+                (decl.kind === "channel" &&
+                  decl.delivery !== "none" &&
+                  "kind" in pin &&
+                  decl.places.includes((pin as WorkSpec["plan"]["destination"]["channel"]).kind))),
+          ),
+      );
+      return live ? { ...pin, digest: live.digest } : undefined;
+    };
+    const refreshedTools = previous.plan.allowedTools.map((pin) => resolveCompatPin("tool", pin));
+    const refreshedTriggers = previous.plan.triggers.map((trigger) => {
+      const definition = resolveCompatPin("trigger", trigger.definition);
+      return definition ? { ...trigger, definition } : undefined;
+    });
+    const refreshedChannel = resolveCompatPin("channel", previous.plan.destination.channel);
     if (
       breakingPinnedTools(host.catalog, previous).length > 0 ||
-      nonToolPins.some(
-        (pin) =>
-          !host.catalog.bundles.some(
-            (bundle) =>
-              bundle.bundle.connector === pin.connector &&
-              bundle.bundle.declarations.some((decl) => decl.key === pin.key && decl.revision === pin.revision),
-          ),
-      )
+      refreshedTools.some((pin) => !pin) ||
+      refreshedTriggers.some((trigger) => !trigger) ||
+      !refreshedChannel
     )
       return blocked("revision");
-    const evidence = await host.evidence(previous.setter, previous.revision, previous.plan);
+    const refreshedPlan: WorkSpec["plan"] = {
+      ...previous.plan,
+      allowedTools: refreshedTools as WorkSpec["plan"]["allowedTools"],
+      triggers: refreshedTriggers as WorkSpec["plan"]["triggers"],
+      destination: { ...previous.plan.destination, channel: refreshedChannel },
+    };
+    const evidence = await host.evidence(previous.setter, previous.revision, refreshedPlan);
     const fresh = evidence?.grants[0];
     if (!evidence || !fresh || fresh.kind !== "personalOAuth" || evidence.grants.length !== 1)
       return blocked("repository");
@@ -224,7 +248,7 @@ export class WorkflowGrantRecovery {
       return blocked("repository");
     const spec: WorkSpec = {
       revision: previous.revision,
-      plan: previous.plan,
+      plan: refreshedPlan,
       setter: previous.setter,
       effects: previous.effects,
       grants: [fresh],

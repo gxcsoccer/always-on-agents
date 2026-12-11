@@ -310,7 +310,10 @@ export class WorkflowDispatcher {
                 );
               } else {
                 const prior = q.mark<string>("call", call);
-                const signature = await digest([allowed.pin, args ?? null]);
+                const signature = await digest([
+                  { connector: allowed.pin.connector, key: allowed.pin.key, revision: allowed.pin.revision },
+                  args ?? null,
+                ]);
                 if (!valid()) return;
                 if (!prior) {
                   q.save("call", call, signature);

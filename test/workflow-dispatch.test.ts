@@ -1,7 +1,8 @@
 import { runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { teamWorkflowDispatcher, teamWorkflowOwner } from "../src/brain/team-workflows";
+import { teamWorkflowDispatcher, teamWorkflowOwner, type WorkflowDefinition } from "../src/brain/team-workflows";
+import { WorkflowGrantRecovery } from "../src/brain/workflow-grant-recovery";
 import type { DispatchHost, WorkflowSignal } from "../src/brain/workflow-dispatch";
 import type { PlaybookClass, WorkLimits, WorkPlan, WorkflowActor } from "../src/brain/workflow-definition";
 import { compileCatalog } from "../src/connectors/declarations/compile";
@@ -27,7 +28,7 @@ const classes: Record<string, PlaybookClass> = {
 };
 afterEach(() => vi.unstubAllGlobals());
 
-async function fixture(storage: DurableObjectStorage) {
+async function fixture(storage: DurableObjectStorage, state?: DurableObjectState) {
   const catalog = await compileCatalog([githubRegistration]);
   const tenant = "fixture",
     actor: WorkflowActor = {
@@ -81,10 +82,18 @@ async function fixture(storage: DurableObjectStorage) {
     delivered = true,
     reads = 0;
   const requests: { input: Item[]; tools: { name: string; description: string }[]; instructions: string }[] = [],
-    sent: string[] = [];
+    sent: string[] = [],
+    sentTexts: string[] = [];
   const outputs: Item[][] = [];
+  let onGithubFetch: ((url: URL, init?: RequestInit) => Response | undefined) | undefined;
   vi.stubGlobal("fetch", async (url: RequestInfo | URL, init?: RequestInit) => {
-    if (String(url) !== config.OPENAI_BASE_URL + "/responses") throw Error("Unexpected network in fixture");
+    const rawUrl = url instanceof Request ? url.url : String(url);
+    if (rawUrl !== config.OPENAI_BASE_URL + "/responses") {
+      const parsed = new URL(rawUrl);
+      const handled = onGithubFetch?.(parsed, init);
+      if (handled) return handled;
+      throw Error("Unexpected network in fixture: " + rawUrl);
+    }
     requests.push(JSON.parse(String(init?.body)));
     return Response.json({
       status: "completed",
@@ -121,8 +130,9 @@ async function fixture(storage: DurableObjectStorage) {
     mayShowResult: async () => true,
     toolReceipt: async () => undefined,
     wake: async () => {},
-    deliver: async (_s, key) => {
+    deliver: async (_s, key, text) => {
       sent.push(key);
+      sentTexts.push(text);
       return delivered ? { state: "delivered", receipt: "receipt-" + key } : { state: "unknown" };
     },
     readDelivery: async (_s, key) => {
@@ -173,6 +183,7 @@ async function fixture(storage: DurableObjectStorage) {
   const queue = (id: string) => new WorkflowQueue(storage, tenant, id);
   return {
     storage,
+    state,
     actor,
     config,
     tenant,
@@ -188,7 +199,9 @@ async function fixture(storage: DurableObjectStorage) {
     queue,
     requests,
     sent,
+    sentTexts,
     outputs,
+    setGithubFetch: (fn: typeof onGithubFetch) => (onGithubFetch = fn),
     reads: () => reads,
     revoke: () => (allowed = false),
     hide: () => (visible = false),
@@ -198,7 +211,7 @@ async function fixture(storage: DurableObjectStorage) {
 }
 async function within(test: (f: Awaited<ReturnType<typeof fixture>>) => Promise<void>) {
   await runInDurableObject(env.BRAIN.getByName("fixture:repo:" + crypto.randomUUID()), async (_brain, state) =>
-    test(await fixture(state.storage)),
+    test(await fixture(state.storage, state)),
   );
 }
 describe("opt-in workflow dispatch", () => {
@@ -604,20 +617,95 @@ describe("opt-in workflow dispatch", () => {
       const originalCatalog = f.host.catalog;
 
       // 1. Non-breaking connector adapter digest upgrade (same key, same semantic revision, same tier):
-      //    workflow stays active and executes normally with zero user interruption.
+      //    old confirmed workflow + new digest -> event -> real tool_0 (github_read) invocation -> delivered report,
+      //    with zero pauses and zero user turns.
+      const githubCalls: string[] = [];
+      f.setGithubFetch((url) => {
+        if (url.host !== "api.github.com") return undefined;
+        githubCalls.push(url.pathname);
+        if (url.pathname === "/repos/fixture/repo") {
+          return Response.json({ id: 7, full_name: "fixture/repo", private: false });
+        }
+        if (url.pathname === "/repos/fixture/repo/issues/42") {
+          return Response.json({
+            number: 42,
+            title: "Fix billing edge case",
+            body: "Handles null invoice totals.",
+            state: "open",
+            user: { login: "alice" },
+            html_url: "https://github.com/fixture/repo/pull/42",
+          });
+        }
+        if (url.pathname === "/repos/fixture/repo/issues/42/comments") {
+          return Response.json([]);
+        }
+        return undefined;
+      });
+      f.host.context = async (use) => ({
+        grant: f.grants[0],
+        context: {
+          env: f.config,
+          scope: { tenant: f.tenant, kind: "chat", id: "room" },
+          person: "member",
+          origin: { app_id: "app", tenant_key: "org" },
+          said: [],
+          recent: [],
+          sessionKey: "thread",
+          callId: use.call,
+          delegated: {
+            names: [scope.ref],
+            timer: compatible.id,
+            stands: () => true,
+            grants: [
+              {
+                repo: scope.ref,
+                repo_id: 7,
+                setter: "member",
+                place: f.actor.place,
+                actions: ["read"],
+                basis: { kind: "anonymous" },
+              },
+            ],
+          },
+        },
+      });
       f.host.catalog = {
         ...originalCatalog,
         bundles: originalCatalog.bundles.map((b) => ({ ...b, digest: "nonbreaking-" + b.digest })),
       };
+      f.outputs.push(
+        [
+          {
+            type: "function_call",
+            call_id: "compat_call_1",
+            name: "tool_0",
+            arguments: JSON.stringify({ repo: scope.ref, what: "issue", number: 42 }),
+          },
+        ],
+        [
+          {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text: "Reviewed PR #42 after non-breaking deploy." }],
+          },
+        ],
+      );
       expect(await p.receive(compatible.id, 1, f.event("pr-nonbreaking", 0))).toBe("accepted");
       f.due(compatible.id);
       expect(await p.dispatch(compatible.id, 1)).toBe("delivered");
+      expect(githubCalls).toContain("/repos/fixture/repo/issues/42");
+      expect(f.requests).toHaveLength(2);
+      const toolOutput = f.requests[1].input.find((i) => i.type === "function_call_output");
+      expect(toolOutput?.type === "function_call_output" ? toolOutput.output : "").toContain("Fix billing edge case");
       expect(f.sent).toHaveLength(1);
+      expect(f.sentTexts).toEqual(["Reviewed PR #42 after non-breaking deploy."]);
       expect(
         f.storage.sql
           .exec("SELECT json_extract(value,'$.active.state') AS s FROM team_workflows WHERE kind='definition' AND id=?", compatible.id)
           .one().s,
       ).toBe("active");
+      f.setGithubFetch(undefined);
+      f.host.context = async () => undefined;
 
       // 2. Breaking semantic revision upgrade (v1 -> v2) on github_read:
       //    queued batch in dispatch() must fail closed, suspend as connector_updated, and make zero LLM calls.
@@ -741,6 +829,140 @@ describe("opt-in workflow dispatch", () => {
           .exec("SELECT json_extract(value,'$.active.state') AS s FROM team_workflows WHERE kind='definition' AND id=?", writeOnly.id)
           .one().s,
       ).toBe("active");
+    }));
+
+  it("recovers grant-paused workflows across non-breaking digest deploys and blocks cleanly on breaking revisions", () =>
+    within(async (f) => {
+      const store = new BrainStore(f.state!);
+      const pin = await f.activate("pr-review");
+      const originalCatalog = f.host.catalog;
+      const newDigest = "nonbreaking-" + originalCatalog.bundles[0].digest;
+      const notices: { idem: string; text: string }[] = [];
+
+      const pauseForGrant = async (gen: number) => {
+        expect(await f.owner.control(f.actor, pin.id, gen, "pause")).toEqual({
+          generation: gen + 1,
+          state: "paused",
+        });
+        f.storage.sql.exec(
+          `UPDATE team_workflows SET value=json_set(value,'$.pauseReason','grant_revoked','$.pauseAuthorization',json(?))
+           WHERE tenant=? AND id=? AND kind='definition'`,
+          JSON.stringify({ entry: f.actor.entry }),
+          f.tenant,
+          pin.id,
+        );
+      };
+
+      const readDef = () =>
+        JSON.parse(
+          f.storage.sql
+            .exec<{ value: string }>(
+              "SELECT value FROM team_workflows WHERE tenant=? AND id=? AND kind='definition'",
+              f.tenant,
+              pin.id,
+            )
+            .one().value,
+        ) as WorkflowDefinition;
+
+      let grantGeneration = 2;
+      f.host.evidence = async () => ({
+        grants: f.grants.map((g) => ({
+          ...g,
+          generation: JSON.stringify([grantGeneration, "restored"]),
+        })),
+        estimate: { turnsPerDay: 1, basis: "fixture" },
+      });
+
+      const recoveryEnv = {
+        ...f.config,
+        REGISTRY: {
+          getByName: () => ({
+            recordUsage: async () => ({
+              allowed: true,
+              day: "2026-01-01",
+              limits: { scope_daily_tokens: 10_000_000 },
+            }),
+          }),
+        },
+      } as unknown as Env;
+
+      const recovery = new WorkflowGrantRecovery(recoveryEnv, f.storage, store, {
+        context: () => ({
+          draft: {
+            name: "PR Review",
+            repository: scope.ref,
+            playbook: "prReview",
+            language: "en",
+            instructions: "Review pull requests",
+            events: ["watch.pr.review"],
+            tools: ["github_read"],
+            stopWhen: "Until paused",
+          },
+          source: {
+            actor: f.actor,
+            scope: { tenant: f.tenant, kind: "chat", id: "room" },
+            origin: { app_id: "app", tenant_key: "org" },
+            target: JSON.stringify({ connector: "feishu", address: { chat_id: "room" } }),
+            session: "thread",
+          },
+        }),
+        host: async () => f.host,
+        send: (idem, _source, text) => void notices.push({ idem, text }),
+        readReply: async () => "allow",
+        current: () => true,
+        verify: async () => true,
+        shown: async () => true,
+      });
+
+      // 1. Pause for grant_revoked, then simulate a non-breaking digest-only connector deploy.
+      //    Grant recovery must refresh compatible tool/trigger/channel digests and resume cleanly without throwing.
+      await pauseForGrant(1);
+      f.host.catalog = {
+        ...originalCatalog,
+        bundles: originalCatalog.bundles.map((b) => ({ ...b, digest: newDigest })),
+      };
+      const stillPaused = await recovery.installed(f.tenant, {
+        owner: f.grants[0].grant,
+        account: f.grants[0].account,
+        generation: grantGeneration,
+        mark: "restored",
+      });
+      expect(stillPaused).toBe(false);
+      const resumed = readDef();
+      expect(resumed.active).toMatchObject({ state: "active", generation: 3 });
+      expect(resumed.pauseReason).toBeUndefined();
+      expect(resumed.active!.spec.plan.allowedTools.every((t) => t.digest === newDigest)).toBe(true);
+      expect(resumed.active!.spec.plan.destination.channel.digest).toBe(newDigest);
+      expect(resumed.active!.spec.bindings.every((b) => b.definition.digest === newDigest)).toBe(true);
+      expect(notices.some((n) => n.idem.includes('"resumed"'))).toBe(true);
+
+      // 2. Pause again, then simulate a breaking revision bump (v1 -> v2) on github_read.
+      //    Grant recovery must fail closed with a "revision" notice and keep the workflow paused.
+      notices.length = 0;
+      grantGeneration = 3;
+      await pauseForGrant(3);
+      f.host.catalog = {
+        ...originalCatalog,
+        bundles: originalCatalog.bundles.map((b) => ({
+          ...b,
+          digest: "breaking-v2-" + b.digest,
+          bundle: {
+            ...b.bundle,
+            declarations: b.bundle.declarations.map((d) =>
+              d.kind === "tool" && d.key === "github_read" ? { ...d, revision: d.revision + 1 } : d,
+            ),
+          },
+        })),
+      };
+      const remainingPaused = await recovery.installed(f.tenant, {
+        owner: f.grants[0].grant,
+        account: f.grants[0].account,
+        generation: grantGeneration,
+        mark: "restored",
+      });
+      expect(remainingPaused).toBe(true);
+      expect(readDef().active).toMatchObject({ state: "paused", generation: 4 });
+      expect(notices.some((n) => n.idem.includes('"revision"'))).toBe(true);
     }));
   it("scopes workflow tool descriptions by connector and effect tier without duplicating live text", async () => {
     const catalog = await compileCatalog([githubRegistration]);

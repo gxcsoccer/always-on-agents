@@ -794,31 +794,7 @@ export class WorkflowChat {
       }
       return discoverRepoOwnershipLinks(this.env, actor.tenant, draft.repository, repoId, installation).catch(() => []);
     })();
-    const input = { repository: draft.repository };
-    const triggers: WorkSpec["plan"]["triggers"] = draft.events.map((key) => ({
-      definition: pin("trigger", key),
-      args: { input },
-    }));
-    if (draft.schedule)
-      triggers.push({
-        definition: pin("trigger", "schedule.recurring"),
-        args: {
-          input: { connector: "github", ...input, resources: [] },
-          schedule: { expression: draft.schedule, timeZone: draft.timeZone! },
-        },
-      });
-    const plan: WorkSpec["plan"] = {
-      triggers,
-      allowedTools: draft.tools.map((t) => pin("tool", t)),
-      stopWhen: draft.stopWhen,
-      destination: {
-        channel: {
-          ...workflowPin(c, "feishu", "channel", "conversation"),
-          kind: source.scope.kind === "chat" ? "group" : "direct",
-        },
-        place: actor.place,
-      },
-    };
+    const plan = this.buildWorkflowPlan(c, source, draft);
     const scope = { kind: source.scope.kind === "chat" ? ("group" as const) : ("team" as const), ref: actor.place };
     const [prepared, discovered] = await Promise.all([
       (async () => {
@@ -923,6 +899,37 @@ export class WorkflowChat {
     });
   }
 
+  /** Shared single-source plan builder used by both `use()` and `handleConnectorBreaking()`. */
+  private buildWorkflowPlan(c: Catalog, source: ChatSource, draft: ChatDraft): WorkSpec["plan"] {
+    const pin = (kind: string, key: string) => workflowPin(c, "github", kind, key);
+    const input = { repository: draft.repository };
+    const triggers: WorkSpec["plan"]["triggers"] = draft.events.map((key) => ({
+      definition: pin("trigger", key),
+      args: { input },
+    }));
+    if (draft.schedule) {
+      triggers.push({
+        definition: pin("trigger", "schedule.recurring"),
+        args: {
+          input: { connector: "github", ...input, resources: [] },
+          schedule: { expression: draft.schedule, timeZone: draft.timeZone! },
+        },
+      });
+    }
+    return {
+      triggers,
+      allowedTools: draft.tools.map((t) => pin("tool", t)),
+      stopWhen: draft.stopWhen,
+      destination: {
+        channel: {
+          ...workflowPin(c, "feishu", "channel", "conversation"),
+          kind: source.scope.kind === "chat" ? "group" : "direct",
+        },
+        place: source.actor.place,
+      },
+    };
+  }
+
   /**
    * Handles a genuine breaking connector update after WorkflowRuntime suspends the active job:
    * - If the workflow's tools/triggers still exist in the live catalog (e.g. semantic revision bump
@@ -992,34 +999,7 @@ export class WorkflowChat {
       }
       if (!originalEvent) return sendFallback();
 
-      const pin = (kind: string, key: string) => workflowPin(c, "github", kind, key);
-      const input = { repository: draft.repository };
-      const triggers: WorkSpec["plan"]["triggers"] = draft.events.map((key) => ({
-        definition: pin("trigger", key),
-        args: { input },
-      }));
-      if (draft.schedule) {
-        triggers.push({
-          definition: pin("trigger", "schedule.recurring"),
-          args: {
-            input: { connector: "github", ...input, resources: [] },
-            schedule: { expression: draft.schedule, timeZone: draft.timeZone! },
-          },
-        });
-      }
-      const plan: WorkSpec["plan"] = {
-        triggers,
-        allowedTools: draft.tools.map((t) => pin("tool", t)),
-        stopWhen: draft.stopWhen,
-        destination: {
-          channel: {
-            ...workflowPin(c, "feishu", "channel", "conversation"),
-            kind: source.scope.kind === "chat" ? "group" : "direct",
-          },
-          place: source.actor.place,
-        },
-      };
-
+      const plan = this.buildWorkflowPlan(c, source, draft);
       const preview = await owner.preview(source.actor, current.candidate, current.active.generation, plan, true);
       if (!preview) return sendFallback();
 

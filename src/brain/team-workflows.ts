@@ -357,7 +357,9 @@ class Definitions {
     const authority = bindingAuthority(spec);
     const prepared = await bindings.prepareWorkflow(authority,spec.plan.triggers,spec.plan.destination.channel,
       previous.generation,{digest:workflowDigest,expiresAt:spec.expiresAt});
-    if (!prepared || !sameValue(prepared.triggers,previous.spec.bindings) || !live()) return false;
+    const withoutTriggerDigest = (triggers: BoundTrigger[]) =>
+      triggers.map((t) => ({ ...t, definition: { ...t.definition, digest: "" } }));
+    if (!prepared || !sameValue(withoutTriggerDigest(prepared.triggers), withoutTriggerDigest(previous.spec.bindings)) || !live()) return false;
     await this.host.beforeConfirm?.(spec);
     if (!await this.host.stands(spec) || !live()) return false;
     const event = JSON.stringify(["restore-grant",id,previous.generation,workflowDigest]);
