@@ -15,13 +15,22 @@ const esbuild = require(from("esbuild", from("vite", from("vitest", join(here, "
 const at = process.argv.indexOf("calibrate", 2);
 const calibrate = at !== -1;
 if (calibrate) process.argv.splice(at, 1);
-// (Checking a judge that is turned off asks nothing of anyone: it needs no key, and says so itself, as it does with one.)
-if (!process.env.OPENAI_API_KEY && !(calibrate && process.env.JUDGE === "off")) {
+const isOntology = process.argv[2] === "workflow-ontology";
+const offlineOntology = isOntology && (process.argv.includes("--offline") || process.env.OFFLINE === "1");
+// (Checking a judge that is turned off, or offline deterministic ontology eval, asks nothing of anyone.)
+if (!process.env.OPENAI_API_KEY && !(calibrate && process.env.JUDGE === "off") && !offlineOntology) {
   console.error("OPENAI_API_KEY is not set (it is read from the environment; see eval/README.md)");
   process.exit(2);
 }
-const entry = calibrate ? "calibrate" : process.argv[2] === "workflow-replies" ? "workflow-replies" : "cases";
-const out = join(here, "..", "node_modules", ".cache", "eval", `${entry}.mjs`);
+const entry = calibrate
+  ? "calibrate"
+  : process.argv[2] === "workflow-replies"
+    ? "workflow-replies"
+    : isOntology
+      ? "workflow-ontology/index"
+      : "cases";
+const cacheName = entry.replace(/\//g, "-");
+const out = join(here, "..", "node_modules", ".cache", "eval", `${cacheName}.mjs`);
 mkdirSync(dirname(out), { recursive: true });
 await esbuild.build({
   entryPoints: [join(here, `${entry}.ts`)],
