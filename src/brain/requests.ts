@@ -922,6 +922,17 @@ export class Requests implements Wakes {
         return drop();
       }
       if (card) this.#b.enqueueMessage("public-auth-notice:" + card.entry + ":resumed",now.session_id,null,publicAuthWords.success,undefined,undefined,{target:now.target});
+      if (now.tool === "team_workflow" && now.target) {
+        this.#b.enqueueMessage(
+          "workflow-link-resumed:" + id,
+          now.session_id,
+          null,
+          this.#b.notice("workflowLinkResumed", now.session_id),
+          undefined,
+          undefined,
+          { target: now.target },
+        );
+      }
       this.#s.sql.exec("UPDATE inbox SET status = 'claimed', run_id = ? WHERE id = ?", runId, event.id);
       this.#s.sql.exec("INSERT INTO runs (id, session_id, status, started_at) VALUES (?, ?, 'running', ?)", runId, now.session_id, Date.now());
       if (this.#s.turns) {
