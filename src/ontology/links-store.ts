@@ -12,7 +12,6 @@
  */
 
 import {
-  OPERATIONAL_RELATIONS,
   type LinkStatus,
   type OnlineFeedbackEvent,
   type OnlineHealthMetrics,
@@ -20,97 +19,13 @@ import {
   type OperationalRelation,
   type ProposedLinkInput,
 } from "./types";
+import {
+  linkIdFor,
+  validateProposedLink,
+  type LinkValidationResult,
+} from "../../packages/workflow-ontology/src/guard";
 
-const ALLOWED_RELATIONS = new Set<string>(OPERATIONAL_RELATIONS);
-
-export interface LinkValidationResult {
-  accepted: boolean;
-  link?: OntologyLink;
-  errors: string[];
-}
-
-export function linkIdFor(from: string, relation: OperationalRelation, to: string, scopeNote?: string): string {
-  return `${from}|${relation}|${to}${scopeNote ? `|${scopeNote}` : ""}`;
-}
-
-export function validateProposedLink(
-  input: ProposedLinkInput,
-  now: number,
-  rawSourceByCallId?: ReadonlyMap<string, string>,
-): LinkValidationResult {
-  const errors: string[] = [];
-
-  if (input.relation === "same_person") {
-    errors.push("IDENTITY_LINK_FORBIDDEN: same_person must come exclusively from verified person_links (OAuth/DM challenge), never from inference");
-  } else if (!ALLOWED_RELATIONS.has(input.relation)) {
-    errors.push(`INVALID_RELATION: "${input.relation}" is not one of the 6 allowed operational relations`);
-  }
-
-  if (!input.from || !input.to || input.from === input.to) {
-    errors.push("INVALID_ENDPOINTS: from and to must be distinct non-empty canonical object IDs");
-  }
-
-  const conf = Number(input.confidence);
-  if (!Number.isFinite(conf) || conf < 0 || conf > 1) {
-    errors.push(`INVALID_CONFIDENCE: confidence must be between 0 and 1`);
-  }
-
-  if (!Array.isArray(input.evidence) || input.evidence.length === 0) {
-    errors.push("MISSING_EVIDENCE: every operational link requires at least one grounded evidence item");
-  } else {
-    let hasTrusted = false;
-    for (const ev of input.evidence) {
-      if (!ev.toolCallId?.trim() || !ev.toolName?.trim() || !ev.quote?.trim()) {
-        errors.push("INCOMPLETE_EVIDENCE: evidence requires toolCallId, toolName and quote");
-        continue;
-      }
-      if (rawSourceByCallId) {
-        const raw = rawSourceByCallId.get(ev.toolCallId);
-        if (raw === undefined) {
-          errors.push(`UNKNOWN_TOOL_CALL_ID: "${ev.toolCallId}" was not executed in this discovery run`);
-          continue;
-        }
-        const normRaw = raw.toLowerCase().replace(/\s+/g, " ");
-        const normQuote = ev.quote.toLowerCase().replace(/\s+/g, " ").trim();
-        if (normQuote.length < 3 || !normRaw.includes(normQuote)) {
-          errors.push(`UNGROUNDED_QUOTE: quote "${ev.quote.slice(0, 60)}" not found in output of ${ev.toolCallId}`);
-          continue;
-        }
-      }
-      if (ev.trustLevel === "trusted_internal") hasTrusted = true;
-    }
-    if (!hasTrusted && errors.length === 0) {
-      errors.push("UNTRUSTED_EVIDENCE_ONLY: untrusted_external sources (e.g. public issues) cannot establish operational links on their own");
-    }
-  }
-
-  if (errors.length > 0) return { accepted: false, errors };
-
-  const relation = input.relation as OperationalRelation;
-  const scopeNote = input.scopeNote?.trim() || undefined;
-  return {
-    accepted: true,
-    errors: [],
-    link: {
-      id: linkIdFor(input.from, relation, input.to, scopeNote),
-      from: input.from,
-      relation,
-      to: input.to,
-      ...(scopeNote ? { scopeNote } : {}),
-      confidence: Math.round(conf * 100) / 100,
-      status: "proposed",
-      evidence: input.evidence.map((e) => ({
-        toolCallId: e.toolCallId,
-        toolName: e.toolName,
-        trustLevel: e.trustLevel,
-        quote: e.quote.slice(0, 240),
-      })),
-      discoveredBy: input.discoveredBy,
-      lastVerifiedAt: now,
-      contradictionCount: 0,
-    },
-  };
-}
+export { linkIdFor, validateProposedLink, type LinkValidationResult };
 
 type LinkRow = {
   id: string;

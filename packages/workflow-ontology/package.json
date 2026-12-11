@@ -1,0 +1,40 @@
+{
+  "name": "@aoa/workflow-ontology",
+  "version": "0.2.0",
+  "description": "Portable cross-harness Workflow Ontology extension (Agent Skill + zero-dep stdio MCP server + Pi package) for introspecting arbitrary MCP/Skill/CLI/Connector assets, grounding operational links, and compiling safe plain-language workflows.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.12"
+  },
+  "keywords": [
+    "pi-package",
+    "agent-skills",
+    "mcp",
+    "workflow-ontology",
+    "always-on-agents"
+  ],
+  "bin": {
+    "workflow-ontology-mcp": "./bin/mcp-server.mjs"
+  },
+  "exports": {
+    ".": "./src/index.ts",
+    "./mcp": "./src/mcp-server.ts"
+  },
+  "pi": {
+    "extensions": [
+      "./extensions/pi-workflow-ontology.ts"
+    ],
+    "skills": [
+      "./skills"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "peerDependenciesMeta": {
+    "@earendil-works/pi-coding-agent": {
+      "optional": true
+    }
+  }
+}
