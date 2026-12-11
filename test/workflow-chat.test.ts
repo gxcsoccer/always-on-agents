@@ -33,18 +33,24 @@ function conversation(state: DurableObjectState) {
   const target = JSON.stringify({ connector: "feishu", address: { app_id: "fixture-app", chat_id: place } });
   let generation = 1,
     gap = false,
-    blocked = false;
+    blocked = false,
+    memberCalls = 0,
+    inspectCalls = 0;
   const absent = new Set<number>();
   const open = (mode = "shadow") =>
     new WorkflowChat({ ...env, TEAM_WORKFLOWS: mode } as Env, state.storage, store, {
       verified: (e) => !absent.has(e.id),
-      member: async () => !blocked,
+      member: async () => {
+        memberCalls++;
+        return !blocked;
+      },
       readReply: async (_question, words) => {
         if (["yes","ok","同意","就按这版"].includes(words)) return "allow";
         if (words === "no") return "deny";
       },
-      inspect: async (_env, src, d) =>
-        src.actor.entry.subject === "visitor"
+      inspect: async (_env, src, d) => {
+        inspectCalls++;
+        return src.actor.entry.subject === "visitor"
           ? undefined
           : gap && d.events.length
             ? { guidance: "Subscribe to pull_request_review or request an hourly schedule and confirm its preview." }
@@ -61,7 +67,8 @@ function conversation(state: DurableObjectState) {
                   generation: String(generation),
                 },
                 estimate: { turnsPerDay: 12, basis: "schedule and coalesced events" },
-              },
+              };
+      },
       send: (idem, _e, body) => {
         store.sql.exec(
           "INSERT INTO outbox(idem,target,text,next_at,created_at) VALUES(?,?,?,0,?)",
@@ -116,6 +123,11 @@ function conversation(state: DurableObjectState) {
     revoke: () => generation++,
     missing: (v: boolean) => (gap = v),
     block: () => (blocked = true),
+    counts: () => ({ memberCalls, inspectCalls }),
+    resetCounts: () => {
+      memberCalls = 0;
+      inspectCalls = 0;
+    },
   };
 }
 const make = (language: "en" | "zh-CN"): WorkflowWords => ({ ...create, events: [], tools: ["github_read"], language });
@@ -293,6 +305,22 @@ describe("workflow chat", () => {
       ).toBe(false);
       t.revoke();
       expect(await t.open().gate(queued)).toBe(false);
+    }));
+
+  it("deduplicates single-turn membership and inspection checks during preview while keeping confirm live-verified", () =>
+    within(async (t) => {
+      t.resetCounts();
+      expect(await t.tool("a", "create", make("en"))).toMatchObject({ previewQueued: true });
+      // Previously 8 sequential member checks and 4 inspectGithub calls; now 1 each within the preview turn.
+      expect(t.counts()).toEqual({ memberCalls: 1, inspectCalls: 1 });
+
+      const preview = await t.show();
+      t.resetCounts();
+      // Revocation between preview and confirm must still be caught by fresh live checks on confirm.
+      t.revoke();
+      expect(await t.ask("a", "yes", preview.subject)).toHaveProperty("clarify");
+      expect(t.counts().memberCalls).toBeGreaterThanOrEqual(1);
+      expect(t.counts().inspectCalls).toBeGreaterThanOrEqual(1);
     }));
 
   it("keeps the flag-off workflow surface inert", () =>

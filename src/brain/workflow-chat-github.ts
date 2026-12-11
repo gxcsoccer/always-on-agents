@@ -100,12 +100,15 @@ export async function inspectGithub(
   windowMs: number,
   guide: boolean,
   needEstimate = true,
+  opts: { memberVerified?: boolean } = {},
 ): Promise<InspectResult | undefined> {
   const { scope, actor, origin } = source;
   const repo = draft.repository;
-  const membership = await memberStatus(env, source);
-  if (membership === "unknown") return { blocked: "upstream_unavailable" };
-  if (membership !== "yes") return { blocked: "not_chat_member" };
+  if (!opts.memberVerified) {
+    const membership = await memberStatus(env, source);
+    if (membership === "unknown") return { blocked: "upstream_unavailable" };
+    if (membership !== "yes") return { blocked: "not_chat_member" };
+  }
   let bound = await repositoryOf(env, scope.tenant, repo, "viewer");
   if (bound === "unknown") bound = await repositoryOf(env, scope.tenant, repo, "viewer");
   if (bound === "unknown") return { blocked: "upstream_unavailable" };

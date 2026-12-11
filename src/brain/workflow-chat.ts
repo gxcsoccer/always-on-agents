@@ -317,21 +317,55 @@ export class WorkflowChat {
     source: ChatSource,
     c: Catalog,
     draft: ChatDraft,
-    opts: { valid?: () => boolean; answer?: InboxRow; ref?: string } = {},
+    opts: {
+      valid?: () => boolean;
+      answer?: InboxRow;
+      ref?: string;
+      /**
+       * Single-turn in-memory verification cache scoped strictly to one `use()` preview build.
+       * Eliminates redundant Feishu membership and GitHub inspection round-trips across
+       * `draft()` -> `preview()` -> `evidence()` -> `stands()` -> `prepareWorkflow()`,
+       * while leaving `confirm()`, `control()`, and dispatch runtime 100% live-verified.
+       */
+      prefetched?: {
+        members: Set<string>;
+        evidence: Map<string, { grant: WorkSpec["grants"][number]; estimate: WorkSpec["estimate"] }>;
+      };
+    } = {},
   ) {
     const inspect = this.ports.inspect ?? inspectGithub;
     const actor = source.actor;
+    const prefetched = opts.prefetched;
+    const evidenceKey = (subject: string, d: ChatDraft, win: number) =>
+      JSON.stringify([subject, d.repository, d.tools, d.events, d.schedule ?? null, win]);
     const inPlace = (a: typeof actor) =>
       a.tenant === actor.tenant &&
       a.place === actor.place &&
       a.entry.issuer === actor.entry.issuer &&
       a.entry.realm === actor.entry.realm &&
       !!a.entry.subject;
-    const access = (a: typeof actor) => inPlace(a) && (this.ports.member ?? member)(this.env, { ...source, actor: a });
+    const access = async (a: typeof actor) => {
+      if (!inPlace(a)) return false;
+      if (prefetched?.members.has(a.entry.subject)) return true;
+      const ok = await (this.ports.member ?? member)(this.env, { ...source, actor: a });
+      if (ok) prefetched?.members.add(a.entry.subject);
+      return ok;
+    };
     const evidence = async (a: typeof actor, d: ChatDraft, win: number) => {
       if (!inPlace(a)) return;
-      const e = await inspect(this.env, { ...source, actor: a }, d, win, false);
-      return e && "grant" in e ? e : undefined;
+      const key = evidenceKey(a.entry.subject, d, win);
+      const cached = prefetched?.evidence.get(key);
+      if (cached) return cached;
+      const e = this.ports.inspect
+        ? await this.ports.inspect(this.env, { ...source, actor: a }, d, win, false)
+        : await inspectGithub(this.env, { ...source, actor: a }, d, win, false, true, {
+            memberVerified: prefetched?.members.has(a.entry.subject) === true,
+          });
+      if (e && "grant" in e) {
+        prefetched?.evidence.set(key, e);
+        return e;
+      }
+      return undefined;
     };
     const host: WorkflowHost = {
       catalog: c,
@@ -355,6 +389,10 @@ export class WorkflowChat {
       standsState: async (spec) => {
         if (!inPlace(spec.setter) || spec.plan.destination.place !== actor.place || !isOn(this.env, "github"))
           return "revoked";
+        const cached = prefetched?.evidence.get(
+          evidenceKey(spec.setter.entry.subject, draft, spec.revision.limits.windowMs),
+        );
+        if (cached) return sameValue(spec.grants, [cached.grant]) ? "holds" : "revoked";
         const res = await inspect(
           this.env,
           { ...source, actor: spec.setter },
@@ -448,7 +486,15 @@ export class WorkflowChat {
     source: ChatSource,
     c: Catalog,
     draft: ChatDraft,
-    opts?: { valid?: () => boolean; answer?: InboxRow; ref?: string },
+    opts?: {
+      valid?: () => boolean;
+      answer?: InboxRow;
+      ref?: string;
+      prefetched?: {
+        members: Set<string>;
+        evidence: Map<string, { grant: WorkSpec["grants"][number]; estimate: WorkSpec["estimate"] }>;
+      };
+    },
   ) {
     return teamWorkflowOwner(this.env, this.storage, source.actor.tenant, this.host(source, c, draft, opts));
   }
@@ -655,7 +701,11 @@ export class WorkflowChat {
       }
     }
     const pin = (kind: string, key: string) => workflowPin(c, "github", kind, key);
-    const owner = this.owner(source, c, draft);
+    const turnCache = {
+      members: new Set<string>([actor.entry.subject]),
+      evidence: new Map<string, { grant: WorkSpec["grants"][number]; estimate: WorkSpec["estimate"] }>(),
+    };
+    const owner = this.owner(source, c, draft, { prefetched: turnCache });
     const current = existing && (await owner.current(actor, existing.id));
     if (current?.active && Number(current.active.confirmation) > event.id) return unclear;
     if (existing && (!current || (words.operation === "resume" && current.active?.state !== "paused"))) return unclear;
@@ -705,6 +755,7 @@ export class WorkflowChat {
     const missing = draft.events.filter(
       (key) => !skill?.bundle.declarations.some((d) => d.kind === "trigger" && d.source === "event" && d.key === key),
     );
+    const windowMs = defaultLimits(playbook).windowMs;
     const proof = missing.length
       ? {
           guidance:
@@ -712,7 +763,9 @@ export class WorkflowChat {
               ? `当前工作流暂不支持所请求的触发事件（${missing.join("、")}），所以没有改动现有配置。目前支持由新建/更新 PR、PR 评审、Issue、CI 检查或定时计划触发；如果你希望换成其中一种触发方式，告诉我即可为你生成新预览。`
               : `This connector does not yet support the requested trigger event (${missing.join(", ")}), so nothing was changed. Supported triggers include PR open/state/review, issues, CI checks, or a recurring schedule—let me know which alternative you prefer and I will prepare a new preview.`,
         }
-      : await (this.ports.inspect ?? inspectGithub)(this.env, source, draft, defaultLimits(playbook).windowMs, true);
+      : this.ports.inspect
+        ? await this.ports.inspect(this.env, source, draft, windowMs, true)
+        : await inspectGithub(this.env, source, draft, windowMs, true, true, { memberVerified: true });
     if (!proof || !this.source(event)) return unavailable;
     if ("linkWait" in proof) return { linkWait: proof.linkWait };
     if ("blocked" in proof) return block(proof.blocked, draft.repository);
@@ -732,8 +785,17 @@ export class WorkflowChat {
         return { guidance: "Setup guidance was queued in the conversation. Wait for the person's separate choice." };
       });
     }
-    if (ontologyOn && "grant" in proof) {
+    if ("grant" in proof) {
+      turnCache.evidence.set(
+        JSON.stringify([actor.entry.subject, draft.repository, draft.tools, draft.events, draft.schedule ?? null, windowMs]),
+        proof,
+      );
+    }
+    // Kick off best-effort CODEOWNERS discovery concurrently with owner.draft()/owner.preview().
+    const discoverPromise = (() => {
+      if (!ontologyOn || !("grant" in proof) || this.ports.inspect) return Promise.resolve([]);
       const repoId = Number(proof.grant.resource);
+      if (!Number.isSafeInteger(repoId) || repoId <= 0) return Promise.resolve([]);
       let installation: string | undefined;
       try {
         const parsed = JSON.parse(proof.grant.basisRevision);
@@ -741,10 +803,64 @@ export class WorkflowChat {
       } catch {
         // Non-JSON basisRevision (e.g. anonymous/personal grant or unit-test stub).
       }
-      const discovered =
-        Number.isSafeInteger(repoId) && repoId > 0 && !this.ports.inspect
-          ? await discoverRepoOwnershipLinks(this.env, actor.tenant, draft.repository, repoId, installation)
-          : [];
+      return discoverRepoOwnershipLinks(this.env, actor.tenant, draft.repository, repoId, installation).catch(() => []);
+    })();
+    const input = { repository: draft.repository };
+    const triggers: WorkSpec["plan"]["triggers"] = draft.events.map((key) => ({
+      definition: pin("trigger", key),
+      args: { input },
+    }));
+    if (draft.schedule)
+      triggers.push({
+        definition: pin("trigger", "schedule.recurring"),
+        args: {
+          input: { connector: "github", ...input, resources: [] },
+          schedule: { expression: draft.schedule, timeZone: draft.timeZone! },
+        },
+      });
+    const plan: WorkSpec["plan"] = {
+      triggers,
+      allowedTools: draft.tools.map((t) => pin("tool", t)),
+      stopWhen: draft.stopWhen,
+      destination: {
+        channel: {
+          ...workflowPin(c, "feishu", "channel", "conversation"),
+          kind: source.scope.kind === "chat" ? "group" : "direct",
+        },
+        place: actor.place,
+      },
+    };
+    const scope = { kind: source.scope.kind === "chat" ? ("group" as const) : ("team" as const), ref: actor.place };
+    const [prepared, discovered] = await Promise.all([
+      (async () => {
+        let candidate =
+          current?.candidate ??
+          (await owner.draft(
+            actor,
+            scope,
+            playbook,
+            markdown,
+            request,
+            !words.markdown && template && bundledKey ? { bundle: pin("skill", bundledKey), language } : undefined,
+          ));
+        if (candidate && current && (await owner.read(actor, candidate))?.revision.markdown !== markdown)
+          candidate = await owner.edit(actor, candidate, markdown);
+        if (!candidate) return { ok: false as const, failed: "draft_failed" as const };
+        const preview = await owner.preview(
+          actor,
+          candidate,
+          current?.active?.generation ?? null,
+          plan,
+          words.operation !== "takeover",
+        );
+        if (!preview || !this.source(event)) return { ok: false as const, failed: "preview_failed" as const };
+        return { ok: true as const, candidate, preview };
+      })(),
+      discoverPromise,
+    ]);
+    if (!prepared.ok) return block(prepared.failed, draft.repository);
+    const { candidate, preview } = prepared;
+    if (ontologyOn && "grant" in proof) {
       for (const l of discovered) {
         if (!ontologyLinkIds.includes(l.id)) ontologyLinkIds.push(l.id);
       }
@@ -774,53 +890,6 @@ export class WorkflowChat {
         ontologyLinkIds: draft.ontologyLinkIds ?? [],
       });
     }
-    const input = { repository: draft.repository };
-    const triggers: WorkSpec["plan"]["triggers"] = draft.events.map((key) => ({
-      definition: pin("trigger", key),
-      args: { input },
-    }));
-    if (draft.schedule)
-      triggers.push({
-        definition: pin("trigger", "schedule.recurring"),
-        args: {
-          input: { connector: "github", ...input, resources: [] },
-          schedule: { expression: draft.schedule, timeZone: draft.timeZone! },
-        },
-      });
-    const plan: WorkSpec["plan"] = {
-      triggers,
-      allowedTools: draft.tools.map((t) => pin("tool", t)),
-      stopWhen: draft.stopWhen,
-      destination: {
-        channel: {
-          ...workflowPin(c, "feishu", "channel", "conversation"),
-          kind: source.scope.kind === "chat" ? "group" : "direct",
-        },
-        place: actor.place,
-      },
-    };
-    const scope = { kind: source.scope.kind === "chat" ? ("group" as const) : ("team" as const), ref: actor.place };
-    let candidate =
-      current?.candidate ??
-      (await owner.draft(
-        actor,
-        scope,
-        playbook,
-        markdown,
-        request,
-        !words.markdown && template && bundledKey ? { bundle: pin("skill", bundledKey), language } : undefined,
-      ));
-    if (candidate && current && (await owner.read(actor, candidate))?.revision.markdown !== markdown)
-      candidate = await owner.edit(actor, candidate, markdown);
-    if (!candidate) return block("draft_failed", draft.repository);
-    const preview = await owner.preview(
-      actor,
-      candidate,
-      current?.active?.generation ?? null,
-      plan,
-      words.operation !== "takeover",
-    );
-    if (!preview || !this.source(event)) return block("preview_failed", draft.repository);
     const body = renderWorkflow(name, preview.spec, language, this.env.TEAM_WORKFLOWS!, {
       filters: draft.filters,
       ontologyNotes: draft.ontologyNotes,

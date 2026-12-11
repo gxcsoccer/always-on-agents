@@ -55,6 +55,8 @@ function decodeGithubBase64(b64: string): string {
   return new TextDecoder().decode(bytes);
 }
 
+const CODEOWNERS_TIMEOUT_MS = 4_000;
+
 /**
  * Reads default-branch CODEOWNERS (trusted_internal) for a verified repository and persists
  * grounded `owns` operational links in the Registry DO. Fails softly on 404/network issues.
@@ -75,31 +77,34 @@ export async function discoverRepoOwnershipLinks(
   };
   if (tok?.token) headers.authorization = `Bearer ${tok.token}`;
 
-  let foundPath: string | undefined;
-  let content: string | undefined;
-  for (const path of CODEOWNERS_PATHS) {
-    try {
-      const res = await githubFetch(
-        `${API}/repos/${normalizedRepo}/contents/${path}`,
-        { method: "GET", headers, redirect: "manual" },
-        { entry: "brain", credential: tok ? "installation" : "anonymous" },
-      );
-      if (res.status !== 200) continue;
-      const body = (await res.json()) as { content?: string; encoding?: string };
-      if (typeof body.content === "string" && body.encoding === "base64") {
-        content = decodeGithubBase64(body.content);
-        foundPath = path;
-        break;
+  // Fetch all three canonical CODEOWNERS locations in parallel with a tight timeout so repos
+  // without CODEOWNERS do not stall workflow preview generation with 3 serial 404 round-trips.
+  const lookups = await Promise.all(
+    CODEOWNERS_PATHS.map(async (path): Promise<{ path: string; content: string } | undefined> => {
+      try {
+        const res = await githubFetch(
+          `${API}/repos/${normalizedRepo}/contents/${path}`,
+          { method: "GET", headers, redirect: "manual", signal: AbortSignal.timeout(CODEOWNERS_TIMEOUT_MS) },
+          { entry: "brain", credential: tok ? "installation" : "anonymous" },
+        );
+        if (res.status !== 200) return undefined;
+        const body = (await res.json()) as { content?: string; encoding?: string };
+        if (typeof body.content === "string" && body.encoding === "base64") {
+          return { path, content: decodeGithubBase64(body.content) };
+        }
+        if (typeof body.content === "string") {
+          return { path, content: body.content };
+        }
+      } catch {
+        /* best-effort discovery; never blocks workflow creation */
       }
-      if (typeof body.content === "string") {
-        content = body.content;
-        foundPath = path;
-        break;
-      }
-    } catch {
-      /* best-effort discovery; never blocks workflow creation */
-    }
-  }
+      return undefined;
+    }),
+  );
+  // Preserve GitHub's canonical priority order: .github/CODEOWNERS > CODEOWNERS > docs/CODEOWNERS.
+  const matched = lookups.find((item): item is { path: string; content: string } => item !== undefined);
+  const foundPath = matched?.path;
+  const content = matched?.content;
 
   if (!content || !foundPath) return [];
   const rules = parseCodeowners(content);

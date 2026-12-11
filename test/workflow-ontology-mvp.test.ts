@@ -475,6 +475,17 @@ describe("Workflow Ontology MVP: vertical chat -> 0-token filter -> dispatch -> 
       );
 
       expect(modelCalls.length).toBe(callsBeforeConfirm);
+      // Confirming the link card immediately queues a clear progress hint before the workflow preview so users know not to re-send.
+      const resumedOutbox = await rowsOf(
+        chat.stub,
+        "SELECT id, idem, status, text FROM outbox WHERE idem LIKE 'workflow-link-resumed:%' OR idem LIKE 'workflow-preview:%' ORDER BY id ASC",
+      );
+      expect(resumedOutbox).toHaveLength(2);
+      expect(String(resumedOutbox[0].idem)).toMatch(/^workflow-link-resumed:/);
+      expect(resumedOutbox[0].status).toBe("sent");
+      expect(String(resumedOutbox[0].text)).toContain("仓库绑定已确认");
+      expect(String(resumedOutbox[1].idem)).toMatch(/^workflow-preview:/);
+      expect(resumedOutbox[1].status).toBe("sent");
       const after = await rowsOf(chat.stub, "SELECT status FROM continuations WHERE id = ?", waiting[0].id);
       expect(after).toEqual([{ status: "done" }]);
 
