@@ -3,6 +3,7 @@ import { registry } from "../registry";
 import type { BrainStore, InboxRow } from "./store";
 import { restoreWorkflowBinding } from "./team-workflows";
 import { placeOf } from "./reminders";
+import { breakingPinnedTools } from "./workflow-tools";
 import { sameValue, type WorkSpec, type WorkflowHost } from "./workflow-definition";
 import { definitions, has, type Confirmed } from "./workflow-records";
 import { restoredGrant, type AccountGrant } from "./workflow-grant-impact";
@@ -193,21 +194,18 @@ export class WorkflowGrantRecovery {
     if (!(await host.access(previous.setter, previous.revision.scope, "edit")))
       return blocked("membership");
     if (def.preview || !sameValue(def.candidate, previous.revision.pin)) return blocked("revision");
-    const pins = [
-      ...previous.plan.allowedTools,
+    const nonToolPins = [
       ...previous.plan.triggers.map((trigger) => trigger.definition),
       previous.plan.destination.channel,
     ];
     if (
-      pins.some(
+      breakingPinnedTools(host.catalog, previous).length > 0 ||
+      nonToolPins.some(
         (pin) =>
           !host.catalog.bundles.some(
             (bundle) =>
-              bundle.digest === pin.digest &&
               bundle.bundle.connector === pin.connector &&
-              bundle.bundle.declarations.some(
-                (decl) => decl.key === pin.key && decl.revision === pin.revision,
-              ),
+              bundle.bundle.declarations.some((decl) => decl.key === pin.key && decl.revision === pin.revision),
           ),
       )
     )

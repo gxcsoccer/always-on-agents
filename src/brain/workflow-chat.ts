@@ -18,6 +18,7 @@ import { has, type Confirmed } from "./workflow-records";
 import { WorkflowRuntime } from "./workflow-runtime";
 import { teamWorkflowOwner } from "./team-workflows";
 import { defaultLimits, sameValue, type WorkSpec, type WorkflowHost } from "./workflow-definition";
+import { formatBreakingPinSummary, type BreakingToolChange } from "./workflow-tools";
 import { interpretReply } from "../connectors/github-ci-approval";
 import { inspectGithub, member, memberStatus, type ChatSource, type InspectFailureReason } from "./workflow-chat-github";
 import {
@@ -149,6 +150,8 @@ export class WorkflowChat {
         if (!ports.enqueue) throw Error("Missing workflow outbox");
         ports.enqueue(key, source, text);
       },
+      onConnectorBreaking: (id, generation, source, draft, breaking) =>
+        this.handleConnectorBreaking(id, generation, source, draft, breaking),
     });
   }
 
@@ -427,20 +430,6 @@ export class WorkflowChat {
             const text = draft.language === "zh-CN" ? "「"+draft.name+"」已暂停：工作流的连续触发次数已达到上限。" :
               draft.name+" has paused because the workflow reached its trigger hop limit.";
             this.ports.enqueue("workflow-hop:"+JSON.stringify([id,receipt.generation]),{...source,target:JSON.stringify(original)},text);
-          }
-        }
-        if (reason === "connector_updated" && this.env.TEAM_WORKFLOWS === "dispatch") {
-          const original = settled(source.scope, source.session, JSON.parse(source.target));
-          if (original && this.ports.enqueue) {
-            const text =
-              draft.language === "zh-CN"
-                ? `「${draft.name}」已自动暂停：GitHub 连接器版本已更新，原授权工具摘要已失效，避免在缺少工具的情况下空跑。如需继续，请发「恢复工作流 ${draft.name}」重新确认预览即可。`
-                : `“${draft.name}” paused automatically because the GitHub connector version was updated and its pinned tools need re-confirmation. Ask to resume “${draft.name}” and confirm the fresh preview to continue.`;
-            this.ports.enqueue(
-              "workflow-notice:" + JSON.stringify(["connector_updated", id, receipt.generation]),
-              { ...source, target: JSON.stringify(original) },
-              text,
-            );
           }
         }
         const context = {source:{...source,actor:spec.setter},draft:{...draft,markdown:""}};
@@ -932,6 +921,153 @@ export class WorkflowChat {
         note: "The exact preview is the normal chat reply; finish without another message.",
       };
     });
+  }
+
+  /**
+   * Handles a genuine breaking connector update after WorkflowRuntime suspends the active job:
+   * - If the workflow's tools/triggers still exist in the live catalog (e.g. semantic revision bump
+   *   or risk-tier escalation), automatically generates and sends a ready-to-confirm fresh preview
+   *   explaining what changed so the setter can resume with ONE single "同意" reply (1 turn vs 2).
+   * - Otherwise (e.g. a tool was removed, or preview cannot be verified), falls back to a concise
+   *   pause notice naming the exact breaking change.
+   */
+  private async handleConnectorBreaking(
+    id: string,
+    pausedFromGeneration: number,
+    source: ChatSource,
+    draft: ChatDraft,
+    breaking: BreakingToolChange[],
+  ): Promise<void> {
+    if (this.env.TEAM_WORKFLOWS !== "dispatch") return;
+    this.tables();
+    const language = draft.language ?? "zh-CN";
+    const reasonText = formatBreakingPinSummary(breaking, language);
+    const settledTarget = settled(source.scope, source.session, JSON.parse(source.target));
+
+    const sendFallback = () => {
+      if (!settledTarget || !this.ports.enqueue) return;
+      const text =
+        language === "zh-CN"
+          ? `「${draft.name}」因连接器不兼容更新已自动暂停：${reasonText}。如需继续，请告诉我调整方案或发「恢复工作流 ${draft.name}」。`
+          : `“${draft.name}” paused automatically due to a breaking connector update (${reasonText}). Let me know how you want to adjust it or ask to resume “${draft.name}”.`;
+      this.ports.enqueue(
+        "workflow-notice:" + JSON.stringify(["connector_updated", id, pausedFromGeneration]),
+        { ...source, target: JSON.stringify(settledTarget) },
+        text,
+      );
+    };
+
+    try {
+      const c = await catalog();
+      const skill = c.bundles.find((b) => b.bundle.connector === "github");
+      const recoverableTools =
+        Boolean(skill) &&
+        !breaking.some((b) => b.reason === "connector_removed" || b.reason === "tool_removed") &&
+        draft.tools.every((key) => skill!.bundle.declarations.some((d) => d.kind === "tool" && d.key === key)) &&
+        draft.events.every((key) =>
+          skill!.bundle.declarations.some((d) => d.kind === "trigger" && d.source === "event" && d.key === key),
+        );
+      if (!recoverableTools) return sendFallback();
+
+      const owner = this.owner(source, c, draft);
+      const current = await owner.current(source.actor, id);
+      if (!current?.active || current.active.state !== "paused" || !current.candidate) return sendFallback();
+
+      const request = JSON.stringify(["connector_updated", id, current.active.generation]);
+      const already = this.store.rows<Preview>("SELECT * FROM workflow_chat_previews WHERE request=?", request)[0];
+      if (already) return;
+
+      const prior = this.last(id);
+      const candidateEventIds = [prior?.source, Number(current.active.confirmation)].filter(
+        (n): n is number => typeof n === "number" && Number.isSafeInteger(n) && n > 0,
+      );
+      let originalEvent: InboxRow | undefined;
+      for (const eid of candidateEventIds) {
+        const row = this.event(eid);
+        const src = row && this.source(row);
+        if (row && src && sameValue(src.actor, source.actor)) {
+          originalEvent = row;
+          break;
+        }
+      }
+      if (!originalEvent) return sendFallback();
+
+      const pin = (kind: string, key: string) => workflowPin(c, "github", kind, key);
+      const input = { repository: draft.repository };
+      const triggers: WorkSpec["plan"]["triggers"] = draft.events.map((key) => ({
+        definition: pin("trigger", key),
+        args: { input },
+      }));
+      if (draft.schedule) {
+        triggers.push({
+          definition: pin("trigger", "schedule.recurring"),
+          args: {
+            input: { connector: "github", ...input, resources: [] },
+            schedule: { expression: draft.schedule, timeZone: draft.timeZone! },
+          },
+        });
+      }
+      const plan: WorkSpec["plan"] = {
+        triggers,
+        allowedTools: draft.tools.map((t) => pin("tool", t)),
+        stopWhen: draft.stopWhen,
+        destination: {
+          channel: {
+            ...workflowPin(c, "feishu", "channel", "conversation"),
+            kind: source.scope.kind === "chat" ? "group" : "direct",
+          },
+          place: source.actor.place,
+        },
+      };
+
+      const preview = await owner.preview(source.actor, current.candidate, current.active.generation, plan, true);
+      if (!preview) return sendFallback();
+
+      const ontologyOn = workflowOntologyActive(this.env);
+      const header =
+        language === "zh-CN"
+          ? `「${draft.name}」因连接器不兼容更新已暂停（${reasonText}）。以下是适配新版后的工作流预览，直接回复本条消息「同意」即可一键恢复（回复「拒绝」保持暂停）：\n\n`
+          : `“${draft.name}” paused due to a breaking connector update (${reasonText}). Here is the updated preview—reply “agree” directly to this message to resume in one step, or “decline” to stay paused:\n\n`;
+      const body =
+        header +
+        renderWorkflow(draft.name, preview.spec, language, this.env.TEAM_WORKFLOWS!, {
+          filters: draft.filters,
+          ontologyNotes: draft.ontologyNotes,
+          plain: ontologyOn && Boolean(draft.playbook === "custom" || draft.filters?.length || draft.ontologyNotes?.length),
+        });
+
+      this.store.transaction(() => {
+        this.close(id, false);
+        this.store.sql.exec(
+          "INSERT INTO workflow_chat_previews VALUES(?,?,?,?,?,?,?,?,?,0)",
+          preview.ref,
+          preview.digest,
+          id,
+          source.actor.place,
+          originalEvent.id,
+          request,
+          JSON.stringify(draft),
+          body,
+          preview.spec.expiresAt,
+        );
+        for (const part of parts(body, preview.ref)) {
+          if (settledTarget && this.ports.enqueue) {
+            this.ports.enqueue(part.idem, { ...source, target: JSON.stringify(settledTarget) }, part.text);
+          } else {
+            this.ports.send(part.idem, originalEvent, part.text);
+          }
+        }
+      });
+    } catch (err) {
+      console.log(
+        JSON.stringify({
+          workflow_breaking_preview_fallback: true,
+          id,
+          error: err instanceof Error ? err.message.slice(0, 160) : String(err),
+        }),
+      );
+      sendFallback();
+    }
   }
 
   private last(id: string) {

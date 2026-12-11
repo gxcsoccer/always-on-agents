@@ -78,6 +78,15 @@ function conversation(state: DurableObjectState) {
           Date.now(),
         );
       },
+      enqueue: (idem, src, body) => {
+        store.sql.exec(
+          "INSERT OR IGNORE INTO outbox(idem,target,text,next_at,created_at) VALUES(?,?,?,0,?)",
+          idem,
+          src.target,
+          body,
+          Date.now(),
+        );
+      },
     });
   function message(who: string, words: string, parent?: string) {
     const sid = crypto.randomUUID();
@@ -321,6 +330,68 @@ describe("workflow chat", () => {
       expect(await t.ask("a", "yes", preview.subject)).toHaveProperty("clarify");
       expect(t.counts().memberCalls).toBeGreaterThanOrEqual(1);
       expect(t.counts().inspectCalls).toBeGreaterThanOrEqual(1);
+    }));
+
+  it("auto-queues a 1-turn recovery preview on recoverable breaking connector updates and falls back cleanly on removed tools", () =>
+    within(async (t) => {
+      const chat = t.open("dispatch");
+      expect(await chat.use(t.message("a", "create"), "call-1", make("zh-CN"))).toMatchObject({ previewQueued: true });
+      const firstPreview = await t.show();
+      const activated = await chat.use(t.message("a", "同意", firstPreview.subject), "call-2", { operation: "answer" });
+      expect(activated).toMatchObject({ confirmed: true, generation: 1 });
+
+      const [job] = t.store.rows<{ id: string; generation: number; source: string; config: string }>(
+        "SELECT id, generation, source, config FROM workflow_jobs LIMIT 1",
+      );
+      expect(job).toBeTruthy();
+
+      // Pause the workflow as connector_updated (simulating a breaking revision/tier upgrade)
+      await chat.use(t.message("a", "pause"), "call-pause", { operation: "pause", name: create.name });
+
+      // 1. Recoverable breaking change (e.g. revision bump / tier escalation):
+      //    handleConnectorBreaking directly queues a ready-to-confirm preview explaining the breaking change.
+      const breakingHandler = (chat as unknown as {
+        handleConnectorBreaking: (
+          id: string,
+          gen: number,
+          src: unknown,
+          draft: unknown,
+          breaking: unknown[],
+        ) => Promise<void>;
+      }).handleConnectorBreaking.bind(chat);
+
+      await breakingHandler(job.id, 2, JSON.parse(job.source), JSON.parse(job.config), [
+        {
+          pin: { connector: "github", key: "github_read", revision: 1, digest: "old" },
+          reason: "tier_escalated",
+          authorizedTier: "read",
+          liveTier: "lowWrite",
+          liveRevision: 1,
+        },
+      ]);
+
+      // Deliver the auto-queued 1-turn recovery preview and confirm it with ONE single "同意" reply (no "恢复工作流" turn!).
+      const recoveryPreview = await t.show();
+      expect(recoveryPreview.body).toContain("风险等级提升");
+      expect(recoveryPreview.body).toContain("直接回复本条消息「同意」即可一键恢复");
+      const resumed = await chat.use(t.message("a", "同意", recoveryPreview.subject), "call-3", { operation: "answer" });
+      expect(resumed).toMatchObject({ confirmed: true, generation: 3 });
+
+      // 2. Non-recoverable breaking change (tool_removed):
+      //    falls back to a single concise pause notice naming the removed tool (no invalid preview queued).
+      await chat.use(t.message("a", "pause-2"), "call-pause-2", { operation: "pause", name: create.name });
+      await breakingHandler(job.id, 4, JSON.parse(job.source), JSON.parse(job.config), [
+        {
+          pin: { connector: "github", key: "github_read", revision: 1, digest: "old" },
+          reason: "tool_removed",
+          authorizedTier: "read",
+        },
+      ]);
+      const [notice] = t.store.rows<{ idem: string; text: string }>(
+        "SELECT idem, text FROM outbox ORDER BY id DESC LIMIT 1",
+      );
+      expect(notice.idem).toMatch(/^workflow-notice:/);
+      expect(notice.text).toContain("工具 github_read 已移除");
     }));
 
   it("keeps the flag-off workflow surface inert", () =>

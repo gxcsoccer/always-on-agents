@@ -7,7 +7,7 @@ import type { PlaybookClass, WorkLimits, WorkPlan, WorkflowActor } from "../src/
 import { compileCatalog } from "../src/connectors/declarations/compile";
 import { githubRegistration } from "../src/connectors/github-declarations";
 import { githubRead } from "../src/connectors/github-read";
-import { workflowToolDescription } from "../src/brain/workflow-tools";
+import { breakingPinnedTools, formatBreakingPinSummary, workflowToolDescription } from "../src/brain/workflow-tools";
 import { grantName } from "../src/connectors/github-grant";
 import { GitHubOperations } from "../src/brain/github-operations";
 import { BrainStore } from "../src/brain/store";
@@ -595,43 +595,141 @@ describe("opt-in workflow dispatch", () => {
       expect(await p.dispatch(id, 1)).toBeUndefined();
       expect(wakes).toEqual([leaseUntil]);
     }));
-  it("pauses with connector_updated instead of running zero-tool turns after a connector digest upgrade", () =>
+  it("keeps workflows active on non-breaking connector updates and pauses only on real breaking changes", () =>
     within(async (f) => {
-      const first = await f.activate("pr-review");
-      const second = await f.activate("issue-triage");
+      const compatible = await f.activate("pr-review");
+      const revBreak = await f.activate("pr-review");
+      const tierBreak = await f.activate("issue-triage");
       const p = f.open();
-      expect(await p.receive(first.id, 1, f.event("pr-queued-before-deploy", 0))).toBe("accepted");
-      f.due(first.id);
-
-      // Simulate connector adapter digest upgrade (e.g. github-adapter-digest.ts changed on deploy).
       const originalCatalog = f.host.catalog;
+
+      // 1. Non-breaking connector adapter digest upgrade (same key, same semantic revision, same tier):
+      //    workflow stays active and executes normally with zero user interruption.
       f.host.catalog = {
         ...originalCatalog,
-        bundles: originalCatalog.bundles.map((b) => ({ ...b, digest: "upgraded-" + b.digest })),
+        bundles: originalCatalog.bundles.map((b) => ({ ...b, digest: "nonbreaking-" + b.digest })),
       };
+      expect(await p.receive(compatible.id, 1, f.event("pr-nonbreaking", 0))).toBe("accepted");
+      f.due(compatible.id);
+      expect(await p.dispatch(compatible.id, 1)).toBe("delivered");
+      expect(f.sent).toHaveLength(1);
+      expect(
+        f.storage.sql
+          .exec("SELECT json_extract(value,'$.active.state') AS s FROM team_workflows WHERE kind='definition' AND id=?", compatible.id)
+          .one().s,
+      ).toBe("active");
 
-      // Queued batch in dispatch() must fail closed, suspend as connector_updated, and make zero LLM calls.
-      expect(await p.dispatch(first.id, 1)).toBe("connector_updated");
+      // 2. Breaking semantic revision upgrade (v1 -> v2) on github_read:
+      //    queued batch in dispatch() must fail closed, suspend as connector_updated, and make zero LLM calls.
+      f.host.catalog = originalCatalog;
+      expect(await p.receive(revBreak.id, 1, f.event("pr-queued-before-breaking", 0))).toBe("accepted");
+      f.due(revBreak.id);
+      f.requests.length = 0;
+      f.sent.length = 0;
+
+      f.host.catalog = {
+        ...originalCatalog,
+        bundles: originalCatalog.bundles.map((b) => ({
+          ...b,
+          digest: "breaking-rev-" + b.digest,
+          bundle: {
+            ...b.bundle,
+            declarations: b.bundle.declarations.map((d) =>
+              d.kind === "tool" && d.key === "github_read" ? { ...d, revision: d.revision + 1 } : d,
+            ),
+          },
+        })),
+      };
+      expect(await p.dispatch(revBreak.id, 1)).toBe("connector_updated");
       expect(f.requests).toHaveLength(0);
       expect(f.sent).toHaveLength(0);
       expect(
         f.storage.sql
-          .exec("SELECT json_extract(value,'$.active.state') AS s, json_extract(value,'$.pauseReason') AS r FROM team_workflows WHERE kind='definition' AND id=?", first.id)
+          .exec("SELECT json_extract(value,'$.active.state') AS s, json_extract(value,'$.pauseReason') AS r FROM team_workflows WHERE kind='definition' AND id=?", revBreak.id)
           .one(),
       ).toEqual({ s: "paused", r: "connector_updated" });
 
-      // Fresh arrival in receive() must also suspend immediately without enqueueing or spending tokens.
-      expect(await p.receive(second.id, 1, f.event("issue-after-deploy", 2))).toBe("connector_updated");
+      // 3. Breaking risk-tier escalation (read -> lowWrite) on github_read:
+      //    fresh arrival in receive() must suspend immediately without enqueueing or spending tokens.
+      f.host.catalog = {
+        ...originalCatalog,
+        bundles: originalCatalog.bundles.map((b) => ({
+          ...b,
+          digest: "breaking-tier-" + b.digest,
+          bundle: {
+            ...b.bundle,
+            declarations: b.bundle.declarations.map((d) =>
+              d.kind === "tool" && d.key === "github_read" ? { ...d, tier: "lowWrite", identities: ["installation", "personalOAuth"] } : d,
+            ),
+          },
+        })),
+      };
+      expect(await p.receive(tierBreak.id, 1, f.event("issue-after-tier-escalation", 2))).toBe("connector_updated");
       expect(f.requests).toHaveLength(0);
       expect(
         f.storage.sql
-          .exec("SELECT json_extract(value,'$.active.state') AS s, json_extract(value,'$.pauseReason') AS r FROM team_workflows WHERE kind='definition' AND id=?", second.id)
+          .exec("SELECT json_extract(value,'$.active.state') AS s, json_extract(value,'$.pauseReason') AS r FROM team_workflows WHERE kind='definition' AND id=?", tierBreak.id)
           .one(),
       ).toEqual({ s: "paused", r: "connector_updated" });
 
-      // Restore matching digest and verify write-only workflow skips model calls when github-write flag is off.
+      // 4. Breaking tool removal & identity incompatibility produce clear human summaries,
+      //    while risk de-escalation (lowWrite -> read) remains non-breaking.
+      const removedCatalog = {
+        ...originalCatalog,
+        bundles: originalCatalog.bundles.map((b) => ({
+          ...b,
+          digest: "removed-" + b.digest,
+          bundle: {
+            ...b.bundle,
+            declarations: b.bundle.declarations.filter((d) => !(d.kind === "tool" && d.key === "github_read")),
+          },
+        })),
+      };
+      const removedSpec = JSON.parse(
+        String(f.storage.sql.exec("SELECT value FROM team_workflows WHERE kind='definition' AND id=?", compatible.id).one().value),
+      ).active.spec;
+      const removedChanges = breakingPinnedTools(removedCatalog, removedSpec);
+      expect(removedChanges).toHaveLength(1);
+      expect(removedChanges[0].reason).toBe("tool_removed");
+      expect(formatBreakingPinSummary(removedChanges, "zh-CN")).toContain("github_read");
+
+      const identityNarrowed = {
+        ...originalCatalog,
+        bundles: originalCatalog.bundles.map((b) => ({
+          ...b,
+          digest: "narrow-" + b.digest,
+          bundle: {
+            ...b.bundle,
+            declarations: b.bundle.declarations.map((d) =>
+              d.kind === "tool" && d.key === "github_read" ? { ...d, identities: ["localLogin"] } : d,
+            ),
+          },
+        })),
+      };
+      expect(breakingPinnedTools(identityNarrowed, removedSpec)[0]?.reason).toBe("identity_incompatible");
+
+      // Restore catalog and verify tier de-escalation (lowWrite -> read) is non-breaking,
+      // and write-only workflow skips model calls when github-write flag is off.
       f.host.catalog = originalCatalog;
       const writeOnly = await f.activate("pr-review", undefined, [f.pin("github_comment")]);
+      const writeSpec = JSON.parse(
+        String(f.storage.sql.exec("SELECT value FROM team_workflows WHERE kind='definition' AND id=?", writeOnly.id).one().value),
+      ).active.spec;
+      const downgradedCatalog = {
+        ...originalCatalog,
+        bundles: originalCatalog.bundles.map((b) => ({
+          ...b,
+          digest: "safer-" + b.digest,
+          bundle: {
+            ...b.bundle,
+            declarations: b.bundle.declarations.map((d) =>
+              d.kind === "tool" && d.key === "github_comment" ? { ...d, tier: "read" } : d,
+            ),
+          },
+        })),
+      };
+      expect(breakingPinnedTools(downgradedCatalog, writeSpec)).toEqual([]);
+
       const readOnlyEnv: Env = { ...f.config, CONNECTOR_DECLARATIONS: "github-read" };
       const pReadOnly = teamWorkflowDispatcher(readOnlyEnv, f.storage, f.tenant, f.host)!;
       expect(await pReadOnly.receive(writeOnly.id, 1, f.event("pr-write-flag-off", 0))).toBe("accepted");

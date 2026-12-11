@@ -10,7 +10,7 @@ import type { ReminderGrant, ToolContext } from "../connectors/types";
 import { activeWorkflow, suspendActiveWorkflow, teamWorkflowDispatcher } from "./team-workflows";
 import type { DispatchHost, WorkflowSignal } from "./workflow-dispatch";
 import type { WorkSpec, WorkflowHost } from "./workflow-definition";
-import { missingPinnedTools } from "./workflow-tools";
+import { breakingPinnedTools, type BreakingToolChange } from "./workflow-tools";
 import type { ChatSource } from "./workflow-chat-github";
 import type { ChatDraft } from "./workflow-chat-view";
 import { WorkflowEffectReceipts } from "./workflow-effect-receipts";
@@ -31,6 +31,13 @@ type Job = {
 type Host = {
   build(source: ChatSource, draft: ChatDraft): Promise<WorkflowHost>;
   enqueue(key: string, source: ChatSource, text: string): void;
+  onConnectorBreaking?(
+    id: string,
+    generation: number,
+    source: ChatSource,
+    draft: ChatDraft,
+    breaking: BreakingToolChange[],
+  ): Promise<void>;
 };
 const heartbeat = 120_000;
 
@@ -178,19 +185,20 @@ export class WorkflowRuntime {
       this.store.sql.exec("DELETE FROM workflow_jobs WHERE id=? AND generation=?", job.id, job.generation);
       return;
     }
-    const stalePins = missingPinnedTools(base.catalog, spec);
-    if (stalePins.length > 0) {
+    const breaking = breakingPinnedTools(base.catalog, spec);
+    if (breaking.length > 0) {
       console.log(
         JSON.stringify({
           workflow_pins_stale: true,
           phase: "runtime",
           id: job.id,
           generation: job.generation,
-          missing: stalePins.map((p) => `${p.connector}:${p.key}`),
+          missing: breaking.map((c) => `${c.pin.connector}:${c.pin.key}:${c.reason}`),
         }),
       );
       await suspendActiveWorkflow(this.env, this.storage, source.actor.tenant, base, job.id, job.generation, "connector_updated");
       this.store.sql.exec("DELETE FROM workflow_jobs WHERE id=? AND generation=?", job.id, job.generation);
+      await this.ports.onConnectorBreaking?.(job.id, job.generation, source, draft, breaking);
       return;
     }
     const grant = spec.grants[0],
@@ -424,6 +432,10 @@ export class WorkflowRuntime {
             },
           };
           const received = await dispatcher.receive(job.id, job.generation, evidence);
+          if (received === "connector_updated") {
+            await this.ports.onConnectorBreaking?.(job.id, job.generation, source, draft, breakingPinnedTools(base.catalog, spec));
+            return;
+          }
           if (received === "unavailable") {
             deferredPoll = now + 30_000;
             break;
@@ -448,6 +460,10 @@ export class WorkflowRuntime {
           source: { kind: "schedule", due: job.tick, index, pin: spec.bindings[index].definition },
         };
         const received = await dispatcher.receive(job.id, job.generation, evidence);
+        if (received === "connector_updated") {
+          await this.ports.onConnectorBreaking?.(job.id, job.generation, source, draft, breakingPinnedTools(base.catalog, spec));
+          return;
+        }
         if (received === "unavailable") deferredTick = now + 30_000;
       }
       update("tick", deferredTick ?? nextWorkflowTick(draft.schedule, draft.timeZone!, now));
@@ -465,7 +481,10 @@ export class WorkflowRuntime {
       // Keep a crash recovery alarm until the queue owner has durably finished or parked this batch.
       update("drain", null);
       try {
-        await dispatcher.dispatch(job.id, job.generation);
+        const outcome = await dispatcher.dispatch(job.id, job.generation);
+        if (outcome === "connector_updated") {
+          await this.ports.onConnectorBreaking?.(job.id, job.generation, source, draft, breakingPinnedTools(base.catalog, spec));
+        }
       } catch (error) {
         if (this.live(job)) update("drain", now + 30_000);
         throw error;
