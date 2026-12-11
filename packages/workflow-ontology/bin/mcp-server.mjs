@@ -304,7 +304,33 @@ var HIGH_WRITE_VERBS = /* @__PURE__ */ new Set([
   "revert",
   "rollback",
   "disable",
-  "enable"
+  "enable",
+  "wipe",
+  "truncate",
+  "overwrite",
+  "reset",
+  "cleanup",
+  "push"
+]);
+var DESTRUCTIVE_STEMS = /* @__PURE__ */ new Set([
+  "delete",
+  "remove",
+  "destroy",
+  "drop",
+  "purge",
+  "wipe",
+  "truncate",
+  "overwrite",
+  "revoke",
+  "transfer",
+  "merge",
+  "kill",
+  "ban",
+  "kick",
+  "uninstall",
+  "rollback",
+  "revert",
+  "disable"
 ]);
 var SENSITIVE_NOUNS = /* @__PURE__ */ new Set([
   "permission",
@@ -323,7 +349,6 @@ var SENSITIVE_NOUNS = /* @__PURE__ */ new Set([
 ]);
 var LOW_WRITE_VERBS = /* @__PURE__ */ new Set([
   "create",
-  "new",
   "add",
   "update",
   "edit",
@@ -357,9 +382,12 @@ var LOW_WRITE_VERBS = /* @__PURE__ */ new Set([
   "replace",
   "fill",
   "clear",
-  "react"
+  "react",
+  "modify",
+  "apply"
 ]);
 var AMBIGUOUS_LOW_WRITE_TOKENS = /* @__PURE__ */ new Set([
+  "new",
   "comment",
   "label",
   "labels",
@@ -386,23 +414,19 @@ var READ_VERBS = /* @__PURE__ */ new Set([
   "info",
   "agenda",
   "lookup",
-  "check",
   "diff",
   "compare",
-  "export",
   "download",
   "show",
   "count",
   "stats",
   "summary",
-  "resolve",
   "whoami",
   "tree",
   "children",
   "freebusy",
   "discover",
   "browse",
-  "open",
   "cat",
   "head",
   "tail",
@@ -431,6 +455,14 @@ var PROBE_SIGNAL_TOKENS = /* @__PURE__ */ new Set([
   "browse",
   "view"
 ]);
+function stemEnglishVerb(token) {
+  if (token.length >= 5 && token.endsWith("ies")) return token.slice(0, -3) + "y";
+  if (token.length >= 5 && /(?:sh|ch|x|z)es$/.test(token)) return token.slice(0, -2);
+  if (token.length >= 4 && token.endsWith("s") && !token.endsWith("ss") && token !== "news" && token !== "status") {
+    return token.slice(0, -1);
+  }
+  return token;
+}
 function tokenizeName(raw) {
   return raw.replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
 }
@@ -446,9 +478,6 @@ function classifyCapabilityEffect(tool) {
   }
   if (tool.annotations?.destructiveHint === true) {
     return { effect: "proposeHighWrite", reason: "mcp_destructive_hint" };
-  }
-  if (tool.annotations?.readOnlyHint === true) {
-    return { effect: "read", reason: "mcp_read_only_hint" };
   }
   const nameTokens = tokenizeName(tool.name);
   const descTokens = tool.description ? tokenizeName(tool.description.slice(0, 240)) : [];
@@ -476,10 +505,21 @@ function classifyCapabilityEffect(tool) {
       return { effect: "lowWrite", reason: `name_low_write_action:${t}` };
     }
   }
+  const leadDesc = descTokens.length > 0 ? stemEnglishVerb(descTokens[0]) : "";
+  if (leadDesc && HIGH_WRITE_VERBS.has(leadDesc)) {
+    return { effect: "proposeHighWrite", reason: `desc_lead_high_write_verb:${leadDesc}` };
+  }
   for (const t of descTokens) {
-    if (HIGH_WRITE_VERBS.has(t)) {
-      return { effect: "proposeHighWrite", reason: `desc_high_write_verb:${t}` };
+    const stemmed = stemEnglishVerb(t);
+    if (HIGH_WRITE_VERBS.has(t) || DESTRUCTIVE_STEMS.has(stemmed)) {
+      return { effect: "proposeHighWrite", reason: `desc_high_write_verb:${stemmed}` };
     }
+  }
+  if (leadDesc && LOW_WRITE_VERBS.has(leadDesc)) {
+    return {
+      effect: hasSensitiveNoun(descTokens) ? "proposeHighWrite" : "lowWrite",
+      reason: `desc_lead_write_verb:${leadDesc}`
+    };
   }
   for (const t of descTokens) {
     if (LOW_WRITE_VERBS.has(t)) {
@@ -489,10 +529,16 @@ function classifyCapabilityEffect(tool) {
       };
     }
   }
+  if (leadDesc && READ_VERBS.has(leadDesc)) {
+    return { effect: "read", reason: `desc_lead_read_verb:${leadDesc}` };
+  }
   for (const t of descTokens) {
     if (READ_VERBS.has(t)) {
       return { effect: "read", reason: `desc_read_verb:${t}` };
     }
+  }
+  if (tool.annotations?.readOnlyHint === true) {
+    return { effect: "read", reason: "mcp_read_only_hint_opaque" };
   }
   return { effect: "proposeHighWrite", reason: "unknown_fail_closed" };
 }
@@ -508,7 +554,7 @@ function projectAssetSource(input) {
     const readOnlySafe = effect === "read";
     const requiredParams = requiredParamsFromSchema(tool.inputSchema);
     const tokens = tokenizeName(key);
-    const probeCandidate = readOnlySafe && requiredParams.length <= 3 && (tokens.some((t) => PROBE_SIGNAL_TOKENS.has(t)) || tool.annotations?.readOnlyHint === true);
+    const probeCandidate = readOnlySafe && requiredParams.length <= 3 && tokens.some((t) => PROBE_SIGNAL_TOKENS.has(t));
     capabilities.push({
       key,
       sourceId,
@@ -830,7 +876,7 @@ var SERVER_INFO = {
   name: "workflow-ontology",
   version: "0.2.0"
 };
-var SERVER_INSTRUCTIONS = "Portable workflow ontology engine: introspect arbitrary MCP/Skill/CLI/Connector tool manifests into risk-tiered capabilities and read-only probe plans, ground discovered workspace objects and cross-channel operational links with deterministic L1 guards (hard-rejecting inferred same_person identity links and untrusted-only evidence), compile plain-language workflows with 0-token routing filters, and track drift feedback.";
+var SERVER_INSTRUCTIONS = "Portable workflow ontology engine: introspect arbitrary MCP/Skill/CLI/Connector tool manifests into risk-tiered capabilities and read-only probe plans, validate discovered workspace objects and cross-channel operational links (rejecting inferred same_person identity links and untrusted-only evidence; note that in standalone MCP mode where the caller supplies trustLevel and rawSourceByCallId, grounding checks are advisory unless a host harness populates them out-of-band), compile plain-language workflows with 0-token routing filters, and track drift feedback.";
 var SUPPORTED_PROTOCOL_VERSIONS = /* @__PURE__ */ new Set(["2024-11-05", "2025-03-26", "2025-06-18", "2026-07-28"]);
 var MCP_TOOLS = [
   {
@@ -911,7 +957,7 @@ var MCP_TOOLS = [
   },
   {
     name: "ontology_project_objects",
-    description: "Validate and persist real workspace objects discovered from read-only probes (e.g. GitHub repos, Feishu chats/docs/bitables, Linear teams, Sentry projects). Enforces L1 trusted_internal evidence and optional verbatim quote verification via rawSourceByCallId.",
+    description: "Validate and persist real workspace objects discovered from read-only probes (e.g. GitHub repos, Feishu chats/docs/bitables, Linear teams, Sentry projects). Checks trusted_internal evidence and optional verbatim quotes against rawSourceByCallId (advisory when caller-supplied over standalone MCP; enforced security boundary only when supplied out-of-band by a host harness).",
     inputSchema: {
       type: "object",
       required: ["objects"],
@@ -961,7 +1007,7 @@ var MCP_TOOLS = [
   },
   {
     name: "ontology_propose_links",
-    description: "Validate and persist cross-channel operational links through deterministic L1 guards. Hard-rejects `same_person` identity guesses, untrusted_external-only evidence, and ungrounded quotes. Allowed relations: owns, reports_to_channel, tracks_issues_in, monitors_service, documented_in, member_of.",
+    description: "Validate and persist cross-channel operational links. Rejects `same_person` identity guesses, untrusted_external-only evidence, and ungrounded quotes. Allowed relations: owns, reports_to_channel, tracks_issues_in, monitors_service, documented_in, member_of. Note: when called directly by a model over standalone MCP, trustLevel and rawSourceByCallId are self-attested (advisory); enforcement against prompt injection requires a host harness to stamp trust levels and capture raw tool outputs out-of-band.",
     inputSchema: {
       type: "object",
       required: ["links"],
@@ -1580,10 +1626,19 @@ function createJsonFilePersistence(filePath) {
       try {
         return JSON.parse(readFileSync(filePath, "utf8"));
       } catch (err) {
-        process.stderr.write(
-          `[workflow-ontology-mcp] failed to load state from ${filePath}: ${err instanceof Error ? err.message : String(err)}
+        const backupPath = `${filePath}.corrupt-${Date.now()}`;
+        try {
+          renameSync(filePath, backupPath);
+          process.stderr.write(
+            `[workflow-ontology-mcp] failed to load state from ${filePath}: ${err instanceof Error ? err.message : String(err)}; moved aside to ${backupPath}
 `
-        );
+          );
+        } catch (renameErr) {
+          process.stderr.write(
+            `[workflow-ontology-mcp] failed to load state from ${filePath}: ${err instanceof Error ? err.message : String(err)} (backup failed: ${renameErr instanceof Error ? renameErr.message : String(renameErr)})
+`
+          );
+        }
         return void 0;
       }
     },

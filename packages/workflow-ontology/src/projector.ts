@@ -78,6 +78,34 @@ const HIGH_WRITE_VERBS = new Set([
   "rollback",
   "disable",
   "enable",
+  "wipe",
+  "truncate",
+  "overwrite",
+  "reset",
+  "cleanup",
+  "push",
+]);
+
+/** Unambiguous destructive stems that escalate even when inflected mid-description (e.g. "Permanently deletes ..."). */
+const DESTRUCTIVE_STEMS = new Set([
+  "delete",
+  "remove",
+  "destroy",
+  "drop",
+  "purge",
+  "wipe",
+  "truncate",
+  "overwrite",
+  "revoke",
+  "transfer",
+  "merge",
+  "kill",
+  "ban",
+  "kick",
+  "uninstall",
+  "rollback",
+  "revert",
+  "disable",
 ]);
 
 /** Nouns that escalate a scoped write verb (e.g. `create_role`, `update_permission`) to `proposeHighWrite`. */
@@ -99,7 +127,6 @@ const SENSITIVE_NOUNS = new Set([
 
 const LOW_WRITE_VERBS = new Set([
   "create",
-  "new",
   "add",
   "update",
   "edit",
@@ -134,10 +161,13 @@ const LOW_WRITE_VERBS = new Set([
   "fill",
   "clear",
   "react",
+  "modify",
+  "apply",
 ]);
 
 /** Tokens that act as nouns in read calls (`base_record_list`, `list_comments`) but writes when standalone (`github_comment`). */
 const AMBIGUOUS_LOW_WRITE_TOKENS = new Set([
+  "new",
   "comment",
   "label",
   "labels",
@@ -165,23 +195,19 @@ const READ_VERBS = new Set([
   "info",
   "agenda",
   "lookup",
-  "check",
   "diff",
   "compare",
-  "export",
   "download",
   "show",
   "count",
   "stats",
   "summary",
-  "resolve",
   "whoami",
   "tree",
   "children",
   "freebusy",
   "discover",
   "browse",
-  "open",
   "cat",
   "head",
   "tail",
@@ -212,6 +238,15 @@ const PROBE_SIGNAL_TOKENS = new Set([
   "view",
 ]);
 
+function stemEnglishVerb(token: string): string {
+  if (token.length >= 5 && token.endsWith("ies")) return token.slice(0, -3) + "y";
+  if (token.length >= 5 && /(?:sh|ch|x|z)es$/.test(token)) return token.slice(0, -2);
+  if (token.length >= 4 && token.endsWith("s") && !token.endsWith("ss") && token !== "news" && token !== "status") {
+    return token.slice(0, -1);
+  }
+  return token;
+}
+
 function tokenizeName(raw: string): string[] {
   return raw
     .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
@@ -241,15 +276,12 @@ export function classifyCapabilityEffect(tool: RawToolDescriptor): {
   if (tool.annotations?.destructiveHint === true) {
     return { effect: "proposeHighWrite", reason: "mcp_destructive_hint" };
   }
-  if (tool.annotations?.readOnlyHint === true) {
-    return { effect: "read", reason: "mcp_read_only_hint" };
-  }
 
   const nameTokens = tokenizeName(tool.name);
   const descTokens = tool.description ? tokenizeName(tool.description.slice(0, 240)) : [];
   const hasSensitiveNoun = (tokens: string[]) => tokens.some((t) => SENSITIVE_NOUNS.has(t));
 
-  // 1. Unambiguous high-impact verbs in the tool name always win.
+  // 1. Unambiguous high-impact verbs in the tool name always win (even over self-reported readOnlyHint).
   for (const t of nameTokens) {
     if (HIGH_WRITE_VERBS.has(t)) {
       return { effect: "proposeHighWrite", reason: `name_high_write_verb:${t}` };
@@ -278,10 +310,23 @@ export function classifyCapabilityEffect(tool: RawToolDescriptor): {
   }
 
   // Secondary pass over concise description if the tool name itself is opaque.
+  // Normalize 3rd-person singular prose verbs at the start of the description ("Deletes ...",
+  // "Modifies ...", "Lists ...") and unambiguous destructive stems anywhere in the description.
+  const leadDesc = descTokens.length > 0 ? stemEnglishVerb(descTokens[0]) : "";
+  if (leadDesc && HIGH_WRITE_VERBS.has(leadDesc)) {
+    return { effect: "proposeHighWrite", reason: `desc_lead_high_write_verb:${leadDesc}` };
+  }
   for (const t of descTokens) {
-    if (HIGH_WRITE_VERBS.has(t)) {
-      return { effect: "proposeHighWrite", reason: `desc_high_write_verb:${t}` };
+    const stemmed = stemEnglishVerb(t);
+    if (HIGH_WRITE_VERBS.has(t) || DESTRUCTIVE_STEMS.has(stemmed)) {
+      return { effect: "proposeHighWrite", reason: `desc_high_write_verb:${stemmed}` };
     }
+  }
+  if (leadDesc && LOW_WRITE_VERBS.has(leadDesc)) {
+    return {
+      effect: hasSensitiveNoun(descTokens) ? "proposeHighWrite" : "lowWrite",
+      reason: `desc_lead_write_verb:${leadDesc}`,
+    };
   }
   for (const t of descTokens) {
     if (LOW_WRITE_VERBS.has(t)) {
@@ -291,10 +336,19 @@ export function classifyCapabilityEffect(tool: RawToolDescriptor): {
       };
     }
   }
+  if (leadDesc && READ_VERBS.has(leadDesc)) {
+    return { effect: "read", reason: `desc_lead_read_verb:${leadDesc}` };
+  }
   for (const t of descTokens) {
     if (READ_VERBS.has(t)) {
       return { effect: "read", reason: `desc_read_verb:${t}` };
     }
+  }
+
+  // Self-reported MCP readOnlyHint is strictly a last-resort tie-breaker for opaque names/descriptions
+  // with zero write signals (and never qualifies a tool as an automatic discovery probe on its own).
+  if (tool.annotations?.readOnlyHint === true) {
+    return { effect: "read", reason: "mcp_read_only_hint_opaque" };
   }
 
   // Fail closed: unknown operations require explicit human approval until proven read-only.
@@ -318,7 +372,7 @@ export function projectAssetSource(input: AssetSourceInput): ProjectedSource {
     const probeCandidate =
       readOnlySafe &&
       requiredParams.length <= 3 &&
-      (tokens.some((t) => PROBE_SIGNAL_TOKENS.has(t)) || tool.annotations?.readOnlyHint === true);
+      tokens.some((t) => PROBE_SIGNAL_TOKENS.has(t));
 
     capabilities.push({
       key,

@@ -38,9 +38,17 @@ function createJsonFilePersistence(filePath: string): PersistenceAdapter {
       try {
         return JSON.parse(readFileSync(filePath, "utf8")) as SerializedOntologyState;
       } catch (err) {
-        process.stderr.write(
-          `[workflow-ontology-mcp] failed to load state from ${filePath}: ${err instanceof Error ? err.message : String(err)}\n`,
-        );
+        const backupPath = `${filePath}.corrupt-${Date.now()}`;
+        try {
+          renameSync(filePath, backupPath);
+          process.stderr.write(
+            `[workflow-ontology-mcp] failed to load state from ${filePath}: ${err instanceof Error ? err.message : String(err)}; moved aside to ${backupPath}\n`,
+          );
+        } catch (renameErr) {
+          process.stderr.write(
+            `[workflow-ontology-mcp] failed to load state from ${filePath}: ${err instanceof Error ? err.message : String(err)} (backup failed: ${renameErr instanceof Error ? renameErr.message : String(renameErr)})\n`,
+          );
+        }
         return undefined;
       }
     },

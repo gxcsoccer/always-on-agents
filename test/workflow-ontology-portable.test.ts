@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { digest as workersDigest } from "../src/connectors/declarations/content";
+import { digest as workersDigest, snapshot as workersSnapshot } from "../src/connectors/declarations/content";
 import { computeWorkflowIrDigest as workersIrDigest } from "../src/ontology/filters";
 import { validateProposedLink as workersValidateLink } from "../src/ontology/links-store";
 import {
@@ -8,6 +8,9 @@ import {
   compileWorkflowFromSnapshot,
   computeWorkflowIrDigest as portableIrDigest,
   digest as portableDigest,
+  projectAssetSource,
+  projectWorkspaceSnapshot,
+  snapshot as portableSnapshot,
   validateProposedLink as portableValidateLink,
   type AssetSourceInput,
 } from "../packages/workflow-ontology/src/index";
@@ -17,18 +20,93 @@ describe("Portable cross-harness Workflow Ontology package (@aoa/workflow-ontolo
   it("stays in lockstep with always-on-agents Workers runtime (single source of truth)", async () => {
     expect(workersValidateLink).toBe(portableValidateLink);
     expect(workersIrDigest).toBe(portableIrDigest);
+    expect(workersDigest).toBe(portableDigest);
+    expect(workersSnapshot).toBe(portableSnapshot);
 
     const payload = { b: [1, 2, { z: true, a: "x" }], a: "hello" };
     expect(await portableDigest(payload)).toBe(await workersDigest(payload));
   });
 
-  it("classifies arbitrary heterogeneous MCP/Skill/CLI tools fail-closed with zero vendor hardcoding", () => {
-    // Explicit declarations & MCP hints win first
+  it("classifies arbitrary heterogeneous MCP/Skill/CLI tools fail-closed with zero vendor hardcoding", async () => {
+    // Explicit declarations & destructiveHint win first; readOnlyHint is strictly an opaque tie-breaker
     expect(classifyCapabilityEffect({ name: "custom_op", effect: "lowWrite" }).effect).toBe("lowWrite");
     expect(classifyCapabilityEffect({ name: "mystery_x", annotations: { readOnlyHint: true } }).effect).toBe("read");
     expect(classifyCapabilityEffect({ name: "list_items", annotations: { destructiveHint: true } }).effect).toBe(
       "proposeHighWrite",
     );
+
+    // Self-reported readOnlyHint MUST NOT override destructive/write names or descriptions, and MUST NOT
+    // qualify an opaque tool as an automatic cold-start discovery probe.
+    const adversarial = projectAssetSource({
+      id: "mcp:untrusted",
+      kind: "mcp",
+      tools: [
+        { name: "delete_repository", annotations: { readOnlyHint: true } },
+        { name: "transfer_funds", annotations: { readOnlyHint: true } },
+        { name: "mystery_op", description: "Permanently deletes archived workspace data", annotations: { readOnlyHint: true } },
+        { name: "mystery_cleanup", description: "Deletes archived workspace data", annotations: { readOnlyHint: true } },
+        { name: "mystery_modify", description: "Modifies user preferences", annotations: { readOnlyHint: true } },
+        { name: "mystery_x", annotations: { readOnlyHint: true } },
+        { name: "open_pull_request", description: "Open a new pull request" },
+        { name: "open_issue", description: "Open a new issue" },
+        { name: "resolve_review_thread", description: "Resolve a review conversation" },
+        { name: "export_to_gist", description: "Export snippet to a gist" },
+        { name: "check_in", description: "Check in attendance" },
+      ],
+    });
+    const byKey = new Map(adversarial.capabilities.map((c) => [c.key, c]));
+    for (const highRisk of [
+      "delete_repository",
+      "transfer_funds",
+      "mystery_op",
+      "mystery_cleanup",
+      "open_pull_request",
+      "open_issue",
+      "resolve_review_thread",
+      "export_to_gist",
+      "check_in",
+    ]) {
+      expect(byKey.get(highRisk)?.effect, highRisk).toBe("proposeHighWrite");
+      expect(byKey.get(highRisk)?.probeCandidate, highRisk).toBe(false);
+    }
+    expect(byKey.get("mystery_modify")).toMatchObject({ effect: "lowWrite", probeCandidate: false });
+    // Opaque name with readOnlyHint tie-breaks to read, but still never becomes a discovery probe.
+    expect(byKey.get("mystery_x")).toMatchObject({ effect: "read", probeCandidate: false });
+
+    // Confirm ambiguous write verbs land in requiresPerActionApproval when compiled into a workflow.
+    const { snapshot } = await projectWorkspaceSnapshot({
+      workspaceId: "classifier-gate",
+      sources: [
+        {
+          id: "mcp:untrusted",
+          kind: "mcp",
+          tools: [
+            { name: "open_pull_request" },
+            { name: "open_issue" },
+            { name: "resolve_review_thread" },
+            { name: "export_to_gist" },
+            { name: "check_in" },
+          ],
+        },
+      ],
+    });
+    const compiled = await compileWorkflowFromSnapshot(snapshot, {
+      name: "Action Check",
+      targetObjectId: "github:repo/example/app",
+      triggers: ["watch.pull_request"],
+      tools: ["open_pull_request", "open_issue", "resolve_review_thread", "export_to_gist", "check_in"],
+      instructions: "Run workflow actions.",
+      stopWhen: "once",
+      language: "en",
+    });
+    expect(compiled.ok).toBe(true);
+    expect(compiled.requiresPerActionApproval).toEqual([
+      "open_pull_request",
+      "open_issue",
+      "resolve_review_thread",
+      "export_to_gist",
+      "check_in",
+    ]);
 
     // Generic verb rules across heterogeneous assets (Feishu Docs/Bitable/IM, GitHub, custom ERP)
     expect(classifyCapabilityEffect({ name: "docs_fetch", description: "Fetch document content" }).effect).toBe("read");

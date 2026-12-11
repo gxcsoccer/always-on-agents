@@ -57,7 +57,7 @@ export default function workflowOntologyPiExtension(pi: PiExtensionAPI): void {
     command: process.execPath,
     args: [serverBin, "--workspace", workspaceId, "--state", defaultStateFile],
     description:
-      "Introspect arbitrary MCP/Skill/CLI tools into risk-tiered ontology snapshots, ground cross-channel operational links with L1 safety guards, and compile plain-language workflows.",
+      "Introspect arbitrary MCP/Skill/CLI tools into risk-tiered ontology snapshots, validate cross-channel operational links (rejecting same_person; advisory grounding unless host-supplied), and compile plain-language workflows.",
     exposure: "direct",
   });
 

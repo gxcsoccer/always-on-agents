@@ -1,19 +1,19 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const pkgRoot = resolve(here, "..");
 const repoRoot = resolve(pkgRoot, "..", "..");
 const serverBin = resolve(pkgRoot, "bin", "mcp-server.mjs");
 
-function startMcpClient(args) {
-  const child = spawn(process.execPath, [serverBin, ...args], { stdio: ["pipe", "pipe", "pipe"] });
+function startMcpClient(args, command = process.execPath) {
+  const child = spawn(command, args, { stdio: ["pipe", "pipe", "pipe"] });
   const pending = new Map();
   const rl = createInterface({ input: child.stdout });
   rl.on("line", (line) => {
@@ -55,17 +55,17 @@ test("standalone MCP bundle matches TypeScript source", () => {
   assert.match(out, /up to date/);
 });
 
-test("Pi package manifest and agentskills.io SKILL.md stay synced and public-safe", () => {
+test("Pi package manifest and agentskills.io SKILL.md stay valid without polluting repo root .agents/skills", () => {
   const pkg = JSON.parse(readFileSync(resolve(pkgRoot, "package.json"), "utf8"));
   assert.ok(pkg.keywords.includes("pi-package"));
   assert.ok(existsSync(resolve(pkgRoot, pkg.bin["workflow-ontology-mcp"])));
   for (const ext of pkg.pi.extensions) assert.ok(existsSync(resolve(pkgRoot, ext)));
   for (const dir of pkg.pi.skills) assert.ok(existsSync(resolve(pkgRoot, dir, "workflow-ontology", "SKILL.md")));
 
-  const pkgSkill = readFileSync(resolve(pkgRoot, "skills", "workflow-ontology", "SKILL.md"), "utf8");
-  const repoSkill = readFileSync(resolve(repoRoot, ".agents", "skills", "workflow-ontology", "SKILL.md"), "utf8");
-  assert.equal(pkgSkill, repoSkill);
+  // Keep the skill strictly under packages/workflow-ontology/skills/ so repo coding agents are not auto-triggered.
+  assert.equal(existsSync(resolve(repoRoot, ".agents", "skills", "workflow-ontology", "SKILL.md")), false);
 
+  const pkgSkill = readFileSync(resolve(pkgRoot, "skills", "workflow-ontology", "SKILL.md"), "utf8");
   // agentskills.io frontmatter rules: name matches directory, lowercase alphanumeric+hyphens <= 64 chars
   assert.match(pkgSkill, /^---\nname: workflow-ontology\n/);
   const descMatch = /description:\s*>-?\n([\s\S]*?)\n[a-z-]+:/m.exec(pkgSkill);
@@ -77,7 +77,7 @@ test("bin/mcp-server.mjs speaks stdio JSON-RPC (2025-03-26 & 2026-07-28) and per
   const statePath = join(tmpDir, "state.json");
   try {
     // Session 1: standard initialize handshake (Claude Code / Codex / AGY / Pi auto)
-    const c1 = startMcpClient(["--workspace", "ci-stdio", "--state", statePath]);
+    const c1 = startMcpClient([serverBin, "--workspace", "ci-stdio", "--state", statePath]);
     const init = await c1.request(1, "initialize", {
       protocolVersion: "2025-03-26",
       clientInfo: { name: "ci-harness", version: "1.0.0" },
@@ -108,7 +108,7 @@ test("bin/mcp-server.mjs speaks stdio JSON-RPC (2025-03-26 & 2026-07-28) and per
     await c1.close();
 
     // Session 2: Pi stateless 2026-07-28 server/discover reads back persisted snapshot from disk
-    const c2 = startMcpClient(["--workspace", "ci-stdio", "--state", statePath]);
+    const c2 = startMcpClient([serverBin, "--workspace", "ci-stdio", "--state", statePath]);
     const discover = await c2.request(1, "server/discover");
     assert.ok(discover.result.supportedVersions.includes("2026-07-28"));
     assert.equal(discover.result._meta["io.modelcontextprotocol/serverInfo"].name, "workflow-ontology");
@@ -120,6 +120,112 @@ test("bin/mcp-server.mjs speaks stdio JSON-RPC (2025-03-26 & 2026-07-28) and per
     assert.equal(snap.sources[0].id, "skill:lark-doc");
     await c2.close();
   } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("bin/mcp-server.mjs moves a corrupt state file aside before saving fresh state", async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), "aoa-mcp-corrupt-"));
+  const statePath = join(tmpDir, "state.json");
+  const corruptPayload = "{not valid json\n";
+  try {
+    writeFileSync(statePath, corruptPayload, "utf8");
+    const client = startMcpClient([serverBin, "--workspace", "corrupt-recovery", "--state", statePath]);
+    const reg = await client.request(1, "tools/call", {
+      name: "ontology_register_assets",
+      arguments: {
+        sources: [{ id: "mcp:fresh", kind: "mcp", tools: [{ name: "items_list" }] }],
+      },
+    });
+    assert.equal(reg.result.isError, undefined);
+    await client.close();
+
+    const files = readdirSync(tmpDir);
+    const backups = files.filter((f) => f.startsWith("state.json.corrupt-"));
+    assert.equal(backups.length, 1);
+    assert.equal(readFileSync(join(tmpDir, backups[0]), "utf8"), corruptPayload);
+
+    const saved = JSON.parse(readFileSync(statePath, "utf8"));
+    assert.equal(saved.workspaceId, "corrupt-recovery");
+    assert.equal(saved.sources.length, 1);
+    assert.equal(saved.sources[0].id, "mcp:fresh");
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Pi extension registers workflow-ontology MCP server and /ontology command cleanly", async () => {
+  const extPath = resolve(pkgRoot, "extensions", "pi-workflow-ontology.ts");
+  const tmpDir = mkdtempSync(join(tmpdir(), "aoa-pi-ext-"));
+  const prevState = process.env.WORKFLOW_ONTOLOGY_STATE;
+  const prevWs = process.env.WORKFLOW_ONTOLOGY_WORKSPACE;
+  const statePath = join(tmpDir, "pi-state.json");
+  process.env.WORKFLOW_ONTOLOGY_STATE = statePath;
+  process.env.WORKFLOW_ONTOLOGY_WORKSPACE = "pi-ext-test";
+
+  try {
+    const mod = await import(pathToFileURL(extPath).href);
+    const registeredServers = [];
+    const registeredCommands = new Map();
+    mod.default({
+      registerMcpServer(name, config) {
+        registeredServers.push({ name, config });
+      },
+      registerCommand(name, options) {
+        registeredCommands.set(name, options);
+      },
+    });
+
+    assert.equal(registeredServers.length, 1);
+    const [{ name, config }] = registeredServers;
+    assert.equal(name, "workflow-ontology");
+    assert.equal(config.command, process.execPath);
+    assert.equal(config.exposure, "direct");
+    assert.equal(config.args[0], serverBin);
+
+    // Spawn the exact MCP server command registered by the Pi extension and verify 2026-07-28 handshake
+    const client = startMcpClient(config.args, config.command);
+    const discover = await client.request(1, "server/discover");
+    assert.ok(discover.result.supportedVersions.includes("2026-07-28"));
+    assert.equal(discover.result._meta["io.modelcontextprotocol/serverInfo"].name, "workflow-ontology");
+    const tools = await client.request(2, "tools/list");
+    assert.equal(tools.result.tools.length, 6);
+    await client.close();
+
+    // Verify /ontology command notifications for missing, clean, and stale state files
+    const cmd = registeredCommands.get("ontology");
+    assert.ok(cmd);
+    const notices = [];
+    const ctx = {
+      cwd: tmpDir,
+      ui: {
+        notify(message, level = "info") {
+          notices.push({ message, level });
+        },
+      },
+    };
+    await cmd.handler("", ctx);
+    assert.match(notices[0].message, /No ontology snapshot yet/);
+    assert.equal(notices[0].level, "info");
+
+    writeFileSync(
+      statePath,
+      JSON.stringify({
+        workspaceId: "pi-ext-test",
+        sources: [{ id: "mcp:a" }],
+        objects: [{ id: "github:repo/a/b" }],
+        links: [{ id: "l1", status: "verified" }, { id: "l2", status: "stale" }],
+      }),
+      "utf8",
+    );
+    await cmd.handler("", ctx);
+    assert.match(notices[1].message, /1 source\(s\), 1 object\(s\), 2 link\(s\), 1 stale/);
+    assert.equal(notices[1].level, "warning");
+  } finally {
+    if (prevState === undefined) delete process.env.WORKFLOW_ONTOLOGY_STATE;
+    else process.env.WORKFLOW_ONTOLOGY_STATE = prevState;
+    if (prevWs === undefined) delete process.env.WORKFLOW_ONTOLOGY_WORKSPACE;
+    else process.env.WORKFLOW_ONTOLOGY_WORKSPACE = prevWs;
     rmSync(tmpDir, { recursive: true, force: true });
   }
 });

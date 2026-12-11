@@ -53,7 +53,7 @@ const SERVER_INFO = {
 };
 
 const SERVER_INSTRUCTIONS =
-  "Portable workflow ontology engine: introspect arbitrary MCP/Skill/CLI/Connector tool manifests into risk-tiered capabilities and read-only probe plans, ground discovered workspace objects and cross-channel operational links with deterministic L1 guards (hard-rejecting inferred same_person identity links and untrusted-only evidence), compile plain-language workflows with 0-token routing filters, and track drift feedback.";
+  "Portable workflow ontology engine: introspect arbitrary MCP/Skill/CLI/Connector tool manifests into risk-tiered capabilities and read-only probe plans, validate discovered workspace objects and cross-channel operational links (rejecting inferred same_person identity links and untrusted-only evidence; note that in standalone MCP mode where the caller supplies trustLevel and rawSourceByCallId, grounding checks are advisory unless a host harness populates them out-of-band), compile plain-language workflows with 0-token routing filters, and track drift feedback.";
 
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(["2024-11-05", "2025-03-26", "2025-06-18", "2026-07-28"]);
 
@@ -138,7 +138,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "ontology_project_objects",
     description:
-      "Validate and persist real workspace objects discovered from read-only probes (e.g. GitHub repos, Feishu chats/docs/bitables, Linear teams, Sentry projects). Enforces L1 trusted_internal evidence and optional verbatim quote verification via rawSourceByCallId.",
+      "Validate and persist real workspace objects discovered from read-only probes (e.g. GitHub repos, Feishu chats/docs/bitables, Linear teams, Sentry projects). Checks trusted_internal evidence and optional verbatim quotes against rawSourceByCallId (advisory when caller-supplied over standalone MCP; enforced security boundary only when supplied out-of-band by a host harness).",
     inputSchema: {
       type: "object",
       required: ["objects"],
@@ -189,7 +189,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "ontology_propose_links",
     description:
-      "Validate and persist cross-channel operational links through deterministic L1 guards. Hard-rejects `same_person` identity guesses, untrusted_external-only evidence, and ungrounded quotes. Allowed relations: owns, reports_to_channel, tracks_issues_in, monitors_service, documented_in, member_of.",
+      "Validate and persist cross-channel operational links. Rejects `same_person` identity guesses, untrusted_external-only evidence, and ungrounded quotes. Allowed relations: owns, reports_to_channel, tracks_issues_in, monitors_service, documented_in, member_of. Note: when called directly by a model over standalone MCP, trustLevel and rawSourceByCallId are self-attested (advisory); enforcement against prompt injection requires a host harness to stamp trust levels and capture raw tool outputs out-of-band.",
     inputSchema: {
       type: "object",
       required: ["links"],
