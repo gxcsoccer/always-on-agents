@@ -212,7 +212,7 @@ describe("Portable cross-harness Workflow Ontology package (@aoa/workflow-ontolo
     });
 
     const list = await server.handleMessage({ jsonrpc: "2.0", id: 3, method: "tools/list" });
-    expect((list?.result as { tools: typeof MCP_TOOLS }).tools).toHaveLength(6);
+    expect((list?.result as { tools: typeof MCP_TOOLS }).tools).toHaveLength(7);
 
     const resList = await server.handleMessage({ jsonrpc: "2.0", id: 4, method: "resources/list" });
     expect((resList?.result as { resources: { uri: string }[] }).resources.map((r) => r.uri)).toEqual([

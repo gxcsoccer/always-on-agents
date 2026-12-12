@@ -871,6 +871,180 @@ async function compileWorkflowFromSnapshot(snapshot2, input) {
   };
 }
 
+// packages/workflow-ontology/src/retrieval.ts
+var CJK_RE = /[\u4e00-\u9fff\u3400-\u4dbf]/;
+function tokenizeForSearch(text) {
+  const tokens = [];
+  const spaced = text.replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase();
+  const asciiMatches = spaced.match(/[a-z0-9]+/g);
+  if (asciiMatches) {
+    for (const word of asciiMatches) {
+      if (word.length >= 2 || /^\d+$/.test(word)) tokens.push(word);
+    }
+  }
+  let run = "";
+  const flushRun = () => {
+    if (!run) return;
+    for (let i = 0; i < run.length; i++) {
+      tokens.push(run[i]);
+      if (i + 1 < run.length) tokens.push(run.slice(i, i + 2));
+    }
+    run = "";
+  };
+  for (const ch of spaced) {
+    if (CJK_RE.test(ch)) run += ch;
+    else flushRun();
+  }
+  flushRun();
+  return tokens;
+}
+function flattenSources(sources, digestsByTool) {
+  const entries = [];
+  for (const source of sources) {
+    for (const capability of source.capabilities) {
+      const qualified = `${source.id}::${capability.key}`;
+      entries.push({
+        sourceId: source.id,
+        sourceLabel: source.label,
+        sourceDescription: source.description,
+        capability,
+        definitionDigest: digestsByTool?.get(qualified) ?? digestsByTool?.get(capability.key)
+      });
+    }
+  }
+  return entries;
+}
+function retrieveRelevantTools(sources, query, options = {}, digestsByTool) {
+  const topK = Math.max(1, Math.min(100, options.topK ?? 24));
+  const maxNamespaces = Math.max(1, options.maxNamespaces ?? 6);
+  const minPerNamespace = Math.max(1, options.minPerNamespace ?? 2);
+  const allowedEffects = options.effects ? new Set(options.effects) : void 0;
+  const allowedSources = options.sourceIds ? new Set(options.sourceIds) : void 0;
+  const allEntries = flattenSources(sources, digestsByTool).filter((entry) => {
+    if (allowedEffects && !allowedEffects.has(entry.capability.effect)) return false;
+    if (allowedSources && !allowedSources.has(entry.sourceId)) return false;
+    return true;
+  });
+  if (allEntries.length === 0) {
+    return { query, totalIndexed: 0, matchedNamespaces: [], tools: [], estimatedTokens: 0 };
+  }
+  const queryTokens = [...new Set(tokenizeForSearch(query))];
+  const k1 = 1.5;
+  const b = 0.75;
+  const docs = allEntries.map((entry) => {
+    const tf = /* @__PURE__ */ new Map();
+    const addWeighted = (text, weight) => {
+      for (const token of tokenizeForSearch(text)) {
+        tf.set(token, (tf.get(token) ?? 0) + weight);
+      }
+    };
+    addWeighted(entry.capability.key, 2.5);
+    addWeighted(entry.sourceId, 2);
+    addWeighted(entry.sourceLabel, 2);
+    if (entry.sourceDescription) addWeighted(entry.sourceDescription, 1);
+    addWeighted(entry.capability.description, 1.2);
+    for (const p of entry.capability.requiredParams) addWeighted(p, 1);
+    let length = 0;
+    for (const v of tf.values()) length += v;
+    return { entry, tf, length: Math.max(1, length) };
+  });
+  const N = docs.length;
+  const avgdl = docs.reduce((sum, d) => sum + d.length, 0) / N;
+  const df = /* @__PURE__ */ new Map();
+  for (const doc of docs) {
+    for (const term of doc.tf.keys()) {
+      df.set(term, (df.get(term) ?? 0) + 1);
+    }
+  }
+  const scored = docs.map((doc) => {
+    let score = 0;
+    for (const term of queryTokens) {
+      const freq = doc.tf.get(term) ?? 0;
+      if (freq === 0) continue;
+      const nq = df.get(term) ?? 0;
+      const idf = Math.log(1 + (N - nq + 0.5) / (nq + 0.5));
+      score += idf * (freq * (k1 + 1) / (freq + k1 * (1 - b + b * (doc.length / avgdl))));
+    }
+    return { entry: doc.entry, score };
+  });
+  const byNs = /* @__PURE__ */ new Map();
+  for (const item of scored) {
+    const list = byNs.get(item.entry.sourceId) ?? [];
+    list.push(item);
+    byNs.set(item.entry.sourceId, list);
+  }
+  for (const list of byNs.values()) {
+    list.sort((a, b2) => b2.score - a.score || a.entry.capability.key.localeCompare(b2.entry.capability.key));
+  }
+  const nsRanks = [...byNs.entries()].map(([sourceId, items]) => {
+    const top3 = items.slice(0, 3);
+    const maxScore = top3[0]?.score ?? 0;
+    const meanTop3 = top3.reduce((sum, x) => sum + x.score, 0) / Math.max(1, top3.length);
+    const nsScore = maxScore * 0.7 + meanTop3 * 0.3;
+    return { sourceId, score: nsScore, items };
+  }).filter((ns) => queryTokens.length === 0 ? true : ns.score > 0).sort((a, b2) => b2.score - a.score || a.sourceId.localeCompare(b2.sourceId));
+  const activeNamespaces = (nsRanks.length > 0 ? nsRanks : [...byNs.entries()].map(([sourceId, items]) => ({ sourceId, score: 0, items }))).slice(
+    0,
+    maxNamespaces
+  );
+  const selected = [];
+  const chosenKeys = /* @__PURE__ */ new Set();
+  const nsSelectedCount = /* @__PURE__ */ new Map();
+  const pushTool = (item, stage) => {
+    const id = `${item.entry.sourceId}::${item.entry.capability.key}`;
+    if (chosenKeys.has(id) || selected.length >= topK) return false;
+    chosenKeys.add(id);
+    nsSelectedCount.set(item.entry.sourceId, (nsSelectedCount.get(item.entry.sourceId) ?? 0) + 1);
+    selected.push({
+      sourceId: item.entry.sourceId,
+      sourceLabel: item.entry.sourceLabel,
+      key: item.entry.capability.key,
+      effect: item.entry.capability.effect,
+      readOnlySafe: item.entry.capability.readOnlySafe,
+      description: item.entry.capability.description,
+      requiredParams: item.entry.capability.requiredParams,
+      ...item.entry.definitionDigest ? { definitionDigest: item.entry.definitionDigest } : {},
+      score: Math.round(item.score * 1e3) / 1e3,
+      stage
+    });
+    return true;
+  };
+  const quotaPerNs = Math.min(minPerNamespace, Math.max(1, Math.floor(topK / Math.max(1, activeNamespaces.length))));
+  for (let round = 0; round < quotaPerNs && selected.length < topK; round++) {
+    for (const ns of activeNamespaces) {
+      const candidate = ns.items[round];
+      if (!candidate) continue;
+      if (queryTokens.length > 0 && candidate.score <= 0) continue;
+      pushTool(candidate, "namespace_quota");
+    }
+  }
+  const globalOrder = [...scored].sort(
+    (a, b2) => b2.score - a.score || a.entry.capability.key.localeCompare(b2.entry.capability.key)
+  );
+  for (const item of globalOrder) {
+    if (selected.length >= topK) break;
+    if (queryTokens.length > 0 && item.score <= 0 && selected.length > 0) break;
+    pushTool(item, "global_bm25");
+  }
+  const estimatedTokens = Math.ceil(
+    selected.reduce(
+      (chars, t) => chars + t.sourceId.length + t.key.length + t.description.length + t.requiredParams.join(",").length + 48,
+      0
+    ) / 4
+  );
+  return {
+    query,
+    totalIndexed: allEntries.length,
+    matchedNamespaces: activeNamespaces.map((ns) => ({
+      sourceId: ns.sourceId,
+      score: Math.round(ns.score * 1e3) / 1e3,
+      selected: nsSelectedCount.get(ns.sourceId) ?? 0
+    })),
+    tools: selected,
+    estimatedTokens
+  };
+}
+
 // packages/workflow-ontology/src/mcp-server.ts
 var SERVER_INFO = {
   name: "workflow-ontology",
@@ -1154,6 +1328,36 @@ var MCP_TOOLS = [
       idempotentHint: false,
       openWorldHint: false
     }
+  },
+  {
+    name: "ontology_search_tools",
+    description: "Two-stage namespace-aware BM25 search across registered workspace capabilities. Reserves fair per-namespace quotas so large MCP servers never starve smaller specialist servers, returning a token-budgeted Top-K set.",
+    inputSchema: {
+      type: "object",
+      required: ["query"],
+      properties: {
+        query: { type: "string", description: "Natural-language task or capability query (English or Chinese)." },
+        topK: { type: "number", minimum: 1, maximum: 100, description: "Max tools to return (default 24)." },
+        maxNamespaces: { type: "number", minimum: 1, maximum: 20, description: "Max namespaces granted fair floor quota (default 6)." },
+        minPerNamespace: { type: "number", minimum: 1, maximum: 10, description: "Guaranteed floor slots per matched namespace (default 2)." },
+        effects: {
+          type: "array",
+          items: { type: "string", enum: ["read", "lowWrite", "proposeHighWrite"] },
+          description: "Optional filter by risk tier."
+        },
+        sourceIds: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional filter by source IDs."
+        }
+      }
+    },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false
+    }
   }
 ];
 function toRawSourceMap(raw) {
@@ -1379,6 +1583,18 @@ var WorkflowOntologyMcpServer = class {
         const snap = await this.store.snapshot();
         const compiled = await compileWorkflowFromSnapshot(snap, args);
         return ok(compiled, !compiled.ok);
+      }
+      case "ontology_search_tools": {
+        const query = typeof args.query === "string" ? args.query : "";
+        const snap = await this.store.snapshot();
+        const result = retrieveRelevantTools(snap.sources, query, {
+          ...typeof args.topK === "number" ? { topK: args.topK } : {},
+          ...typeof args.maxNamespaces === "number" ? { maxNamespaces: args.maxNamespaces } : {},
+          ...typeof args.minPerNamespace === "number" ? { minPerNamespace: args.minPerNamespace } : {},
+          ...Array.isArray(args.effects) ? { effects: args.effects } : {},
+          ...Array.isArray(args.sourceIds) ? { sourceIds: args.sourceIds.filter((s) => typeof s === "string") } : {}
+        });
+        return ok({ workspaceId: this.store.workspaceId, snapshotDigest: snap.digest, ...result });
       }
       case "ontology_record_feedback": {
         const rawEvents = Array.isArray(args.events) ? args.events : [];

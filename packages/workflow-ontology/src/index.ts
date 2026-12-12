@@ -34,3 +34,31 @@ export {
   type PersistenceAdapter,
   type SerializedOntologyState,
 } from "./store";
+export {
+  evaluateMcpCallGovernance,
+  isDestructiveTool,
+  toolDefinitionDigest,
+  type ApprovedCallReceipt,
+  type AutoGateVerdict,
+  type McpCallGovernanceDecision,
+  type McpCallGovernanceInput,
+  type McpGovernanceReason,
+  type McpProvenance,
+  type ProgressiveTrustRecord,
+} from "./governance";
+export {
+  retrieveRelevantTools,
+  tokenizeForSearch,
+  type IndexedToolEntry,
+  type RetrievalOptions,
+  type RetrievalResult,
+  type RetrievedTool,
+} from "./retrieval";
+export {
+  computeDeltaEvents,
+  type DeltaEvent,
+  type DeltaPollInput,
+  type DeltaPollItem,
+  type DeltaPollOutput,
+  type DeltaWatermark,
+} from "./delta-poller";
