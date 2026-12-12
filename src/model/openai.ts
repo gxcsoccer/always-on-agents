@@ -9,7 +9,7 @@ export interface ToolDefinition {
   name: string;
   description: string;
   parameters: Record<string, unknown>;
-  strict: true;
+  strict: boolean;
 }
 
 /** What every request asks for besides its instructions, input and tools; also kept with a step's trace. */

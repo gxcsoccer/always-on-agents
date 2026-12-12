@@ -23,6 +23,13 @@ export type WorkflowWords = {
   schedule?: string | null;
   timeZone?: string | null;
   tools?: string[] | null;
+  mcpTools?: string[] | null;
+  mcpPoll?: {
+    serverId: string;
+    toolName: string;
+    intervalMinutes?: number | null;
+    argsJson?: string | null;
+  } | null;
   stopWhen?: string | null;
   language?: "en" | "zh-CN" | null;
 };

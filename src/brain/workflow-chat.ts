@@ -210,6 +210,9 @@ export class WorkflowChat {
       "CREATE TABLE IF NOT EXISTS workflow_chat_previews(ref TEXT PRIMARY KEY, hash TEXT NOT NULL, workflow TEXT NOT NULL, place TEXT NOT NULL, source INTEGER NOT NULL, request TEXT UNIQUE NOT NULL, draft TEXT NOT NULL, body TEXT NOT NULL, expires INTEGER NOT NULL, closed INTEGER NOT NULL DEFAULT 0)",
     );
   }
+  sourceOf(event?: InboxRow): ChatSource | undefined {
+    return this.source(event);
+  }
   private source(event?: InboxRow): ChatSource | undefined {
     if (
       !event ||

@@ -41,7 +41,7 @@ import { standingOfMark } from "./revisions";
 import { itemState } from "./reminder-confirm";
 import { type BrainStore, type InboxRow, type Row, type RunRow, discussionOf } from "./store";
 import { reviewEnabled } from "../connectors/github-review-access";
-import { FEISHU_REVIEW_GUIDANCE, RESOLVE_REVIEW_TARGETS, REQUEST_TIMER_PROMPT, LIST_REPO_WATCHES, WORKFLOW_TOOL, WORKFLOW_ONTOLOGY_TOOL, READ_HISTORY, READ_SIDE_CHAT, REPLY_SCOPE_SET, TOOLS, type ToolCall, describeTool, executeTool, workTools } from "./tools";
+import { FEISHU_REVIEW_GUIDANCE, RESOLVE_REVIEW_TARGETS, REQUEST_TIMER_PROMPT, LIST_REPO_WATCHES, WORKFLOW_TOOL, WORKFLOW_ONTOLOGY_TOOL, ONTOLOGY_MCP_SEARCH_TOOL, READ_HISTORY, READ_SIDE_CHAT, REPLY_SCOPE_SET, TOOLS, type ToolCall, describeTool, executeTool, workTools } from "./tools";
 import { workflowOntologyActive } from "../env";
 
 // (How many times a run may ask the model is the tenant's limit: see ../limits.)
@@ -2037,7 +2037,7 @@ export class Runner {
     const workflow = (this.#b.env.TEAM_WORKFLOWS === "shadow" || this.#b.env.TEAM_WORKFLOWS === "dispatch") &&
       acting?.connector === "feishu" && !acting.delegated && this.#b.requests.basis(runId).length === 1 &&
       (this.soleAsker(runId) === acting.person || resumedWorkflow)
-      ? [workflowOntologyActive(this.#b.env) ? WORKFLOW_ONTOLOGY_TOOL : WORKFLOW_TOOL] : [];
+      ? (workflowOntologyActive(this.#b.env) ? [WORKFLOW_ONTOLOGY_TOOL, ONTOLOGY_MCP_SEARCH_TOOL] : [WORKFLOW_TOOL]) : [];
     const prompt = acting?.connector === "feishu" && !acting.delegated ? [REQUEST_TIMER_PROMPT] : [];
     const own = [...TOOLS, ...prompt, ...workflow, ...review, ...(readsHistory(this.#s.scope(), this.#sessionKeyOf(runId)) ? [READ_HISTORY] : []), ...side, ...scoping, ...watching, ...handing];
     // (What a hand-over may name as to follow it: what the run may do in the person's name itself.)
@@ -2073,6 +2073,7 @@ export class Runner {
     // where an earlier read stopped, or with other words. Who may have it is decided where it is
     // carried out (see RunTools: this chat, recording on, one person's own run).
     if (name === "read_side_chat") return true;
+    if (name === "ontology_search_mcp_tools") return workflowOntologyActive(this.#b.env);
     // A tool that acts only as the person who asked, with their own authorisation (see ConnectorTool.asAsker), whatever
     // the run has read: of the person the run acts for, or what was named to follow the piece of work whose result it brings.
     const acting = this.actingFor(runId);

@@ -27,6 +27,7 @@ export interface ToolHost {
   memoryWrite(path: string, content: string): unknown;
   memoryDelete(path: string): unknown;
   workflow?(call: string, words: WorkflowWords): Promise<unknown>;
+  searchMcpTools?(query: string, topK?: number, effects?: string[]): Promise<unknown>;
   setTimer(callId: string, delaySeconds: number, note: string, repeatEverySeconds: number | null, stopAfterReminding?: boolean, reads?: string[], acts?: { action: "request_reviewers"; repo: string }[], probe?: TimerProbe): unknown;
   listTimers(): unknown;
   cancelTimer(id: string): unknown;
@@ -139,12 +140,26 @@ export const WORKFLOW_TOOL = tool("team_workflow",
     timeZone:nullable("string"), tools:{type:["array","null"],items:{type:"string"},description:"Declared GitHub tool keys. Use only capabilities requested by the person."},
     stopWhen:nullable("string"), language:{type:["string","null"],enum:["en","zh-CN",null]} });
 
+export const ONTOLOGY_MCP_SEARCH_TOOL = tool(
+  "ontology_search_mcp_tools",
+  "Search registered external MCP tools (e.g. Sentry, Linear, Jira, Slack, Notion) by natural-language intent using namespace-aware BM25 retrieval. Always call this first when a user asks to monitor, sync, or automate external third-party systems so you get exact `serverId/toolName` references, risk tiers, and schemas. Read-only.",
+  {
+    query: { type: "string", description: "Natural-language intent or keywords (Chinese or English) describing the external tools needed." },
+    topK: { ...nullable("integer"), description: "Maximum tools to return (1-20). Null defaults to 8." },
+    effects: {
+      type: ["array", "null"],
+      items: { type: "string", enum: ["read", "lowWrite", "proposeHighWrite"] },
+      description: "Optional risk-tier filter (e.g. [\"read\"] to locate polling tools). Null searches all tiers.",
+    },
+  },
+);
+
 export const WORKFLOW_ONTOLOGY_TOOL = tool("team_workflow",
-  "Manage persistent team workflows in this conversation. Create, edit, takeover and resume produce a plain-language preview sent by the host (no cards or jargon). Finish that turn without sending another message. If the person does not name a repository in a linked group chat, pass repository: null so the host resolves the chat's verified linked repository and CODEOWNERS automatically. Put deterministic conditions like non-draft or base branch into `filters` (0-token pre-filtering). Use playbook \"custom\" for custom instructions outside the 4 bundled templates. For a reply to a preview call answer: the host reads the person's actual message. Never supply their decision, identity, grants, quota or destination. If the person asks for an unsupported workflow capability (such as automated PR inline line-by-line review comments or an unavailable channel/action), keep existing workflows unchanged and reply warmly in plain language: clearly state what is not supported yet and why, offer the closest supported alternatives (e.g. posting a general PR comment via github_comment plus a group summary, or keeping read-only group reports; mention personal GitHub authorization if writes are needed), and ask which option they prefer.",
+  "Manage persistent team workflows in this conversation (both GitHub and registered external MCP tools). Create, edit, takeover and resume produce a plain-language preview sent by the host (no cards or jargon). Finish that turn without sending another message. For external third-party systems (Sentry, Linear, etc.), call ontology_search_mcp_tools first, then pass exact \"serverId/toolName\" refs in `mcpTools` (and optional read-only `mcpPoll` for periodic delta polling, with `repository: null`, `events: null`, `playbook: \"custom\"`). For GitHub workflows where the person does not name a repository in a linked group chat, pass repository: null so the host resolves the chat's verified linked repository and CODEOWNERS automatically. Put deterministic conditions like non-draft or base branch into `filters` (0-token pre-filtering). Use playbook \"custom\" for custom instructions outside the 4 bundled templates. For a reply to a preview, a pending external MCP write approval, or a progressive-trust waiver command (like \"允许免批 serverId/toolName\"), call operation \"answer\": the host reads the person's actual message. Never supply their decision, identity, grants, quota or destination. If the person asks for an unsupported workflow capability (such as automated PR inline line-by-line review comments or an unavailable channel/action), keep existing workflows unchanged and reply warmly in plain language: clearly state what is not supported yet and why, offer the closest supported alternatives (e.g. posting a general PR comment via github_comment plus a group summary, or keeping read-only group reports; mention personal GitHub authorization if writes are needed), and ask which option they prefer.",
   { operation: {type:"string",enum:workflowOps}, workflowName: nullable("string"),
     playbook: {type:["string","null"],enum:["prReview","ciFollowUp","issueTriage","releaseNotes","custom",null]},
     repository: nullable("string"), markdown: {...nullable("string"), description:"Exact requested instructions. Null keeps the bundled or existing instructions."},
-    events:{type:["array","null"],items:{type:"string"},description:"Declared event keys, e.g. watch.pr, watch.pr.review, watch.issue, ci.check_run. Null keeps current triggers; [] explicitly removes them."},
+    events:{type:["array","null"],items:{type:"string"},description:"Declared GitHub event keys, e.g. watch.pr, watch.pr.review, watch.issue, ci.check_run. Null keeps current triggers or omits them for external MCP workflows; [] explicitly removes them."},
     filters:{
       type:["array","null"],
       description:"Optional 0-token structural routing filters evaluated before waking the model. Supported fields: draft (boolean, eq/neq), baseRef (string, eq/neq/in), action (string, eq/neq/in), conclusion (string, eq/neq/in). Null keeps existing filters; [] clears them.",
@@ -160,7 +175,25 @@ export const WORKFLOW_ONTOLOGY_TOOL = tool("team_workflow",
       },
     },
     schedule:{...nullable("string"),description:"Five-field cron, e.g. 0 9 * * 1-5. Empty string removes a schedule, null keeps it."},
-    timeZone:nullable("string"), tools:{type:["array","null"],items:{type:"string"},description:"Declared GitHub tool keys. Supported: github_read (read PRs/issues/files), github_comment (general PR/issue comment, not inline line comments), labels.add/labels.remove, assignees.add/assignees.remove, review.approve/review.request_changes/pull.merge/issue.state (require per-action approval). Pass null or [\"github_read\"] when only reading is needed."},
+    timeZone:nullable("string"), tools:{type:["array","null"],items:{type:"string"},description:"Declared GitHub tool keys. Supported: github_read (read PRs/issues/files), github_comment (general PR/issue comment, not inline line comments), labels.add/labels.remove, assignees.add/assignees.remove, review.approve/review.request_changes/pull.merge/issue.state (require per-action approval). Pass null for external MCP workflows or when only reading is needed."},
+    mcpTools:{type:["array","null"],items:{type:"string"},description:"External MCP tool refs discovered via ontology_search_mcp_tools, formatted as \"serverId/toolName\" (e.g. [\"sentry/list_alerts\", \"linear/create_issue\"]). Pass null for GitHub-only workflows."},
+    mcpPoll:{
+      description:"Optional read-only external MCP delta-polling trigger. Pass null for GitHub-only workflows or non-polling workflows.",
+      anyOf:[
+        {type:"null"},
+        {
+          type:"object",
+          additionalProperties:false,
+          required:["serverId","toolName","intervalMinutes","argsJson"],
+          properties:{
+            serverId:{type:"string",description:"Registered external MCP server ID from ontology_search_mcp_tools."},
+            toolName:{type:"string",description:"Read-only tool name on that server."},
+            intervalMinutes:{...nullable("integer"),description:"Polling interval in minutes (1-1440). Null defaults to 5."},
+            argsJson:{...nullable("string"),description:"Optional JSON object string of fixed read arguments, or null."},
+          },
+        },
+      ],
+    },
     stopWhen:nullable("string"), language:{type:["string","null"],enum:["en","zh-CN",null]} });
 /** A connector's tool, as the model is told about it. */
 export function describeTool(name: string, description: string, properties: Record<string, unknown>): ToolDefinition {
@@ -384,11 +417,22 @@ function route(host: ToolHost, call: ToolCall, a: Record<string, any>): unknown 
       return host.memoryWrite(text(a.path, "path", 200), text(a.content, "content", 64_000, true));
     case "memory_delete":
       return host.memoryDelete(text(a.path, "path", 200));
+    case "ontology_search_mcp_tools": {
+      if (!host.searchMcpTools) throw Error("external MCP tool search is unavailable");
+      const query = text(a.query, "query", 400);
+      const topK = a.topK == null ? undefined : integer(a.topK, "topK");
+      if (topK !== undefined && (topK < 1 || topK > 20)) throw Error("topK must be between 1 and 20, or null");
+      if (a.effects != null && (!Array.isArray(a.effects) || a.effects.some((e: unknown) => typeof e !== "string"))) {
+        throw Error("effects must be an array of effect tier strings, or null");
+      }
+      return host.searchMcpTools(query, topK, a.effects ?? undefined);
+    }
     case "team_workflow":
       if (!host.workflow || !workflowOps.includes(a.operation) ||
           ["workflowName","playbook","repository","markdown","schedule","timeZone","stopWhen","language"].some(k => a[k] != null && typeof a[k] !== "string") ||
-          ["events","tools"].some(k => a[k] != null && (!Array.isArray(a[k]) || !a[k].every((v: unknown) => typeof v === "string"))) ||
-          (a.filters != null && !Array.isArray(a.filters)))
+          ["events","tools","mcpTools"].some(k => a[k] != null && (!Array.isArray(a[k]) || !a[k].every((v: unknown) => typeof v === "string"))) ||
+          (a.filters != null && !Array.isArray(a.filters)) ||
+          (a.mcpPoll != null && (typeof a.mcpPoll !== "object" || Array.isArray(a.mcpPoll) || typeof a.mcpPoll.serverId !== "string" || typeof a.mcpPoll.toolName !== "string" || (a.mcpPoll.intervalMinutes != null && !Number.isInteger(a.mcpPoll.intervalMinutes)) || (a.mcpPoll.argsJson != null && typeof a.mcpPoll.argsJson !== "string"))))
         throw Error("invalid or unavailable workflow operation");
       return host.workflow(call.call_id, { ...a, name: a.workflowName } as WorkflowWords);
     case "set_timer":
