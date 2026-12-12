@@ -37,7 +37,7 @@ import { type WorkEnd, workIs } from "./work";
 import { connector, connectorForTool, isOn, type ConnectorTool, type Waiting, isSettled, isWaiting } from "../connectors";
 import type { ReminderGrant, WriteTuple } from "../connectors/types";
 
-import type { Env } from "../env";
+import { workflowOntologyActive, type Env } from "../env";
 import { pinnedReview, type Worker } from "../workers/types";
 import { chainLevels, scopeName, type Target } from "../events";
 import { type History, readsHistory } from "./history";
@@ -1569,6 +1569,34 @@ export class RunTools {
         return { ok: true, deleted: existed };
       },
 
+      searchMcpTools: async (query, topK, effects) => {
+        if (!workflowOntologyActive(this.#b.env)) throw Error("external MCP tool search requires WORKFLOW_ONTOLOGY=active");
+        const tenant = this.#s.scope().tenant;
+        const result = await registry(this.#b.env).searchExternalMcpTools(tenant, query, {
+          topK: topK ?? 8,
+          ...(effects?.length ? { effects: effects as ("read" | "lowWrite" | "proposeHighWrite")[] } : {}),
+        });
+        return {
+          query: result.query,
+          totalIndexed: result.totalIndexed,
+          estimatedTokens: result.estimatedTokens,
+          matchedNamespaces: result.matchedNamespaces,
+          tools: result.tools.map((hit) => {
+            const serverId = hit.sourceId.replace(/^mcp:/, "");
+            return {
+              ref: `${serverId}/${hit.key}`,
+              serverId,
+              toolName: hit.key,
+              effect: hit.effect,
+              readOnlySafe: hit.readOnlySafe,
+              description: hit.description,
+              requiredParams: hit.requiredParams,
+              definitionDigest: hit.definitionDigest,
+              score: Number(hit.score.toFixed(3)),
+            };
+          }),
+        };
+      },
       workflow: async (call, words) => {
         const carried = this.#b.requests.continuationOf(run.id);
         const asker = this.#b.actingFor(run.id), basis = this.#b.requests.basis(run.id);

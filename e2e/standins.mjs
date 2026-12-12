@@ -58,6 +58,8 @@ export async function standins() {
     /** What the App itself is sent and asks for, and what each installation accepted of it (by id; none: all of it). */
     app: { events: [...ALL_EVENTS], permissions: { ...ALL_PERMISSIONS } },
     accepted: new Map(),
+    /** Optional per-host handlers for simulated external Streamable HTTP MCP servers (e.g. mcp.sentry.e2e). */
+    mcpHandlers: new Map(),
   };
   const gitRoot = mkdtempSync(join(tmpdir(), "aoa-e2e-git-"));
   const raw = (req) => new Promise((done) => { const parts = []; req.on("data", (c) => parts.push(c)); req.on("end", () => done(Buffer.concat(parts))); });
@@ -116,6 +118,18 @@ export async function standins() {
     const bytes = await raw(req);
     const raw_ = bytes.toString();
     const bearer = String(req.headers.authorization ?? "").replace(/^Bearer /, "");
+    if (host && state.mcpHandlers.has(host)) {
+      const handler = state.mcpHandlers.get(host);
+      try {
+        const result = await handler({ req, url, raw: raw_, body: raw_ ? JSON.parse(raw_) : null, headers: req.headers });
+        if (result && typeof result === "object" && "status" in result && "body" in result) {
+          return json(res, result.body, result.status);
+        }
+        return json(res, result ?? { jsonrpc: "2.0", id: null, result: {} });
+      } catch (err) {
+        return json(res, { jsonrpc: "2.0", id: null, error: { code: -32000, message: String(err?.message ?? err) } }, 500);
+      }
+    }
     // CI's Rystic discussion acceptance supplies a fixed model reply and no provider key.
     if (!host && url.pathname === "/fixture/responses" && bearer === "fixture-model") {
       const { input } = JSON.parse(raw_);
@@ -474,6 +488,10 @@ export async function standins() {
       const code = `code_${randomBytes(6).toString("hex")}`;
       state.codes.set(code, { account, challenge: authorize.searchParams.get("code_challenge"), redirect: authorize.searchParams.get("redirect_uri") });
       return code;
+    },
+    /** Registers a simulated Streamable HTTP MCP JSON-RPC handler for an e2e host (e.g. `mcp.sentry.e2e`). */
+    mcpServer(host, handler) {
+      state.mcpHandlers.set(host, handler);
     },
     stop: () => (server.close(), rmSync(gitRoot, { recursive: true, force: true })),
   };

@@ -15,7 +15,7 @@ export { FeishuLink } from "../src/connectors/feishu-link";
 export { Outbound } from "../src/workers/sandbox/outbound";
 export { DirectoryBackupGateway, TaskSandbox } from "../src/workers/sandbox/task";
 
-const STOOD_IN = new Set(["open.feishu.cn", "github.com", "api.github.com"]);
+const STOOD_IN = new Set(["open.feishu.cn", "github.com", "api.github.com", "mcp.sentry.e2e", "mcp.linear.e2e", "mcp.mega.e2e"]);
 const real = globalThis.fetch;
 globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
   const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);

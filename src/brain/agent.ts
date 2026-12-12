@@ -48,7 +48,7 @@ import { WORK_PAGE_SIZE, workOrder } from "../web/work-list";
 import { recordWorkSpan, listWorks, workTitle, workRow, workDetail, decisionFor } from "../web/works";
 import { groupConversation } from "./group-conversation";
 import type { GroupReportAccess } from "../group-report-access";
-import { teamWorkflowsEnabled, type Env } from "../env";
+import { teamWorkflowsEnabled, workflowOntologyActive, workflowOntologyEnabled, type Env } from "../env";
 import { type InboundEvent, type Principal, privateSessionKey, scopeName, isPrivateSession, type Target, type WorkerEventKind } from "../events";
 import { messageText, respond } from "../model/openai";
 import { standsInChat } from "../connectors/feishu-docs";
@@ -88,6 +88,7 @@ import { workflowPage, stopWorkflow, type ProvenWorkflowPlace, type StopInput } 
 import { grantImpact, legacyWorkflowIndex, pauseGrantDependents, restoreAccountTimers } from "./workflow-grant-impact";
 import type { GrantImpact, RevokedGrant } from "../workflow-types";
 import { WorkflowChat } from "./workflow-chat";
+import { McpWorkflowRunner } from "../ontology/mcp-workflow-runner";
 import { BudgetControl } from "./budget-control";
 import { RunTools, unheard } from "./run-tools";
 import { type PlatformStanding, basisHolds, basisHoldsNow, basisOf, collectBases, missingBaseline, pinsOf, resolveBasis } from "./basis";
@@ -139,6 +140,7 @@ export class BrainAgent extends DurableObject<Env> {
   /** Repositories this chat watches: what was opened there, said here (RFC #201). */
   readonly #watch: Watch;
   readonly #workflows: WorkflowChat;
+  readonly #mcpWorkflows: McpWorkflowRunner;
   readonly #ci: CiFollowup;
   readonly #ciPush: CiPush;
   readonly #operations: GitHubOperations;
@@ -241,6 +243,30 @@ export class BrainAgent extends DurableObject<Env> {
         this.#outbox.enqueue(idem, session.id, session.run_id, text, undefined, undefined, { target: e.reply_to });
       },
     });
+    this.#mcpWorkflows = new McpWorkflowRunner(this.env, this.#store, {
+      source: (e) => this.#workflows.sourceOf(e),
+      enqueue: (key, source, text) => {
+        const session = this.#store.rows<{ id: string }>(
+          "SELECT id FROM sessions WHERE session_key=? ORDER BY rowid DESC LIMIT 1",
+          source.session,
+        )[0];
+        if (!session) throw Error("Missing workflow session");
+        const normalized = settled(source.scope, source.session, JSON.parse(source.target));
+        this.#outbox.enqueue(key, session.id, null, text, undefined, undefined, {
+          target: normalized ? JSON.stringify(normalized) : source.target,
+          authored: true,
+        });
+      },
+      send: (idem, e, text) => {
+        const session = this.#store.rows<{ id: string; run_id: string | null }>(
+          "SELECT s.id,i.run_id FROM sessions s JOIN inbox i ON i.session_key=s.session_key WHERE i.id=?",
+          e.id,
+        )[0];
+        if (!session || !e.reply_to) throw Error("Missing workflow conversation");
+        this.#outbox.enqueue(idem, session.id, session.run_id, text, undefined, undefined, { target: e.reply_to });
+      },
+      wake: (at) => this.#wakeBy(at),
+    });
     this.#runner = new Runner(this.#store, {
       control: new BudgetControl(this.#store, {
         env: this.env, stands: e => this.#revisions.stillStands(e), watches: async e => [...await this.#watch.controls(e), ...await this.#workflows.stopTargets(e)],
@@ -284,7 +310,22 @@ export class BrainAgent extends DurableObject<Env> {
     });
     this.#tools = new RunTools(this.#store, {
       timerIndexChanged: () => this.#listed(),
-      workflow: (event, call, words) => this.#workflows.use(event, call, words),
+      workflow: async (event, call, words) => {
+        if (words.operation === "list" && workflowOntologyActive(this.env)) {
+          const base = (await this.#workflows.use(event, call, words)) as Record<string, unknown>;
+          const source = this.#workflows.sourceOf(event);
+          const mcpList = source ? this.#mcpWorkflows.listForPlace(source.actor.place) : [];
+          if (mcpList.length > 0) {
+            const existing = Array.isArray(base.workflows) ? base.workflows : [];
+            return { ...base, workflows: [...existing, ...mcpList] };
+          }
+          return base;
+        }
+        if (this.#mcpWorkflows.handles(event, words)) {
+          return this.#mcpWorkflows.use(event, call, words);
+        }
+        return this.#workflows.use(event, call, words);
+      },
       // Read each time: not the value at construction.
       get env() {
         return brain.env;
@@ -405,7 +446,7 @@ export class BrainAgent extends DurableObject<Env> {
         return prepared.kind === "waiting" ? { waits: (prepared.waiting as { subject: string }).subject } : { goes: true };
       },
     });
-    this.#parts = [this.#workflows.runtime, this.#timers, this.#requests, this.#outbox, this.#tasks, this.#marks, this.#side, this.#watch, this.#ci, this.#operationChat, this.#operations, this.#operationRunner];
+    this.#parts = [this.#workflows.runtime, this.#mcpWorkflows, this.#timers, this.#requests, this.#outbox, this.#tasks, this.#marks, this.#side, this.#watch, this.#ci, this.#operationChat, this.#operations, this.#operationRunner];
     migrate(ctx.storage);
     const scope = ctx.id.name?.split(":");
     if (scope && (scope[1] === "user" || scope[1] === "chat") && directoryPilot(env,scope[0]))
@@ -1304,7 +1345,10 @@ export class BrainAgent extends DurableObject<Env> {
       }
       if (this.env.TEAM_WORKFLOWS === "dispatch") {
         await this.#workflows.runtime.due(Date.now());
+        await this.#mcpWorkflows.due(Date.now());
         await this.#outbox.flush();
+      } else if (!workflowOntologyActive(this.env)) {
+        await this.#mcpWorkflows.due(Date.now());
       }
       // And any whose removal is due again, also when no run was made.
       await this.#marks.clear(Date.now());
@@ -2406,6 +2450,7 @@ export class BrainAgent extends DurableObject<Env> {
                     "SELECT binding, key AS day, value FROM workflow_marks WHERE kind='usage' ORDER BY key DESC LIMIT 6",
                   )
                 : [],
+              ...(workflowOntologyEnabled(this.env) ? { mcp: this.#mcpWorkflows.inspect() } : {}),
             },
           }
         : {}),
@@ -2457,6 +2502,13 @@ export class BrainAgent extends DurableObject<Env> {
       audit: this.#store.rows("SELECT at, actor, action, detail FROM audit ORDER BY id DESC LIMIT 20"),
       waits: this.#requests.waits(),
     };
+  }
+
+  async tickMcpWorkflows(forceAll = true) {
+    const result = await this.#mcpWorkflows.due(Date.now(), forceAll);
+    await this.#outbox.flush();
+    await this.#rearm();
+    return { ...result, mcp: this.#mcpWorkflows.inspect() };
   }
 
   async readMemory(path: string): Promise<string | null> {

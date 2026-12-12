@@ -407,6 +407,12 @@ async function admin(request: Request, env: Env, path: string[], url: URL): Prom
   if (path[0] === "scopes" && path[1]) {
     const brain = env.BRAIN.getByName(decodeURIComponent(path[1]));
     if (path.length === 2 && method === "GET") return json(await brain.inspect());
+    if (path[2] === "mcp-workflows" && path[3] === "tick" && path.length === 4 && method === "POST") {
+      if (!workflowOntologyEnabled(env)) return json({ error: "workflow ontology is disabled" }, 404);
+      const payload = (await body().catch(() => ({}))) as { forceAll?: unknown };
+      const forceAll = payload.forceAll !== false;
+      return json(await brain.tickMcpWorkflows(forceAll));
+    }
     if (path[2] === "memory" && method === "GET") return json({ content: await brain.readMemory(url.searchParams.get("path") ?? "") });
     // Timers by name, also ones long ended: what each is for, before an operator lets go of anything of theirs.
     if (path[2] === "timers" && path.length === 3 && method === "GET") {

@@ -18,6 +18,7 @@ import { setterWatch } from "./rystic-setter-watch.mjs";
 import { mentionLocations } from "./rystic-mentions.mjs";
 import { triageWithRystic } from "./rystic-triage.mjs";
 import { workflowOntologyMvp } from "./workflow-ontology-mvp.mjs";
+import { phase2McpWorkflow } from "./phase2-mcp-workflow.mjs";
 import { groupRestrictedFollowup } from "./group-restricted-followup.mjs";
 import { APP_WEBHOOK_SECRET, ORG, PERSON_API, standins } from "./standins.mjs";
 
@@ -812,6 +813,17 @@ const scenarios = {
     customWorker: true,
     async run(_base, stood) {
       return workflowOntologyMvp({ stood, start, feishu, local, vars, mark, sleep });
+    },
+  },
+  // Phase 2 Step 2A: Live-model verification for External MCP Workflow Runner (P2-E1..P2-E5).
+  "phase2-mcp-workflow": {
+    needs: [],
+    stood: true,
+    app: true,
+    sandbox: false,
+    customWorker: true,
+    async run(_base, stood) {
+      return phase2McpWorkflow({ stood, start, feishu, local, vars, sleep });
     },
   },
   // Real-model verification for group-chat restricted-reply follow-ups, cross-member isolation, and clean approval cards.
