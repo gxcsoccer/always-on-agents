@@ -105,7 +105,8 @@ export interface GatewayHostDeps {
 const TOKEN_PREFIX = "aoa_mcp_v1.";
 const MAX_BUNDLE_TTL_MS = 60 * 60 * 1000;
 const DEFAULT_TIMEOUT_MS = 20_000;
-const DEFAULT_MAX_RESPONSE_BYTES = 256 * 1024;
+const DEFAULT_MAX_RESPONSE_BYTES = 512 * 1024;
+const MCP_PROTOCOL_VERSION = "2025-03-26";
 
 function toBase64Url(bytes: Uint8Array): string {
   let bin = "";
@@ -198,39 +199,123 @@ export async function verifyExecutionBundle(
   return { ok: true, bundle };
 }
 
+type ParsedRpcEnvelope = {
+  id?: string | number | null;
+  result?: unknown;
+  error?: { code?: number; message?: string };
+};
+
 /**
- * Invokes an upstream Streamable HTTP MCP JSON-RPC endpoint with SSRF & redirect protection.
- * Secrets are injected solely inside this helper and never echoed in return values.
+ * Extracts a JSON-RPC 2.0 response envelope from an SSE (`text/event-stream`) buffer.
+ * Ignores server-initiated notifications (`method` without matching `id`) and returns
+ * the matching response (`id === expectedId`) or the first object carrying `result`/`error`.
  */
-export async function callUpstreamMcp(
-  server: ExternalMcpServerInternal,
-  method: string,
-  params: Record<string, unknown>,
-  options: { fetchFn?: typeof fetch; timeoutMs?: number; maxResponseBytes?: number } = {},
-): Promise<UpstreamMcpCallResult | UpstreamMcpCallError> {
-  const urlCheck = validateMcpEndpointUrl(server.endpointUrl);
-  if (!urlCheck.ok) {
-    return { ok: false, code: "INVALID_ENDPOINT", message: urlCheck.error };
+export function parseSseJsonRpcResponse(
+  raw: string,
+  expectedId: string | number = 1,
+): ParsedRpcEnvelope | undefined {
+  let fallback: ParsedRpcEnvelope | undefined;
+  const blocks = raw.split(/\r?\n\r?\n/);
+  for (const block of blocks) {
+    if (!block.trim()) continue;
+    const dataLines: string[] = [];
+    for (const line of block.split(/\r?\n/)) {
+      if (line.startsWith("data:")) {
+        dataLines.push(line.slice(5).replace(/^ /, ""));
+      }
+    }
+    if (dataLines.length === 0) continue;
+    const payload = dataLines.join("\n").trim();
+    if (!payload || payload === "[DONE]") continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(payload);
+    } catch {
+      continue;
+    }
+    const candidates = Array.isArray(parsed) ? parsed : [parsed];
+    for (const item of candidates) {
+      if (!item || typeof item !== "object") continue;
+      const env = item as ParsedRpcEnvelope;
+      if (!("result" in env) && !("error" in env)) continue;
+      if (env.id === expectedId) return env;
+      if (!fallback) fallback = env;
+    }
   }
-  const fetchImpl = options.fetchFn ?? fetch;
-  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  const maxBytes = options.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
+  return fallback;
+}
+
+async function readBoundedText(
+  res: Response,
+  maxBytes: number,
+  isSse: boolean,
+  expectedId: number,
+): Promise<{ ok: true; text: string; parsed?: ParsedRpcEnvelope } | { ok: false; code: string; message: string }> {
+  if (!res.body) {
+    const text = await res.text();
+    if (text.length > maxBytes) {
+      return { ok: false, code: "UPSTREAM_RESPONSE_TOO_LARGE", message: `upstream MCP response exceeded ${maxBytes} bytes` };
+    }
+    return { ok: true, text };
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let totalBytes = 0;
+  let text = "";
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        return {
+          ok: false,
+          code: "UPSTREAM_RESPONSE_TOO_LARGE",
+          message: `upstream MCP response exceeded ${maxBytes} bytes`,
+        };
+      }
+      text += decoder.decode(value, { stream: true });
+      if (isSse && (text.includes("\n\n") || text.includes("\r\n\r\n"))) {
+        const early = parseSseJsonRpcResponse(text, expectedId);
+        if (early && early.id === expectedId) {
+          await reader.cancel().catch(() => undefined);
+          return { ok: true, text, parsed: early };
+        }
+      }
+    }
+    text += decoder.decode();
+    return { ok: true, text };
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+async function postUpstreamRpcOnce(
+  url: string,
+  baseHeaders: Record<string, string>,
+  sessionId: string | undefined,
+  bodyObj: Record<string, unknown>,
+  expectedId: number,
+  fetchImpl: typeof fetch,
+  timeoutMs: number,
+  maxBytes: number,
+): Promise<
+  | { ok: true; result: unknown; sessionId?: string }
+  | { ok: false; code: string; message: string; status?: number; sessionHint?: boolean }
+> {
   const headers: Record<string, string> = {
-    "content-type": "application/json",
-    accept: "application/json",
+    ...baseHeaders,
+    ...(sessionId ? { "mcp-session-id": sessionId } : {}),
   };
-  if (server.authHeaderName && server.authSecret) {
-    headers[server.authHeaderName] = server.authSecret;
-  }
-  const started = Date.now();
   let res: Response;
   try {
-    res = await fetchImpl(urlCheck.url, {
+    res = await fetchImpl(url, {
       method: "POST",
       headers,
       // Workers runtime requires `manual`; any 3xx redirect fails closed to block SSRF redirect hops.
       redirect: "manual",
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      body: JSON.stringify(bodyObj),
       signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (err) {
@@ -248,36 +333,146 @@ export async function callUpstreamMcp(
       status: res.status,
     };
   }
+  const returnedSessionId = res.headers.get("mcp-session-id") ?? undefined;
+  if (res.status === 202 || res.status === 204) {
+    return { ok: true, result: {}, sessionId: returnedSessionId };
+  }
+  const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
+  const isSse = contentType.includes("text/event-stream");
+  const read = await readBoundedText(res, maxBytes, isSse, expectedId);
   if (!res.ok) {
+    const errText = read.ok ? read.text.slice(0, 300) : "";
+    const sessionHint =
+      (res.status === 400 || res.status === 404) &&
+      /session|initializ/i.test(errText);
     return {
       ok: false,
       code: `UPSTREAM_HTTP_${res.status}`,
       message: `upstream MCP server returned HTTP ${res.status}`,
       status: res.status,
+      sessionHint,
     };
   }
-  const text = await res.text();
-  if (text.length > maxBytes) {
-    return {
-      ok: false,
-      code: "UPSTREAM_RESPONSE_TOO_LARGE",
-      message: `upstream MCP response exceeded ${maxBytes} bytes`,
-    };
+  if (!read.ok) return read;
+
+  let parsed: ParsedRpcEnvelope | undefined = read.parsed;
+  if (!parsed) {
+    const trimmed = read.text.trimStart();
+    if (isSse || trimmed.startsWith("event:") || trimmed.startsWith("data:")) {
+      parsed = parseSseJsonRpcResponse(read.text, expectedId);
+    } else {
+      try {
+        parsed = JSON.parse(read.text) as ParsedRpcEnvelope;
+      } catch {
+        parsed = undefined;
+      }
+    }
   }
-  let parsed: { result?: unknown; error?: { code?: number; message?: string } };
-  try {
-    parsed = JSON.parse(text) as { result?: unknown; error?: { code?: number; message?: string } };
-  } catch {
-    return { ok: false, code: "UPSTREAM_INVALID_JSON", message: "upstream MCP response is not valid JSON" };
+  if (!parsed || typeof parsed !== "object") {
+    return { ok: false, code: "UPSTREAM_INVALID_JSON", message: "upstream MCP response is not valid JSON or SSE JSON-RPC" };
   }
   if (parsed.error) {
+    const msg = parsed.error.message ?? "upstream MCP JSON-RPC error";
     return {
       ok: false,
       code: "UPSTREAM_RPC_ERROR",
-      message: parsed.error.message ?? "upstream MCP JSON-RPC error",
+      message: msg,
+      sessionHint: /session|initializ/i.test(msg),
     };
   }
-  return { ok: true, result: parsed.result, latencyMs: Date.now() - started };
+  return { ok: true, result: parsed.result, sessionId: returnedSessionId };
+}
+
+/**
+ * Invokes an upstream Streamable HTTP MCP JSON-RPC endpoint with SSRF & redirect protection.
+ * Supports both `application/json` and `text/event-stream` responses per MCP Streamable HTTP,
+ * plus automatic `initialize` / `mcp-session-id` negotiation for stateful servers.
+ * Secrets are injected solely inside this helper and never echoed in return values.
+ */
+export async function callUpstreamMcp(
+  server: ExternalMcpServerInternal,
+  method: string,
+  params: Record<string, unknown>,
+  options: { fetchFn?: typeof fetch; timeoutMs?: number; maxResponseBytes?: number } = {},
+): Promise<UpstreamMcpCallResult | UpstreamMcpCallError> {
+  const urlCheck = validateMcpEndpointUrl(server.endpointUrl);
+  if (!urlCheck.ok) {
+    return { ok: false, code: "INVALID_ENDPOINT", message: urlCheck.error };
+  }
+  const fetchImpl = options.fetchFn ?? fetch;
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const maxBytes = options.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
+  const headers: Record<string, string> = {
+    "content-type": "application/json",
+    accept: "application/json, text/event-stream",
+    "mcp-protocol-version": MCP_PROTOCOL_VERSION,
+  };
+  if (server.authHeaderName && server.authSecret) {
+    headers[server.authHeaderName] = server.authSecret;
+  }
+  const started = Date.now();
+  const first = await postUpstreamRpcOnce(
+    urlCheck.url,
+    headers,
+    undefined,
+    { jsonrpc: "2.0", id: 1, method, params },
+    1,
+    fetchImpl,
+    timeoutMs,
+    maxBytes,
+  );
+  if (first.ok) {
+    return { ok: true, result: first.result, latencyMs: Date.now() - started };
+  }
+  if (first.sessionHint && method !== "initialize") {
+    const initRes = await postUpstreamRpcOnce(
+      urlCheck.url,
+      headers,
+      undefined,
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: MCP_PROTOCOL_VERSION,
+          capabilities: {},
+          clientInfo: { name: "aoa-scoped-mcp-gateway", version: "0.1.0" },
+        },
+      },
+      1,
+      fetchImpl,
+      timeoutMs,
+      maxBytes,
+    );
+    if (initRes.ok) {
+      // Best-effort initialized notification before retrying the requested method with the session ID.
+      await postUpstreamRpcOnce(
+        urlCheck.url,
+        headers,
+        initRes.sessionId,
+        { jsonrpc: "2.0", method: "notifications/initialized", params: {} },
+        0,
+        fetchImpl,
+        Math.min(timeoutMs, 5_000),
+        maxBytes,
+      ).catch(() => undefined);
+      const retry = await postUpstreamRpcOnce(
+        urlCheck.url,
+        headers,
+        initRes.sessionId,
+        { jsonrpc: "2.0", id: 2, method, params },
+        2,
+        fetchImpl,
+        timeoutMs,
+        maxBytes,
+      );
+      if (retry.ok) {
+        return { ok: true, result: retry.result, latencyMs: Date.now() - started };
+      }
+      return { ok: false, code: retry.code, message: retry.message, ...(retry.status ? { status: retry.status } : {}) };
+    }
+  }
+  return { ok: false, code: first.code, message: first.message, ...(first.status ? { status: first.status } : {}) };
 }
 
 /**
