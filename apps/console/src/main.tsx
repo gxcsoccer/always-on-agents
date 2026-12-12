@@ -42,6 +42,7 @@ import {
   type RunPanel,
 } from "./run-status";
 import { GitHubSettings, MyAuthorizations } from "./ChannelAccess";
+import { ExternalTools } from "./ExternalTools";
 import { LinkedWorkPolling, Workflows } from "./Workflows";
 import { workflowPageTitle } from "./workflow-display";
 import { Members } from "./Members";
@@ -464,6 +465,7 @@ export function App() {
   const settingsHome = route?.page === "settings";
   const channelSettings = route?.page === "channel-settings";
   const githubSettings = route?.page === "github";
+  const toolsSettings = route?.page === "tools";
   const authorizations = route?.page === "authorizations";
   const accountSettings = route?.page === "account-settings";
   useEffect(() => {
@@ -480,6 +482,7 @@ export function App() {
     settingsHome ||
     channelSettings ||
     githubSettings ||
+    toolsSettings ||
     authorizations ||
     accountSettings
   );
@@ -707,7 +710,7 @@ export function App() {
   const channelMissing = channelSettings && (!validChannel || configuration.status === 403 || configuration.status === 404 ||
     (!configuration.error && !!configuration.data && !managedChannel));
   const channelReady = Boolean(channelSettings && managedChannel && managedChannel.id === route?.id && configuration.data);
-  const pageHasHeading = Boolean(directoryIndex || channelMissing || channelReady || workflowsPage || githubSettings || authorizations || settingsHome || accountSettings || (membersPage && canManage) || (worksPage && (workId || workList.headline)));
+  const pageHasHeading = Boolean(directoryIndex || channelMissing || channelReady || workflowsPage || githubSettings || toolsSettings || authorizations || settingsHome || accountSettings || (membersPage && canManage) || (worksPage && (workId || workList.headline)));
   const directoryHeadline = searchTerm
     ? "查找会话 · " + searchTerm
     : directoryChannel === "github"
@@ -740,7 +743,9 @@ export function App() {
           : area === "settings"
             ? channelSettings ? "设置 · " + (managedChannel?.id === route?.id ? managedChannel?.display_name ?? "渠道" : "渠道") : githubSettings
               ? "设置 · GitHub"
-              : authorizations
+              : toolsSettings
+                ? "设置 · 外部工具"
+                : authorizations
                 ? "设置 · 我的授权"
                 : accountSettings
                   ? "设置 · 账号"
@@ -925,6 +930,20 @@ export function App() {
               navigate={navigate}
               params={params}
             />
+          ) : agent && toolsSettings ? (
+            <FormPage
+              headline="外部工具"
+              summary={`为 ${agent.name} 接入外部 MCP 工具；接入前可先测试连接并核对每个工具的风险分级。`}
+              contentClassName="workspace-settings-page"
+            >
+              <ExternalTools
+                key={viewer.email + "/" + agent.id}
+                agent={agent.id}
+                name={agent.name}
+                canManage={canManage}
+                onExpired={refreshIdentity}
+              />
+            </FormPage>
           ) : agent && authorizations ? (
             <MyAuthorizations
               configuredChannels={channelNames}
@@ -955,6 +974,15 @@ export function App() {
                     action={
                       <Button variant="quiet" onClick={() => navigate("/a/" + agent.id + "/settings/github")}>
                         能用什么<Glyph inline icon={IconChevronRight} />
+                      </Button>
+                    }
+                  />
+                  <PanelRow
+                    title="外部工具"
+                    description="接入并管理外部 MCP 工具与风险分级"
+                    action={
+                      <Button variant="quiet" onClick={() => navigate("/a/" + agent.id + "/settings/tools")}>
+                        {canManage ? "管理外部工具" : "查看外部工具"}<Glyph inline icon={IconChevronRight} />
                       </Button>
                     }
                   />

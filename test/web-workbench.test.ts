@@ -300,6 +300,7 @@ it("serves the current shell on a bookmarked route even when the browser validat
     "/a/web-claim/workflows/" + "a".repeat(64),
     "/a/web-claim/settings",
     "/a/web-claim/settings/github",
+    "/a/web-claim/settings/tools",
     "/a/web-claim/settings/authorizations",
     "/a/web-claim/settings/authorizations/" + "a".repeat(32),
     "/a/web-claim/settings/account",

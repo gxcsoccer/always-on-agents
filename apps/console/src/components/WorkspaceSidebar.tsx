@@ -17,6 +17,7 @@ import {
   IconUsers,
   IconUser,
   IconMessages,
+  IconWorld,
 } from "../ui/icons";
 import { Glyph, Sidebar, SidebarRow } from "../ui";
 import { WorkbenchIcon } from "./WorkbenchIcon";
@@ -278,6 +279,13 @@ export function WorkspaceSidebar({
               compact={compact}
               current={path === base + "/settings/github"}
               onClick={() => navigate(base + "/settings/github")}
+            />
+            <SidebarRow
+              label="外部工具"
+              icon={IconWorld}
+              compact={compact}
+              current={path === base + "/settings/tools"}
+              onClick={() => navigate(base + "/settings/tools")}
             />
             {managedChannel && <SidebarRow label={managedChannel.display_name} icon={IconMessages} compact={compact}
               current={path === base + "/settings/channels/" + managedChannel.id}

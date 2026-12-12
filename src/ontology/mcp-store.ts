@@ -113,6 +113,52 @@ const FORBIDDEN_AUTH_HEADERS = new Set([
 ]);
 const VALID_HEADER_NAME = /^[A-Za-z][A-Za-z0-9-]{0,63}$/;
 
+export function validateMcpAuthHeaderName(raw: string): { ok: true; headerName: string } | { ok: false; error: string } {
+  const h = String(raw ?? "").trim();
+  if (!VALID_HEADER_NAME.test(h) || FORBIDDEN_AUTH_HEADERS.has(h.toLowerCase())) {
+    return { ok: false, error: `invalid or disallowed authHeaderName: ${h}` };
+  }
+  return { ok: true, headerName: h };
+}
+
+export async function buildExternalMcpManifest(
+  id: string,
+  label: string,
+  description: string | undefined,
+  rawTools: RawToolDescriptor[],
+): Promise<{ payload: StoredManifestPayload; manifestDigest: string }> {
+  const sourceId = `mcp:${id}`;
+  const projectedSource = projectAssetSource({
+    id: sourceId,
+    kind: "mcp",
+    label,
+    ...(description ? { description } : {}),
+    tools: rawTools,
+  });
+  const capByKey = new Map(projectedSource.capabilities.map((c) => [c.key, c]));
+  const storedTools: StoredMcpTool[] = [];
+  for (const raw of rawTools) {
+    const projected = capByKey.get(raw.name);
+    if (!projected) continue;
+    const definitionDigest = await toolDefinitionDigest(raw);
+    storedTools.push({
+      raw,
+      projected,
+      definitionDigest,
+      destructive: isDestructiveTool(raw),
+    });
+  }
+  storedTools.sort((a, b) => a.raw.name.localeCompare(b.raw.name));
+  const manifestDigest = await toolDefinitionDigest({
+    name: `manifest:${sourceId}`,
+    description: storedTools.map((t) => `${t.raw.name}:${t.definitionDigest}`).join("|"),
+  });
+  return {
+    payload: { projectedSource, storedTools },
+    manifestDigest,
+  };
+}
+
 /**
  * Validates that an external MCP server URL is a safe public HTTPS endpoint.
  * Rejects non-HTTPS schemes, embedded credentials, single-label hostnames,
@@ -247,36 +293,7 @@ export class ExternalMcpStore {
     description: string | undefined,
     rawTools: RawToolDescriptor[],
   ): Promise<{ payload: StoredManifestPayload; manifestDigest: string }> {
-    const sourceId = `mcp:${id}`;
-    const projectedSource = projectAssetSource({
-      id: sourceId,
-      kind: "mcp",
-      label,
-      ...(description ? { description } : {}),
-      tools: rawTools,
-    });
-    const capByKey = new Map(projectedSource.capabilities.map((c) => [c.key, c]));
-    const storedTools: StoredMcpTool[] = [];
-    for (const raw of rawTools) {
-      const projected = capByKey.get(raw.name);
-      if (!projected) continue;
-      const definitionDigest = await toolDefinitionDigest(raw);
-      storedTools.push({
-        raw,
-        projected,
-        definitionDigest,
-        destructive: isDestructiveTool(raw),
-      });
-    }
-    storedTools.sort((a, b) => a.raw.name.localeCompare(b.raw.name));
-    const manifestDigest = await toolDefinitionDigest({
-      name: `manifest:${sourceId}`,
-      description: storedTools.map((t) => `${t.raw.name}:${t.definitionDigest}`).join("|"),
-    });
-    return {
-      payload: { projectedSource, storedTools },
-      manifestDigest,
-    };
+    return buildExternalMcpManifest(id, label, description, rawTools);
   }
 
   private trustMapForServer(tenant: string, serverId: string): Map<string, ProgressiveTrustRecord> {
@@ -366,23 +383,22 @@ export class ExternalMcpStore {
     const urlCheck = validateMcpEndpointUrl(input.endpointUrl);
     if (!urlCheck.ok) return { error: urlCheck.error };
 
-    const provenance: McpProvenance = input.provenance ?? "third_party";
+    const existing = this.sql
+      .exec<ServerRow>("SELECT * FROM external_mcp_servers WHERE tenant=? AND id=?", tenant, id)
+      .toArray()[0];
+
+    const provenance: McpProvenance =
+      input.provenance ?? (existing?.provenance as McpProvenance | undefined) ?? "third_party";
     if (!VALID_PROVENANCE.has(provenance)) {
       return { error: "provenance must be one of official, org_approved, third_party" };
     }
 
     let authHeaderName: string | null = null;
     if (input.authHeaderName !== undefined && input.authHeaderName !== null && input.authHeaderName !== "") {
-      const h = String(input.authHeaderName).trim();
-      if (!VALID_HEADER_NAME.test(h) || FORBIDDEN_AUTH_HEADERS.has(h.toLowerCase())) {
-        return { error: `invalid or disallowed authHeaderName: ${h}` };
-      }
-      authHeaderName = h;
+      const check = validateMcpAuthHeaderName(input.authHeaderName);
+      if (!check.ok) return { error: check.error };
+      authHeaderName = check.headerName;
     }
-
-    const existing = this.sql
-      .exec<ServerRow>("SELECT * FROM external_mcp_servers WHERE tenant=? AND id=?", tenant, id)
-      .toArray()[0];
 
     const label = (input.label ?? existing?.label ?? id).trim().slice(0, 120) || id;
     const description =

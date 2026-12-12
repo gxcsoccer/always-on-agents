@@ -116,6 +116,7 @@ export function WorkspaceSearch({ agent, viewer, rooms, works, open, change, rea
     ? [
         { id: base + "/settings", title: "工作台设置", detail: "设置", icon: IconSettings },
         { id: base + "/settings/github", title: "GitHub 渠道设置", detail: "设置", icon: IconBrandGithub },
+        { id: base + "/settings/tools", title: "外部工具设置", detail: "设置", icon: IconWorld },
         ...(canManageAgent(agent)
           ? agent.chat_channels
               .filter(channel => channel.linking === "oauth")
