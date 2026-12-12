@@ -8,7 +8,9 @@ describe("回到工作", () => {
   it("retains the workspace address across settings tabs and a reload", () => {
     const first = settingsOrigin(origin, settings, "viewer", null);
     const next = settingsOrigin(settings, settings + "/github?tab=members", "viewer", first);
+    const tools = settingsOrigin(settings + "/github", settings + "/tools", "viewer", next);
     expect(returnToWork(structuredClone(next), "viewer", "acme")).toBe(origin);
+    expect(returnToWork(structuredClone(tools), "viewer", "acme")).toBe(origin);
   });
   it.each([
     "/a/acme/works/fca7f579-f439-454d-bf70-9e6b300e1840?view=bench",

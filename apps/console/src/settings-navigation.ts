@@ -20,7 +20,7 @@ function workspaceAgent(address: string) {
 
 export function settingsAgent(address: string) {
   const route = matchConsoleRoute(address.split("?")[0]);
-  if (route && ["settings", "github", "account-settings", "members", "authorizations"].includes(route.page)) {
+  if (route && ["settings", "github", "tools", "account-settings", "members", "authorizations"].includes(route.page)) {
     return route.agent;
   }
 }
