@@ -27,6 +27,45 @@ describe("Portable cross-harness Workflow Ontology package (@aoa/workflow-ontolo
     expect(await portableDigest(payload)).toBe(await workersDigest(payload));
   });
 
+  it("pins canonical SHA-256 golden vectors so stored connector and workflow digests cannot silently drift", async () => {
+    // Independent SHA-256 vectors over canonical sorted JSON (UTF-8):
+    // changing snapshot() or digest() in packages/workflow-ontology/src/digest.ts would invalidate
+    // live connector bundle digests and persisted workflow IR digests across deployments.
+    expect(await portableDigest({})).toBe("44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a");
+    expect(await portableDigest([])).toBe("4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945");
+
+    const nestedDigest = "9287217a525c65692c9a2c6dd4254f4251cc315a89dab8fc6e7190f8502903c0";
+    expect(await portableDigest({ b: [1, 2, { z: true, a: "x", n: null }], a: "hello" })).toBe(nestedDigest);
+    expect(await portableDigest({ a: "hello", b: [1, 2, { n: null, a: "x", z: true }] })).toBe(nestedDigest);
+
+    expect(await portableDigest({ zh: "中文", emoji: "🚀" })).toBe(
+      "43a46159e034da10948f1e1eb341d28138683fa43e4a997335d8e1e433d57806",
+    );
+
+    expect(
+      await portableIrDigest({
+        tools: ["github_read"],
+        stopWhen: "after review",
+        repository: "example/repo",
+        playbook: "custom",
+        markdown: "Review non-draft PRs.",
+        events: ["watch.pr", "watch.pr.state"],
+        schedule: null,
+        timeZone: null,
+        filters: [{ value: false, op: "eq", field: "draft" }],
+        ontologyLinkIds: ["link-1"],
+      }),
+    ).toBe("e7d745656bb61870");
+
+    // Non-JSON inputs must continue to fail loudly instead of silently changing canonical bytes.
+    expect(() => portableSnapshot(undefined)).toThrow(TypeError);
+    expect(() => portableSnapshot(Number.NaN)).toThrow(TypeError);
+    expect(() => portableSnapshot(new Date())).toThrow(TypeError);
+    const cyclic: Record<string, unknown> = {};
+    cyclic.self = cyclic;
+    expect(() => portableSnapshot(cyclic)).toThrow(/cyclic/);
+  });
+
   it("classifies arbitrary heterogeneous MCP/Skill/CLI tools fail-closed with zero vendor hardcoding", async () => {
     // Explicit declarations & destructiveHint win first; readOnlyHint is strictly an opaque tie-breaker
     expect(classifyCapabilityEffect({ name: "custom_op", effect: "lowWrite" }).effect).toBe("lowWrite");
