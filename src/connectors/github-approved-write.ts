@@ -112,7 +112,7 @@ export async function freezeWrite(
   asked: RequestedWrite,
   reviewer?: number,
   phase: "proposal" | "claim" | "before_authorisation" = "proposal",
-): Promise<WriteDecision<GitHubOperation, string>> {
+): Promise<WriteDecision<GitHubOperation, string> & { title?: string }> {
   const base = "/repos/" + repo;
   const repository = await objectAt(get, base);
   if (repository?.id !== repoId || repository.full_name?.toLowerCase() !== repo)
@@ -144,6 +144,10 @@ export async function freezeWrite(
     return { not: "the original target is unavailable or no longer open" };
   if (object === "pull" && item.base?.repo?.id !== repoId)
     return { not: "pull request belongs to another repository" };
+  const title =
+    typeof item.title === "string"
+      ? item.title.replace(/\s+/g, " ").trim().slice(0, 200) || undefined
+      : undefined;
   if (asked.kind === "review") {
     if (
       (phase !== "before_authorisation" && (!Number.isSafeInteger(reviewer) || !reviewer)) ||
@@ -162,9 +166,11 @@ export async function freezeWrite(
         verdict: asked.verdict,
         body: asked.body,
       },
+      ...(title ? { title } : {}),
     };
   }
-  if (asked.kind === "close") return { ok: { kind: "close", object, id: item.id, state: "open" } };
+  if (asked.kind === "close")
+    return { ok: { kind: "close", object, id: item.id, state: "open" }, ...(title ? { title } : {}) };
   if (
     item.draft !== false ||
     item.merged !== false ||
@@ -195,6 +201,7 @@ export async function freezeWrite(
       method: asked.method,
       headRepo: item.head.repo.id,
     },
+    ...(title ? { title } : {}),
   };
 }
 

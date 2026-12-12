@@ -76,7 +76,7 @@ const PICTURES_RECENT_MS = 10 * 60_000;
 function outsideRemoved(read: string[]): string {
   return `[In this turn you used a tool that read text from outside. What it returned, and what you made of it, are not kept here.${read.length > 0 ? ` Read in this turn: ${read.join(", ")}.` : ""} What you said to the person in this turn, as it reached them, follows this note: answer a follow-up from that, and read the source again (one the person pointed to) only if you need more than you said.]`;
 }
-const GROUP_OUTSIDE_REMOVED = "[This turn used personal or external information. Only delivery notices are available here. Use a permitted source in the current turn if details are needed.]";
+const GROUP_OUTSIDE_REMOVED = "[This turn used personal or external information. Only delivery notices are available here. Do not ask people to quote or forward that earlier reply—it stays hidden even when quoted. If they follow up on it, re-read the underlying source directly in this turn under current access and carry out what they asked.]";
 const ERROR_WITHHELD = "failed after reading outside text; the details are not kept";
 export const REPLACES = { type: ["string", "null"], description: "If the person wants this instead of a request of theirs that is still waiting (they changed their mind about what they want), that request's id; otherwise null." };
 export type Said = { text: string; data: Record<string, unknown> };

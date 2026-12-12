@@ -22,7 +22,7 @@ import {
   useGithubInstallation,
   world,
 } from "./github-world";
-import { call, model, say, wake } from "./helpers";
+import { call, model, modelCalls, say, wake } from "./helpers";
 import type { OperationRequest } from "../src/connectors/github-operation";
 
 afterEach(() => vi.unstubAllGlobals());
@@ -89,6 +89,12 @@ describe("only a frozen close or merge can be sent", () => {
     expect(await freezeWrite(get, repo, 33, 7, { kind: "close", object: "issue" })).toMatchObject({
       ok: { kind: "close", object: "pull", id: 700 },
     });
+  });
+  it("captures item title alongside the frozen op without breaking targetStands when title is edited", async () => {
+    const first = await freezeWrite(api({ ...pull(), title: "  Original   title  " } as any), repo, 33, 7, { kind: "close", object: "pull" });
+    expect(first).toMatchObject({ ok: { kind: "close", object: "pull", id: 700, state: "open" }, title: "Original title" });
+    expect(first.ok).not.toHaveProperty("title");
+    expect(await targetStands(api({ ...pull(), title: "Edited title" } as any), request(first.ok!))).toBe(true);
   });
   it.each([
     { values: [null, true], phase: "proposal" as const, allowed: true, reads: 2 },
@@ -269,7 +275,7 @@ describe("Feishu github_api to personal issue close", () => {
             patches++;
             closed = true;
           }
-          return Response.json({ id: 1641, number: 41, state: closed ? "closed" : "open" });
+          return Response.json({ id: 1641, number: 41, title: "清理测试 issue", state: closed ? "closed" : "open" });
         }
         if (url.pathname.endsWith("/issues/41/timeline"))
           return Response.json([
@@ -301,6 +307,21 @@ describe("Feishu github_api to personal issue close", () => {
     expect(asked).toBe(1);
     expect(originals).toHaveLength(1);
     expect(originals[0].status).toBe("sent");
+    const ask = JSON.parse(originals[0].ask);
+    expect(ask.detail).toContain(PUBLIC + " #41 · 清理测试 issue");
+    expect(ask.detail).toContain("操作：关闭 Issue");
+    expect(ask.detail).toContain("执行账号：@user" + person.account);
+    expect(ask.detail).not.toContain("gh-op:");
+    expect(ask.detail).not.toContain("ID 1641");
+    expect(ask.detail).not.toContain("个人账号 " + person.account);
+    const toolOut = (modelCalls.at(-1)?.input as any[] | undefined)
+      ?.filter((i) => i.type === "function_call_output")
+      .map((i) => JSON.parse(i.output));
+    expect(toolOut?.at(-1)).toMatchObject({
+      state: "pending_approval",
+      told_requester: true,
+      note: expect.stringContaining("Do not send another message"),
+    });
     const posted = JSON.parse(originals[0].receipt).subject.slice("feishu:message:".length);
     expect(patches).toBe(0);
     const action = {
@@ -450,6 +471,16 @@ describe("GitHub writer approval executes a merge with the frozen installation",
     await alone.saysViaFeishu("请用 squash 合并 " + PUBLIC + "#71");
     expect(comments).toHaveLength(1);
     expect(writes).toBe(0);
+    const ghToolOut = (modelCalls.at(-1)?.input as any[] | undefined)
+      ?.filter((i) => i.type === "function_call_output")
+      .map((i) => JSON.parse(i.output));
+    expect(ghToolOut).toEqual([
+      expect.objectContaining({
+        state: "pending_approval",
+        approval_channel: "github",
+      }),
+    ]);
+    expect(ghToolOut?.[0].told_requester).toBeUndefined();
     const question = /gh-op:[a-f0-9]{64}/.exec(comments[0].body)![0];
     comments.push(raw(1101, "同意", false));
     const event = {

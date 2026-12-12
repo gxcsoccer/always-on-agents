@@ -3852,7 +3852,8 @@ export function readPaths(repo: string, asked: ReadAsked, as: { person?: boolean
     // each time, one held to issues and one to pull requests. One that names a kind anywhere (outside quotes) is
     // asked once, as it is: GitHub takes two kinds named together as either, so adding one would change what it means.
     const kinds = as.person && !namesKind(asked.query) ? [`is:issue ${query}`, `is:pull-request ${query}`] : [query];
-    return kinds.map((q) => `/search/issues?${new URLSearchParams({ q, advanced_search: "true", per_page: "20" })}`);
+    const perPage = kinds.length > 1 ? "50" : "100";
+    return kinds.map((q) => `/search/issues?${new URLSearchParams({ q, advanced_search: "true", per_page: perPage })}`);
   }
   // (Any read of that repository, as `github_api` asks it: its path was checked to be a read of this repository, RFC #257.)
   if (asked.what === "api") return [asked.path];

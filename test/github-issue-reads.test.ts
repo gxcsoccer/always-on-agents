@@ -7,7 +7,7 @@ import { runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { normalize, normalizeCardAction } from "../src/connectors/feishu";
-import { githubComment, grantHolds, grantName, readCondition } from "../src/connectors/github-grant";
+import { githubComment, grantHolds, grantName, readCondition, readPaths } from "../src/connectors/github-grant";
 import { githubApi, githubRead } from "../src/connectors/github-read";
 import { scopeName } from "../src/events";
 import { call, model, modelCalls, say } from "./helpers";
@@ -1446,6 +1446,52 @@ describe("reading a repository's issues and files (github_read)", () => {
     await alone.says(`${PRIVATE} 再查一下 todo`);
     world.searchRefused = "";
     expect(toolOutputs()[0]).toEqual({ error: expect.stringContaining("could not be asked just now") });
+  });
+
+  it("reads up to 100 matching issues with labels in one page and gracefully trims oversized search results", async () => {
+    expect(readPaths(PUBLIC, { what: "search", query: "is:open is:issue" }, { person: true })).toEqual([
+      expect.stringContaining("per_page=100"),
+    ]);
+    expect(readPaths(PUBLIC, { what: "search", query: "is:open" }, { person: true })).toEqual([
+      expect.stringContaining("per_page=50"),
+      expect.stringContaining("per_page=50"),
+    ]);
+    const ann = await (async (p) => (await authorised(p), p))(someone());
+    world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [ann.account] });
+    const alone = ann.at();
+    const thirtyTwo = Array.from({ length: 32 }, (_, i) => ({
+      number: i + 1,
+      title: `Issue ${i + 1}`,
+      state: "open",
+      labels: i === 0 ? [{ name: "bug" }, { name: "p1" }] : [],
+      html_url: `https://github.com/${PRIVATE}/issues/${i + 1}`,
+      repository_url: `https://api.github.com/repos/${PRIVATE}`,
+      updated_at: "2026-01-01T00:00:00Z",
+    }));
+    world.searchHalf = () => Response.json({ total_count: 32, incomplete_results: false, items: thirtyTwo });
+    model.replies([reads({ repo: PRIVATE, what: "search", query: "is:open is:issue" })], ...done("全部32条"));
+    await alone.says(`总结 ${PRIVATE} 所有未关闭 issue`);
+    expect(toolOutputs()[0]).toMatchObject({ total: 32, complete: true });
+    expect(toolOutputs()[0].items).toHaveLength(32);
+    expect(toolOutputs()[0].items[0].labels).toEqual(["bug", "p1"]);
+    expect(toolOutputs()[0].items[1].labels).toBeUndefined();
+    // Oversized search answer trims trailing items cleanly instead of failing with a hard error.
+    const oversized = Array.from({ length: 80 }, (_, i) => ({
+      number: i + 1,
+      title: `Long title ${i + 1} ${"x".repeat(900)}`,
+      state: "open",
+      html_url: `https://github.com/${PRIVATE}/issues/${i + 1}`,
+      repository_url: `https://api.github.com/repos/${PRIVATE}`,
+      updated_at: "2026-01-01T00:00:00Z",
+    }));
+    world.searchHalf = () => Response.json({ total_count: 80, incomplete_results: false, items: oversized });
+    model.replies([reads({ repo: PRIVATE, what: "search", query: "is:open is:issue" })], ...done("部分"));
+    await alone.says(`看看 ${PRIVATE} 的超长 issue 列表`);
+    expect(toolOutputs()[0].error).toBeUndefined();
+    expect(toolOutputs()[0]).toMatchObject({ complete: false, note: expect.stringContaining("too long") });
+    expect(toolOutputs()[0].items.length).toBeGreaterThan(20);
+    expect(toolOutputs()[0].items.length).toBeLessThan(80);
+    world.searchHalf = undefined;
   });
 
   it("reads nothing for someone who cannot read it, and says the same as of a repository that is not there", async () => {

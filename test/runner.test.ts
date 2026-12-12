@@ -1486,6 +1486,7 @@ describe("the run loop, by itself", () => {
         const input = JSON.stringify(b.asked.at(-1)!.input);
         expect(input).not.toMatch(/private task detail|old group note/);
         expect(input).toContain("delivery notices");
+        expect(input).toMatch(/Do not ask people to quote or forward/);
       }, "chat:oc_1");
     });
 
