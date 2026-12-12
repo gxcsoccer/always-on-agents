@@ -129,11 +129,17 @@ export class FakeTask extends DurableObject {
     return { ok: true };
   }
   // --- the side the outbound proxy talks to; answers are whatever the test configured ---
-  async configure(policy: { pushTokens?: Record<string, string>; pushWithdrawn?: boolean; branch?: string; answerUnheard?: boolean; forgotten?: boolean; repository?: string; verdicts?: { state: string; reason: string }[]; modelCalls?: number; ended?: boolean; running?: boolean; tokenWithdrawnAfter?: number; unlent?: boolean; lendingFails?: boolean; endsWhileLending?: boolean; noPublicToken?: boolean; others?: string[]; pullAnswer?: { status: number; body: unknown } }) {
+  async configure(policy: { pushTokens?: Record<string, string>; pushWithdrawn?: boolean; branch?: string; answerUnheard?: boolean; forgotten?: boolean; repository?: string; verdicts?: { state: string; reason: string }[]; modelCalls?: number; ended?: boolean; running?: boolean; tokenWithdrawnAfter?: number; unlent?: boolean; lendingFails?: boolean; endsWhileLending?: boolean; noPublicToken?: boolean; others?: string[]; pullAnswer?: { status: number; body: unknown }; mcpBundle?: unknown; mcpToken?: string }) {
     this.ctx.storage.kv.put("policy", policy);
   }
   #policy() {
-    return (this.ctx.storage.kv.get("policy") as { repository?: string; verdicts?: { state: string; reason: string }[]; modelCalls?: number; ended?: boolean } | undefined) ?? {};
+    return (this.ctx.storage.kv.get("policy") as { repository?: string; verdicts?: { state: string; reason: string }[]; modelCalls?: number; ended?: boolean; mcpBundle?: unknown; mcpToken?: string } | undefined) ?? {};
+  }
+  async mcpBundleFor(token: string): Promise<string | null> {
+    const policy = this.#policy();
+    if (policy.ended === true || !policy.mcpBundle) return null;
+    if (token !== (policy.mcpToken ?? "good")) return null;
+    return JSON.stringify(policy.mcpBundle);
   }
   async callback(kind: string, token: string, body: unknown) {
     this.#record("callback", { kind, token, body });

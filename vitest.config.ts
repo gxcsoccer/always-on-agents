@@ -23,6 +23,7 @@ const unitTestFiles = [
   "test/markdown-emphasis.test.ts",
   "test/person-link-token-keys.test.ts",
   "test/repos-in.test.ts",
+  "test/sandbox-mcp-bridge.test.ts",
   "test/timer-title.test.ts",
   "test/web-result-lead.test.ts",
   "test/web-sidebar-focus.test.ts",
