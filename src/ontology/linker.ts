@@ -58,16 +58,17 @@ function decodeGithubBase64(b64: string): string {
 const CODEOWNERS_TIMEOUT_MS = 4_000;
 
 /**
- * Reads default-branch CODEOWNERS (trusted_internal) for a verified repository and persists
- * grounded `owns` operational links in the Registry DO. Fails softly on 404/network issues.
+ * Reads default-branch CODEOWNERS (trusted_internal) for a verified repository and returns
+ * grounded `owns` link proposals without persisting them. Callers persist only after preview
+ * creation succeeds so failed drafts never leave orphan links in the Registry DO.
  */
-export async function discoverRepoOwnershipLinks(
+export async function readRepoOwnershipProposals(
   env: Env,
   tenant: string,
   repo: string,
   repoId: number,
   installation?: string,
-): Promise<OntologyLink[]> {
+): Promise<{ proposals: ProposedLinkInput[]; rawMap: Record<string, string> }> {
   const normalizedRepo = repo.toLowerCase();
   const tok = installation ? await githubTokenFor(env, tenant, normalizedRepo, "read", installation, repoId) : undefined;
   const headers: Record<string, string> = {
@@ -106,9 +107,9 @@ export async function discoverRepoOwnershipLinks(
   const foundPath = matched?.path;
   const content = matched?.content;
 
-  if (!content || !foundPath) return [];
+  if (!content || !foundPath) return { proposals: [], rawMap: {} };
   const rules = parseCodeowners(content);
-  if (!rules.length) return [];
+  if (!rules.length) return { proposals: [], rawMap: {} };
 
   const toolCallId = `codeowners:${normalizedRepo}:${foundPath}`;
   const proposals: ProposedLinkInput[] = [];
@@ -133,7 +134,22 @@ export async function discoverRepoOwnershipLinks(
     }
   }
 
-  const rawMap: Record<string, string> = { [toolCallId]: content };
+  return { proposals, rawMap: { [toolCallId]: content } };
+}
+
+/**
+ * Reads default-branch CODEOWNERS (trusted_internal) for a verified repository and persists
+ * grounded `owns` operational links in the Registry DO. Fails softly on 404/network issues.
+ */
+export async function discoverRepoOwnershipLinks(
+  env: Env,
+  tenant: string,
+  repo: string,
+  repoId: number,
+  installation?: string,
+): Promise<OntologyLink[]> {
+  const { proposals, rawMap } = await readRepoOwnershipProposals(env, tenant, repo, repoId, installation);
+  if (!proposals.length) return [];
   const result = await registry(env).upsertOntologyLinks(tenant, proposals, rawMap);
   return result.accepted;
 }

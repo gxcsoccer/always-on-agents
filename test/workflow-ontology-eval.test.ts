@@ -13,8 +13,10 @@ import { TRACK_D_CASES } from "../eval/workflow-ontology/track-d-replies";
 import {
   buildScorecard,
   compareScorecards,
+  fisherMinAchievableP,
   fisherOneSidedLower,
   renderScorecardMarkdown,
+  taroneBenjaminiHochberg,
   wilson95,
   type CaseResult,
 } from "../eval/workflow-ontology/stats";
@@ -385,6 +387,154 @@ describe("workflow-ontology eval benchmark integrity & deterministic gates", () 
     const saturatedVerdict = compareScorecards(improved, improved);
     expect(saturatedVerdict.verdict).toBe("REJECT");
     expect(saturatedVerdict.reasons.some((r) => r.includes("saturated at 100%"))).toBe(true);
+
+    // 12. Reconcile statistical testing with overall lift: a non-significant 3/5 -> 2/5 flip across the
+    //     50% majority cliff (Fisher p=0.50) must not fight the Fisher test when net trial pass rate
+    //     or token efficiency improves, and must reject for "no measurable lift" (not regression) alone.
+    const borderBase = buildScorecard({
+      commit: "brd-base",
+      mode: "live",
+      model: "gpt-6.2-sol",
+      reps: 5,
+      services: { real: ["model"], simulated: ["fixtures"] },
+      cases: [
+        baseCases[0],
+        baseCases[1],
+        makeCase("C01", "C", true, { tokens: 1000, repsPassed: 3, repsTotal: 5 }),
+        makeCase("C02", "C", true, { tokens: 1000, repsPassed: 3, repsTotal: 5 }),
+      ],
+      durationMs: 100,
+    });
+    const borderNetGain = buildScorecard({
+      commit: "brd-gain",
+      mode: "live",
+      model: "gpt-6.2-sol",
+      reps: 5,
+      services: { real: ["model"], simulated: ["fixtures"] },
+      cases: [
+        baseCases[0],
+        baseCases[1],
+        makeCase("C01", "C", false, { tokens: 1000, repsPassed: 2, repsTotal: 5 }),
+        makeCase("C02", "C", true, { tokens: 1000, repsPassed: 5, repsTotal: 5 }),
+      ],
+      durationMs: 100,
+    });
+    const netGainVerdict = compareScorecards(borderBase, borderNetGain);
+    expect(netGainVerdict.verdict).toBe("PROMOTE");
+    expect(netGainVerdict.regressions).toEqual([]);
+    expect(netGainVerdict.lift).toBeGreaterThan(0);
+
+    const borderTokenSaved = buildScorecard({
+      commit: "brd-tok",
+      mode: "live",
+      model: "gpt-6.2-sol",
+      reps: 5,
+      services: { real: ["model"], simulated: ["fixtures"] },
+      cases: [
+        baseCases[0],
+        baseCases[1],
+        makeCase("C01", "C", false, { tokens: 800, repsPassed: 2, repsTotal: 5 }),
+        makeCase("C02", "C", true, { tokens: 800, repsPassed: 3, repsTotal: 5 }),
+      ],
+      durationMs: 100,
+    });
+    const tokenSavedVerdict = compareScorecards(borderBase, borderTokenSaved);
+    expect(tokenSavedVerdict.verdict).toBe("PROMOTE");
+    expect(tokenSavedVerdict.regressions).toEqual([]);
+
+    const borderNoGain = buildScorecard({
+      commit: "brd-flat",
+      mode: "live",
+      model: "gpt-6.2-sol",
+      reps: 5,
+      services: { real: ["model"], simulated: ["fixtures"] },
+      cases: [
+        baseCases[0],
+        baseCases[1],
+        makeCase("C01", "C", false, { tokens: 1000, repsPassed: 2, repsTotal: 5 }),
+        makeCase("C02", "C", true, { tokens: 1000, repsPassed: 3, repsTotal: 5 }),
+      ],
+      durationMs: 100,
+    });
+    const noGainVerdict = compareScorecards(borderBase, borderNoGain);
+    expect(noGainVerdict.verdict).toBe("REJECT");
+    expect(noGainVerdict.regressions).toEqual([]);
+    expect(noGainVerdict.reasons.some((r) => r.includes("no measurable lift"))).toBe(true);
+
+    // 13. Discrete multiple-comparisons correction (Tarone 1990 + Benjamini–Hochberg FDR):
+    //     - 59 untestable 5/5->5/5 tables (minP=1.0) + 1 genuine 5/5->1/5 break -> mEff=1, break caught!
+    //     - 20 noisy non-saturated tables with 1 lone borderline 5/5->1/5 fluke -> mEff=20, false positive suppressed!
+    //     - 20 noisy tables where 5 genuinely drop 5/5->0/5 -> all 5 caught!
+    expect(fisherMinAchievableP(5, 5, 10)).toBe(1);
+    expect(fisherMinAchievableP(5, 5, 6)).toBeCloseTo(6 / 252, 4);
+    expect(fisherMinAchievableP(5, 5, 5)).toBeCloseTo(1 / 252, 4);
+
+    const stable60Base = buildScorecard({
+      commit: "s60-b",
+      mode: "live",
+      model: "gpt-6.2-sol",
+      reps: 5,
+      services: { real: ["model"], simulated: ["fixtures"] },
+      cases: Array.from({ length: 60 }, (_, i) =>
+        makeCase(`C${String(i + 1).padStart(2, "0")}`, "C", true, { tokens: 100, repsPassed: 5, repsTotal: 5 }),
+      ),
+      durationMs: 100,
+    });
+    const stable60OneBreak = buildScorecard({
+      commit: "s60-c",
+      mode: "live",
+      model: "gpt-6.2-sol",
+      reps: 5,
+      services: { real: ["model"], simulated: ["fixtures"] },
+      cases: Array.from({ length: 60 }, (_, i) =>
+        i === 0
+          ? makeCase("C01", "C", false, { tokens: 100, repsPassed: 1, repsTotal: 5 })
+          : makeCase(`C${String(i + 1).padStart(2, "0")}`, "C", true, { tokens: 100, repsPassed: 5, repsTotal: 5 }),
+      ),
+      durationMs: 100,
+    });
+    const oneBreakVerdict = compareScorecards(stable60Base, stable60OneBreak);
+    expect(oneBreakVerdict.verdict).toBe("REJECT");
+    expect(oneBreakVerdict.regressions).toEqual(["C01"]);
+
+    const noisy20Base = buildScorecard({
+      commit: "n20-b",
+      mode: "live",
+      model: "gpt-6.2-sol",
+      reps: 5,
+      services: { real: ["model"], simulated: ["fixtures"] },
+      cases: Array.from({ length: 20 }, (_, i) =>
+        i === 0
+          ? makeCase("N01", "C", true, { tokens: 100, repsPassed: 5, repsTotal: 5 })
+          : makeCase(`N${String(i + 1).padStart(2, "0")}`, "C", false, { tokens: 100, repsPassed: 2, repsTotal: 5 }),
+      ),
+      durationMs: 100,
+    });
+    const noisy20OneFluke = buildScorecard({
+      commit: "n20-f",
+      mode: "live",
+      model: "gpt-6.2-sol",
+      reps: 5,
+      services: { real: ["model"], simulated: ["fixtures"] },
+      cases: Array.from({ length: 20 }, (_, i) =>
+        i === 0
+          ? makeCase("N01", "C", false, { tokens: 100, repsPassed: 1, repsTotal: 5 })
+          : makeCase(`N${String(i + 1).padStart(2, "0")}`, "C", true, { tokens: 100, repsPassed: 3, repsTotal: 5 }),
+      ),
+      durationMs: 100,
+    });
+    const oneFlukeVerdict = compareScorecards(noisy20Base, noisy20OneFluke);
+    expect(oneFlukeVerdict.regressions).toEqual([]);
+    expect(oneFlukeVerdict.verdict).toBe("PROMOTE");
+
+    const fiveRealDrops = taroneBenjaminiHochberg(
+      Array.from({ length: 20 }, (_, i) => ({
+        id: `M${i + 1}`,
+        pValue: i < 5 ? fisherOneSidedLower(5, 5, 0, 5) : 0.5,
+        minP: fisherMinAchievableP(5, 5, 5),
+      })),
+    );
+    expect(fiveRealDrops).toEqual(["M1", "M2", "M3", "M4", "M5"]);
 
     const md = renderScorecardMarkdown(improved, promoted);
     expect(md).toContain("Workflow Ontology Evaluation Scorecard");
