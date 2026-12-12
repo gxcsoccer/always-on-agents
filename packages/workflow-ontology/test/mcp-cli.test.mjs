@@ -87,7 +87,8 @@ test("bin/mcp-server.mjs speaks stdio JSON-RPC (2025-03-26 & 2026-07-28) and per
     c1.notify("notifications/initialized");
 
     const tools = await c1.request(2, "tools/list");
-    assert.equal(tools.result.tools.length, 6);
+    assert.equal(tools.result.tools.length, 7);
+    assert.ok(tools.result.tools.some((t) => t.name === "ontology_search_tools"));
 
     const reg = await c1.request(3, "tools/call", {
       name: "ontology_register_assets",
@@ -105,6 +106,12 @@ test("bin/mcp-server.mjs speaks stdio JSON-RPC (2025-03-26 & 2026-07-28) and per
       },
     });
     assert.equal(reg.result.isError, undefined);
+    const search = await c1.request(4, "tools/call", {
+      name: "ontology_search_tools",
+      arguments: { query: "search docs", topK: 5 },
+    });
+    assert.equal(search.result.isError, undefined);
+    assert.equal(search.result.structuredContent.tools[0].key, "docs_search");
     await c1.close();
 
     // Session 2: Pi stateless 2026-07-28 server/discover reads back persisted snapshot from disk
@@ -189,7 +196,7 @@ test("Pi extension registers workflow-ontology MCP server and /ontology command 
     assert.ok(discover.result.supportedVersions.includes("2026-07-28"));
     assert.equal(discover.result._meta["io.modelcontextprotocol/serverInfo"].name, "workflow-ontology");
     const tools = await client.request(2, "tools/list");
-    assert.equal(tools.result.tools.length, 6);
+    assert.equal(tools.result.tools.length, 7);
     await client.close();
 
     // Verify /ontology command notifications for missing, clean, and stale state files

@@ -9,10 +9,12 @@
  */
 
 import { compileWorkflowFromSnapshot } from "./projector";
+import { retrieveRelevantTools } from "./retrieval";
 import { PortableOntologyStore } from "./store";
 import {
   OPERATIONAL_RELATIONS,
   type AssetSourceInput,
+  type CapabilityEffectTier,
   type LinkStatus,
   type OnlineFeedbackEvent,
   type OntologyObjectInput,
@@ -340,6 +342,37 @@ export const MCP_TOOLS: McpToolDefinition[] = [
       openWorldHint: false,
     },
   },
+  {
+    name: "ontology_search_tools",
+    description:
+      "Two-stage namespace-aware BM25 search across registered workspace capabilities. Reserves fair per-namespace quotas so large MCP servers never starve smaller specialist servers, returning a token-budgeted Top-K set.",
+    inputSchema: {
+      type: "object",
+      required: ["query"],
+      properties: {
+        query: { type: "string", description: "Natural-language task or capability query (English or Chinese)." },
+        topK: { type: "number", minimum: 1, maximum: 100, description: "Max tools to return (default 24)." },
+        maxNamespaces: { type: "number", minimum: 1, maximum: 20, description: "Max namespaces granted fair floor quota (default 6)." },
+        minPerNamespace: { type: "number", minimum: 1, maximum: 10, description: "Guaranteed floor slots per matched namespace (default 2)." },
+        effects: {
+          type: "array",
+          items: { type: "string", enum: ["read", "lowWrite", "proposeHighWrite"] },
+          description: "Optional filter by risk tier.",
+        },
+        sourceIds: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional filter by source IDs.",
+        },
+      },
+    },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+  },
 ];
 
 function toRawSourceMap(raw: unknown): ReadonlyMap<string, string> | undefined {
@@ -580,6 +613,18 @@ export class WorkflowOntologyMcpServer {
         const snap = await this.store.snapshot();
         const compiled = await compileWorkflowFromSnapshot(snap, args as unknown as WorkflowCompileInput);
         return ok(compiled, !compiled.ok);
+      }
+      case "ontology_search_tools": {
+        const query = typeof args.query === "string" ? args.query : "";
+        const snap = await this.store.snapshot();
+        const result = retrieveRelevantTools(snap.sources, query, {
+          ...(typeof args.topK === "number" ? { topK: args.topK } : {}),
+          ...(typeof args.maxNamespaces === "number" ? { maxNamespaces: args.maxNamespaces } : {}),
+          ...(typeof args.minPerNamespace === "number" ? { minPerNamespace: args.minPerNamespace } : {}),
+          ...(Array.isArray(args.effects) ? { effects: args.effects as CapabilityEffectTier[] } : {}),
+          ...(Array.isArray(args.sourceIds) ? { sourceIds: args.sourceIds.filter((s): s is string => typeof s === "string") } : {}),
+        });
+        return ok({ workspaceId: this.store.workspaceId, snapshotDigest: snap.digest, ...result });
       }
       case "ontology_record_feedback": {
         const rawEvents = Array.isArray(args.events) ? (args.events as Partial<OnlineFeedbackEvent>[]) : [];

@@ -13,8 +13,18 @@ import { directoryPilot, worksMode } from "./channel-directory-config";
 import { directoryRoute } from "./channel-directory-route";
 import { stopTimerApi, workflowsApi } from "./workflow-api";
 import { githubReadiness } from "./connectors/github-readiness";
-import { timerStopEnabled, type Env } from "./env";
+import { timerStopEnabled, workflowOntologyEnabled, type Env } from "./env";
 import { registry } from "./registry";
+import type { ExternalMcpServerInternal } from "./ontology/mcp-store";
+import {
+  handleScopedGatewayRpc,
+  introspectRemoteMcpTools,
+  signExecutionBundle,
+  verifyExecutionBundle,
+  type AgentExecutionBundle,
+  type GatewayJsonRpcRequest,
+  type ScopedBundleTool,
+} from "./ontology/mcp-gateway";
 import { parseMemberChange } from "./web/members";
 import { DEFAULT_LIMITS, LEAST, MODEL_CALL_RESERVE, MOST } from "./limits";
 
@@ -123,6 +133,29 @@ export default {
         } catch {
           return apiError(503, "temporarily_unavailable", "Connector information is temporarily unavailable.");
         }
+      }
+      if (path[1] === "mcp" && path[2] === "gateway" && path.length === 3) {
+        if (!workflowOntologyEnabled(env)) return json({ error: "not found" }, 404);
+        if (request.method !== "POST") return json({ error: "use POST" }, 405);
+        const secret = env.GRANTS_KEY || env.ADMIN_KEY || "";
+        const verified = await verifyExecutionBundle(bearer(request), secret);
+        if (!verified.ok) return json({ error: verified.error }, 401);
+        let msg: GatewayJsonRpcRequest;
+        try {
+          msg = (await request.json()) as GatewayJsonRpcRequest;
+        } catch {
+          return json({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }, 400);
+        }
+        const reg = registry(env);
+        const reply = await handleScopedGatewayRpc(msg, verified.bundle, {
+          getServer: async (t, sid) => {
+            const raw = await reg.getExternalMcpServerInternalJson(t, sid);
+            return raw ? (JSON.parse(raw) as ExternalMcpServerInternal) : undefined;
+          },
+          getTrust: (t, sid, tool) => reg.getExternalMcpToolTrust(t, sid, tool),
+          relockTool: (t, sid, tool, reason) => reg.relockExternalMcpTool(t, sid, tool, reason),
+        });
+        return reply === null ? new Response(null, { status: 204 }) : json(reply);
       }
       // Everything else under /v1/<name>/ belongs to the connector of that name.
       const owner = connector(path[1] ?? "");
@@ -259,6 +292,108 @@ async function admin(request: Request, env: Env, path: string[], url: URL): Prom
     const { provider, external_id, user_id } = await body();
     await registry(env).linkIdentity(path[1], String(provider), String(external_id), String(user_id));
     return json({ ok: true });
+  }
+  if (path[0] === "tenants" && path[2] === "mcp-servers") {
+    if (!workflowOntologyEnabled(env)) return json({ error: "workflow ontology is disabled" }, 404);
+    const tenant = path[1];
+    const reg = registry(env);
+    if (path.length === 3 && method === "GET") {
+      return json({ servers: await reg.listExternalMcpServers(tenant) });
+    }
+    if (path.length === 3 && method === "POST") {
+      const payload = await body();
+      let tools = Array.isArray(payload.tools) ? payload.tools : undefined;
+      if (!tools && payload.introspect === true) {
+        const probed = await introspectRemoteMcpTools(String(payload.endpointUrl ?? ""), {
+          ...(typeof payload.authHeaderName === "string" ? { headerName: payload.authHeaderName } : {}),
+          ...(typeof payload.authSecret === "string" ? { secret: payload.authSecret } : {}),
+        });
+        if (!probed.ok) return json({ error: probed.message, code: probed.code }, 400);
+        tools = probed.tools;
+      }
+      const saved = await reg.registerExternalMcpServer(tenant, {
+        id: String(payload.id ?? ""),
+        ...(typeof payload.label === "string" ? { label: payload.label } : {}),
+        ...(typeof payload.description === "string" ? { description: payload.description } : {}),
+        endpointUrl: String(payload.endpointUrl ?? ""),
+        ...(payload.provenance ? { provenance: payload.provenance } : {}),
+        ...(payload.authHeaderName !== undefined ? { authHeaderName: payload.authHeaderName } : {}),
+        ...(payload.authSecret !== undefined ? { authSecret: payload.authSecret } : {}),
+        ...(typeof payload.enabled === "boolean" ? { enabled: payload.enabled } : {}),
+        ...(tools ? { tools } : {}),
+      });
+      return "error" in saved ? json(saved, 400) : json(saved);
+    }
+    if (path.length === 4 && path[3] === "search" && method === "POST") {
+      const payload = await body();
+      const result = await reg.searchExternalMcpTools(tenant, String(payload.query ?? ""), {
+        ...(typeof payload.topK === "number" ? { topK: payload.topK } : {}),
+        ...(typeof payload.maxNamespaces === "number" ? { maxNamespaces: payload.maxNamespaces } : {}),
+        ...(typeof payload.minPerNamespace === "number" ? { minPerNamespace: payload.minPerNamespace } : {}),
+        ...(Array.isArray(payload.effects) ? { effects: payload.effects } : {}),
+        ...(Array.isArray(payload.sourceIds) ? { sourceIds: payload.sourceIds } : {}),
+      });
+      return json(result);
+    }
+    if (path.length === 4 && path[3] === "bundle" && method === "POST") {
+      const payload = await body();
+      const secret = env.GRANTS_KEY || env.ADMIN_KEY || "";
+      const runId = String(payload.runId ?? "").trim();
+      const requested = Array.isArray(payload.tools) ? payload.tools : [];
+      if (!runId || requested.length === 0) {
+        return json({ error: "runId and a non-empty tools list are required" }, 400);
+      }
+      const ttlMs = Math.min(3_600_000, Math.max(10_000, Number(payload.ttlSeconds ?? 900) * 1000));
+      const allowedTools: Record<string, ScopedBundleTool> = {};
+      for (const spec of requested) {
+        const serverId = String(spec?.serverId ?? "").trim().toLowerCase();
+        const toolName = String(spec?.toolName ?? "").trim();
+        const qualifiedName = String(spec?.qualifiedName ?? `${serverId}__${toolName}`).trim();
+        const rawServer = await reg.getExternalMcpServerInternalJson(tenant, serverId);
+        const server = rawServer ? (JSON.parse(rawServer) as ExternalMcpServerInternal) : undefined;
+        const found = server?.enabled ? server.storedTools.find((t) => t.raw.name === toolName) : undefined;
+        if (!found) {
+          return json({ error: `unknown or disabled tool: ${serverId}/${toolName}` }, 400);
+        }
+        allowedTools[qualifiedName] = { serverId, toolName, pinnedDigest: found.definitionDigest };
+      }
+      const now = Date.now();
+      const bundle: AgentExecutionBundle = {
+        v: 1,
+        tenant,
+        runId,
+        ...(typeof payload.workflowId === "string" && payload.workflowId ? { workflowId: payload.workflowId } : {}),
+        allowedTools,
+        issuedAt: now,
+        expiresAt: now + ttlMs,
+      };
+      const token = await signExecutionBundle(bundle, secret);
+      return json({ token, bundle });
+    }
+    if (path.length === 4 && method === "DELETE") {
+      const removed = await reg.deleteExternalMcpServer(tenant, decodeURIComponent(path[3]));
+      return removed ? json({ ok: true }) : json({ error: "not found" }, 404);
+    }
+    if (path.length === 5 && path[4] === "trust" && method === "POST") {
+      const serverId = decodeURIComponent(path[3]);
+      const payload = await body();
+      const action = String(payload.action ?? "");
+      const toolName = String(payload.toolName ?? "");
+      const pinnedDigest = String(payload.pinnedDigest ?? "");
+      if (action === "approve") {
+        const res = await reg.recordExternalMcpToolApproval(tenant, serverId, toolName, pinnedDigest);
+        return res.ok ? json(res) : json(res, 400);
+      }
+      if (action === "waive") {
+        const res = await reg.grantExternalMcpToolWaiver(tenant, serverId, toolName, pinnedDigest);
+        return res.ok ? json(res) : json(res, 400);
+      }
+      if (action === "relock") {
+        await reg.relockExternalMcpTool(tenant, serverId, toolName, String(payload.reason ?? "MANUAL_RELOCK"));
+        return json({ ok: true });
+      }
+      return json({ error: "action must be approve, waive, or relock" }, 400);
+    }
   }
 
   // Which scopes there are: each says so of itself when it wakes (see Registry.noteScope).

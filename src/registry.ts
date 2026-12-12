@@ -13,6 +13,9 @@ import { directoryPilot, directoryPilots } from "./channel-directory-config";
 import { ChannelDirectoryIndex, type DirectoryChange } from "./channel-directory-index";
 import { WorkflowEvents, type WorkflowEffect, type WorkflowFact } from "./workflow-events";
 import { OntologyLinksStore } from "./ontology/links-store";
+import { ExternalMcpStore, type ExternalMcpServerInput } from "./ontology/mcp-store";
+import type { DeltaWatermark } from "../packages/workflow-ontology/src/delta-poller";
+import type { RetrievalOptions } from "../packages/workflow-ontology/src/retrieval";
 import type { LinkStatus, OnlineFeedbackEvent, OperationalRelation, ProposedLinkInput } from "./ontology/types";
 import type { Entry } from "./connectors/declarations";
 /**
@@ -256,6 +259,53 @@ export class Registry extends DurableObject<Env> {
       return { totalObservations: 0, acceptedAsIsCount: 0, overrideOrFailureCount: 0, onlineAcceptRate: 1, staleLinksTriggered: [] };
     }
     return new OntologyLinksStore(this.ctx.storage.sql).recordFeedback(tenant, events);
+  }
+  registerExternalMcpServer(tenant: string, input: Omit<ExternalMcpServerInput, "tools"> & { tools?: any[] }) {
+    if (!workflowOntologyEnabled(this.env)) return Promise.resolve({ error: "workflow ontology is disabled" });
+    return new ExternalMcpStore(this.ctx.storage.sql).registerServer(tenant, input as ExternalMcpServerInput, Date.now());
+  }
+  listExternalMcpServers(tenant: string) {
+    if (!workflowOntologyEnabled(this.env)) return [];
+    return new ExternalMcpStore(this.ctx.storage.sql).listServers(tenant);
+  }
+  getExternalMcpServerInternalJson(tenant: string, id: string): string | null {
+    if (!workflowOntologyEnabled(this.env)) return null;
+    const found = new ExternalMcpStore(this.ctx.storage.sql).getServerInternal(tenant, id);
+    return found ? JSON.stringify(found) : null;
+  }
+  deleteExternalMcpServer(tenant: string, id: string) {
+    if (!workflowOntologyEnabled(this.env)) return false;
+    return new ExternalMcpStore(this.ctx.storage.sql).deleteServer(tenant, id);
+  }
+  searchExternalMcpTools(tenant: string, query: string, options?: RetrievalOptions) {
+    if (!workflowOntologyEnabled(this.env)) {
+      return { query, totalIndexed: 0, matchedNamespaces: [], tools: [], estimatedTokens: 0 };
+    }
+    return new ExternalMcpStore(this.ctx.storage.sql).searchTools(tenant, query, options);
+  }
+  getExternalMcpToolTrust(tenant: string, serverId: string, toolName: string) {
+    if (!workflowOntologyEnabled(this.env)) return undefined;
+    return new ExternalMcpStore(this.ctx.storage.sql).getToolTrust(tenant, serverId, toolName);
+  }
+  recordExternalMcpToolApproval(tenant: string, serverId: string, toolName: string, pinnedDigest: string) {
+    if (!workflowOntologyEnabled(this.env)) return { ok: false as const, error: "workflow ontology is disabled" };
+    return new ExternalMcpStore(this.ctx.storage.sql).recordToolApproval(tenant, serverId, toolName, pinnedDigest, Date.now());
+  }
+  grantExternalMcpToolWaiver(tenant: string, serverId: string, toolName: string, pinnedDigest: string) {
+    if (!workflowOntologyEnabled(this.env)) return { ok: false as const, error: "workflow ontology is disabled" };
+    return new ExternalMcpStore(this.ctx.storage.sql).grantToolWaiver(tenant, serverId, toolName, pinnedDigest, Date.now());
+  }
+  relockExternalMcpTool(tenant: string, serverId: string, toolName: string, reason: string) {
+    if (!workflowOntologyEnabled(this.env)) return;
+    new ExternalMcpStore(this.ctx.storage.sql).relockTool(tenant, serverId, toolName, reason, Date.now());
+  }
+  getExternalMcpDeltaWatermark(tenant: string, pollId: string) {
+    if (!workflowOntologyEnabled(this.env)) return undefined;
+    return new ExternalMcpStore(this.ctx.storage.sql).getWatermark(tenant, pollId);
+  }
+  saveExternalMcpDeltaWatermark(tenant: string, pollId: string, serverId: string, toolName: string, watermark: DeltaWatermark, error?: string | null) {
+    if (!workflowOntologyEnabled(this.env)) return;
+    new ExternalMcpStore(this.ctx.storage.sql).saveWatermark(tenant, pollId, serverId, toolName, watermark, error);
   }
 
   workflowWatchVolume(tenant: string, repository: string, id: number, kinds: string[], windowMs: number) {
