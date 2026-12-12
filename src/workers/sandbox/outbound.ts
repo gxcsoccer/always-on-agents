@@ -40,8 +40,23 @@ const MAX_PULL_REQUEST_BYTES = 64 * 1024;
 const MAX_MCP_REQUEST_BYTES = 256 * 1024;
 /** Fields whose value the provider would fetch. */
 const REMOTE_KEYS = new Set(["image_url", "file_url", "server_url", "url", "file_id", "connector_id", "container"]);
-/** Input items a coding agent produces by itself: its messages, its reasoning, calls to its own tools. */
-const LOCAL_ITEM_TYPES = new Set(["message", "reasoning", "function_call", "function_call_output", "custom_tool_call", "custom_tool_call_output"]);
+/** Input items a coding agent produces by itself: its messages, its reasoning, calls to its own tools, and pi 1.x positional tool/effort updates. */
+const LOCAL_ITEM_TYPES = new Set([
+  "message",
+  "reasoning",
+  "function_call",
+  "function_call_output",
+  "custom_tool_call",
+  "custom_tool_call_output",
+  "additional_tools",
+  "configuration_update",
+  "tool_search_call",
+  "tool_search_output",
+]);
+
+function isLocalTool(tool: unknown): boolean {
+  return tool !== null && typeof tool === "object" && ((tool as { type?: unknown }).type === "function" || (tool as { type?: unknown }).type === "custom");
+}
 
 /** The headers of a request to git's smart-HTTP endpoints that are passed on: those the exchange itself uses, and no others. (How long the body is, is said by the runtime as it sends what is really sent.) */
 const GIT_HEADERS = ["accept", "accept-encoding", "accept-language", "content-type", "content-encoding", "git-protocol", "user-agent", "pragma", "cache-control"];
@@ -239,7 +254,7 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
     // search, a code interpreter) would have the provider reach out on the guest's behalf, which
     // is a way around having no network.
     const tools = parsed.tools ?? [];
-    if (!Array.isArray(tools) || tools.some((tool) => tool?.type !== "function" && tool?.type !== "custom")) {
+    if (!Array.isArray(tools) || tools.some((tool) => !isLocalTool(tool))) {
       return this.#refuse(request, url, "only function tools may be declared from this sandbox");
     }
     // The same goes for the conversation itself: only the kinds of item a local agent produces.
@@ -936,6 +951,38 @@ export function isLocalItem(item: unknown): boolean {
   if (type === "function_call") return typeof fields.call_id === "string" && typeof fields.name === "string" && typeof fields.arguments === "string";
   if (type === "custom_tool_call") return typeof fields.call_id === "string" && typeof fields.name === "string" && typeof fields.input === "string";
   if (type === "function_call_output" || type === "custom_tool_call_output") return typeof fields.call_id === "string" && fields.output !== undefined;
+  if (type === "additional_tools") {
+    return (
+      fields.id === undefined &&
+      (fields.role === "developer" || fields.role === "system") &&
+      Array.isArray(fields.tools) &&
+      fields.tools.every(isLocalTool)
+    );
+  }
+  if (type === "configuration_update") {
+    const keys = Object.keys(fields);
+    const reasoning = fields.reasoning;
+    return (
+      keys.every((k) => k === "type" || k === "reasoning") &&
+      reasoning !== null &&
+      typeof reasoning === "object" &&
+      !Array.isArray(reasoning) &&
+      typeof (reasoning as { effort?: unknown }).effort === "string" &&
+      Object.keys(reasoning as Record<string, unknown>).every((k) => k === "effort" || k === "summary")
+    );
+  }
+  if (type === "tool_search_call") {
+    return fields.id === undefined && fields.execution === "client" && typeof fields.call_id === "string";
+  }
+  if (type === "tool_search_output") {
+    return (
+      fields.id === undefined &&
+      fields.execution === "client" &&
+      typeof fields.call_id === "string" &&
+      Array.isArray(fields.tools) &&
+      fields.tools.every(isLocalTool)
+    );
+  }
   return true;
 }
 

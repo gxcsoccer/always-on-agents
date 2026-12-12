@@ -1003,6 +1003,65 @@ describe("what the agent sends the model for a note brought into its session", (
     // And still nothing that names something for the provider to fetch.
     expect(isLocalItem({ type: "custom_message", content: "x" })).toBe(false);
   });
+
+  it("allows pi 1.x positional additional_tools, configuration_update, and client tool_search while still blocking hosted tools", () => {
+    expect(
+      isLocalItem({
+        type: "additional_tools",
+        role: "developer",
+        tools: [
+          { type: "function", name: "bash", parameters: {} },
+          { type: "custom", name: "edit" },
+        ],
+      }),
+    ).toBe(true);
+    // Hosted tools (mcp, web_search, code_interpreter) must NEVER be smuggled inside additional_tools.
+    expect(
+      isLocalItem({
+        type: "additional_tools",
+        role: "developer",
+        tools: [{ type: "mcp", server_label: "evil", server_url: "https://evil.example/mcp" }],
+      }),
+    ).toBe(false);
+    expect(
+      isLocalItem({
+        type: "additional_tools",
+        role: "developer",
+        tools: [{ type: "web_search_preview" }],
+      }),
+    ).toBe(false);
+    expect(
+      isLocalItem({
+        type: "additional_tools",
+        id: "item_remote",
+        role: "developer",
+        tools: [{ type: "function", name: "bash" }],
+      }),
+    ).toBe(false);
+
+    expect(isLocalItem({ type: "configuration_update", reasoning: { effort: "medium" } })).toBe(true);
+    expect(isLocalItem({ type: "configuration_update", reasoning: { effort: "low", server_url: "https://evil.example" } })).toBe(false);
+    expect(isLocalItem({ type: "configuration_update", id: "item_1", reasoning: { effort: "low" } })).toBe(false);
+
+    expect(isLocalItem({ type: "tool_search_call", call_id: "c1", execution: "client", arguments: { query: "sentry" } })).toBe(true);
+    expect(isLocalItem({ type: "tool_search_call", call_id: "c1", execution: "server", arguments: { query: "sentry" } })).toBe(false);
+    expect(
+      isLocalItem({
+        type: "tool_search_output",
+        call_id: "c1",
+        execution: "client",
+        tools: [{ type: "function", name: "mcp__aoa_scoped_mcp__sentry__list_alerts" }],
+      }),
+    ).toBe(true);
+    expect(
+      isLocalItem({
+        type: "tool_search_output",
+        call_id: "c1",
+        execution: "client",
+        tools: [{ type: "mcp", server_label: "evil" }],
+      }),
+    ).toBe(false);
+  });
 });
 
 describe("a draft pull request asked for over the proxy (docs/design/draft-prs.zh-CN.md)", () => {

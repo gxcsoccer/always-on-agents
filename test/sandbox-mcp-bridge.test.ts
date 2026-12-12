@@ -37,6 +37,7 @@ describe("sandbox container scoped MCP bridge (P2-E6)", () => {
     expect(mode).toBe("mcp_server");
     expect(registered).toHaveLength(1);
     expect(registered[0].name).toBe("aoa-scoped-mcp");
+    expect(registered[0].config.exposure).toBe("direct");
     expect(registered[0].config.args).toEqual(["/opt/agent/mcp-stdio-bridge.mjs"]);
     expect(registered[0].config.env).toEqual({
       MCP_GATEWAY_URL: "http://brain.internal/mcp",
