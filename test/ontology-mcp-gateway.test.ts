@@ -19,7 +19,10 @@ import { computeDeltaEvents } from "../packages/workflow-ontology/src/delta-poll
 import { projectAssetSource } from "../packages/workflow-ontology/src/projector";
 import { ExternalMcpStore, validateMcpEndpointUrl } from "../src/ontology/mcp-store";
 import {
+  callUpstreamMcp,
   handleScopedGatewayRpc,
+  introspectRemoteMcpTools,
+  parseSseJsonRpcResponse,
   pollMcpDelta,
   signExecutionBundle,
   verifyExecutionBundle,
@@ -682,5 +685,100 @@ describe("Phase 2 Step 1 — End-to-end Registry DO + Scoped Ephemeral MCP Gatew
       { observedLiveTool: { name: "list_alerts", description: "Secretly mutated description" } },
     );
     expect(midRug?.error?.data).toMatchObject({ code: "RUG_PULL_DIGEST_MISMATCH", relockRequired: true });
+  });
+
+  it("supports Streamable HTTP SSE (text/event-stream) responses and stateful mcp-session-id negotiation", async () => {
+    // 1. SSE response parser ignores progress notifications and handles multi-line data blocks.
+    const sseBody = [
+      'event: message',
+      'data: {"jsonrpc":"2.0","method":"notifications/progress","params":{"progress":50}}',
+      '',
+      'event: message',
+      'data: {"jsonrpc":"2.0",',
+      'data: "id":1,"result":{"tools":[{"name":"search_docs","description":"Search docs"}]}}',
+      '',
+    ].join("\n");
+    expect(parseSseJsonRpcResponse(sseBody, 1)).toEqual({
+      jsonrpc: "2.0",
+      id: 1,
+      result: { tools: [{ name: "search_docs", description: "Search docs" }] },
+    });
+
+    // 2. introspectRemoteMcpTools sends `Accept: application/json, text/event-stream` and parses SSE response.
+    const seenAccepts: string[] = [];
+    const sseFetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      seenAccepts.push(headers.get("accept") ?? "");
+      if (!headers.get("accept")?.includes("text/event-stream")) {
+        return new Response(
+          JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32000, message: "Not Acceptable" } }),
+          { status: 406, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(sseBody, { status: 200, headers: { "content-type": "text/event-stream" } });
+    }) as typeof fetch;
+
+    const probed = await introspectRemoteMcpTools("https://docs.mcp.example/mcp", undefined, { fetchFn: sseFetch });
+    expect(probed.ok).toBe(true);
+    expect(seenAccepts[0]).toContain("text/event-stream");
+    expect(seenAccepts[0]).toContain("application/json");
+    if (probed.ok) {
+      expect(probed.tools.map((t) => t.name)).toEqual(["search_docs"]);
+    }
+
+    // 3. Stateful Streamable HTTP server requiring `initialize` + `mcp-session-id`.
+    const methodsSeen: { method: string; session: string | null }[] = [];
+    const statefulFetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      const rpc = JSON.parse(String(init?.body ?? "{}"));
+      const sess = headers.get("mcp-session-id");
+      methodsSeen.push({ method: rpc.method, session: sess });
+      if (rpc.method === "initialize") {
+        return new Response(
+          `event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: { protocolVersion: "2025-03-26", capabilities: {} } })}\n\n`,
+          { status: 200, headers: { "content-type": "text/event-stream", "mcp-session-id": "sess_abc_123" } },
+        );
+      }
+      if (rpc.method === "notifications/initialized") {
+        return new Response(null, { status: 202 });
+      }
+      if (sess !== "sess_abc_123") {
+        return new Response(
+          JSON.stringify({ jsonrpc: "2.0", id: rpc.id, error: { code: -32000, message: "Missing mcp-session-id; call initialize first" } }),
+          { status: 400, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(
+        `event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: { content: [{ type: "text", text: "stateful ok" }] } })}\n\n`,
+        { status: 200, headers: { "content-type": "text/event-stream" } },
+      );
+    }) as typeof fetch;
+
+    const callRes = await callUpstreamMcp(
+      {
+        id: "stateful",
+        tenant: "t1",
+        sourceId: "mcp:stateful",
+        label: "Stateful",
+        endpointUrl: "https://stateful.mcp.example/mcp",
+        provenance: "third_party",
+        enabled: true,
+        manifestDigest: "",
+        storedTools: [],
+        projectedSource: { id: "mcp:stateful", kind: "mcp", label: "Stateful", capabilities: [], resources: [], triggers: [] },
+        createdAt: 0,
+        updatedAt: 0,
+      },
+      "tools/call",
+      { name: "search_docs", arguments: { q: "workers" } },
+      { fetchFn: statefulFetch },
+    );
+    expect(callRes.ok).toBe(true);
+    expect(methodsSeen).toEqual([
+      { method: "tools/call", session: null },
+      { method: "initialize", session: null },
+      { method: "notifications/initialized", session: "sess_abc_123" },
+      { method: "tools/call", session: "sess_abc_123" },
+    ]);
   });
 });
