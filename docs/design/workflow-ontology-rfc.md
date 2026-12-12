@@ -164,8 +164,8 @@ The five product and security boundary decisions below were settled by the owner
 ### 5.1 Phased Roadmap
 
 - **Phase 1 (Minimum Vertical Slice)**: Gated behind `WORKFLOW_ONTOLOGY`, without upgrading container `pi@0.87.1` or modifying GitHub `Outbound`, 100% compatible with existing `team_workflows`, shipping GitHub + Feishu ontology projection, non-identity Linker, internal IR, and runtime bridging.
-- **Phase 2 (Multi-Channel Generalization & Runtime Gateway)**: Add arbitrary external MCP servers & Delta Poller triggers; generalize `Outbound` into Scoped Ephemeral MCP Gateway; upgrade container `pi@0.87.1 → 1.x` for native `codemode/deferred`.
-- **Phase 3 (Multi-Harness Ecosystem & Controlled Self-Evolution)**: Open remote standard `workflow-ontology-mcp`; enable periodic offline reflection + `REPS >= 5` paired lift promotion backed by `>= 100` annotated benchmark cases.
+- **Phase 2 (Shared Portable Core, Multi-Channel Generalization & Runtime Gateway)**: Start by extracting the zero-dependency ontology core, fail-closed generic asset projector, `agentskills.io` skill, Pi adapter, and local stdio `workflow-ontology-mcp` into `packages/workflow-ontology/` (Phase 2 Step 0; standalone stdio grounding is advisory until host-mediated) so Workers and external harnesses share one source of truth; then add arbitrary external MCP servers & Delta Poller triggers, generalize `Outbound` into Scoped Ephemeral MCP Gateway (host-enforced L1 grounding & approval parking), and upgrade container `pi@0.87.1 → 1.x` for native `codemode/deferred`.
+- **Phase 3 (Hosted Multi-Harness Ecosystem & Controlled Self-Evolution)**: Open hosted remote `workflow-ontology-mcp` and public package distribution; enable periodic offline reflection + `REPS >= 5` paired lift promotion backed by `>= 100` annotated benchmark cases.
 
 ### 5.2 Feature Flag & Exact Rollback Semantics
 

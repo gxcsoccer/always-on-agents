@@ -164,8 +164,8 @@ flowchart TD
 ### 5.1 分期路线图
 
 - **Phase 1（最小垂直切片）**：受 `WORKFLOW_ONTOLOGY` 特性开关控制，不动 `Dockerfile` 的 `pi@0.87.1`、不动现有 GitHub `Outbound`、100% 兼容现有 `team_workflows`，先在 GitHub + 飞书 + `person_links` 上跑通本体投影、非身份 Linker、内部 IR 与运行桥接。
-- **Phase 2（多渠道泛化与运行期网关）**：接入任意外部 MCP Server 与 Delta Poller 触发器；将 `Outbound` 泛化为 Scoped Ephemeral MCP Gateway；升级容器 `pi@0.87.1 → 1.x` 并对齐原生 `codemode/deferred`。
-- **Phase 3（多 Harness 生态与受控自进化）**：开放标准远程 `workflow-ontology-mcp`；上线 `>= 100` 样本基线的周级离线反思与 `REPS >= 5` 成对 Lift 升级流程。
+- **Phase 2（共享通用内核、多渠道泛化与运行期网关）**：先将零依赖本体内核、fail-closed 通用资产投影器、`agentskills.io` Skill、Pi 适配与本地 stdio `workflow-ontology-mcp` 抽到 `packages/workflow-ontology/`（Phase 2 Step 0；独立 stdio 模式下的证据校验为建议性，经宿主网关接管后升级为强制边界），确保 Workers 与外部 harness 从 Phase 2 起步就共用单一真源；随后接入任意外部 MCP Server 与 Delta Poller 触发器，将 `Outbound` 泛化为 Scoped Ephemeral MCP Gateway（宿主强制 L1 校验与审批挂起），并升级容器 `pi@0.87.1 → 1.x` 对齐原生 `codemode/deferred`。
+- **Phase 3（托管多 Harness 生态与受控自进化）**：开放托管远程 `workflow-ontology-mcp` 与公开发布分发；上线 `>= 100` 样本基线的周级离线反思与 `REPS >= 5` 成对 Lift 升级流程。
 
 ### 5.2 特性开关与真实回退语义
 
