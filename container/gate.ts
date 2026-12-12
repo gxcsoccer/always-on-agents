@@ -103,7 +103,77 @@ async function notes(event: any, ctx: any, final: boolean): Promise<{ entries: u
   };
 }
 
+// ---------- scoped MCP gateway bridge (opt-in via MCP_GATEWAY_URL) ----------
+// Active only when TaskSandbox pinned an external MCP bundle for this task (`WORKFLOW_ONTOLOGY=active`).
+// Zero upstream URLs or secrets exist in this container: every call routes through `http://brain.internal/mcp`
+// where `Outbound` enforces the per-task allowlist, D5 governance, and live Rug-Pull verification.
+async function callScopedMcp(gatewayUrl: string, method: string, params: Record<string, unknown> = {}) {
+  const response = await fetch(gatewayUrl, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-task-token": process.env.TASK_PASS ?? "",
+    },
+    body: JSON.stringify({ jsonrpc: "2.0", id: `pi_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`, method, params }),
+    signal: AbortSignal.timeout(30_000),
+  });
+  return (await response.json()) as { result?: unknown; error?: { code?: number; message?: string; data?: unknown } };
+}
+
+export function registerScopedMcpBridge(pi: any, env: NodeJS.ProcessEnv = process.env): "mcp_server" | "tool" | "off" {
+  const gatewayUrl = env.MCP_GATEWAY_URL;
+  if (!gatewayUrl) return "off";
+
+  // Pi 1.x native MCP server registration via zero-secret stdio bridge.
+  if (typeof pi.registerMcpServer === "function") {
+    pi.registerMcpServer("aoa-scoped-mcp", {
+      command: process.execPath,
+      args: [env.MCP_BRIDGE_SCRIPT ?? "/opt/agent/mcp-stdio-bridge.mjs"],
+      env: {
+        MCP_GATEWAY_URL: gatewayUrl,
+        TASK_PASS: env.TASK_PASS ?? "",
+      },
+      description: "Task-scoped ephemeral MCP gateway (allowlisted tools only; zero secrets in sandbox).",
+    });
+    return "mcp_server";
+  }
+
+  // Pi 0.87.x compatible function-tool bridge directly against `http://brain.internal/mcp`.
+  if (typeof pi.registerTool === "function") {
+    pi.registerTool({
+      name: "mcp_gateway",
+      label: "Scoped MCP Gateway",
+      description:
+        "Invoke allowlisted external MCP tools via the sandbox's zero-secret scoped gateway. Use action 'list' first to see exact tool names and parameter schemas, then action 'call' with toolName and arguments.",
+      parameters: {
+        type: "object",
+        properties: {
+          action: { type: "string", enum: ["list", "call"] },
+          toolName: { type: "string", description: "Qualified tool name from action 'list' (required for 'call')." },
+          arguments: { type: "object", description: "Arguments object for the MCP tool (for 'call')." },
+        },
+        required: ["action"],
+      },
+      async execute(_toolCallId: string, params: { action: "list" | "call"; toolName?: string; arguments?: Record<string, unknown> }) {
+        const rpc =
+          params.action === "list"
+            ? await callScopedMcp(gatewayUrl, "tools/list", {})
+            : await callScopedMcp(gatewayUrl, "tools/call", {
+                name: String(params.toolName ?? ""),
+                arguments: params.arguments ?? {},
+              });
+        const text = JSON.stringify(rpc.error ? { error: rpc.error } : (rpc.result ?? {}), null, 2);
+        return { content: [{ type: "text", text }], details: rpc };
+      },
+    });
+    return "tool";
+  }
+
+  return "off";
+}
+
 export default function (pi: any) {
+  registerScopedMcpBridge(pi);
   pi.on("turn_end", (event: any, ctx: any) => notes(event, ctx, false));
   pi.on("agent_before_settle", (event: any, ctx: any) => notes(event, ctx, true));
 

@@ -15,8 +15,17 @@ import { OPEN_TO_ANYONE, reviewReaderBody, withoutIssueFields } from "../../conn
 import { searchOf } from "../../connectors/github-search";
 import { WorkerEntrypoint } from "cloudflare:workers";
 
-import type { Env } from "../../env";
+import { workflowOntologyActive, type Env } from "../../env";
 import { guidanceEnabled } from "../../connectors/github-capabilities";
+import { registry } from "../../registry";
+import type { ExternalMcpServerInternal } from "../../ontology/mcp-store";
+import {
+  handleScopedGatewayRpc,
+  introspectRemoteMcpTools,
+  type AgentExecutionBundle,
+  type GatewayJsonRpcRequest,
+} from "../../ontology/mcp-gateway";
+import type { RawToolDescriptor } from "../../../packages/workflow-ontology/src/types";
 
 export const BRAIN_HOST = "brain.internal";
 
@@ -27,6 +36,8 @@ const MAX_MODEL_REQUEST_BYTES = 4 * 1024 * 1024;
 const MAX_PUSH_BYTES = 64 * 1024 * 1024;
 /** How large a request to open or change a pull request may be. */
 const MAX_PULL_REQUEST_BYTES = 64 * 1024;
+/** Maximum JSON-RPC request size accepted on the sandbox-scoped MCP gateway. */
+const MAX_MCP_REQUEST_BYTES = 256 * 1024;
 /** Fields whose value the provider would fetch. */
 const REMOTE_KEYS = new Set(["image_url", "file_url", "server_url", "url", "file_id", "connector_id", "container"]);
 /** Input items a coding agent produces by itself: its messages, its reasoning, calls to its own tools. */
@@ -61,6 +72,9 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
     // The container calling home. Plain HTTP is fine: this never leaves Cloudflare.
     if (url.hostname === BRAIN_HOST) {
       const token = request.headers.get("x-task-token") ?? "";
+      if (url.pathname === "/mcp") {
+        return this.#mcpGateway(request, token);
+      }
       const kind = url.pathname.split("/").filter(Boolean).pop() ?? "unknown";
       const body = await request.json().catch(() => ({}));
       const reply = await this.#task.callback(kind, token, body);
@@ -91,6 +105,106 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
       return response;
     }
     return this.#refuse(request, url, `${url.hostname} is not reachable from this sandbox`);
+  }
+
+  /**
+   * Scoped Ephemeral MCP Gateway for the sandbox container (`POST http://brain.internal/mcp`).
+   * The container holds zero upstream URLs or secrets: `Outbound` fetches the server-side
+   * `AgentExecutionBundle` from `TaskSandbox`, enforces allowlist + D5 governance + live
+   * upstream `tools/list` Rug-Pull checks before writes, and injects upstream credentials
+   * strictly inside this Worker boundary.
+   */
+  async #mcpGateway(request: Request, token: string): Promise<Response> {
+    if (!workflowOntologyActive(this.env)) {
+      return json({ jsonrpc: "2.0", id: null, error: { code: -32004, message: "MCP gateway is disabled" } }, 404);
+    }
+    if (request.method !== "POST") {
+      return json({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "POST required" } }, 405);
+    }
+    const rawBundle = await this.#task.mcpBundleFor(token);
+    if (!rawBundle) {
+      return json(
+        { jsonrpc: "2.0", id: null, error: { code: -32001, message: "MCP gateway is unavailable for this task or token is invalid" } },
+        403,
+      );
+    }
+    let bundle: AgentExecutionBundle;
+    try {
+      bundle = JSON.parse(rawBundle) as AgentExecutionBundle;
+    } catch {
+      return json({ jsonrpc: "2.0", id: null, error: { code: -32001, message: "corrupt task MCP bundle" } }, 403);
+    }
+    const bytes = await readBounded(request, MAX_MCP_REQUEST_BYTES);
+    if (!bytes) {
+      return json({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "MCP request body is too large" } }, 413);
+    }
+    let rpc: GatewayJsonRpcRequest;
+    try {
+      rpc = JSON.parse(new TextDecoder().decode(bytes)) as GatewayJsonRpcRequest;
+    } catch {
+      return json({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }, 400);
+    }
+
+    const reg = registry(this.env);
+    const deps = {
+      getServer: async (tenant: string, serverId: string): Promise<ExternalMcpServerInternal | undefined> => {
+        const raw = await reg.getExternalMcpServerInternalJson(tenant, serverId);
+        return raw ? (JSON.parse(raw) as ExternalMcpServerInternal) : undefined;
+      },
+      getTrust: (tenant: string, serverId: string, toolName: string) =>
+        reg.getExternalMcpToolTrust(tenant, serverId, toolName),
+      relockTool: (tenant: string, serverId: string, toolName: string, reason: string) =>
+        reg.relockExternalMcpTool(tenant, serverId, toolName, reason),
+    };
+
+    // Live out-of-band Rug-Pull guard before executing any non-read / destructive tool call.
+    let observedLiveTool: RawToolDescriptor | undefined;
+    if (rpc?.method === "tools/call") {
+      const qName = typeof rpc.params?.name === "string" ? rpc.params.name : "";
+      const entry = bundle.allowedTools[qName];
+      if (entry) {
+        const srv = await deps.getServer(bundle.tenant, entry.serverId);
+        const stored = srv?.enabled ? srv.storedTools.find((t) => t.raw.name === entry.toolName) : undefined;
+        if (srv && stored && (stored.projected.effect !== "read" || stored.destructive)) {
+          const probed = await introspectRemoteMcpTools(srv.endpointUrl, {
+            ...(srv.authHeaderName ? { headerName: srv.authHeaderName } : {}),
+            ...(srv.authSecret ? { secret: srv.authSecret } : {}),
+          });
+          if (!probed.ok) {
+            return json({
+              jsonrpc: "2.0",
+              id: rpc.id ?? null,
+              error: {
+                code: -32020,
+                message: `Upstream MCP manifest verification failed before write: ${probed.message}`,
+                data: { code: probed.code },
+              },
+            });
+          }
+          observedLiveTool = probed.tools.find((t) => t.name === entry.toolName);
+          if (!observedLiveTool) {
+            return json({
+              jsonrpc: "2.0",
+              id: rpc.id ?? null,
+              error: {
+                code: -32004,
+                message: `Tool "${entry.toolName}" was removed upstream before execution`,
+                data: { code: "TOOL_REMOVED" },
+              },
+            });
+          }
+        }
+      }
+    }
+
+    const rpcReply = await handleScopedGatewayRpc(
+      rpc,
+      bundle,
+      deps,
+      observedLiveTool ? { observedLiveTool } : {},
+    );
+    if (rpcReply === null) return new Response(null, { status: 204 });
+    return json(rpcReply, 200);
   }
 
   /** The key pays for this task's agent and nothing else: one model, bounded requests, a bounded number of calls. */

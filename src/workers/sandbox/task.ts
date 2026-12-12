@@ -31,7 +31,9 @@ import {
 } from "@cloudflare/sandbox";
 import { DurableObject } from "cloudflare:workers";
 
-import type { Env } from "../../env";
+import { workflowOntologyActive, type Env } from "../../env";
+import type { ExternalMcpServerInternal } from "../../ontology/mcp-store";
+import type { AgentExecutionBundle, ScopedBundleTool } from "../../ontology/mcp-gateway";
 import { fromTheirs, githubTokenFor, knownStill, lendsTo, lentUnder, repositoryNamed, standsUnder } from "../../connectors/github-app";
 import { type PersonLend, lentRepos, lentToken, readChatLend, readLend } from "../../connectors/github-lend";
 import { restrictedSource, sourceCategory, type ReviewRead } from "../../connectors/github-review-source";
@@ -334,6 +336,8 @@ export interface TaskState {
   error?: string;
   /** How long this task may run and how often it may ask the model, as it was told when it started. */
   bounds?: { lifetime_ms?: number; model_calls?: number };
+  /** Server-side pinned external MCP execution bundle (never stored inside the container). */
+  mcp_bundle?: AgentExecutionBundle;
 }
 
 
@@ -388,6 +392,11 @@ export interface StartInput {
    * it, as it is first started: held for that and not written down with the task.
    */
   material?: { text?: string };
+  /**
+   * Optional allowlisted external MCP tools for this sandbox task (resolved & digest-pinned
+   * server-side when `WORKFLOW_ONTOLOGY=active`; zero credentials ever enter the container).
+   */
+  mcp_tools?: { serverId: string; toolName: string; qualifiedName?: string }[];
 }
 
 type StoredCiPatch = Pick<CiPatch, "paths" | "summary"> & Partial<RefUpdate>;
@@ -731,6 +740,9 @@ export class TaskSandbox extends DurableObject<Env> {
       if (this.#container.running) await this.#container.destroy().catch(() => undefined);
       const before = await stopped();
       if (before) return before;
+      await this.#pinMcpBundle(state, input);
+      const afterPin = await stopped();
+      if (afterPin) return afterPin;
       state.agent_version = await this.#boot(input.id);
       state.timings.container_ready_ms = Date.now() - t0;
 
@@ -1026,6 +1038,60 @@ export class TaskSandbox extends DurableObject<Env> {
     if (state.notes_refused?.includes(noteId)) return "closed";
     if ((state.notes_refused?.length ?? 0) >= 50) throw new Error("the record of what was turned away is not complete");
     return "none";
+  }
+
+  /**
+   * Resolves `StartInput.mcp_tools` against Registry DO and pins exact tool definition digests
+   * into `state.mcp_bundle` server-side. Upstream secrets never enter the sandbox container.
+   */
+  async #pinMcpBundle(state: TaskState, input: StartInput): Promise<void> {
+    if (!workflowOntologyActive(this.env) || !input.mcp_tools?.length || state.mcp_bundle) return;
+    let tenant: string | undefined;
+    if (state.brain) {
+      try {
+        tenant = parseScope(state.brain).tenant;
+      } catch {
+        tenant = undefined;
+      }
+    }
+    if (!tenant) return;
+    const reg = registry(this.env);
+    const allowedTools: Record<string, ScopedBundleTool> = {};
+    for (const spec of input.mcp_tools.slice(0, 32)) {
+      const serverId = String(spec?.serverId ?? "").trim().toLowerCase();
+      const toolName = String(spec?.toolName ?? "").trim();
+      if (!serverId || !toolName) continue;
+      const rawServer = await reg.getExternalMcpServerInternalJson(tenant, serverId);
+      const server = rawServer ? (JSON.parse(rawServer) as ExternalMcpServerInternal) : undefined;
+      const found = server?.enabled ? server.storedTools.find((t) => t.raw.name === toolName) : undefined;
+      if (!found) continue;
+      const qName = (spec.qualifiedName?.trim() || `${serverId}__${toolName}`).replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
+      allowedTools[qName] = { serverId, toolName, pinnedDigest: found.definitionDigest };
+    }
+    if (Object.keys(allowedTools).length === 0) return;
+    const now = Date.now();
+    state.mcp_bundle = {
+      v: 1,
+      tenant,
+      runId: state.id,
+      allowedTools,
+      issuedAt: now,
+      expiresAt: state.created_at + lifetimeOf(state),
+    };
+    this.#save(state);
+  }
+
+  /**
+   * Returns the serialized server-side `AgentExecutionBundle` for `Outbound`'s `http://brain.internal/mcp`
+   * gateway when the task is active, `x-task-token` matches, and `WORKFLOW_ONTOLOGY=active`.
+   */
+  async mcpBundleFor(token: string): Promise<string | null> {
+    if (!workflowOntologyActive(this.env)) return null;
+    const state = this.#state();
+    if (!state || token !== state.token) return null;
+    if (!(ACTIVE.has(state.phase) || state.phase === "starting")) return null;
+    if (!state.mcp_bundle || Date.now() >= state.mcp_bundle.expiresAt) return null;
+    return JSON.stringify(state.mcp_bundle);
   }
 
   /** Called through Outbound when the container reports or asks. The reply goes back to the container. */
@@ -2628,6 +2694,9 @@ export class TaskSandbox extends DurableObject<Env> {
       TASK_DIRECTORY,
       GATE_WAIT_SECONDS: String(MAX_WAIT_FOR_ANSWER_S),
       ...(this.env.GATE_HOLD_PATTERN ? { GATE_HOLD_PATTERN: this.env.GATE_HOLD_PATTERN } : {}),
+      ...(state.mcp_bundle && Object.keys(state.mcp_bundle.allowedTools).length > 0
+        ? { MCP_GATEWAY_URL: "http://brain.internal/mcp" }
+        : {}),
       // Who commits are by. Set here, and in the environment so that it outranks anything the
       // agent configures for itself: left to choose, it makes up a name and an address, and
       // GitHub then credits the commit to whichever stranger owns that address.
@@ -2664,7 +2733,7 @@ export class TaskSandbox extends DurableObject<Env> {
       "--session-dir",
       SESSIONS_DIRECTORY,
       "--append-system-prompt",
-      `${besides.length > 0 ? `${SYSTEM_PROMPT}\n\nYou were given more than one repository. The first is where you are; the others are cloned beside it: ${besides.map((each) => `${repositoryNamed(each)} at ${besideDirectory(each)}`).join("; ")}. Each of them can be read the same way (git, and GitHub's REST API for that repository; a search is kept to the repository its query names with repo:, or to the first). Answer for each repository on its own.` : SYSTEM_PROMPT}${publishNote(state)}`,
+      `${besides.length > 0 ? `${SYSTEM_PROMPT}\n\nYou were given more than one repository. The first is where you are; the others are cloned beside it: ${besides.map((each) => `${repositoryNamed(each)} at ${besideDirectory(each)}`).join("; ")}. Each of them can be read the same way (git, and GitHub's REST API for that repository; a search is kept to the repository its query names with repo:, or to the first). Answer for each repository on its own.` : SYSTEM_PROMPT}${publishNote(state)}${state.mcp_bundle && Object.keys(state.mcp_bundle.allowedTools).length > 0 ? "\n\nExternal MCP tools for this task are exposed via the local scoped MCP gateway (zero secrets in this sandbox). If a write tool returns pending_approval or RUG_PULL_DIGEST_MISMATCH, stop and report it clearly instead of retrying." : ""}`,
       // Continue the session that was restored with the workspace.
       ...(kind === "resume" || kind === "follow_up" ? ["--continue"] : []),
       "--",
