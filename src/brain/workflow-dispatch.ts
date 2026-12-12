@@ -13,8 +13,8 @@ import { TurnRuns } from "./turn-runs";
 import { WorkflowQueue, type DeliveryReceipt, type Envelope } from "./workflow-queue";
 import { reserveWorkflowCall, type WorkerCeiling } from "./workflow-budget";
 import {
+  breakingPinnedTools,
   invokeWorkflowTool,
-  missingPinnedTools,
   pinnedTools,
   strictParameters,
   workflowToolDescription,
@@ -94,15 +94,15 @@ export class WorkflowDispatcher {
         : [];
     });
     if (!matches.length || (source.kind === "event" && !source.logical)) return;
-    const stalePins = missingPinnedTools(this.host.catalog, live.spec);
-    if (stalePins.length > 0) {
+    const breaking = breakingPinnedTools(this.host.catalog, live.spec);
+    if (breaking.length > 0) {
       console.log(
         JSON.stringify({
           workflow_pins_stale: true,
           phase: "receive",
           id,
           generation,
-          missing: stalePins.map((p) => `${p.connector}:${p.key}`),
+          missing: breaking.map((c) => `${c.pin.connector}:${c.pin.key}:${c.reason}`),
         }),
       );
       await this.lifecycle.suspend(id, generation, "connector_updated");
@@ -164,15 +164,15 @@ export class WorkflowDispatcher {
     const live = this.lifecycle.active(id);
     if (!live || live.generation !== generation) return;
     const spec = live.spec;
-    const stalePins = missingPinnedTools(this.host.catalog, spec);
-    if (stalePins.length > 0) {
+    const breaking = breakingPinnedTools(this.host.catalog, spec);
+    if (breaking.length > 0) {
       console.log(
         JSON.stringify({
           workflow_pins_stale: true,
           phase: "dispatch",
           id,
           generation,
-          missing: stalePins.map((p) => `${p.connector}:${p.key}`),
+          missing: breaking.map((c) => `${c.pin.connector}:${c.pin.key}:${c.reason}`),
         }),
       );
       await this.lifecycle.suspend(id, generation, "connector_updated");
@@ -310,7 +310,10 @@ export class WorkflowDispatcher {
                 );
               } else {
                 const prior = q.mark<string>("call", call);
-                const signature = await digest([allowed.pin, args ?? null]);
+                const signature = await digest([
+                  { connector: allowed.pin.connector, key: allowed.pin.key, revision: allowed.pin.revision },
+                  args ?? null,
+                ]);
                 if (!valid()) return;
                 if (!prior) {
                   q.save("call", call, signature);
