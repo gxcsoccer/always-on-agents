@@ -3,7 +3,12 @@ import { parseScope, scopeName } from "../events";
 import { structured } from "../model/openai";
 import { registry } from "../registry";
 import type { ToolContext, Waiting, Settled } from "./types";
-import { type OperationAuth, type OperationRequest, type PersonalRoute } from "./github-operation";
+import {
+  validGithubLogin,
+  type OperationAuth,
+  type OperationRequest,
+  type PersonalRoute,
+} from "./github-operation";
 import { grantName, hex, redirectUri, setUp } from "./github-grant";
 import { readingIdentity } from "./github-read";
 import { getWith } from "./github-reviewers";
@@ -123,7 +128,13 @@ export async function operationRoutes(
   const access = await broker.sees(repo, repoId, includeLogin);
   const reader: PersonalRoute | undefined =
     typeof access === "object"
-      ? { grant, account: access.account, mark: access.mark, generation: access.generation }
+      ? {
+          grant,
+          account: access.account,
+          ...(validGithubLogin(access.login) ? { login: access.login } : {}),
+          mark: access.mark,
+          generation: access.generation,
+        }
       : undefined;
   const personal = typeof access === "object" && access.push ? reader : undefined;
   const privateRepo = typeof repository === "object" && repository.private;
@@ -205,6 +216,7 @@ export async function proposeOperation(
     person,
     repo,
     asked.kind === "review",
+    true,
     true,
   );
   if ("error" in routes) return { error: routes.error };
@@ -311,6 +323,7 @@ export async function proposeOperation(
     repo,
     repoId,
     number,
+    ...(frozen.title ? { title: frozen.title } : {}),
     op: frozen.ok,
     place,
     origin: originRecord,
@@ -324,7 +337,25 @@ export async function proposeOperation(
     ).githubPrepareOperation(r))
   )
     return { error: "the frozen operation or its request changed" };
-  return { state: "pending_approval", request: id, operation: r.op.kind, expires_in_hours: 24 };
+  // Invariant: `told_requester: true` is safe only because `githubPrepareOperation(r)` above
+  // synchronously awaits `githubShowOperation` -> `OperationChat.register(r, expires)`, which
+  // durably queues the Feishu approval card in the originating chat's outbox before returning
+  // `true`. Revisit this flag and note if card registration is ever decoupled or made async.
+  return {
+    state: "pending_approval",
+    request: id,
+    operation: r.op.kind,
+    expires_in_hours: 24,
+    ...(personal
+      ? {
+          told_requester: true,
+          note: "An approval card has already been sent to the requester in this conversation. Do not send another message announcing this pending approval or asking them to confirm — end the run unless you also have other completed work or answers to report.",
+        }
+      : {
+          approval_channel: "github",
+          note: "An approval comment will be posted on GitHub for a repository writer to approve. Tell the requester briefly where to approve it.",
+        }),
+  };
 }
 
 /** Uses the same recipient-scoped invitation and continuation as all personal GitHub tools. */
@@ -400,7 +431,7 @@ export async function resumeOperation(
     repo,
     true,
     false,
-    asked.kind === "signed",
+    true,
   );
   if (
     !routes.personal ||
@@ -412,6 +443,7 @@ export async function resumeOperation(
     return stopped;
   const personal = routes.personal;
   let op;
+  let title: string | undefined;
   if (asked.kind === "signed") {
     if (!origin.task) return stopped;
     const active = await env.BRAIN.getByName(origin.brain).githubSignedOrigin(origin.task);
@@ -435,6 +467,7 @@ export async function resumeOperation(
     )
       return stopped;
     op = latest.ok;
+    title = latest.title;
   }
   if (!op) return stopped;
   const request: OperationRequest = {
@@ -442,6 +475,7 @@ export async function resumeOperation(
     repo,
     repoId,
     number,
+    ...(title ? { title } : {}),
     origin,
     place: routes.place,
     personal,

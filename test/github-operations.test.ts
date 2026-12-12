@@ -20,6 +20,7 @@ import {
   operationQuestion,
   REASK,
   REASK_AFTER,
+  validOperation,
   verifyOperationDiscussion,
   type OperationRequest,
 } from "../src/connectors/github-operation";
@@ -215,6 +216,60 @@ describe("one decision for a frozen GitHub operation", () => {
       event: { ...body.event, operator: { open_id: "ou_1", tenant_key: "other" } },
     });
     expect(seen.length).toBe(1);
+  });
+
+  it("formats Feishu approval text in plain human language without internal IDs or hashes while preserving GitHub comment format", async () => {
+    const base = await fixture();
+    const r = {
+      ...base,
+      title: "修复群聊上下文丢失",
+      personal: { ...base.personal!, login: "alice" },
+    };
+    const feishu = operationQuestion(r, "feishu");
+    expect(feishu).toContain(`acme/demo #${base.number} · 修复群聊上下文丢失`);
+    expect(feishu).toContain("操作：关闭 Issue");
+    expect(feishu).toContain("执行账号：@alice");
+    expect(feishu).not.toContain("gh-op:");
+    expect(feishu).not.toContain("ID 70");
+    expect(feishu).not.toContain("open → closed");
+    expect(feishu).not.toContain(String(base.personal!.account));
+    // GitHub PR comment format remains unchanged for cryptographic verification.
+    const gh = operationQuestion(r, "github");
+    expect(gh).toContain("关闭 issue · ID 70 · open → closed");
+    expect(gh).toContain("请求 " + r.id);
+    // Without login, Feishu falls back cleanly without exposing numeric GitHub account IDs.
+    const noLogin = operationQuestion(base, "feishu");
+    expect(noLogin).toContain("执行账号：你的 GitHub 个人账号");
+    expect(noLogin).not.toContain(String(base.personal!.account));
+    // Malformed GitHub logins are rejected by validOperation and never rendered verbatim on Feishu cards.
+    for (const bad of ["-leading", "trailing-", "double--dash", "@inject", "line\nbreak", "a".repeat(40)]) {
+      const malformed = { ...base, personal: { ...base.personal!, login: bad } };
+      expect(validOperation(malformed)).toBe(false);
+      expect(operationQuestion(malformed, "feishu")).toContain("执行账号：你的 GitHub 个人账号");
+      expect(operationQuestion(malformed, "feishu")).not.toContain(bad);
+    }
+    expect(validOperation(r)).toBe(true);
+    // Merge and review Feishu formatting uses concise branch / short SHA details.
+    const mergeText = operationQuestion(
+      {
+        ...r,
+        op: {
+          kind: "merge",
+          id: 202,
+          head: "a".repeat(40),
+          headRef: "feat/ux",
+          headRepo: 33,
+          base: "b".repeat(40),
+          baseRef: "main",
+          method: "squash",
+        },
+      },
+      "feishu",
+    );
+    expect(mergeText).toContain("操作：合并 PR（Squash）");
+    expect(mergeText).toContain("分支：feat/ux (aaaaaaa) → main (bbbbbbb)");
+    expect(mergeText).not.toContain("repo ID");
+    expect(mergeText).not.toContain("gh-op:");
   });
 
   it("five minutes after delivery, restart uses one fallback in the original chat with the original deadline", async () => {

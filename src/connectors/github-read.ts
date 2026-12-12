@@ -53,6 +53,18 @@ const clip = (text: unknown) => {
   const whole = typeof text === "string" ? text : "";
   return whole.length > MAX_TEXT ? `${whole.slice(0, MAX_TEXT)}\n…(cut; ${whole.length - MAX_TEXT} more characters)` : whole;
 };
+const labelsOf = (raw: unknown): string[] =>
+  Array.isArray(raw)
+    ? raw
+        .map((each) =>
+          typeof each === "string"
+            ? each
+            : typeof (each as { name?: unknown } | null)?.name === "string"
+              ? (each as { name: string }).name
+              : "",
+        )
+        .filter(Boolean)
+    : [];
 function rateLimited(answer: Pick<ReadAnswer, "retryAt">, step: string) {
   const minutes = answer.retryAt ? Math.max(1, Math.ceil((answer.retryAt - Date.now()) / 60_000)) : undefined;
   return { error: `GitHub rate limited this request. Try again in ${minutes ? `about ${minutes} minute${minutes === 1 ? "" : "s"}` : "a little while"}. No new authorisation is needed.`, [ENDED]: `later: ${step}` };
@@ -142,18 +154,31 @@ function shaped(repo: string, asked: ReadAsked, answers: ReadAnswer[], by: "anon
       complete,
       ...(complete ? {} : { note: "not every match was read (there are more than one page, or GitHub did not answer whole): what is listed is not all there is" }),
       ...(answers.length > 1 ? { order: "issues first, then pull requests; not ranked together" } : {}),
-      items: items.map((each) => ({ number: each.number, title: each.title, state: each.state, pull_request: Boolean(each.pull_request), url: each.html_url, updated_at: each.updated_at })),
+      items: items.map((each) => {
+        const labels = labelsOf(each.labels);
+        return {
+          number: each.number,
+          title: each.title,
+          state: each.state,
+          pull_request: Boolean(each.pull_request),
+          ...(labels.length ? { labels } : {}),
+          url: each.html_url,
+          updated_at: each.updated_at,
+        };
+      }),
     };
   }
   if (!ok(first.status)) return later(`answer ${first.status} ${by}`);
   if (asked.what === "issue") {
     const comments = second && ok(second.status) && Array.isArray(second.body) ? (second.body as any[]) : undefined;
+    const labels = labelsOf(body?.labels);
     return {
       repo,
       number: body?.number,
       title: body?.title,
       state: body?.state,
       pull_request: Boolean(body?.pull_request),
+      ...(labels.length ? { labels } : {}),
       url: body?.html_url,
       author: body?.user?.login,
       body: clip(body?.body),
@@ -172,11 +197,19 @@ function shaped(repo: string, asked: ReadAsked, answers: ReadAnswer[], by: "anon
   return { repo, path: body.path, size: body.size, text: clip(text) };
 }
 
-/** No answer bigger than this goes back whole: comments, then the body, are cut first. */
+/** No answer bigger than this goes back whole: comments, search items, then the body, are cut first. */
 function bounded(answer: Record<string, unknown>): Record<string, unknown> {
   let shown = answer;
   while (JSON.stringify(shown).length > MAX_ANSWER && Array.isArray(shown.comments) && shown.comments.length > 0) {
     shown = { ...shown, comments: (shown.comments as unknown[]).slice(0, -1), note: "not all of its comments are given: the answer would be too long" };
+  }
+  if (JSON.stringify(shown).length > MAX_ANSWER && Array.isArray(shown.items) && shown.items.length > 0) {
+    const items = [...(shown.items as unknown[])];
+    const note = "not every match was shown: the answer would be too long (narrow the search to read the rest)";
+    while (items.length > 0 && JSON.stringify({ ...shown, complete: false, note, items }).length > MAX_ANSWER) {
+      items.pop();
+    }
+    if (items.length > 0) shown = { ...shown, complete: false, note, items };
   }
   if (JSON.stringify(shown).length > MAX_ANSWER && typeof shown.body === "string") shown = { ...shown, body: `${shown.body.slice(0, MAX_ANSWER / 2)}\n…(cut)` };
   // (Whatever else is too long: given back as not readable whole, rather than past what the model is given.)

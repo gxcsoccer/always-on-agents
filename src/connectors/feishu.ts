@@ -1497,11 +1497,11 @@ export function approvalCard(ask: NonNullable<OutboundMessage["ask"]>, to: "chat
   if (outcome) {
     const ended = { approved: ["green", "已批准"], refused: ["red", "已拒绝"], withdrawn: ["grey", "已失效"], unknown: ["grey", "结果无法核实"] }[outcome.state];
     const note = outcome.state === "withdrawn" ? "这个请求已经不再等待答复。" : outcome.state === "unknown" ? "已经有人作答，但无法确认这个答复是否生效。这个请求不再等待答复。" : outcome.state === "approved" && outcome.standing ? "已批准。这个任务之后推送同样的分支不会再问，包括改写该分支历史的推送。" : `${ended[1]}。`;
-    return { config: { wide_screen_mode: true, update_multi: true }, header: { template: ended[0], title: plain(ask.kind === "github" ? `${ended[1]} · ${ask.code}` : ended[1]) }, elements: [...about, { tag: "note", elements: [plain(note)] }] };
+    return { config: { wide_screen_mode: true, update_multi: true }, header: { template: ended[0], title: plain(ended[1]) }, elements: [...about, { tag: "note", elements: [plain(note)] }] };
   }
   return {
     config: { wide_screen_mode: true, update_multi: true },
-    header: { template: "orange", title: plain(ask.kind === "github" ? `需要你批准 · ${ask.code}` : "需要你批准") },
+    header: { template: "orange", title: plain("需要你批准") },
     elements: [
       ...about,
       ...(ask.can_approve ? [] : [{ tag: "div", text: plain("内容太长，无法完整显示，所以只能拒绝。") }]),
@@ -1515,8 +1515,7 @@ export function approvalCard(ask: NonNullable<OutboundMessage["ask"]>, to: "chat
       },
       // What the wider approval covers is said before it is given.
       ...(ask.can_approve && ask.standing_offered ? [{ tag: "note", elements: [plain("“这个任务不再问”：这个任务之后再推送这些分支时不再询问，包括可能改写分支历史的推送；删除分支、其他分支和标签仍会询问。")] }] : []),
-      { tag: "note", elements: [plain(to === "chat" && ask.kind === "github" ? "回复时请 @ 我。"
-        : `${to === "chat" ? "也可以 @我 并" : "也可以"}直接回复这张卡片，${ask.can_approve ? "说同意或拒绝" : "说拒绝"}。`)] },
+      { tag: "note", elements: [plain(`${to === "chat" ? "也可以 @我 并" : "也可以"}直接回复这张卡片，${ask.can_approve ? "说同意或拒绝" : "说拒绝"}。`)] },
     ],
   };
 }

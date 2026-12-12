@@ -68,3 +68,11 @@ it("tells the model it can propose a close, merge or personal review for approva
   expect(description).toMatch(/signed commits.*sandbox.*createCommitOnBranch/i);
   expect(description).not.toContain("Merging, approving, closing and the like are not done here yet");
 });
+
+it("tells group runs never to ask users to quote or forward hidden restricted replies", () => {
+  const chatPrompt = buildInstructions(parts({ scope: { tenant: "t", kind: "chat", id: "oc_1" } }));
+  expect(chatPrompt).toContain("delivery notices");
+  expect(chatPrompt).toMatch(/never ask people to quote or forward/i);
+  expect(chatPrompt).toMatch(/re-read it directly under the current speaker's access/i);
+  expect(chatPrompt).toMatch(/do not guess another source or mutate anything blindly/i);
+});

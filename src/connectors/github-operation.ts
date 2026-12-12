@@ -44,6 +44,7 @@ export interface PersonalRoute {
   grant: string;
   generation: number;
   account: number;
+  login?: string;
   mark: string;
 }
 export interface OperationRequest {
@@ -51,6 +52,7 @@ export interface OperationRequest {
   repo: string;
   repoId: number;
   number: number;
+  title?: string;
   op: GitHubOperation;
   place?: { private: boolean; link?:string; reader?:PersonalRoute };
   origin: {
@@ -86,9 +88,58 @@ export type OperationDecision =
 export const REASK = "还没收到你的决定，请再点一次或直接回复同意/拒绝";
 export const DAY = 24 * 60 * 60_000;
 export const REASK_AFTER = 5 * 60_000;
+const GITHUB_LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/;
+export const validGithubLogin = (value: unknown): value is string =>
+  typeof value === "string" && GITHUB_LOGIN.test(value);
 
 export function operationQuestion(r: OperationRequest, channel: "feishu" | "github") {
   const op = r.op;
+  if (channel === "feishu") {
+    const place =
+      r.repo + (r.number > 0 ? " #" + r.number : "") + (r.title?.trim() ? " · " + r.title.trim() : "");
+    const what =
+      op.kind === "close"
+        ? "操作：关闭 " + (op.object === "issue" ? "Issue" : "PR")
+        : op.kind === "merge"
+          ? "操作：合并 PR（" +
+            { merge: "Merge", squash: "Squash", rebase: "Rebase" }[op.method] +
+            "）\n分支：" +
+            op.headRef +
+            " (" +
+            op.head.slice(0, 7) +
+            ") → " +
+            op.baseRef +
+            " (" +
+            op.base.slice(0, 7) +
+            ")"
+          : op.kind === "review"
+            ? "操作：提交代码评审 · " +
+              (op.verdict === "APPROVE" ? "批准（Approve）" : "请求修改（Request changes）") +
+              "（" +
+              op.head.slice(0, 7) +
+              "）" +
+              (op.body.trim() ? "\n评审意见：" + op.body : "")
+            : "操作：签名提交到分支 " +
+              op.ref.replace(/^refs\/heads\//, "") +
+              "（基于 " +
+              op.head.slice(0, 7) +
+              "）\n提交说明：" +
+              op.title +
+              (op.message.trim() ? "\n" + op.message : "") +
+              "\n变更文件：\n" +
+              op.files
+                .map(
+                  (f) =>
+                    "- " +
+                    { add: "新增", modify: "修改", delete: "删除" }[f.action] +
+                    " " +
+                    f.path,
+                )
+                .join("\n");
+    const login = validGithubLogin(r.personal?.login) ? r.personal.login : undefined;
+    const actor = login ? "@" + login : "你的 GitHub 个人账号";
+    return [place, what, "执行账号：" + actor, "确认执行这次操作吗？"].join("\n");
+  }
   const place = r.repo + (r.number > 0 ? " #" + r.number : "");
   const what =
     op.kind === "close"
@@ -121,9 +172,7 @@ export function operationQuestion(r: OperationRequest, channel: "feishu" | "gith
                   f.action + " " + JSON.stringify(f.path) + (f.digest ? " sha256:" + f.digest : ""),
               )
               .join("\n");
-  const actor =
-    channel === "github" ? "仓库 GitHub App" : "你的 GitHub 个人账号 " + r.personal?.account;
-  return [place, what, "执行身份：" + actor, "是否同意这一次操作？", "请求 " + r.id].join("\n");
+  return [place, what, "执行身份：仓库 GitHub App", "是否同意这一次操作？", "请求 " + r.id].join("\n");
 }
 
 export function validOperation(r: OperationRequest) {
@@ -132,7 +181,8 @@ export function validOperation(r: OperationRequest) {
     !/^gh-op:[a-f0-9]{64}$/.test(r.id) ||
     !/^[\w.-]+\/[\w.-]+$/.test(r.repo) ||
     r.repo !== r.repo.toLowerCase() ||
-    !pos(r.repoId)
+    !pos(r.repoId) ||
+    (r.title !== undefined && (typeof r.title !== "string" || r.title.length > 300))
   )
     return false;
   if (
@@ -150,6 +200,7 @@ export function validOperation(r: OperationRequest) {
       Number.isSafeInteger(r.personal.generation) &&
       r.personal.generation >= 0 &&
       /^[a-f0-9]{64}$/.test(r.personal.grant) &&
+      (r.personal.login === undefined || validGithubLogin(r.personal.login)) &&
       r.personal.mark
     )
   )

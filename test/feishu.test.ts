@@ -157,13 +157,16 @@ describe("turning a Feishu message into an event", () => {
   });
 
   it.each([
-    ["chat", "回复时请 @ 我。"],
+    ["chat", "也可以 @我 并直接回复这张卡片，说同意或拒绝。"],
     ["user", "也可以直接回复这张卡片，说同意或拒绝。"],
-  ] as const)("shows the reply instruction for a GitHub card sent to a %s", (to, instruction) => {
-    const card = approvalCard({ id: Q, code: "K7PW", title: "GitHub 操作", kind: "github", detail: "issue 1", can_approve: true }, to);
+  ] as const)("shows the reply instruction and omits internal codes for a GitHub card sent to a %s", (to, instruction) => {
+    const card = approvalCard({ id: Q, code: "K7PW", title: "GitHub 操作", kind: "github", detail: "issue 1", can_approve: true }, to) as any;
+    expect(card.header.title.content).toBe("需要你批准");
     expect(card).toMatchObject({ elements: expect.arrayContaining([
       { tag: "note", elements: [{ tag: "plain_text", content: instruction }] },
     ]) });
+    const closed = approvalCard({ id: Q, code: "K7PW", title: "GitHub 操作", kind: "github", detail: "issue 1", can_approve: true }, to, { state: "approved" }) as any;
+    expect(closed.header.title.content).toBe("已批准");
   });
 
   it("shows an approval question as a card whose task-supplied text is never formatting", () => {
