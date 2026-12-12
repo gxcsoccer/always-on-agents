@@ -133,6 +133,7 @@ export function registerScopedMcpBridge(pi: any, env: NodeJS.ProcessEnv = proces
         MCP_GATEWAY_URL: gatewayUrl,
         TASK_PASS: env.TASK_PASS ?? "",
       },
+      exposure: "direct",
       description: "Task-scoped ephemeral MCP gateway (allowlisted tools only; zero secrets in sandbox).",
     });
     return "mcp_server";
