@@ -73,5 +73,6 @@ it("tells group runs never to ask users to quote or forward hidden restricted re
   const chatPrompt = buildInstructions(parts({ scope: { tenant: "t", kind: "chat", id: "oc_1" } }));
   expect(chatPrompt).toContain("delivery notices");
   expect(chatPrompt).toMatch(/never ask people to quote or forward/i);
-  expect(chatPrompt).toMatch(/re-read the underlying source directly/i);
+  expect(chatPrompt).toMatch(/re-read it directly under the current speaker's access/i);
+  expect(chatPrompt).toMatch(/do not guess another source or mutate anything blindly/i);
 });

@@ -88,6 +88,9 @@ export type OperationDecision =
 export const REASK = "还没收到你的决定，请再点一次或直接回复同意/拒绝";
 export const DAY = 24 * 60 * 60_000;
 export const REASK_AFTER = 5 * 60_000;
+const GITHUB_LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/;
+export const validGithubLogin = (value: unknown): value is string =>
+  typeof value === "string" && GITHUB_LOGIN.test(value);
 
 export function operationQuestion(r: OperationRequest, channel: "feishu" | "github") {
   const op = r.op;
@@ -133,7 +136,7 @@ export function operationQuestion(r: OperationRequest, channel: "feishu" | "gith
                     f.path,
                 )
                 .join("\n");
-    const login = r.personal?.login?.trim();
+    const login = validGithubLogin(r.personal?.login) ? r.personal.login : undefined;
     const actor = login ? "@" + login : "你的 GitHub 个人账号";
     return [place, what, "执行账号：" + actor, "确认执行这次操作吗？"].join("\n");
   }
@@ -197,7 +200,7 @@ export function validOperation(r: OperationRequest) {
       Number.isSafeInteger(r.personal.generation) &&
       r.personal.generation >= 0 &&
       /^[a-f0-9]{64}$/.test(r.personal.grant) &&
-      (r.personal.login === undefined || typeof r.personal.login === "string") &&
+      (r.personal.login === undefined || validGithubLogin(r.personal.login)) &&
       r.personal.mark
     )
   )

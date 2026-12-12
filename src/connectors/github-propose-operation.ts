@@ -3,7 +3,12 @@ import { parseScope, scopeName } from "../events";
 import { structured } from "../model/openai";
 import { registry } from "../registry";
 import type { ToolContext, Waiting, Settled } from "./types";
-import { type OperationAuth, type OperationRequest, type PersonalRoute } from "./github-operation";
+import {
+  validGithubLogin,
+  type OperationAuth,
+  type OperationRequest,
+  type PersonalRoute,
+} from "./github-operation";
 import { grantName, hex, redirectUri, setUp } from "./github-grant";
 import { readingIdentity } from "./github-read";
 import { getWith } from "./github-reviewers";
@@ -100,7 +105,7 @@ export async function operationRoutes(
   repo: string,
   personalOnly: boolean,
   allowInstallation: boolean,
-  includeLogin = true,
+  includeLogin = false,
 ) {
   const identity = await readingIdentity(env, scope, repo);
   if (identity.kind === "undetermined" || identity.kind === "chat-elsewhere")
@@ -126,7 +131,7 @@ export async function operationRoutes(
       ? {
           grant,
           account: access.account,
-          ...(typeof access.login === "string" && access.login ? { login: access.login } : {}),
+          ...(validGithubLogin(access.login) ? { login: access.login } : {}),
           mark: access.mark,
           generation: access.generation,
         }
@@ -211,6 +216,7 @@ export async function proposeOperation(
     person,
     repo,
     asked.kind === "review",
+    true,
     true,
   );
   if ("error" in routes) return { error: routes.error };
@@ -331,6 +337,10 @@ export async function proposeOperation(
     ).githubPrepareOperation(r))
   )
     return { error: "the frozen operation or its request changed" };
+  // Invariant: `told_requester: true` is safe only because `githubPrepareOperation(r)` above
+  // synchronously awaits `githubShowOperation` -> `OperationChat.register(r, expires)`, which
+  // durably queues the Feishu approval card in the originating chat's outbox before returning
+  // `true`. Revisit this flag and note if card registration is ever decoupled or made async.
   return {
     state: "pending_approval",
     request: id,

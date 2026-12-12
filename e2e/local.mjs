@@ -18,6 +18,7 @@ import { setterWatch } from "./rystic-setter-watch.mjs";
 import { mentionLocations } from "./rystic-mentions.mjs";
 import { triageWithRystic } from "./rystic-triage.mjs";
 import { workflowOntologyMvp } from "./workflow-ontology-mvp.mjs";
+import { groupRestrictedFollowup } from "./group-restricted-followup.mjs";
 import { APP_WEBHOOK_SECRET, ORG, PERSON_API, standins } from "./standins.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -811,6 +812,16 @@ const scenarios = {
     customWorker: true,
     async run(_base, stood) {
       return workflowOntologyMvp({ stood, start, feishu, local, vars, mark, sleep });
+    },
+  },
+  // Real-model verification for group-chat restricted-reply follow-ups, cross-member isolation, and clean approval cards.
+  "group-restricted-followup": {
+    needs: [],
+    stood: true,
+    app: true,
+    sandbox: false,
+    async run(base, stood) {
+      return groupRestrictedFollowup({ base, stood, feishu, mark, sleep, waitFor, madeIn });
     },
   },
   // Waiting on outside test applications (see docs/local-runtime-e2e.zh-CN.md): reported as such until they are set up.

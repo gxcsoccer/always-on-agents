@@ -53,6 +53,8 @@ export async function standins() {
     issued: new Map(),
     /** Every request made to GitHub (API and git), in order: when, where, and with what credential. */
     github: [],
+    /** Issue/PR mutations received on appRepos (labels, close, comments), for E2E safety assertions. */
+    writes: [],
     /** What the App itself is sent and asks for, and what each installation accepted of it (by id; none: all of it). */
     app: { events: [...ALL_EVENTS], permissions: { ...ALL_PERMISSIONS } },
     accepted: new Map(),
@@ -163,7 +165,7 @@ export async function standins() {
       return json(res, { code: 404, msg: `not stood in for: ${req.method} ${path}` }, 404);
     }
     const credential = host === "github.com" || host === "api.github.com" ? credentialOf(req.headers.authorization) : undefined;
-    if (credential) state.github.push({ at: Date.now(), host, method: req.method, path: url.pathname, credential });
+    if (credential) state.github.push({ at: Date.now(), host, method: req.method, path: url.pathname, query: url.search, credential });
     if (githubTwin && host === "api.github.com" && githubTwin.handles(url)) {
       try {
         const response = await githubTwin.answer(req.method, url, credential, raw_);
@@ -233,7 +235,8 @@ export async function standins() {
     if (world?.app && !(own[2] === "/issues" && credential.kind === "user" && reads(world, credential))) {
       if (credential.kind === "unknown") return json(res, { message: "Bad credentials" }, 401);
       if (!reads(world, credential)) return json(res, { message: "Not Found" }, 404);
-      if (!own[2]) return json(res, { id: world.id, private: world.private, visibility: world.private ? "private" : "public", full_name: world.full_name, default_branch: "main", owner: { id: 9001 }, created_at: "2020-01-01T00:00:00Z", permissions: { pull: true, push: false, admin: false } });
+      const canPush = credential.kind === "user" && Boolean(world.pushMembers?.has(credential.account));
+      if (!own[2]) return json(res, { id: world.id, private: world.private, visibility: world.private ? "private" : "public", full_name: world.full_name, default_branch: "main", owner: { id: 9001 }, created_at: "2020-01-01T00:00:00Z", permissions: { pull: true, push: canPush, admin: false } });
       let m;
       if ((m = /^\/contents\/(.+)$/.exec(own[2]))) {
         const content = world.files?.get(decodeURIComponent(m[1]));
@@ -249,10 +252,50 @@ export async function standins() {
         if (m[2] === "/comments") return json(res, pr.comments ?? []);
         return json(res, pr);
       }
-      if ((m = /^\/issues\/(\d+)(\/comments)?$/.exec(own[2]))) {
-        const pr = world.pulls?.get(Number(m[1]));
+      if ((m = /^\/issues\/(\d+)(\/comments|\/labels|\/events|\/timeline)?$/.exec(own[2]))) {
+        const num = Number(m[1]);
+        const sub = m[2] ?? "";
+        const issue = world.repoIssues?.get(num);
+        if (req.method !== "GET" && issue) {
+          const parsedBody = raw_ ? (() => { try { return JSON.parse(raw_); } catch { return raw_; } })() : {};
+          state.writes.push({ at: Date.now(), repo: world.name, number: num, method: req.method, path: url.pathname, body: parsedBody, credential });
+          if (req.method === "PATCH" && !sub && parsedBody.state === "closed") {
+            issue.state = "closed";
+            return json(res, issue);
+          }
+          if (req.method === "POST" && sub === "/labels") {
+            const added = Array.isArray(parsedBody.labels) ? parsedBody.labels.map((name) => ({ name: String(name) })) : [];
+            issue.labels = [...(issue.labels ?? []), ...added];
+            return json(res, issue.labels);
+          }
+          if (req.method === "POST" && sub === "/comments") {
+            const id = 80_000 + state.writes.length;
+            const comment = {
+              id,
+              node_id: `IC_e2e_${id}`,
+              body: String(parsedBody.body ?? ""),
+              html_url: `https://github.com/${world.full_name}/issues/${num}#issuecomment-${id}`,
+              issue_url: `https://api.github.com/repos/${world.full_name}/issues/${num}`,
+              user: {
+                id: credential.account ?? 9001,
+                login: credential.account ? `e2e-user${credential.account}` : "e2e-app[bot]",
+                type: credential.account ? "User" : "Bot",
+              },
+              ...(credential.kind === "installation" ? { performed_via_github_app: { id: Number(APP_ID) } } : {}),
+              created_at: new Date().toISOString(),
+            };
+            issue.comments = [...(issue.comments ?? []), comment];
+            return json(res, comment, 201);
+          }
+        }
+        if (issue) {
+          if (sub === "/comments") return json(res, issue.comments ?? []);
+          if (sub === "/events" || sub === "/timeline") return json(res, []);
+          return json(res, issue);
+        }
+        const pr = world.pulls?.get(num);
         if (pr) {
-          if (m[2] === "/comments") return json(res, pr.comments ?? []);
+          if (sub === "/comments") return json(res, pr.comments ?? []);
           return json(res, {
             id: pr.id,
             number: pr.number,
@@ -266,9 +309,12 @@ export async function standins() {
             created_at: pr.created_at ?? "2026-12-10T00:00:00Z",
           });
         }
-        return json(res, m[2] ? [] : { message: "Not Found" }, m[2] ? 200 : 404);
+        return json(res, sub === "/comments" ? [] : { message: "Not Found" }, sub === "/comments" ? 200 : 404);
       }
-      if (/^\/(issues|pulls)$/.test(own[2])) return json(res, [...(world.pulls?.values() ?? [])]);
+      if (/^\/(issues|pulls)$/.test(own[2])) {
+        if (own[2] === "/issues" && world.repoIssues?.size) return json(res, [...world.repoIssues.values()]);
+        return json(res, [...(world.pulls?.values() ?? [])]);
+      }
       return json(res, { message: "Not Found" }, 404);
     }
     // A repository a chat watches (made with `watchedRepo`), read by anyone, by its name or by its number, and what was opened in it.
@@ -287,7 +333,50 @@ export async function standins() {
       const item = state.opened.get(`${repo.id}#${byId[3]}`);
       return item ? json(res, item) : json(res, { message: "Not Found" }, 404);
     }
-    if (host === "api.github.com" && url.pathname === "/search/issues") return json(res, { total_count: 0, incomplete_results: false, items: [] });
+    if (host === "api.github.com" && url.pathname === "/search/issues") {
+      const q = String(url.searchParams.get("q") ?? "");
+      const perPage = Math.max(1, Math.min(100, Number(url.searchParams.get("per_page") ?? 30) || 30));
+      const repoMatch = /\brepo:([\w.-]+\/[\w.-]+)/i.exec(q);
+      const repo = repoMatch ? state.repos.get(repoMatch[1].toLowerCase()) : undefined;
+      if (repo?.app) {
+        if (credential.kind === "unknown") return json(res, { message: "Bad credentials" }, 401);
+        if (!reads(repo, credential)) {
+          return json(res, { message: "Validation Failed", errors: [{ message: "The listed users and repositories cannot be searched either because the resources do not exist or you do not have permission to view them." }] }, 422);
+        }
+        const wantIssues = !/\bis:pull-request\b|\btype:pr\b/i.test(q);
+        const wantPulls = !/\bis:issue\b|\btype:issue\b/i.test(q);
+        const onlyOpen = /\bis:open\b|\bstate:open\b/i.test(q);
+        const onlyClosed = /\bis:closed\b|\bstate:closed\b/i.test(q);
+        const matches = [];
+        if (wantIssues) {
+          for (const item of repo.repoIssues?.values() ?? []) {
+            if (onlyOpen && item.state !== "open") continue;
+            if (onlyClosed && item.state !== "closed") continue;
+            matches.push({ ...item, repository_url: `https://api.github.com/repos/${repo.name}` });
+          }
+        }
+        if (wantPulls) {
+          for (const pr of repo.pulls?.values() ?? []) {
+            const prState = pr.state ?? "open";
+            if (onlyOpen && prState !== "open") continue;
+            if (onlyClosed && prState !== "closed") continue;
+            matches.push({
+              id: pr.id,
+              number: pr.number,
+              title: pr.title,
+              state: prState,
+              labels: pr.labels ?? [],
+              html_url: `https://github.com/${repo.full_name}/pull/${pr.number}`,
+              repository_url: `https://api.github.com/repos/${repo.name}`,
+              pull_request: { url: `https://api.github.com/repos/${repo.full_name}/pulls/${pr.number}` },
+              updated_at: pr.updated_at ?? "2026-12-10T00:00:00Z",
+            });
+          }
+        }
+        return json(res, { total_count: matches.length, incomplete_results: false, items: matches.slice(0, perPage) });
+      }
+      return json(res, { total_count: 0, incomplete_results: false, items: [] });
+    }
     if (host === "api.github.com") {
       const account = state.tokens.get(bearer);
       const tenant = bearer === TENANT_TOKEN;
@@ -351,8 +440,8 @@ export async function standins() {
      * A repository of the App's world, with code that can be cloned: private (readable by its members and through the
      * installation it is under) or public; its README holds `mark`, so what the work read can be told from what it says.
      */
-    appRepo(name, { private: hidden, members = [], installation, mark }) {
-      const repo = { id: 2000 + state.repos.size, name: name.toLowerCase(), full_name: name, private: hidden, members: new Set(members), installation, app: true, files: new Map(), pulls: new Map() };
+    appRepo(name, { private: hidden, members = [], pushMembers = [], installation, mark }) {
+      const repo = { id: 2000 + state.repos.size, name: name.toLowerCase(), full_name: name, private: hidden, members: new Set(members), pushMembers: new Set(pushMembers), installation, app: true, files: new Map(), pulls: new Map(), repoIssues: new Map() };
       state.repos.set(repo.name, repo);
       if (installation) {
         if (!state.installations.has(installation)) state.installations.set(installation, new Set());

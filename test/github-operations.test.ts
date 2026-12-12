@@ -20,6 +20,7 @@ import {
   operationQuestion,
   REASK,
   REASK_AFTER,
+  validOperation,
   verifyOperationDiscussion,
   type OperationRequest,
 } from "../src/connectors/github-operation";
@@ -240,6 +241,14 @@ describe("one decision for a frozen GitHub operation", () => {
     const noLogin = operationQuestion(base, "feishu");
     expect(noLogin).toContain("执行账号：你的 GitHub 个人账号");
     expect(noLogin).not.toContain(String(base.personal!.account));
+    // Malformed GitHub logins are rejected by validOperation and never rendered verbatim on Feishu cards.
+    for (const bad of ["-leading", "trailing-", "double--dash", "@inject", "line\nbreak", "a".repeat(40)]) {
+      const malformed = { ...base, personal: { ...base.personal!, login: bad } };
+      expect(validOperation(malformed)).toBe(false);
+      expect(operationQuestion(malformed, "feishu")).toContain("执行账号：你的 GitHub 个人账号");
+      expect(operationQuestion(malformed, "feishu")).not.toContain(bad);
+    }
+    expect(validOperation(r)).toBe(true);
     // Merge and review Feishu formatting uses concise branch / short SHA details.
     const mergeText = operationQuestion(
       {
