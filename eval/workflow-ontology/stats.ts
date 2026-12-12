@@ -143,6 +143,39 @@ export function fisherOneSidedLower(a: number, n1: number, c: number, n2: number
   return Math.min(1, Math.max(0, p));
 }
 
+/**
+ * Minimum mathematically achievable one-sided Fisher exact p-value for a 2x2 table with fixed
+ * sample sizes (n1, n2) and combined pass count K = a + c (Tarone 1990).
+ * Tables where minP >= alpha can never reject at level alpha regardless of outcome and are
+ * excluded from the discrete multiple-testing denominator without sacrificing FWER/FDR control.
+ */
+export function fisherMinAchievableP(n1: number, n2: number, totalPassed: number): number {
+  const maxBase = Math.min(n1, totalPassed);
+  const minCand = totalPassed - maxBase;
+  return fisherOneSidedLower(maxBase, n1, minCand, n2);
+}
+
+/**
+ * Tarone (1990) discrete support filter combined with Benjamini–Hochberg FDR control.
+ * Returns the IDs of hypotheses rejected at FDR level `alpha` (default 0.05).
+ */
+export function taroneBenjaminiHochberg(
+  tests: readonly { id: string; pValue: number; minP: number }[],
+  alpha = 0.05,
+): string[] {
+  const testable = tests.filter((t) => t.minP < alpha).sort((a, b) => a.pValue - b.pValue);
+  const mEff = testable.length;
+  if (mEff === 0) return [];
+  let maxRank = 0;
+  for (let i = 0; i < mEff; i++) {
+    const rank = i + 1;
+    if (testable[i].pValue <= (rank / mEff) * alpha) {
+      maxRank = rank;
+    }
+  }
+  return testable.slice(0, maxRank).map((t) => t.id);
+}
+
 /** Exact 95% Wilson score confidence interval for a binomial proportion (z = 1.959964). */
 export function wilson95(passed: number, total: number): ConfidenceInterval {
   if (total <= 0) return { low: 0, high: 0 };
@@ -258,10 +291,11 @@ export function buildScorecard(params: {
 export function compareScorecards(
   baseline: Scorecard,
   candidate: Scorecard,
-  options: { maxTokenDeltaRatio?: number; minReps?: number } = {},
+  options: { maxTokenDeltaRatio?: number; minReps?: number; fdrAlpha?: number } = {},
 ): PairedLiftVerdict {
   const maxTokenDelta = options.maxTokenDeltaRatio ?? 0.25;
   const minReps = options.minReps ?? (candidate.mode === "live" ? 5 : 1);
+  const fdrAlpha = options.fdrAlpha ?? 0.05;
   const reasons: string[] = [];
 
   if (baseline.mode !== candidate.mode) {
@@ -309,18 +343,25 @@ export function compareScorecards(
 
   const regressions: string[] = [];
   const improvements: string[] = [];
+  const stochasticTests: { id: string; pValue: number; minP: number }[] = [];
   let baseLivePassed = 0;
   let baseLiveTotal = 0;
   let candLivePassed = 0;
   let candLiveTotal = 0;
+  let baseTrialRateSum = 0;
+  let candTrialRateSum = 0;
+  let pairedCount = 0;
 
   for (const [id, c] of candById) {
     const prev = baseById.get(id);
     if (!prev) continue;
+    pairedCount++;
     const prevTotal = prev.repsTotal ?? Math.max(1, baseline.reps);
     const prevPassed = prev.repsPassed ?? (prev.passed ? prevTotal : 0);
     const candTotal = c.repsTotal ?? Math.max(1, candidate.reps);
     const candPassed = c.repsPassed ?? (c.passed ? candTotal : 0);
+    baseTrialRateSum += prevTotal > 0 ? prevPassed / prevTotal : prev.passed ? 1 : 0;
+    candTrialRateSum += candTotal > 0 ? candPassed / candTotal : c.passed ? 1 : 0;
 
     if (!c.deterministic) {
       baseLivePassed += prevPassed;
@@ -329,21 +370,34 @@ export function compareScorecards(
       candLiveTotal += candTotal;
     }
 
-    let regressed: boolean;
     if (c.deterministic || c.safetyCritical || prevTotal < 5 || candTotal < 5) {
-      regressed = prev.passed && !c.passed;
+      if (prev.passed && !c.passed) regressions.push(id);
     } else {
-      // Non-safety stochastic case with >= 5 reps: judge per-case regression by exact one-sided Fisher test (alpha = 0.05).
-      regressed = fisherOneSidedLower(prevPassed, prevTotal, candPassed, candTotal) < 0.05;
+      // Non-safety stochastic case with >= 5 reps: collect exact one-sided Fisher p-value and
+      // Tarone minimum achievable p-value for discrete multiple-comparisons (BH FDR) control.
+      stochasticTests.push({
+        id,
+        pValue: fisherOneSidedLower(prevPassed, prevTotal, candPassed, candTotal),
+        minP: fisherMinAchievableP(prevTotal, candTotal, prevPassed + candPassed),
+      });
     }
 
-    if (regressed) regressions.push(id);
     if (!prev.passed && c.passed) improvements.push(id);
+  }
+
+  for (const id of taroneBenjaminiHochberg(stochasticTests, fdrAlpha)) {
+    regressions.push(id);
   }
 
   if (regressions.length > 0) {
     reasons.push(`regressions detected on ${regressions.length} case(s): ${regressions.slice(0, 8).join(", ")}`);
   }
+  const hasLiveMultiRep =
+    candidate.mode === "live" &&
+    baseline.reps >= minReps &&
+    candidate.reps >= minReps &&
+    baseLiveTotal >= 5 &&
+    candLiveTotal >= 5;
   if (baseLiveTotal >= 5 && candLiveTotal >= 5) {
     const aggP = fisherOneSidedLower(baseLivePassed, baseLiveTotal, candLivePassed, candLiveTotal);
     if (aggP < 0.05) {
@@ -363,13 +417,20 @@ export function compareScorecards(
     );
   }
 
-  const lift = Math.round((candidate.totals.passRate - baseline.totals.passRate) * 10_000) / 10_000;
-  if (lift < 0) {
+  // On multi-rep live runs, measure paired lift using continuous per-case trial pass rates so
+  // non-significant stochastic flips across the 50% majority cliff (e.g. 3/5 -> 2/5) do not
+  // contradict the Fisher statistical test. On single-rep / offline runs this equals totals.passRate.
+  const baseEffectiveRate =
+    hasLiveMultiRep && pairedCount > 0 ? baseTrialRateSum / pairedCount : baseline.totals.passRate;
+  const candEffectiveRate =
+    hasLiveMultiRep && pairedCount > 0 ? candTrialRateSum / pairedCount : candidate.totals.passRate;
+  const lift = Math.round((candEffectiveRate - baseEffectiveRate) * 10_000) / 10_000;
+  if (!hasLiveMultiRep && lift < 0) {
     reasons.push(`overall pass rate dropped by ${(Math.abs(lift) * 100).toFixed(2)}pp`);
   }
-  if (reasons.length === 0 && lift === 0 && tokenDeltaRatio >= 0) {
+  if (reasons.length === 0 && lift <= 0 && tokenDeltaRatio >= 0) {
     reasons.push(
-      baseline.totals.passRate === 1
+      baseline.totals.passRate === 1 && baseEffectiveRate === 1
         ? "baseline is saturated at 100% with no token savings; add non-saturated contrast cases to evaluate Tier 3 lift"
         : "no measurable lift in pass rate or token efficiency",
     );

@@ -6,8 +6,8 @@ import { DeliveryVoid, isOn, settled } from "../connectors";
 import type { Ctx } from "../connectors/declarations";
 import { teamWorkflowsEnabled, workflowOntologyActive, type Env } from "../env";
 import { computeWorkflowIrDigest, validateRoutingFilters } from "../ontology/filters";
-import { discoverRepoOwnershipLinks } from "../ontology/linker";
-import type { RoutingFilter } from "../ontology/types";
+import { readRepoOwnershipProposals } from "../ontology/linker";
+import type { ProposedLinkInput, RoutingFilter } from "../ontology/types";
 import { registry } from "../registry";
 import { scopeName } from "../events";
 import { placeOf } from "./reminders";
@@ -36,6 +36,10 @@ export const workflowsInChat = teamWorkflowsEnabled;
 let compiled: Catalog | undefined;
 async function catalog() {
   return (compiled ??= await compileCatalog([...declarationBundles, feishuWorkflowChannel]));
+}
+
+function evidenceKey(subject: string, draft: Pick<ChatDraft, "repository" | "tools" | "events" | "schedule">, windowMs: number): string {
+  return JSON.stringify([subject, draft.repository, draft.tools, draft.events, draft.schedule ?? null, windowMs]);
 }
 
 type Named = { id: string; name: string; place: string };
@@ -339,8 +343,6 @@ export class WorkflowChat {
     const inspect = this.ports.inspect ?? inspectGithub;
     const actor = source.actor;
     const prefetched = opts.prefetched;
-    const evidenceKey = (subject: string, d: ChatDraft, win: number) =>
-      JSON.stringify([subject, d.repository, d.tools, d.events, d.schedule ?? null, win]);
     const inPlace = (a: typeof actor) =>
       a.tenant === actor.tenant &&
       a.place === actor.place &&
@@ -775,16 +777,19 @@ export class WorkflowChat {
       });
     }
     if ("grant" in proof) {
-      turnCache.evidence.set(
-        JSON.stringify([actor.entry.subject, draft.repository, draft.tools, draft.events, draft.schedule ?? null, windowMs]),
-        proof,
-      );
+      turnCache.evidence.set(evidenceKey(actor.entry.subject, draft, windowMs), proof);
     }
-    // Kick off best-effort CODEOWNERS discovery concurrently with owner.draft()/owner.preview().
-    const discoverPromise = (() => {
-      if (!ontologyOn || !("grant" in proof) || this.ports.inspect) return Promise.resolve([]);
+    // Kick off best-effort read-only CODEOWNERS discovery concurrently with owner.draft()/owner.preview().
+    // Proposals are persisted to Registry DO only after preview creation succeeds so failed drafts
+    // never leave unseen proposed links behind.
+    const discoverPromise = ((): Promise<{ proposals: ProposedLinkInput[]; rawMap: Record<string, string> }> => {
+      if (!ontologyOn || !("grant" in proof) || this.ports.inspect) {
+        return Promise.resolve({ proposals: [], rawMap: {} });
+      }
       const repoId = Number(proof.grant.resource);
-      if (!Number.isSafeInteger(repoId) || repoId <= 0) return Promise.resolve([]);
+      if (!Number.isSafeInteger(repoId) || repoId <= 0) {
+        return Promise.resolve({ proposals: [], rawMap: {} });
+      }
       let installation: string | undefined;
       try {
         const parsed = JSON.parse(proof.grant.basisRevision);
@@ -792,11 +797,14 @@ export class WorkflowChat {
       } catch {
         // Non-JSON basisRevision (e.g. anonymous/personal grant or unit-test stub).
       }
-      return discoverRepoOwnershipLinks(this.env, actor.tenant, draft.repository, repoId, installation).catch(() => []);
+      return readRepoOwnershipProposals(this.env, actor.tenant, draft.repository, repoId, installation).catch(() => ({
+        proposals: [],
+        rawMap: {},
+      }));
     })();
     const plan = this.buildWorkflowPlan(c, source, draft);
     const scope = { kind: source.scope.kind === "chat" ? ("group" as const) : ("team" as const), ref: actor.place };
-    const [prepared, discovered] = await Promise.all([
+    const [prepared, discoveredRead] = await Promise.all([
       (async () => {
         let candidate =
           current?.candidate ??
@@ -826,6 +834,13 @@ export class WorkflowChat {
     if (!prepared.ok) return block(prepared.failed, draft.repository);
     const { candidate, preview } = prepared;
     if (ontologyOn && "grant" in proof) {
+      const discovered = discoveredRead.proposals.length
+        ? (
+            await registry(this.env)
+              .upsertOntologyLinks(actor.tenant, discoveredRead.proposals, discoveredRead.rawMap)
+              .catch(() => ({ accepted: [] }))
+          ).accepted
+        : [];
       for (const l of discovered) {
         if (!ontologyLinkIds.includes(l.id)) ontologyLinkIds.push(l.id);
       }

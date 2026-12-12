@@ -12,7 +12,10 @@ import { parseCodeowners } from "../src/ontology/linker";
 import { handleGithubWebhook } from "../src/connectors/github";
 import { BrainStore } from "../src/brain/store";
 import { WorkflowChat } from "../src/brain/workflow-chat";
+import { inspectGithub } from "../src/brain/workflow-chat-github";
 import {
+  CHAT_APP,
+  ORG,
   PRIVATE,
   PUBLIC,
   TENANT,
@@ -507,4 +510,195 @@ describe("Workflow Ontology MVP: vertical chat -> 0-token filter -> dispatch -> 
       else (env as unknown as Record<string, string | undefined>).PUBLIC_BASE_URL = prevBase;
     }
   }, 20000);
+
+  it("exercises production inspectGithub(memberVerified) deduplication and skips persisting CODEOWNERS links on failed previews", async () => {
+    const repository = world.repos.get(PUBLIC)!;
+    const person = someone();
+    const chatId = "oc_prod_member_path";
+    const activeEnv = { ...env, TEAM_WORKFLOWS: "dispatch", WORKFLOW_ONTOLOGY: "active" };
+    const codeownersB64 = btoa("/src/brain/ @alice-dev\n");
+    let codeownersFetches = 0;
+    let memberFetches = 0;
+
+    world.readHook = (path) => {
+      if (path === "/app/installations/77") {
+        return Response.json({ events: ["pull_request"], permissions: { pull_requests: "read", contents: "read" } });
+      }
+      if (path === "/repos/" + PUBLIC) {
+        return Response.json({ id: repository.id, full_name: PUBLIC, private: false, visibility: "public" });
+      }
+      if (path === `/repos/${PUBLIC}/contents/.github/CODEOWNERS`) {
+        codeownersFetches++;
+        return Response.json({ encoding: "base64", content: codeownersB64 });
+      }
+      return undefined;
+    };
+
+    const rawFetch = globalThis.fetch;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.pathname.includes(`/im/v1/chats/${chatId}/members`)) memberFetches++;
+      return rawFetch(input, init);
+    });
+
+    try {
+      const target = JSON.stringify({ connector: "feishu", address: { app_id: CHAT_APP, chat_id: chatId } });
+      const source = {
+        scope: { tenant: TENANT, kind: "chat" as const, id: chatId },
+        session: "root",
+        target,
+        origin: { app_id: CHAT_APP, tenant_key: ORG },
+        actor: {
+          tenant: TENANT,
+          place: JSON.stringify([`${TENANT}:chat:${chatId}`, "root"]),
+          entry: { issuer: "feishu", realm: JSON.stringify([CHAT_APP, ORG]), subject: person.openId },
+        },
+      };
+      const draft = {
+        name: "Prod Path Check",
+        repository: PUBLIC,
+        playbook: "custom" as const,
+        language: "en" as const,
+        markdown: "Review pull requests.",
+        events: ["watch.pr"],
+        schedule: null,
+        timeZone: null,
+        tools: ["github_read"],
+        stopWhen: "after review",
+      };
+
+      // 1. Direct production inspectGithub: default memberVerified=false calls Feishu membership API;
+      //    memberVerified=true skips it while still resolving the repository grant.
+      memberFetches = 0;
+      const unverified = await inspectGithub(activeEnv, source, draft, 10_000, false, false);
+      expect(unverified && "grant" in unverified).toBe(true);
+      const singleMemberCheckFetches = memberFetches;
+      expect(singleMemberCheckFetches).toBeGreaterThanOrEqual(1);
+
+      memberFetches = 0;
+      const verified = await inspectGithub(activeEnv, source, draft, 10_000, false, false, { memberVerified: true });
+      expect(verified && "grant" in verified).toBe(true);
+      expect(memberFetches).toBe(0);
+
+      // 2. Production WorkflowChat.use() (NO ports.inspect / ports.member mocks):
+      //    a) Failed preview (oversized markdown fails owner.draft) fetches CODEOWNERS in parallel but
+      //       MUST NOT call upsertOntologyLinks or persist any unseen `owns` links into Registry DO.
+      //    b) Successful preview makes the exact same number of Feishu membership round-trips as one
+      //       single memberStatus() call (zero redundant calls inside inspectGithub / host.access),
+      //       and calls upsertOntologyLinks with the discovered CODEOWNERS proposal once preview succeeds.
+      const upsertedProposals: { from: string; relation: string; to: string }[] = [];
+      const wrappedEnv = {
+        ...activeEnv,
+        REGISTRY: {
+          ...activeEnv.REGISTRY,
+          getByName: (name: string) => {
+            const real = activeEnv.REGISTRY.getByName(name);
+            return new Proxy(real, {
+              get(target, prop, receiver) {
+                if (prop === "upsertOntologyLinks") {
+                  return async (
+                    tenant: string,
+                    inputs: { from: string; relation: string; to: string }[],
+                    raw?: Record<string, string>,
+                  ) => {
+                    upsertedProposals.push(...inputs);
+                    return target.upsertOntologyLinks(tenant, inputs as never, raw);
+                  };
+                }
+                if (prop === "then") return undefined;
+                return (...args: unknown[]) =>
+                  (target as unknown as Record<string, (...a: unknown[]) => unknown>)[String(prop)](...args);
+              },
+            });
+          },
+        },
+      } as typeof activeEnv;
+
+      const brainStub = env.BRAIN.getByName(`${TENANT}:chat:${chatId}`);
+      await runInDurableObject(brainStub, async (_brain, state) => {
+        const store = new BrainStore(state);
+        const queued: string[] = [];
+        const chat = new WorkflowChat(wrappedEnv, state.storage, store, {
+          verified: () => true,
+          send: (idem) => queued.push(idem),
+          readReply: async () => "allow",
+        });
+        const insertEvent = (text: string) => {
+          const id =
+            Number(store.rows<{ n: number }>("SELECT coalesce(max(id), 0) AS n FROM inbox")[0]?.n ?? 0) + 1;
+          const row = {
+            id,
+            source: "feishu",
+            source_id: "ev-" + id,
+            kind: "message",
+            session_key: "root",
+            text,
+            reply_to: target,
+            principal: JSON.stringify({ kind: "human", id: person.openId, explicit: true }),
+            data: JSON.stringify({
+              message_id: "om_" + id,
+              origin: { app_id: CHAT_APP, tenant_key: ORG },
+              written_at: Date.now(),
+            }),
+            received_at: Date.now(),
+            status: "new",
+          };
+          store.sql.exec(
+            "INSERT INTO inbox(id,source,source_id,kind,session_key,text,reply_to,principal,data,received_at,status) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            row.id,
+            row.source,
+            row.source_id,
+            row.kind,
+            row.session_key,
+            row.text,
+            row.reply_to,
+            row.principal,
+            row.data,
+            row.received_at,
+            row.status,
+          );
+          return row;
+        };
+
+        // (a) Failed preview must not persist orphan CODEOWNERS links in Registry DO
+        codeownersFetches = 0;
+        upsertedProposals.length = 0;
+        const failedRes = await chat.use(insertEvent("create huge"), "call-fail", {
+          operation: "create",
+          name: "Oversized",
+          playbook: "custom",
+          repository: PUBLIC,
+          markdown: "x".repeat(65_000),
+          events: ["watch.pr"],
+          stopWhen: "after review",
+          tools: ["github_read"],
+          language: "en",
+        });
+        expect(failedRes).toHaveProperty("clarify");
+        expect(codeownersFetches).toBeGreaterThanOrEqual(1);
+        expect(upsertedProposals).toEqual([]);
+        expect(await registry().listOntologyLinks(TENANT, { relation: "owns" })).toEqual([]);
+
+        // (b) Successful preview runs real memberStatus once and skips redundant Feishu member calls
+        //     inside inspectGithub and host.access, then persists CODEOWNERS links after preview succeeds.
+        memberFetches = 0;
+        const okRes = await chat.use(insertEvent("create ok"), "call-ok", {
+          operation: "create",
+          name: "Prod Path Check",
+          playbook: "custom",
+          repository: PUBLIC,
+          markdown: "Review pull requests.",
+          events: ["watch.pr"],
+          stopWhen: "after review",
+          tools: ["github_read"],
+          language: "en",
+        });
+        expect(okRes).toMatchObject({ previewQueued: true });
+        expect(memberFetches).toBe(singleMemberCheckFetches);
+        expect(upsertedProposals.some((p) => p.relation === "owns" && p.from === "github:user/alice-dev")).toBe(true);
+      });
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
 });
