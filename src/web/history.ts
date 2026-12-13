@@ -21,8 +21,9 @@ const visible = `SELECT 'p:' || source_id AS id, 'person' AS author, text, recei
     json_extract(data, '$.quote_preview') AS quote,
     CASE substr(json_extract(data, '$.web_reply'),1,2) WHEN 'p:' THEN 'person' WHEN 'a:' THEN 'agent' END AS quote_author, 'web:message:' || source_id AS subject
   FROM inbox WHERE source = 'web' AND kind = 'message' AND session_key = ?1
-  UNION ALL SELECT 'a:' || id, 'agent', text, sent_at, NULL, NULL, json_extract(receipt, '$.subject') FROM outbox
-  WHERE json_extract(target,'$.connector') = 'web' AND json_extract(target,'$.address.session') = ?1 AND status = 'sent'`;
+  UNION ALL SELECT 'a:' || o.id, 'agent', CASE WHEN o.text != '' THEN o.text ELSE COALESCE(s.text, '') END, o.sent_at, NULL, NULL, json_extract(o.receipt, '$.subject') FROM outbox o
+  LEFT JOIN said s ON s.outbox_id = o.id
+  WHERE json_extract(o.target,'$.connector') = 'web' AND json_extract(o.target,'$.address.session') = ?1 AND o.status = 'sent'`;
 
 // Install only on Brains used for web chat. The cursor advances when a message becomes visible,
 // including a delayed delivery or a send in the same millisecond as the preceding poll.

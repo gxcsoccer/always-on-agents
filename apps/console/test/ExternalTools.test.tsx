@@ -78,6 +78,12 @@ afterEach(async () => {
 const button = (label: string) =>
   [...document.querySelectorAll<HTMLButtonElement>("button")].find((el) => el.textContent?.trim() === label);
 
+function setInputValue(input: HTMLInputElement, value: string) {
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+  setter.call(input, value);
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
 it("shows read-only server list and risk badges for regular members without write controls", async () => {
   http.mockResolvedValueOnce(Response.json({ canManage: false, servers: [sampleServer] }));
   await act(async () => {
@@ -94,7 +100,7 @@ it("shows read-only server list and risk badges for regular members without writ
   expect(button("撤销免批")).toBeUndefined();
 });
 
-it("probes a preset with risk preview and saves with introspect: true for admins", async () => {
+it("shows streamlined confirmation card for no-auth presets without exposing raw Authorization inputs", async () => {
   http
     .mockResolvedValueOnce(Response.json({ canManage: true, servers: [] }))
     .mockResolvedValueOnce(
@@ -124,17 +130,6 @@ it("probes a preset with risk preview and saves with introspect: true for admins
           label: "Cloudflare Docs",
           endpointUrl: "https://docs.mcp.cloudflare.com/mcp",
           hasAuthSecret: false,
-          tools: [
-            {
-              name: "search_cloudflare_documentation",
-              effect: "read",
-              readOnlySafe: true,
-              destructive: false,
-              description: "Search Cloudflare docs",
-              requiredParams: ["query"],
-              definitionDigest: "deadbeef12345678",
-            },
-          ],
         },
         relockedTools: [],
       }),
@@ -165,8 +160,12 @@ it("probes a preset with risk preview and saves with introspect: true for admins
   expect(oneClickButtons.length).toBeGreaterThan(0);
   await act(async () => oneClickButtons[0]!.click());
 
+  expect(host.textContent).toContain("确认接入 · Cloudflare Docs");
   expect(host.textContent).toContain("连接成功：发现 2 个工具");
   expect(host.textContent).toContain("search_cloudflare_documentation");
+  // No raw Authorization input or unlabelled password box shown for free preset!
+  expect(host.querySelector('input[type="password"]')).toBeNull();
+  expect(host.querySelector('input[value="Authorization"]')).toBeNull();
 
   await act(async () => button("确认接入")!.click());
 
@@ -178,13 +177,58 @@ it("probes a preset with risk preview and saves with introspect: true for admins
   expect(sentBody.id).toBe("cloudflare-docs");
   expect(sentBody.introspect).toBe(true);
   expect(sentBody).not.toHaveProperty("tools");
-  expect(host.textContent).toContain("Cloudflare Docs");
+  // Once connected, the connected list renders above presets
+  const headings = [...host.querySelectorAll("h2")].map((h) => h.textContent);
+  expect(headings[0]).toContain("已接入的外部工具");
+  expect(headings[1]).toBe("快速接入常用工具");
+});
+
+it("auto-prefixes Bearer for token presets and hides secret inputs in custom no-auth mode", async () => {
+  http
+    .mockResolvedValueOnce(Response.json({ canManage: true, servers: [] }))
+    .mockResolvedValueOnce(
+      Response.json({
+        ok: true,
+        endpointUrl: "https://mcp.linear.app/mcp",
+        manifestDigest: "lin1234567890",
+        summary: { total: 1, read: 1, lowWrite: 0, proposeHighWrite: 0, destructive: 0 },
+        tools: [],
+      }),
+    );
+
+  await act(async () => {
+    root.render(<ExternalTools agent="acme" name="Acme" canManage={true} onExpired={expired} />);
+  });
+
+  // Token preset (Linear): paste raw token without "Bearer " -> auto-formatted as Authorization: Bearer ...
+  const tokenPresetButtons = [...host.querySelectorAll<HTMLButtonElement>("button")].filter(
+    (el) => el.textContent?.trim() === "填写密钥接入",
+  );
+  await act(async () => tokenPresetButtons[0]!.click());
+  expect(host.textContent).toContain("填写密钥并接入 · Linear");
+  const keyInput = host.querySelector<HTMLInputElement>('input[aria-label="API 密钥"]')!;
+  expect(keyInput).not.toBeNull();
+  await act(async () => setInputValue(keyInput, "raw_demo_token_123"));
+  await act(async () => button("测试连接并预览工具")!.click());
+
+  const probeCall = http.mock.calls.find(([url]) => String(url).endsWith("/probe"));
+  expect(probeCall).toBeDefined();
+  expect(JSON.parse(String(probeCall![1]?.body))).toMatchObject({
+    endpointUrl: "https://mcp.linear.app/mcp",
+    authHeaderName: "Authorization",
+    authSecret: "Bearer raw_demo_token_123",
+  });
+
+  // Custom form defaults to "无需密钥" -> hides password input until user chooses API 密钥 / 自定义请求头
+  await act(async () => button("添加自定义工具")!.click());
+  expect(host.querySelector('input[aria-label="服务地址（HTTPS）"]')).not.toBeNull();
+  expect(host.querySelector('input[type="password"]')).toBeNull();
+  expect(host.querySelector('input[aria-label="请求头名称"]')).toBeNull();
 });
 
 it("supports refresh with rug-pull notice, toggle, manual relock, and confirmed delete", async () => {
   http
     .mockResolvedValueOnce(Response.json({ canManage: true, servers: [sampleServer] }))
-    // Refresh returns a relocked tool
     .mockResolvedValueOnce(
       Response.json({
         server: sampleServer,
@@ -192,13 +236,10 @@ it("supports refresh with rug-pull notice, toggle, manual relock, and confirmed 
       }),
     )
     .mockResolvedValueOnce(Response.json({ canManage: true, servers: [sampleServer] }))
-    // Toggle enabled -> false
     .mockResolvedValueOnce(Response.json({ server: { ...sampleServer, enabled: false }, relockedTools: [] }))
     .mockResolvedValueOnce(Response.json({ canManage: true, servers: [{ ...sampleServer, enabled: false }] }))
-    // Manual relock
     .mockResolvedValueOnce(Response.json({ ok: true, server: sampleServer }))
     .mockResolvedValueOnce(Response.json({ canManage: true, servers: [{ ...sampleServer, enabled: false }] }))
-    // Delete
     .mockResolvedValueOnce(Response.json({ ok: true }))
     .mockResolvedValueOnce(Response.json({ canManage: true, servers: [] }));
 

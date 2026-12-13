@@ -4,6 +4,9 @@ import { workSpan } from "../../work-trace";
 import { repositoryNamed, standsUnder } from "../../connectors/github-app";
 import { repositoryVerdict, type ItemChange } from "../../connectors/github-scheduled-authority";
 import { registry } from "../../registry";
+import { workflowOntologyActive } from "../../env";
+import { isDestructiveTool } from "../../../packages/workflow-ontology/src/governance";
+import type { ExternalMcpServerInternal } from "../../ontology/mcp-store";
 import { publicNumber, strangerCannotRead, chatLendCondition, chatLendHolds, handedOf, lendForStart, lendHolds, lendUse, lentCondition, lentRepos, readChatLend, readLend } from "../../connectors/github-lend";
 import { handedOver, merge, narrow, planFor, readPlan, unpublished } from "./plan";
 import type { Published, Pulled } from "./task";
@@ -30,6 +33,11 @@ export const sandboxWorker: Worker = {
     repositories: { type: ["array", "null"], items: { type: "string" }, description: "More https://github.com/... URLs the same work needs too, each cloned beside the first (under /workspace/job/<owner>__<name>), or null. Where the person named several repositories for one piece of work (checking or comparing them, say), hand them to one task this way rather than one task each." },
     publish: { type: ["array", "null"], items: { type: "string" }, description: "Of repository and repositories, the ones the person asked to have changed (pushed to, on a branch of the work's own, for a draft pull request): each push is put to them to approve. Null where nothing is to be changed." },
     link_chat: { type: ["boolean", "null"], description: "Only where the person asked for this group chat to be set up lastingly for the repository (so that anyone here may have work done on it): true. Otherwise null: the person's own authorisation is used for what they named." },
+    mcp_tools: {
+      type: ["array", "null"],
+      items: { type: "string" },
+      description: "Optional list of registered external MCP tool refs (\"serverId/toolName\" from ontology_search_mcp_tools, at most 16) to mount inside the sandbox via the zero-secret scoped MCP gateway, or null.",
+    },
   },
   accepts(options, scope) {
     const repository = options.repository ?? null;
@@ -51,6 +59,17 @@ export const sandboxWorker: Worker = {
     // (What is to be changed, by its address. Whether it is among what the work is on, the earlier work's repositories
     // too where it goes on from some, is looked at as the work is prepared and started: see lendForStart, start.)
     if (options.publish != null && (!Array.isArray(options.publish) || options.publish.length > 6 || !options.publish.every((each) => typeof each === "string" && /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+?(\.git)?$/.test(each)))) throw new Error("publish must be a list of https://github.com/owner/name URLs, of repositories the work is on, or null");
+    if (options.mcp_tools != null) {
+      if (
+        !Array.isArray(options.mcp_tools) ||
+        options.mcp_tools.length > 16 ||
+        !options.mcp_tools.every(
+          (each) => typeof each === "string" && /^[a-z0-9][a-z0-9._-]{0,63}\/[^\s/]{1,128}$/.test(each.trim()),
+        )
+      ) {
+        throw new Error("mcp_tools must be a list of at most 16 \"serverId/toolName\" refs from ontology_search_mcp_tools, or null");
+      }
+    }
     if (repository === null) return;
     if (typeof repository !== "string" || !/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+?(\.git)?$/.test(repository)) throw new Error("repository must be an https://github.com/owner/name URL");
     // Credentials for a repository are lent only inside that repository's own scope, so that is the
@@ -217,6 +236,42 @@ export const sandboxWorker: Worker = {
       if (identity?.state === "later") return notStarted("it could not be confirmed just now which repository this is; nothing was started. It can be handed over again in a little while");
     }
     if (outside(seed ? [seed.repository ?? "", ...(seed.others ?? []), ...added] : repos).length > 0) return { state: "refused", error: `publish names only repositories the work is on (${outside(seed ? [seed.repository ?? "", ...(seed.others ?? []), ...added] : repos).join(", ")} is not)` };
+    const resolvedMcpTools: { serverId: string; toolName: string }[] = [];
+    if (Array.isArray(work.options.mcp_tools) && work.options.mcp_tools.length > 0) {
+      if (!workflowOntologyActive(env)) {
+        return notStarted("external MCP tools are disabled in this deployment; nothing was started");
+      }
+      const tenant = work.brain.split(":")[0];
+      const reg = registry(env);
+      const serverCache = new Map<string, ExternalMcpServerInternal | null>();
+      const seenRefs = new Set<string>();
+      for (const rawRef of work.options.mcp_tools as string[]) {
+        const ref = rawRef.trim();
+        const slash = ref.indexOf("/");
+        if (slash <= 0) return notStarted(`invalid mcp_tools ref "${rawRef}"; expected "serverId/toolName"`);
+        const serverId = ref.slice(0, slash).toLowerCase();
+        const toolName = ref.slice(slash + 1);
+        const canonical = `${serverId}/${toolName}`;
+        if (seenRefs.has(canonical)) continue;
+        seenRefs.add(canonical);
+        if (!serverCache.has(serverId)) {
+          const raw = await reg.getExternalMcpServerInternalJson(tenant, serverId);
+          serverCache.set(serverId, raw ? (JSON.parse(raw) as ExternalMcpServerInternal) : null);
+        }
+        const server = serverCache.get(serverId);
+        const stored = server?.enabled ? server.storedTools.find((t) => t.raw.name === toolName) : undefined;
+        if (!stored) {
+          return notStarted(`未找到已启用的外部 MCP 工具 "${canonical}"，请先用 ontology_search_mcp_tools 核对工具名；工作未启动。`);
+        }
+        if (
+          work.delegation &&
+          (stored.projected.effect !== "read" || !stored.projected.readOnlySafe || stored.destructive || isDestructiveTool(stored.raw))
+        ) {
+          return notStarted(`定时提醒派发的沙箱任务只能挂载只读外部 MCP 工具，"${canonical}" 属于写入或高风险工具；工作未启动。`);
+        }
+        resolvedMcpTools.push({ serverId, toolName });
+      }
+    }
     const others = seed ? added : repos.slice(1);
     // (The branches it pushes to begin with what its tenant says, if anything; and work going on anew from earlier work
     // pushes to the branches that pushed to.)
@@ -245,7 +300,7 @@ export const sandboxWorker: Worker = {
       "Return only JSON with commit (the exact reviewed head), summary, and comments [{path, line, side (RIGHT or LEFT), body}]. Set complete: true when you have read every changed file and hunk in the frozen diff. If tests, builds or integration checks could not run, describe that limitation in the summary; keep complete: true if all changes were read. Use complete: false only when some changed files or hunks were not read. In that case include coverage_reason naming what you could not read and why. Include only findings appropriate for this PR's audience.",
       ].join("\n\n");
     }
-    const started = await workSpan("sandbox.start", { "aoa.work.id": work.id }, () => child.start({ id: work.id, ...(work.ci ? {ci:work.ci,ref:work.ci.ref,branches:{[work.ci.repo]:work.ci.ref}} : {}), ...(work.review ? { review: work.review.target, ...(work.review.publicCheckout ? { publicReviewCheckout: true } : {}) } : {}), prompt, repository: seed ? undefined : repos[0], ...(others.length > 0 ? { repositories: others } : {}), plan, brain: work.brain, ...(prefix ? { branch_prefix: prefix } : {}), ...(author ? { author } : {}), ...(!seed && published ? { published } : {}), ...(!seed && branches ? { branches } : {}), ...(!seed && pulls ? { pulls } : {}), ...(!work.review && work.title ? { title: work.title } : {}), ...(work.by ? { requested_by: work.by } : {}), ...(work.lend !== undefined && !seed ? { lend: work.lend } : {}), ...(work.accept_by !== undefined ? { accept_by: work.accept_by } : {}), ...(work.bounds ? { bounds: work.bounds } : {}), ...(seed ? { seed: seed as never } : {}), ...(work.material !== undefined ? { material: work.material } : {}) }));
+    const started = await workSpan("sandbox.start", { "aoa.work.id": work.id }, () => child.start({ id: work.id, ...(work.ci ? {ci:work.ci,ref:work.ci.ref,branches:{[work.ci.repo]:work.ci.ref}} : {}), ...(work.review ? { review: work.review.target, ...(work.review.publicCheckout ? { publicReviewCheckout: true } : {}) } : {}), prompt, repository: seed ? undefined : repos[0], ...(others.length > 0 ? { repositories: others } : {}), plan, brain: work.brain, ...(prefix ? { branch_prefix: prefix } : {}), ...(author ? { author } : {}), ...(!seed && published ? { published } : {}), ...(!seed && branches ? { branches } : {}), ...(!seed && pulls ? { pulls } : {}), ...(!work.review && work.title ? { title: work.title } : {}), ...(work.by ? { requested_by: work.by } : {}), ...(work.lend !== undefined && !seed ? { lend: work.lend } : {}), ...(work.accept_by !== undefined ? { accept_by: work.accept_by } : {}), ...(work.bounds ? { bounds: work.bounds } : {}), ...(seed ? { seed: seed as never } : {}), ...(work.material !== undefined ? { material: work.material } : {}), ...(resolvedMcpTools.length > 0 ? { mcp_tools: resolvedMcpTools } : {}) }));
     return told(started);
   },
   tell: (env, id, note) => env.TASKS.getByName(id).tell(note),
