@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api, ApiError } from "./api";
 import {
   Button,
@@ -15,6 +15,8 @@ import {
 
 type Provenance = "official" | "org_approved" | "third_party";
 type ToolEffect = "read" | "lowWrite" | "proposeHighWrite";
+type AuthMode = "none" | "bearer" | "custom";
+type FormMode = "preset-free" | "preset-token" | "custom" | "edit";
 
 interface ToolTrust {
   pinnedDigest: string;
@@ -83,8 +85,7 @@ interface Preset {
   endpointUrl: string;
   provenance: Provenance;
   needsAuth: boolean;
-  authHeaderName?: string;
-  authHint?: string;
+  tokenPlaceholder?: string;
 }
 
 const PRESETS: Preset[] = [
@@ -119,8 +120,7 @@ const PRESETS: Preset[] = [
     endpointUrl: "https://mcp.linear.app/mcp",
     provenance: "official",
     needsAuth: true,
-    authHeaderName: "Authorization",
-    authHint: "Bearer lin_api_...",
+    tokenPlaceholder: "粘贴 Linear API 密钥（如 lin_api_...）",
   },
   {
     id: "sentry",
@@ -129,8 +129,7 @@ const PRESETS: Preset[] = [
     endpointUrl: "https://mcp.sentry.dev/mcp",
     provenance: "official",
     needsAuth: true,
-    authHeaderName: "Authorization",
-    authHint: "Bearer sntrys_...",
+    tokenPlaceholder: "粘贴 Sentry Auth Token（如 sntrys_...）",
   },
   {
     id: "notion",
@@ -139,8 +138,7 @@ const PRESETS: Preset[] = [
     endpointUrl: "https://mcp.notion.com/mcp",
     provenance: "official",
     needsAuth: true,
-    authHeaderName: "Authorization",
-    authHint: "Bearer ntn_...",
+    tokenPlaceholder: "粘贴 Notion Token（如 ntn_...）",
   },
 ];
 
@@ -154,6 +152,12 @@ const PROVENANCE_OPTIONS = [
   { value: "official", label: "官方服务" },
   { value: "org_approved", label: "团队已审" },
   { value: "third_party", label: "第三方" },
+];
+
+const AUTH_MODE_OPTIONS = [
+  { value: "none", label: "无需密钥" },
+  { value: "bearer", label: "API 密钥" },
+  { value: "custom", label: "自定义请求头" },
 ];
 
 function slugifyServerId(input: string, fallbackUrl: string): string {
@@ -174,6 +178,22 @@ function slugifyServerId(input: string, fallbackUrl: string): string {
   return "";
 }
 
+function normalizeSecretForAuth(mode: AuthMode, rawHeader: string, rawSecret: string): {
+  headerName?: string;
+  secret?: string;
+} {
+  const secret = rawSecret.trim();
+  if (mode === "none" || !secret) return {};
+  if (mode === "bearer") {
+    const formatted = /^bearer\s+/i.test(secret) ? secret : `Bearer ${secret}`;
+    return { headerName: "Authorization", secret: formatted };
+  }
+  return {
+    headerName: rawHeader.trim() || "Authorization",
+    secret,
+  };
+}
+
 function renderRiskWord(tool: ExternalMcpToolView) {
   if (tool.destructive) {
     return <StatusWord level="fail">破坏性 · 永不免批</StatusWord>;
@@ -187,21 +207,32 @@ function renderRiskWord(tool: ExternalMcpToolView) {
   return <StatusWord level="wait">高风险写入 · 需审批</StatusWord>;
 }
 
-function toolMetaLine(tool: ExternalMcpToolView): string {
-  const parts: string[] = [];
-  if (tool.description) parts.push(tool.description);
+function truncateText(text: string, maxLen = 140): string {
+  const clean = text.replace(/\s+/g, " ").trim();
+  if (clean.length <= maxLen) return clean;
+  return clean.slice(0, maxLen).trimEnd() + "…";
+}
+
+function renderToolDescription(tool: ExternalMcpToolView) {
+  const metaParts: string[] = [];
   if (tool.requiredParams.length) {
-    parts.push("必填参数：" + tool.requiredParams.join("、"));
+    metaParts.push("必填参数：" + tool.requiredParams.join("、"));
   }
   if (tool.trust?.waived) {
-    parts.push("已开启同摘要免批");
+    metaParts.push("已开启同指纹免批");
   } else if (tool.trust?.relockedReason) {
-    parts.push("已重新上锁（需人工确认）");
+    metaParts.push("已重新上锁（需人工确认）");
   } else if (tool.trust && tool.trust.consecutiveApprovals > 0) {
-    parts.push(`已连续确认 ${tool.trust.consecutiveApprovals} 次`);
+    metaParts.push(`已连续确认 ${tool.trust.consecutiveApprovals} 次`);
   }
-  parts.push("摘要 " + tool.definitionDigest.slice(0, 10));
-  return parts.join(" · ");
+  metaParts.push("指纹 " + tool.definitionDigest.slice(0, 8));
+
+  return (
+    <span style={{ display: "grid", gap: "4px" }}>
+      {tool.description && <span>{truncateText(tool.description)}</span>}
+      <span className="access-summary">{metaParts.join(" · ")}</span>
+    </span>
+  );
 }
 
 export function ExternalTools({
@@ -225,6 +256,7 @@ export function ExternalTools({
 
   // Add / edit form state
   const [formOpen, setFormOpen] = useState(false);
+  const [formMode, setFormMode] = useState<FormMode>("custom");
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingHasSecret, setEditingHasSecret] = useState(false);
   const [serverId, setServerId] = useState("");
@@ -233,15 +265,22 @@ export function ExternalTools({
   const [description, setDescription] = useState("");
   const [endpointUrl, setEndpointUrl] = useState("");
   const [provenance, setProvenance] = useState<Provenance>("third_party");
-  const [authHeaderName, setAuthHeaderName] = useState("Authorization");
+  const [authMode, setAuthMode] = useState<AuthMode>("none");
+  const [authHeaderName, setAuthHeaderName] = useState("X-API-Key");
   const [authSecret, setAuthSecret] = useState("");
-  const [authPlaceholder, setAuthPlaceholder] = useState("Bearer ...（仅服务端保存，保存后不再回显）");
-  const [clearAuth, setClearAuth] = useState(false);
+  const [tokenPlaceholder, setTokenPlaceholder] = useState("粘贴 API 密钥（自动以 Bearer 方式发送）");
   const [probing, setProbing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [probeResult, setProbeResult] = useState<ProbeResponse | null>(null);
+  const setupAnchorRef = useRef<HTMLDivElement>(null);
 
   const canManage = data ? data.canManage : initialCanManage;
+
+  const scrollToSetup = () => {
+    requestAnimationFrame(() => {
+      setupAnchorRef.current?.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
+    });
+  };
 
   const handleFailure = useCallback(
     (err: unknown, mode: "read" | "write") => {
@@ -285,6 +324,7 @@ export function ExternalTools({
 
   function resetForm() {
     setFormOpen(false);
+    setFormMode("custom");
     setEditingId(null);
     setEditingHasSecret(false);
     setServerId("");
@@ -293,21 +333,24 @@ export function ExternalTools({
     setDescription("");
     setEndpointUrl("");
     setProvenance("third_party");
-    setAuthHeaderName("Authorization");
+    setAuthMode("none");
+    setAuthHeaderName("X-API-Key");
     setAuthSecret("");
-    setAuthPlaceholder("Bearer ...（仅服务端保存，保存后不再回显）");
-    setClearAuth(false);
+    setTokenPlaceholder("粘贴 API 密钥（自动以 Bearer 方式发送）");
     setProbeResult(null);
     setActionError("");
   }
 
   function openNewCustom() {
     resetForm();
+    setFormMode("custom");
     setFormOpen(true);
+    scrollToSetup();
   }
 
   function openEdit(server: ExternalMcpServerView) {
     setFormOpen(true);
+    setFormMode("edit");
     setEditingId(server.id);
     setEditingHasSecret(server.hasAuthSecret);
     setServerId(server.id);
@@ -316,22 +359,30 @@ export function ExternalTools({
     setDescription(server.description ?? "");
     setEndpointUrl(server.endpointUrl);
     setProvenance(server.provenance);
-    setAuthHeaderName(server.authHeaderName ?? "Authorization");
+    if (!server.hasAuthSecret) {
+      setAuthMode("none");
+      setAuthHeaderName("X-API-Key");
+    } else if (!server.authHeaderName || server.authHeaderName.toLowerCase() === "authorization") {
+      setAuthMode("bearer");
+      setAuthHeaderName("Authorization");
+    } else {
+      setAuthMode("custom");
+      setAuthHeaderName(server.authHeaderName);
+    }
     setAuthSecret("");
-    setAuthPlaceholder(
-      server.hasAuthSecret
-        ? "已配置密钥（留空则保留现有密钥）"
-        : "Bearer ...（仅服务端保存，保存后不再回显）",
+    setTokenPlaceholder(
+      server.hasAuthSecret ? "已安全保存密钥（留空则继续沿用）" : "粘贴 API 密钥（自动以 Bearer 方式发送）",
     );
-    setClearAuth(false);
     setProbeResult(null);
     setActionError("");
+    scrollToSetup();
   }
 
   async function runProbe(override?: {
     id: string;
     label: string;
     endpointUrl: string;
+    authMode?: AuthMode;
     authHeaderName?: string;
     authSecret?: string;
     useSavedAuth?: boolean;
@@ -346,15 +397,23 @@ export function ExternalTools({
     setActionError("");
     setProbeResult(null);
     try {
-      const secretToSend = (override?.authSecret ?? authSecret).trim();
-      const headerToSend = (override?.authHeaderName ?? authHeaderName).trim();
+      const effectiveMode = override?.authMode ?? authMode;
+      const effectiveAuth = normalizeSecretForAuth(
+        effectiveMode,
+        override?.authHeaderName ?? authHeaderName,
+        override?.authSecret ?? authSecret,
+      );
+      const shouldReuseSaved =
+        !effectiveAuth.secret &&
+        effectiveMode !== "none" &&
+        Boolean(override?.useSavedAuth || (editingId && editingHasSecret));
       const res = await api<ProbeResponse>(baseUrl + "/probe", {
         id: (override?.id ?? serverId).trim() || undefined,
         label: (override?.label ?? label).trim() || undefined,
         endpointUrl: targetUrl,
-        ...(secretToSend
-          ? { authHeaderName: headerToSend || "Authorization", authSecret: secretToSend }
-          : override?.useSavedAuth || (editingId && editingHasSecret && !clearAuth)
+        ...(effectiveAuth.secret
+          ? { authHeaderName: effectiveAuth.headerName, authSecret: effectiveAuth.secret }
+          : shouldReuseSaved
             ? { serverId: override?.serverId ?? editingId, useSavedAuth: true }
             : {}),
       });
@@ -368,6 +427,7 @@ export function ExternalTools({
 
   function selectPreset(preset: Preset) {
     setFormOpen(true);
+    setFormMode(preset.needsAuth ? "preset-token" : "preset-free");
     setEditingId(null);
     setEditingHasSecret(false);
     setServerId(preset.id);
@@ -376,29 +436,29 @@ export function ExternalTools({
     setDescription(preset.description);
     setEndpointUrl(preset.endpointUrl);
     setProvenance(preset.provenance);
-    setAuthHeaderName(preset.authHeaderName ?? "Authorization");
+    setAuthMode(preset.needsAuth ? "bearer" : "none");
+    setAuthHeaderName("Authorization");
     setAuthSecret("");
-    setAuthPlaceholder(
-      preset.authHint ? `${preset.authHint}（仅服务端保存，不回显）` : "免密钥，可留空",
-    );
-    setClearAuth(false);
+    setTokenPlaceholder(preset.tokenPlaceholder ?? "粘贴 API 密钥（自动以 Bearer 方式发送）");
     setProbeResult(null);
     setActionError("");
+    scrollToSetup();
     if (!preset.needsAuth) {
       void runProbe({
         id: preset.id,
         label: preset.label,
         endpointUrl: preset.endpointUrl,
+        authMode: "none",
       });
     }
   }
 
-  async function submitServer(e: React.FormEvent<HTMLFormElement>) {
-    e.preventDefault();
+  async function submitServer(e?: React.FormEvent<HTMLFormElement>) {
+    e?.preventDefault();
     if (saving || probing) return;
     const finalId = (serverId.trim() || slugifyServerId(label, endpointUrl)).toLowerCase();
     if (!finalId) {
-      setActionError("请填写服务标识（仅限小写字母、数字、点、横线或下划线）。");
+      setActionError("请先填写服务地址或显示名称，或在高级设置中填写服务标识。");
       return;
     }
     if (!endpointUrl.trim()) {
@@ -408,8 +468,8 @@ export function ExternalTools({
     setSaving(true);
     setActionError("");
     try {
-      const secretTrimmed = authSecret.trim();
-      const headerTrimmed = authHeaderName.trim();
+      const effectiveAuth = normalizeSecretForAuth(authMode, authHeaderName, authSecret);
+      const shouldClearAuth = authMode === "none" && editingHasSecret;
       const res = await api<SaveResponse>(baseUrl, {
         id: finalId,
         label: label.trim() || finalId,
@@ -417,10 +477,10 @@ export function ExternalTools({
         endpointUrl: endpointUrl.trim(),
         provenance,
         introspect: true,
-        ...(clearAuth
+        ...(shouldClearAuth
           ? { clearAuth: true }
-          : secretTrimmed
-            ? { authHeaderName: headerTrimmed || "Authorization", authSecret: secretTrimmed }
+          : effectiveAuth.secret
+            ? { authHeaderName: effectiveAuth.headerName, authSecret: effectiveAuth.secret }
             : {}),
       });
       await load();
@@ -453,7 +513,7 @@ export function ExternalTools({
           `「${server.label}」同步完成：检测到 ${res.relockedTools.length} 个工具定义变更，已自动撤销免批并重新上锁。`,
         );
       } else {
-        setToast(`「${server.label}」已同步，共 ${res.server.tools.length} 个工具，定义摘要未变化。`);
+        setToast(`「${server.label}」已同步，共 ${res.server.tools.length} 个工具，定义未变化。`);
       }
     } catch (err) {
       handleFailure(err, "write");
@@ -542,148 +602,244 @@ export function ExternalTools({
   const servers = data?.servers ?? [];
   const connectedIds = new Set(servers.map((s) => s.id));
 
-  return (
-    <>
-      {actionError && <p role="alert" className="field-error">{actionError}</p>}
-
-      {canManage && (
-        <Panel title="快速接入常用工具">
-          {PRESETS.map((preset) => {
-            const added = connectedIds.has(preset.id);
-            return (
-              <PanelRow
-                key={preset.id}
-                title={preset.label}
-                description={preset.description}
-                action={
-                  <Button
-                    variant={added ? "quiet" : "secondary"}
-                    disabled={probing || saving}
-                    onClick={() => selectPreset(preset)}
-                  >
-                    {added ? "重新检测" : preset.needsAuth ? "填写密钥接入" : "一键测试接入"}
-                  </Button>
-                }
-              />
-            );
-          })}
-          <PanelRow
-            title="自定义外部 MCP 服务"
-            description="支持任意公开可访问的 HTTPS Streamable HTTP MCP 地址（自动按风险分级并锁定摘要）。"
-            action={
-              <Button variant="primary" disabled={probing || saving} onClick={openNewCustom}>
-                添加自定义工具
-              </Button>
-            }
+  const advancedSettingsBlock = (
+    <Disclosure label="高级设置（可选）">
+      <div style={{ display: "grid", gap: "12px", marginTop: "10px" }}>
+        {formMode !== "custom" && formMode !== "edit" && (
+          <div style={{ display: "grid", gap: "4px" }}>
+            <span className="access-summary">显示名称</span>
+            <Input
+              type="text"
+              aria-label="显示名称"
+              placeholder="如 Cloudflare Docs"
+              value={label}
+              disabled={probing || saving}
+              onChange={(e) => setLabel(e.target.value)}
+            />
+          </div>
+        )}
+        <div style={{ display: "grid", gap: "4px" }}>
+          <span className="access-summary">服务标识 (ID) · 用于在对话与工作流中引用该服务，留空自动生成</span>
+          <Input
+            type="text"
+            aria-label="服务标识 (ID)"
+            placeholder="例如 cloudflare-docs"
+            value={serverId}
+            disabled={Boolean(editingId) || probing || saving}
+            onChange={(e) => {
+              setIdTouched(true);
+              setServerId(e.target.value);
+            }}
           />
-        </Panel>
-      )}
+        </div>
+        <div style={{ display: "grid", gap: "4px" }}>
+          <span className="access-summary">用途备注（可选）</span>
+          <Input
+            type="text"
+            aria-label="用途备注（可选）"
+            placeholder="一句话说明这个服务的用途"
+            value={description}
+            disabled={probing || saving}
+            onChange={(e) => setDescription(e.target.value)}
+          />
+        </div>
+        <div style={{ display: "grid", gap: "6px" }}>
+          <span className="access-summary">来源信任等级</span>
+          <div>
+            <Segment
+              label="来源信任等级"
+              options={PROVENANCE_OPTIONS}
+              value={provenance}
+              onChange={(value) => setProvenance(value as Provenance)}
+            />
+          </div>
+          <span className="access-summary">
+            仅影响写入类工具的审批策略；只读工具无需审批。默认按第三方严格确认，破坏性操作永不免批。
+          </span>
+        </div>
+      </div>
+    </Disclosure>
+  );
 
-      {canManage && formOpen && (
-        <Panel title={editingId ? `编辑外部工具 · ${editingId}` : "接入外部工具"}>
-          <form className="member-invite" onSubmit={submitServer} noValidate>
-            <div style={{ display: "grid", gap: "10px" }}>
-              <Input
-                type="url"
-                aria-label="MCP 服务地址 (HTTPS)"
-                placeholder="https://docs.mcp.cloudflare.com/mcp"
-                value={endpointUrl}
-                disabled={probing || saving}
-                onChange={(e) => {
-                  const nextUrl = e.target.value;
-                  setEndpointUrl(nextUrl);
-                  setProbeResult(null);
-                  if (!idTouched && !editingId) {
-                    setServerId(slugifyServerId(label, nextUrl));
-                  }
-                }}
-              />
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "8px" }}>
-                <Input
-                  type="text"
-                  aria-label="显示名称"
-                  placeholder="显示名称（如 Cloudflare Docs）"
-                  value={label}
-                  disabled={probing || saving}
-                  onChange={(e) => {
-                    const nextLabel = e.target.value;
-                    setLabel(nextLabel);
-                    if (!idTouched && !editingId) {
-                      setServerId(slugifyServerId(nextLabel, endpointUrl));
-                    }
-                  }}
-                />
-                <Input
-                  type="text"
-                  aria-label="服务标识 (ID)"
-                  placeholder="服务标识（如 cloudflare-docs）"
-                  value={serverId}
-                  disabled={Boolean(editingId) || probing || saving}
-                  onChange={(e) => {
-                    setIdTouched(true);
-                    setServerId(e.target.value);
-                  }}
-                />
-              </div>
-              <Input
-                type="text"
-                aria-label="用途说明（可选）"
-                placeholder="一句话说明这个工具的用途（可选）"
-                value={description}
-                disabled={probing || saving}
-                onChange={(e) => setDescription(e.target.value)}
-              />
-              <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "8px" }}>
-                <span className="access-summary">来源信任等级：</span>
-                <Segment
-                  label="来源信任等级"
-                  options={PROVENANCE_OPTIONS}
-                  value={provenance}
-                  onChange={(value) => setProvenance(value as Provenance)}
-                />
-              </div>
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 2fr", gap: "8px" }}>
-                <Input
-                  type="text"
-                  aria-label="鉴权 Header 名称（可选）"
-                  placeholder="Header 名称（默认 Authorization）"
-                  value={authHeaderName}
-                  disabled={clearAuth || probing || saving}
-                  onChange={(e) => {
-                    setAuthHeaderName(e.target.value);
-                    setProbeResult(null);
-                  }}
-                />
-                <Input
-                  type="password"
-                  aria-label="鉴权密钥（可选）"
-                  placeholder={authPlaceholder}
-                  value={authSecret}
-                  disabled={clearAuth || probing || saving}
-                  onChange={(e) => {
-                    setAuthSecret(e.target.value);
-                    setProbeResult(null);
-                  }}
-                />
-              </div>
-              {editingHasSecret && (
-                <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-                  <span className="access-summary">
-                    {clearAuth ? "保存后将清除已保存密钥。" : "服务端已安全保存密钥（留空将继续沿用）。"}
-                  </span>
+  const setupPanel = canManage && formOpen && (
+    <div ref={setupAnchorRef}>
+      <Panel
+        title={
+          formMode === "edit"
+            ? `编辑外部工具 · ${label || editingId}`
+            : formMode === "preset-free"
+              ? `确认接入 · ${label}`
+              : formMode === "preset-token"
+                ? `填写密钥并接入 · ${label}`
+                : "添加自定义外部工具"
+        }
+      >
+        {formMode === "preset-free" ? (
+          <>
+            <PanelRow
+              title={label}
+              description={`${endpointUrl} · 免密钥 · ${PROVENANCE_LABELS[provenance]}`}
+              action={
+                <div className="detail-actions">
                   <Button
-                    variant="quiet"
+                    variant="primary"
                     disabled={probing || saving}
-                    onClick={() => {
-                      setClearAuth((prev) => !prev);
-                      setAuthSecret("");
-                      setProbeResult(null);
-                    }}
+                    onClick={() => void submitServer()}
                   >
-                    {clearAuth ? "撤销清除" : "清除已保存密钥"}
+                    {saving ? "正在接入…" : "确认接入"}
+                  </Button>
+                  <Button disabled={probing || saving} onClick={() => void runProbe()}>
+                    {probing ? "正在测试…" : "重新测试"}
+                  </Button>
+                  <Button disabled={probing || saving} onClick={resetForm}>
+                    取消
                   </Button>
                 </div>
+              }
+            />
+            <div className="aoa-panel__row">
+              <div className="aoa-panel__main">{advancedSettingsBlock}</div>
+            </div>
+          </>
+        ) : (
+          <form className="member-invite" onSubmit={submitServer} noValidate>
+            <div style={{ display: "grid", gap: "12px" }}>
+              {formMode === "preset-token" ? (
+                <>
+                  <div style={{ display: "grid", gap: "2px" }}>
+                    <strong>{label}</strong>
+                    <span className="access-summary">{endpointUrl}</span>
+                  </div>
+                  <div style={{ display: "grid", gap: "4px" }}>
+                    <span className="access-summary">API 密钥</span>
+                    <Input
+                      type="password"
+                      aria-label="API 密钥"
+                      placeholder={tokenPlaceholder}
+                      value={authSecret}
+                      disabled={probing || saving}
+                      onChange={(e) => {
+                        setAuthSecret(e.target.value);
+                        setProbeResult(null);
+                      }}
+                    />
+                    <span className="access-summary">
+                      直接粘贴 Token 即可，系统自动以 Bearer 方式发往服务端，保存后不再明文显示。
+                    </span>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div style={{ display: "grid", gap: "4px" }}>
+                    <span className="access-summary">服务地址（HTTPS）</span>
+                    <Input
+                      type="url"
+                      aria-label="服务地址（HTTPS）"
+                      placeholder="https://docs.mcp.cloudflare.com/mcp"
+                      value={endpointUrl}
+                      disabled={probing || saving}
+                      onChange={(e) => {
+                        const nextUrl = e.target.value;
+                        setEndpointUrl(nextUrl);
+                        setProbeResult(null);
+                        if (!idTouched && !editingId) {
+                          setServerId(slugifyServerId(label, nextUrl));
+                        }
+                      }}
+                    />
+                  </div>
+                  <div style={{ display: "grid", gap: "4px" }}>
+                    <span className="access-summary">显示名称（选填，留空自动按域名生成）</span>
+                    <Input
+                      type="text"
+                      aria-label="显示名称"
+                      placeholder="例如：公司知识库 / Cloudflare Docs"
+                      value={label}
+                      disabled={probing || saving}
+                      onChange={(e) => {
+                        const nextLabel = e.target.value;
+                        setLabel(nextLabel);
+                        if (!idTouched && !editingId) {
+                          setServerId(slugifyServerId(nextLabel, endpointUrl));
+                        }
+                      }}
+                    />
+                  </div>
+                  <div style={{ display: "grid", gap: "6px" }}>
+                    <span className="access-summary">鉴权方式</span>
+                    <div>
+                      <Segment
+                        label="鉴权方式"
+                        options={AUTH_MODE_OPTIONS}
+                        value={authMode}
+                        onChange={(value) => {
+                          setAuthMode(value as AuthMode);
+                          setProbeResult(null);
+                        }}
+                      />
+                    </div>
+                    {authMode === "none" && editingHasSecret && (
+                      <span className="access-summary">保存后将清除此前已保存的密钥。</span>
+                    )}
+                    {authMode === "bearer" && (
+                      <div style={{ display: "grid", gap: "4px" }}>
+                        <span className="access-summary">API 密钥</span>
+                        <Input
+                          type="password"
+                          aria-label="API 密钥"
+                          placeholder={tokenPlaceholder}
+                          value={authSecret}
+                          disabled={probing || saving}
+                          onChange={(e) => {
+                            setAuthSecret(e.target.value);
+                            setProbeResult(null);
+                          }}
+                        />
+                        <span className="access-summary">
+                          {editingHasSecret
+                            ? "服务端已保存密钥；留空则沿用现有密钥，输入新值则会替换。"
+                            : "直接粘贴 Token 即可，系统自动以 Bearer 方式发送，保存后不再明文显示。"}
+                        </span>
+                      </div>
+                    )}
+                    {authMode === "custom" && (
+                      <div style={{ display: "grid", gridTemplateColumns: "1fr 2fr", gap: "8px" }}>
+                        <div style={{ display: "grid", gap: "4px" }}>
+                          <span className="access-summary">请求头名称</span>
+                          <Input
+                            type="text"
+                            aria-label="请求头名称"
+                            placeholder="例如 X-API-Key"
+                            value={authHeaderName}
+                            disabled={probing || saving}
+                            onChange={(e) => {
+                              setAuthHeaderName(e.target.value);
+                              setProbeResult(null);
+                            }}
+                          />
+                        </div>
+                        <div style={{ display: "grid", gap: "4px" }}>
+                          <span className="access-summary">请求头值</span>
+                          <Input
+                            type="password"
+                            aria-label="请求头值"
+                            placeholder={editingHasSecret ? "留空则保留现有密钥" : "输入对应的请求头值"}
+                            value={authSecret}
+                            disabled={probing || saving}
+                            onChange={(e) => {
+                              setAuthSecret(e.target.value);
+                              setProbeResult(null);
+                            }}
+                          />
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </>
               )}
+
+              {advancedSettingsBlock}
+
               <div className="detail-actions">
                 <Button
                   variant={probeResult ? "secondary" : "primary"}
@@ -705,122 +861,176 @@ export function ExternalTools({
               </div>
             </div>
           </form>
-
-          {probeResult && (
-            <>
-              <PanelRow
-                title={`连接成功：发现 ${probeResult.summary.total} 个工具`}
-                description={`只读 ${probeResult.summary.read} 个 · 写入需确认 ${probeResult.summary.lowWrite + probeResult.summary.proposeHighWrite} 个 · 破坏性（永不免批）${probeResult.summary.destructive} 个 · 清单摘要 ${probeResult.manifestDigest.slice(0, 10)}`}
-              />
-              {probeResult.tools.map((tool) => (
-                <PanelRow
-                  key={tool.name}
-                  title={tool.name}
-                  description={toolMetaLine(tool)}
-                  action={renderRiskWord(tool)}
-                />
-              ))}
-            </>
-          )}
-        </Panel>
-      )}
-
-      <Panel title={`已接入的外部工具（${servers.length}）`}>
-        {!data && <PanelRow title="正在读取外部工具…" />}
-        {data && servers.length === 0 && (
-          <EmptyState
-            title="还没有接入外部工具"
-            reason={
-              canManage
-                ? `接入后，${name} 的工作流和沙箱任务就能按最小权限与摘要校验安全调用外部 MCP 工具。`
-                : `工作台管理员尚未为 ${name} 接入外部 MCP 工具。`
-            }
-          />
         )}
-        {servers.map((server) => {
-          const busy = busyId === server.id;
-          const readCount = server.tools.filter((t) => t.effect === "read" && !t.destructive).length;
-          const writeCount = server.tools.length - readCount;
-          return (
-            <div key={server.id}>
+
+        {probing && <PanelRow title="正在连接远端 MCP 服务并检测工具清单…" />}
+        {probeResult && (
+          <>
+            <PanelRow
+              title={`连接成功：发现 ${probeResult.summary.total} 个工具`}
+              description={`只读 ${probeResult.summary.read} 个 · 写入需确认 ${probeResult.summary.lowWrite + probeResult.summary.proposeHighWrite} 个 · 破坏性（永不免批）${probeResult.summary.destructive} 个 · 版本指纹 ${probeResult.manifestDigest.slice(0, 8)}`}
+            />
+            {probeResult.tools.map((tool) => (
               <PanelRow
-                title={server.label}
-                description={[
-                  server.endpointUrl,
-                  PROVENANCE_LABELS[server.provenance] ?? server.provenance,
-                  `${server.tools.length} 个工具（${readCount} 只读 / ${writeCount} 写入）`,
-                  server.hasAuthSecret ? "已配置密钥" : "免密钥",
-                  "摘要 " + server.manifestDigest.slice(0, 10),
-                ].join(" · ")}
-                action={
-                  <div className="detail-actions">
-                    <StatusWord level={server.enabled ? undefined : "unsure"}>
-                      {server.enabled ? "已启用" : "已停用"}
-                    </StatusWord>
-                    {canManage && (
-                      <>
-                        <Button disabled={busy} onClick={() => void refreshServer(server)}>
-                          {busy ? "处理中…" : "重新同步"}
-                        </Button>
-                        <Button disabled={busy} onClick={() => void toggleEnabled(server)}>
-                          {server.enabled ? "停用" : "启用"}
-                        </Button>
-                        <Button disabled={busy} onClick={() => openEdit(server)}>
-                          编辑
-                        </Button>
-                        <Dialog
-                          irreversible
-                          title={`移除「${server.label}」？`}
-                          description="移除后，工作流和沙箱任务将无法再通过网关调用该外部工具，已保存的鉴权密钥也会一并删除。"
-                          confirm="确认移除"
-                          onConfirm={() => void deleteServer(server)}
-                          trigger={
-                            <Button variant="danger" disabled={busy}>
-                              移除
-                            </Button>
+                key={tool.name}
+                title={tool.name}
+                description={renderToolDescription(tool)}
+                action={renderRiskWord(tool)}
+              />
+            ))}
+          </>
+        )}
+      </Panel>
+    </div>
+  );
+
+  const connectedPanel = (
+    <Panel title={`已接入的外部工具（${servers.length}）`}>
+      {!data && <PanelRow title="正在读取外部工具…" />}
+      {data && servers.length === 0 && (
+        <EmptyState
+          title="还没有接入外部工具"
+          reason={
+            canManage
+              ? `接入后，${name} 在对话、工作流和沙箱任务中都能按最小权限与摘要校验安全调用这些工具。`
+              : `工作台管理员尚未为 ${name} 接入外部 MCP 工具。`
+          }
+        />
+      )}
+      {servers.map((server) => {
+        const busy = busyId === server.id;
+        const readCount = server.tools.filter((t) => t.effect === "read" && !t.destructive).length;
+        const writeCount = server.tools.length - readCount;
+        return (
+          <div key={server.id}>
+            <PanelRow
+              title={server.label}
+              description={[
+                server.endpointUrl,
+                PROVENANCE_LABELS[server.provenance] ?? server.provenance,
+                `${server.tools.length} 个工具（${readCount} 只读 / ${writeCount} 写入）`,
+                server.hasAuthSecret ? "已配置密钥" : "免密钥",
+                "指纹 " + server.manifestDigest.slice(0, 8),
+              ].join(" · ")}
+              action={
+                <div className="detail-actions">
+                  <StatusWord level={server.enabled ? undefined : "unsure"}>
+                    {server.enabled ? "已启用" : "已停用"}
+                  </StatusWord>
+                  {canManage && (
+                    <>
+                      <Button disabled={busy} onClick={() => void refreshServer(server)}>
+                        {busy ? "处理中…" : "重新同步"}
+                      </Button>
+                      <Button disabled={busy} onClick={() => void toggleEnabled(server)}>
+                        {server.enabled ? "停用" : "启用"}
+                      </Button>
+                      <Button disabled={busy} onClick={() => openEdit(server)}>
+                        编辑
+                      </Button>
+                      <Dialog
+                        irreversible
+                        title={`移除「${server.label}」？`}
+                        description="移除后，对话、工作流和沙箱任务都将无法再调用该外部工具，已保存的鉴权密钥也会一并删除。"
+                        confirm="确认移除"
+                        onConfirm={() => void deleteServer(server)}
+                        trigger={
+                          <Button variant="danger" disabled={busy}>
+                            移除
+                          </Button>
+                        }
+                      />
+                    </>
+                  )}
+                </div>
+              }
+            />
+            {server.tools.length > 0 && (
+              <div className="aoa-panel__row">
+                <div className="aoa-panel__main">
+                  <Disclosure label={`查看 ${server.tools.length} 个工具与风险分级`}>
+                    <div>
+                      {server.tools.map((tool) => (
+                        <PanelRow
+                          key={tool.name}
+                          title={tool.name}
+                          description={renderToolDescription(tool)}
+                          action={
+                            <div className="access-row-meta">
+                              {renderRiskWord(tool)}
+                              {canManage && tool.trust?.waived && (
+                                <Button
+                                  variant="quiet"
+                                  disabled={busyId === server.id + ":" + tool.name}
+                                  onClick={() => void relockTool(server, tool.name)}
+                                >
+                                  撤销免批
+                                </Button>
+                              )}
+                            </div>
                           }
                         />
-                      </>
-                    )}
-                  </div>
-                }
-              />
-              {server.tools.length > 0 && (
-                <div className="aoa-panel__row">
-                  <div className="aoa-panel__main">
-                    <Disclosure label={`查看 ${server.tools.length} 个工具与风险分级`}>
-                      <div>
-                        {server.tools.map((tool) => (
-                          <PanelRow
-                            key={tool.name}
-                            title={tool.name}
-                            description={toolMetaLine(tool)}
-                            action={
-                              <div className="access-row-meta">
-                                {renderRiskWord(tool)}
-                                {canManage && tool.trust?.waived && (
-                                  <Button
-                                    variant="quiet"
-                                    disabled={busyId === server.id + ":" + tool.name}
-                                    onClick={() => void relockTool(server, tool.name)}
-                                  >
-                                    撤销免批
-                                  </Button>
-                                )}
-                              </div>
-                            }
-                          />
-                        ))}
-                      </div>
-                    </Disclosure>
-                  </div>
+                      ))}
+                    </div>
+                  </Disclosure>
                 </div>
-              )}
-            </div>
-          );
-        })}
-      </Panel>
+              </div>
+            )}
+          </div>
+        );
+      })}
+    </Panel>
+  );
 
+  const presetsPanel = canManage && (
+    <Panel title="快速接入常用工具">
+      {PRESETS.map((preset) => {
+        const added = connectedIds.has(preset.id);
+        return (
+          <PanelRow
+            key={preset.id}
+            title={preset.label}
+            description={preset.description}
+            action={
+              <Button
+                variant={added ? "quiet" : "secondary"}
+                disabled={probing || saving}
+                onClick={() => selectPreset(preset)}
+              >
+                {added ? "重新检测" : preset.needsAuth ? "填写密钥接入" : "一键测试接入"}
+              </Button>
+            }
+          />
+        );
+      })}
+      <PanelRow
+        title="自定义外部 MCP 服务"
+        description="支持任意公开可访问的 HTTPS Streamable HTTP MCP 地址（自动按风险分级并锁定摘要）。"
+        action={
+          <Button variant="primary" disabled={probing || saving} onClick={openNewCustom}>
+            添加自定义工具
+          </Button>
+        }
+      />
+    </Panel>
+  );
+
+  return (
+    <>
+      {actionError && <p role="alert" className="field-error">{actionError}</p>}
+      {servers.length > 0 ? (
+        <>
+          {connectedPanel}
+          {setupPanel}
+          {presetsPanel}
+        </>
+      ) : (
+        <>
+          {presetsPanel}
+          {setupPanel}
+          {connectedPanel}
+        </>
+      )}
       {toast && <Toast message={toast} onDismiss={() => setToast("")} />}
     </>
   );
