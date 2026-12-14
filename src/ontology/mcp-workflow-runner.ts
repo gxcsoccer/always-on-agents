@@ -15,8 +15,19 @@ import { workflowOntologyActive, type Env } from "../env";
 import { registry } from "../registry";
 import { respond, type Item, type ToolDefinition } from "../model/openai";
 import { interpretReply } from "../connectors/github-ci-approval";
-import { renderFiltersHuman, validateRoutingFilters } from "./filters";
+import { evaluateRoutingFilters, renderFiltersHuman, validateRoutingFilters } from "./filters";
 import type { RoutingFilter } from "./types";
+import type {
+  McpJsonObject,
+  McpWorkflowApprovalView,
+  McpWorkflowDraftInput,
+  McpWorkflowDryRunResponse,
+  McpWorkflowDryRunStep,
+  McpWorkflowRunView,
+  McpWorkflowToolView,
+  McpWorkflowView,
+} from "./mcp-workflow-types";
+import { scopeName } from "../events";
 import type { ExternalMcpServerInternal } from "./mcp-store";
 import {
   handleScopedGatewayRpc,
@@ -207,6 +218,16 @@ function summarizeArgs(args: Record<string, unknown>): string {
       return `${k}=${val.length > 80 ? val.slice(0, 80) + "…" : val}`;
     })
     .join("，");
+}
+
+function toPollView(poll: McpPollSpec | undefined): import("./mcp-workflow-types").McpWorkflowPollView | null {
+  if (!poll) return null;
+  return {
+    serverId: poll.serverId,
+    toolName: poll.toolName,
+    intervalMinutes: poll.intervalMinutes,
+    ...(poll.args ? { args: poll.args as McpJsonObject } : {}),
+  };
 }
 
 export class McpWorkflowRunner {
@@ -1211,6 +1232,766 @@ export class McpWorkflowRunner {
           status: a.status,
           destructive: a.destructive === 1,
         })),
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // Console MVP RPCs (list, create/activate, 0-write dry-run, refine, state, approvals)
+  // -------------------------------------------------------------------------
+
+  private async resolveDraftInput(
+    tenant: string,
+    input: McpWorkflowDraftInput,
+  ): Promise<
+    | { ok: true; draft: McpWorkflowDraft }
+    | { ok: false; status: number; code: string; message: string }
+  > {
+    const name = String(input.name ?? "").trim();
+    if (!name || name.length > 100 || /[\r\n]/.test(name)) {
+      return { ok: false, status: 400, code: "invalid_name", message: "请填写 1 至 100 字的工作流名称。" };
+    }
+    const markdown = String(input.markdown ?? "").trim();
+    if (!markdown || markdown.length > 4000) {
+      return { ok: false, status: 400, code: "invalid_markdown", message: "请填写工作流触发后需要执行的说明（最多 4000 字）。" };
+    }
+    const language: "en" | "zh-CN" = input.language === "en" ? "en" : "zh-CN";
+    const stopWhen = String(input.stopWhen ?? "").trim() || (language === "zh-CN" ? "收到停止指令时停止" : "Stop when asked");
+    const deps = this.regDeps();
+
+    let mcpPoll: McpPollSpec | undefined;
+    if (input.mcpPoll) {
+      const sid = String(input.mcpPoll.serverId ?? "").trim().toLowerCase();
+      const tname = String(input.mcpPoll.toolName ?? "").trim();
+      const srv = await deps.getServer(tenant, sid);
+      const tool = srv?.enabled ? srv.storedTools.find((t) => t.raw.name === tname) : undefined;
+      if (!srv || !tool) {
+        return {
+          ok: false,
+          status: 400,
+          code: "tool_unavailable",
+          message: `未找到已启用的外部工具「${sid}/${tname}」，请先在「外部工具」页面确认已接入并启用。`,
+        };
+      }
+      // Delta polling runs unattended on a schedule, so only read-only non-destructive tools are allowed.
+      if (tool.projected.effect !== "read" || tool.destructive) {
+        return {
+          ok: false,
+          status: 400,
+          code: "poll_tool_not_readonly",
+          message: `定时巡检触发器只能使用只读工具，「${sid}/${tname}」属于写操作。`,
+        };
+      }
+      const intervalMinutes = Math.max(
+        MIN_POLL_MINUTES,
+        Math.min(MAX_POLL_MINUTES, Math.round(Number(input.mcpPoll.intervalMinutes) || DEFAULT_POLL_MINUTES)),
+      );
+      mcpPoll = {
+        serverId: sid,
+        toolName: tname,
+        intervalMinutes,
+        ...(input.mcpPoll.args && typeof input.mcpPoll.args === "object" && !Array.isArray(input.mcpPoll.args)
+          ? { args: input.mcpPoll.args as Record<string, unknown> }
+          : {}),
+      };
+    }
+
+    const dedupedRefs = new Map<string, { serverId: string; toolName: string }>();
+    if (mcpPoll) dedupedRefs.set(`${mcpPoll.serverId}/${mcpPoll.toolName}`, { serverId: mcpPoll.serverId, toolName: mcpPoll.toolName });
+    for (const ref of input.mcpTools ?? []) {
+      const parsed = parseMcpToolRef(String(ref ?? ""));
+      if (!parsed) {
+        return {
+          ok: false,
+          status: 400,
+          code: "invalid_tool_ref",
+          message: `工具标识格式应为「服务ID/工具名」（收到：${ref}）。`,
+        };
+      }
+      dedupedRefs.set(`${parsed.serverId}/${parsed.toolName}`, parsed);
+    }
+
+    const pinnedTools: PinnedMcpWorkflowTool[] = [];
+    for (const { serverId, toolName } of dedupedRefs.values()) {
+      const srv = await deps.getServer(tenant, serverId);
+      const tool = srv?.enabled ? srv.storedTools.find((t) => t.raw.name === toolName) : undefined;
+      if (!srv || !tool) {
+        return {
+          ok: false,
+          status: 400,
+          code: "tool_unavailable",
+          message: `外部工具「${serverId}/${toolName}」未注册或已停用。`,
+        };
+      }
+      pinnedTools.push({
+        qualifiedName: qualifiedToolName(serverId, toolName),
+        serverId,
+        toolName,
+        pinnedDigest: tool.definitionDigest,
+        effect: tool.projected.effect,
+        destructive: tool.destructive,
+        description: tool.projected.description,
+        inputSchema: tool.raw.inputSchema ?? { type: "object", properties: {} },
+      });
+    }
+
+    if (!pinnedTools.length) {
+      return { ok: false, status: 400, code: "missing_tools", message: "请至少绑定一个已接入的外部工具。" };
+    }
+
+    let filters: RoutingFilter[] | undefined = input.filters?.length ? input.filters : undefined;
+    if (filters) {
+      const check = validateRoutingFilters(filters);
+      if (!check.ok) {
+        return { ok: false, status: 400, code: "invalid_filters", message: `前置筛选条件无效：${check.errors.join("；")}` };
+      }
+    }
+
+    return {
+      ok: true,
+      draft: {
+        name,
+        markdown,
+        stopWhen,
+        language,
+        ...(filters ? { filters } : {}),
+        ...(mcpPoll ? { mcpPoll } : {}),
+        pinnedTools,
+      },
+    };
+  }
+
+  private async toConsoleView(
+    row: WorkflowRow,
+    tenant: string,
+    viewerSubject: string,
+    isAdmin = false,
+  ): Promise<McpWorkflowView> {
+    const draft = JSON.parse(row.draft_json) as McpWorkflowDraft;
+    const source = JSON.parse(row.source_json) as ChatSource;
+    const deps = this.regDeps();
+    const serverCache = new Map<string, ExternalMcpServerInternal | undefined>();
+
+    const pinnedTools: McpWorkflowToolView[] = [];
+    for (const tool of draft.pinnedTools) {
+      if (!serverCache.has(tool.serverId)) {
+        serverCache.set(tool.serverId, await deps.getServer(tenant, tool.serverId));
+      }
+      const srv = serverCache.get(tool.serverId);
+      const liveTool = srv?.enabled ? srv.storedTools.find((t) => t.raw.name === tool.toolName) : undefined;
+      const trust = await deps.getTrust(tenant, tool.serverId, tool.toolName);
+      pinnedTools.push({
+        qualifiedName: tool.qualifiedName,
+        serverId: tool.serverId,
+        toolName: tool.toolName,
+        pinnedDigest: tool.pinnedDigest,
+        liveDigest: liveTool?.definitionDigest ?? null,
+        digestDrifted: Boolean(!liveTool || liveTool.definitionDigest !== tool.pinnedDigest),
+        effect: tool.effect,
+        destructive: tool.destructive,
+        description: tool.description,
+        ...(trust
+          ? {
+              trust: {
+                consecutiveApprovals: trust.consecutiveApprovals,
+                waived: trust.waived,
+                relockedReason: trust.relockedReason ?? null,
+              },
+            }
+          : {}),
+      });
+    }
+
+    const runs: McpWorkflowRunView[] = this.store
+      .rows<{ id: string; event_keys_json: string; outcome: string; at: number }>(
+        "SELECT id, event_keys_json, outcome, at FROM mcp_workflow_runs WHERE workflow_id=? ORDER BY at DESC LIMIT 20",
+        row.id,
+      )
+      .map((r) => {
+        let eventCount = 0;
+        try {
+          const parsed = JSON.parse(r.event_keys_json);
+          if (Array.isArray(parsed)) eventCount = parsed.length;
+        } catch {
+          eventCount = 0;
+        }
+        return { id: r.id, outcome: r.outcome, eventCount, at: r.at };
+      });
+
+    const skipRow = this.store.rows<{ n: number }>(
+      "SELECT COUNT(*) AS n FROM mcp_workflow_filter_skips WHERE workflow_id=?",
+      row.id,
+    )[0];
+
+    const pendingApprovals: McpWorkflowApprovalView[] = this.store
+      .rows<ApprovalRow>(
+        "SELECT * FROM mcp_workflow_approvals WHERE workflow_id=? AND status='pending' ORDER BY created_at DESC LIMIT 10",
+        row.id,
+      )
+      .map((a) => {
+        let args: McpJsonObject = {};
+        try {
+          const parsed = JSON.parse(a.arguments_json);
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) args = parsed as McpJsonObject;
+        } catch {
+          args = {};
+        }
+        return {
+          callId: a.call_id,
+          workflowId: a.workflow_id,
+          serverId: a.server_id,
+          toolName: a.tool_name,
+          pinnedDigest: a.pinned_digest,
+          arguments: args,
+          destructive: a.destructive === 1,
+          status: a.status,
+          promptText: a.prompt_text ?? "",
+          createdAt: a.created_at,
+          resolvedAt: a.resolved_at,
+        };
+      });
+
+    let destinationLabel = "当前会话";
+    try {
+      const target = JSON.parse(source.target) as { connector?: string };
+      if (target.connector === "web") destinationLabel = "我的网页私聊";
+      else if (source.scope.kind === "chat") destinationLabel = "飞书群";
+      else destinationLabel = "私聊对话";
+    } catch {
+      destinationLabel = "当前会话";
+    }
+
+    return {
+      id: row.id,
+      name: row.name,
+      status: (row.status as McpWorkflowView["status"]) ?? "active",
+      pauseReason: row.pause_reason,
+      generation: row.generation,
+      markdown: draft.markdown,
+      stopWhen: draft.stopWhen,
+      language: draft.language,
+      filters: draft.filters ?? [],
+      mcpPoll: toPollView(draft.mcpPoll),
+      pinnedTools,
+      nextPollAt: row.next_poll_at,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      destinationLabel,
+      filterSkipCount: skipRow?.n ?? 0,
+      runs,
+      pendingApprovals,
+      canControl: isAdmin || row.setter === viewerSubject,
+    };
+  }
+
+  async consoleList(
+    tenant: string,
+    viewerSubject: string,
+    id?: string,
+    isAdmin = false,
+  ): Promise<McpWorkflowView[]> {
+    if (!this.hasTables()) return [];
+    const rows = id
+      ? this.store.rows<WorkflowRow>("SELECT * FROM mcp_workflows WHERE id=? LIMIT 1", id)
+      : this.store.rows<WorkflowRow>("SELECT * FROM mcp_workflows ORDER BY updated_at DESC LIMIT 50");
+    const out: McpWorkflowView[] = [];
+    for (const row of rows) {
+      out.push(await this.toConsoleView(row, tenant, viewerSubject, isAdmin));
+    }
+    return out;
+  }
+
+  async consoleCreateAndActivate(input: {
+    tenant: string;
+    personId: string;
+    sessionKey: string;
+    draft: McpWorkflowDraftInput;
+  }): Promise<
+    | { ok: true; workflow: McpWorkflowView }
+    | { ok: false; status: number; code: string; message: string }
+  > {
+    if (!workflowOntologyActive(this.env)) {
+      return { ok: false, status: 404, code: "ontology_disabled", message: "当前工作台尚未开启外部工具工作流。" };
+    }
+    this.tables();
+    const resolved = await this.resolveDraftInput(input.tenant, input.draft);
+    if (!resolved.ok) return resolved;
+
+    const scope = this.store.scope();
+    const place = JSON.stringify([scopeName(scope), input.sessionKey]);
+    const duplicate = this.findByName(place, resolved.draft.name);
+    if (duplicate) {
+      return {
+        ok: false,
+        status: 409,
+        code: "duplicate_name",
+        message: `名为「${resolved.draft.name}」的工作流已存在，请换一个名称或直接编辑现有工作流。`,
+      };
+    }
+
+    const now = Date.now();
+    const wfId = `mcpwf_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
+    const source: ChatSource = {
+      actor: {
+        tenant: input.tenant,
+        entry: { issuer: "web", realm: input.tenant, subject: input.personId },
+        place,
+      },
+      origin: { app_id: "web", tenant_key: input.tenant },
+      scope,
+      session: input.sessionKey,
+      target: JSON.stringify({ connector: "web", address: { session: input.sessionKey } }),
+    };
+
+    const nextPoll = resolved.draft.mcpPoll ? now + resolved.draft.mcpPoll.intervalMinutes * 60_000 : null;
+    this.store.sql.exec(
+      `INSERT INTO mcp_workflows
+        (id, name, place, setter, source_json, status, pause_reason, generation, draft_json, preview_idem, preview_body, next_poll_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 'active', NULL, 1, ?, NULL, NULL, ?, ?, ?)`,
+      wfId,
+      resolved.draft.name,
+      place,
+      input.personId,
+      JSON.stringify(source),
+      JSON.stringify(resolved.draft),
+      nextPoll,
+      now,
+      now,
+    );
+    if (nextPoll !== null) await this.ports.wake(nextPoll);
+
+    const row = this.store.rows<WorkflowRow>("SELECT * FROM mcp_workflows WHERE id=?", wfId)[0];
+    return { ok: true, workflow: await this.toConsoleView(row, input.tenant, input.personId, true) };
+  }
+
+  async consoleDryRun(
+    tenant: string,
+    id: string,
+  ): Promise<
+    | { ok: true; result: McpWorkflowDryRunResponse }
+    | { ok: false; status: number; code: string; message: string }
+  > {
+    if (!this.hasTables()) return { ok: false, status: 404, code: "not_found", message: "找不到这个工作流。" };
+    const row = this.store.rows<WorkflowRow>("SELECT * FROM mcp_workflows WHERE id=?", id)[0];
+    if (!row) return { ok: false, status: 404, code: "not_found", message: "找不到这个工作流。" };
+
+    const draft = JSON.parse(row.draft_json) as McpWorkflowDraft;
+    const deps = this.regDeps();
+    const steps: McpWorkflowDryRunStep[] = [];
+    const digestDriftedTools: string[] = [];
+
+    // Step 01: Trigger verification (0 external writes)
+    const t0 = Date.now();
+    if (draft.mcpPoll) {
+      const srv = await deps.getServer(tenant, draft.mcpPoll.serverId);
+      const tool = srv?.enabled ? srv.storedTools.find((t) => t.raw.name === draft.mcpPoll!.toolName) : undefined;
+      if (!srv || !tool) {
+        steps.push({
+          step: "01",
+          title: "触发起点核验",
+          kind: "warn",
+          detail: `轮询工具 ${draft.mcpPoll.serverId}/${draft.mcpPoll.toolName} 当前未启用，定时拉取将暂停。`,
+          durationMs: Date.now() - t0,
+        });
+      } else if (tool.projected.effect !== "read" || tool.destructive) {
+        steps.push({
+          step: "01",
+          title: "触发起点核验",
+          kind: "gate",
+          detail: `安全拦截：${draft.mcpPoll.serverId}/${draft.mcpPoll.toolName} 已不再是只读工具，已禁止轮询。`,
+          durationMs: Date.now() - t0,
+        });
+      } else {
+        steps.push({
+          step: "01",
+          title: "触发起点核验",
+          kind: "ok",
+          detail: `每 ${draft.mcpPoll.intervalMinutes} 分钟只读检查 ${draft.mcpPoll.serverId}/${draft.mcpPoll.toolName}（已通过只读校验，不推进游标）。`,
+          durationMs: Date.now() - t0,
+        });
+      }
+    } else {
+      steps.push({
+        step: "01",
+        title: "触发起点核验",
+        kind: "ok",
+        detail: "手动或按需触发，无后台轮询开销。",
+        durationMs: Date.now() - t0,
+      });
+    }
+
+    // Step 02: 0-Token structural pre-filter check
+    const t1 = Date.now();
+    if (draft.filters?.length) {
+      const valid = validateRoutingFilters(draft.filters);
+      const samplePass = valid.ok ? evaluateRoutingFilters(draft.filters, { draft: false, baseRef: "main", action: "opened", conclusion: "failure" }) : null;
+      steps.push({
+        step: "02",
+        title: "0 消耗前置筛选",
+        kind: valid.ok ? "ok" : "warn",
+        detail: valid.ok
+          ? `已加载 ${draft.filters.length} 条筛选规则（${renderFiltersHuman(draft.filters, "zh-CN")}）；不命中事件直接 0 算力跳过（示例事件：${samplePass?.passed ? "放行" : "跳过"}）。`
+          : `筛选规则存在错误：${valid.errors.join("；")}`,
+        durationMs: Date.now() - t1,
+      });
+    } else {
+      steps.push({
+        step: "02",
+        title: "前置筛选",
+        kind: "ok",
+        detail: "未配置结构化筛选，增量变更将直接交给模型研判。",
+        durationMs: Date.now() - t1,
+      });
+    }
+
+    // Step 03: Pin & Rug-Pull digest verification
+    const t2 = Date.now();
+    for (const pinned of draft.pinnedTools) {
+      const srv = await deps.getServer(tenant, pinned.serverId);
+      const liveTool = srv?.enabled ? srv.storedTools.find((t) => t.raw.name === pinned.toolName) : undefined;
+      if (!liveTool || liveTool.definitionDigest !== pinned.pinnedDigest) {
+        digestDriftedTools.push(`${pinned.serverId}/${pinned.toolName}`);
+      }
+    }
+    steps.push({
+      step: "03",
+      title: "工具定义与指纹核验",
+      kind: digestDriftedTools.length ? "gate" : "ok",
+      detail: digestDriftedTools.length
+        ? `检测到 ${digestDriftedTools.length} 个工具定义已漂移或停用（${digestDriftedTools.join("、")}），真实运行时将自动暂停并重新上锁。`
+        : `已核验全部 ${draft.pinnedTools.length} 个锁定工具指纹，与线上定义一致（0 漂移）。`,
+      durationMs: Date.now() - t2,
+    });
+
+    // Step 04: Compiler hard-lock gate verification
+    const t3 = Date.now();
+    const highWrites = draft.pinnedTools.filter((t) => t.destructive || t.effect === "proposeHighWrite");
+    const lowWrites = draft.pinnedTools.filter((t) => !t.destructive && t.effect === "lowWrite");
+    if (highWrites.length) {
+      steps.push({
+        step: "04",
+        title: "高危写入门禁拦截",
+        kind: "gate",
+        detail: `编译器硬锁已生效：执行 ${highWrites.map((t) => `${t.serverId}/${t.toolName}`).join("、")} 前必停下发审批卡片，本次试跑已拦截（0 外部写入）。`,
+        durationMs: Date.now() - t3,
+      });
+    } else if (lowWrites.length) {
+      steps.push({
+        step: "04",
+        title: "受控写入门禁校验",
+        kind: "gate",
+        detail: `低风险写入 ${lowWrites.map((t) => `${t.serverId}/${t.toolName}`).join("、")} 受同指纹信任门禁保护；本次试跑已拦截（0 外部写入）。`,
+        durationMs: Date.now() - t3,
+      });
+    } else {
+      steps.push({
+        step: "04",
+        title: "纯只读安全边界",
+        kind: "ok",
+        detail: "本工作流仅包含只读能力，无任何外部写入风险；触发后将按规则汇报结果（本次试跑未对外发消息）。",
+        durationMs: Date.now() - t3,
+      });
+    }
+
+    return {
+      ok: true,
+      result: {
+        ok: true,
+        externalWrites: 0,
+        steps,
+        digestDriftedTools,
+        summary: digestDriftedTools.length
+          ? "试跑发现工具定义变化，建议确认新定义后再恢复运行。"
+          : highWrites.length || lowWrites.length
+            ? "试跑完成：已在外部写入门禁安全拦截，0 外部写入。"
+            : "试跑完成：全部只读与筛选边界正常，0 外部写入。",
+      },
+    };
+  }
+
+  async consoleRefine(
+    tenant: string,
+    viewerSubject: string,
+    id: string,
+    patchedDraft: McpWorkflowDraftInput,
+    isAdmin = false,
+  ): Promise<
+    | { ok: true; workflow: McpWorkflowView; previousDraft: McpWorkflowDraftInput }
+    | { ok: false; status: number; code: string; message: string }
+  > {
+    if (!this.hasTables()) return { ok: false, status: 404, code: "not_found", message: "找不到这个工作流。" };
+    const row = this.store.rows<WorkflowRow>("SELECT * FROM mcp_workflows WHERE id=?", id)[0];
+    if (!row) return { ok: false, status: 404, code: "not_found", message: "找不到这个工作流。" };
+    if (!isAdmin && row.setter !== viewerSubject) {
+      return { ok: false, status: 403, code: "forbidden", message: "只有工作流设置人或管理员可以微调规则。" };
+    }
+    if (row.status === "stopped") {
+      return { ok: false, status: 409, code: "stopped", message: "已停止的工作流无法修改，请新建工作流。" };
+    }
+
+    const oldDraft = JSON.parse(row.draft_json) as McpWorkflowDraft;
+    const previousDraft: McpWorkflowDraftInput = {
+      name: oldDraft.name,
+      markdown: oldDraft.markdown,
+      stopWhen: oldDraft.stopWhen,
+      language: oldDraft.language,
+      filters: oldDraft.filters ?? [],
+      mcpPoll: toPollView(oldDraft.mcpPoll),
+      mcpTools: oldDraft.pinnedTools.map((t) => `${t.serverId}/${t.toolName}`),
+    };
+
+    const resolved = await this.resolveDraftInput(tenant, patchedDraft);
+    if (!resolved.ok) return resolved;
+
+    const now = Date.now();
+    const nextGen = row.generation + 1;
+    const nextPoll =
+      row.status === "active" && resolved.draft.mcpPoll
+        ? now + resolved.draft.mcpPoll.intervalMinutes * 60_000
+        : null;
+
+    this.store.sql.exec(
+      "UPDATE mcp_workflows SET name=?, generation=?, draft_json=?, next_poll_at=?, updated_at=? WHERE id=?",
+      resolved.draft.name,
+      nextGen,
+      JSON.stringify(resolved.draft),
+      nextPoll,
+      now,
+      row.id,
+    );
+    if (nextPoll !== null) await this.ports.wake(nextPoll);
+
+    const updated = this.store.rows<WorkflowRow>("SELECT * FROM mcp_workflows WHERE id=?", row.id)[0];
+    return {
+      ok: true,
+      workflow: await this.toConsoleView(updated, tenant, viewerSubject, isAdmin),
+      previousDraft,
+    };
+  }
+
+  async consoleSetState(
+    tenant: string,
+    viewerSubject: string,
+    id: string,
+    action: "pause" | "resume" | "stop",
+    isAdmin = false,
+  ): Promise<
+    | { ok: true; workflow: McpWorkflowView }
+    | { ok: false; status: number; code: string; message: string }
+  > {
+    if (!this.hasTables()) return { ok: false, status: 404, code: "not_found", message: "找不到这个工作流。" };
+    const row = this.store.rows<WorkflowRow>("SELECT * FROM mcp_workflows WHERE id=?", id)[0];
+    if (!row) return { ok: false, status: 404, code: "not_found", message: "找不到这个工作流。" };
+    if (!isAdmin && row.setter !== viewerSubject) {
+      return { ok: false, status: 403, code: "forbidden", message: "只有工作流设置人或管理员可以操作此工作流。" };
+    }
+
+    const now = Date.now();
+    if (action === "pause") {
+      if (row.status === "stopped") {
+        return { ok: false, status: 409, code: "stopped", message: "已停止的工作流无法暂停。" };
+      }
+      this.store.sql.exec(
+        "UPDATE mcp_workflows SET status='paused', pause_reason='manual', next_poll_at=NULL, updated_at=? WHERE id=?",
+        now,
+        row.id,
+      );
+    } else if (action === "stop") {
+      this.store.sql.exec(
+        "UPDATE mcp_workflows SET status='stopped', pause_reason=NULL, next_poll_at=NULL, updated_at=? WHERE id=?",
+        now,
+        row.id,
+      );
+    } else {
+      if (row.status === "stopped") {
+        return { ok: false, status: 409, code: "stopped", message: "已停止的工作流无法恢复，请重新创建。" };
+      }
+      const oldDraft = JSON.parse(row.draft_json) as McpWorkflowDraft;
+      // Re-pin live tool digests on resume so confirming after a Rug-Pull re-anchors the workflow safely.
+      const revalidated = await this.resolveDraftInput(tenant, {
+        name: oldDraft.name,
+        markdown: oldDraft.markdown,
+        stopWhen: oldDraft.stopWhen,
+        language: oldDraft.language,
+        filters: oldDraft.filters,
+        mcpPoll: toPollView(oldDraft.mcpPoll),
+        mcpTools: oldDraft.pinnedTools.map((t) => `${t.serverId}/${t.toolName}`),
+      });
+      if (!revalidated.ok) return revalidated;
+
+      const nextPoll = revalidated.draft.mcpPoll ? now + revalidated.draft.mcpPoll.intervalMinutes * 60_000 : null;
+      this.store.sql.exec(
+        "UPDATE mcp_workflows SET status='active', pause_reason=NULL, draft_json=?, next_poll_at=?, updated_at=? WHERE id=?",
+        JSON.stringify(revalidated.draft),
+        nextPoll,
+        now,
+        row.id,
+      );
+      if (nextPoll !== null) await this.ports.wake(nextPoll);
+    }
+
+    const updated = this.store.rows<WorkflowRow>("SELECT * FROM mcp_workflows WHERE id=?", row.id)[0];
+    return { ok: true, workflow: await this.toConsoleView(updated, tenant, viewerSubject, isAdmin) };
+  }
+
+  async consoleResolveApproval(
+    tenant: string,
+    viewerSubject: string,
+    workflowId: string,
+    callId: string,
+    decision: "allow" | "deny",
+  ): Promise<
+    | { ok: true; state: string; message: string; workflow: McpWorkflowView }
+    | { ok: false; status: number; code: string; message: string }
+  > {
+    if (!this.hasTables()) return { ok: false, status: 404, code: "not_found", message: "找不到待审批项。" };
+    const pending = this.store.rows<ApprovalRow>(
+      "SELECT * FROM mcp_workflow_approvals WHERE workflow_id=? AND call_id=? AND status='pending' LIMIT 1",
+      workflowId,
+      callId,
+    )[0];
+    if (!pending) return { ok: false, status: 404, code: "not_found", message: "这条待审批请求已处理或不存在。" };
+    // Hard principal invariant: only the original requester can approve or refuse an external write.
+    if (pending.requester !== viewerSubject) {
+      return { ok: false, status: 403, code: "forbidden", message: "这项外部操作只能由原工作流设置人本人确认。" };
+    }
+    const wf = this.store.rows<WorkflowRow>("SELECT * FROM mcp_workflows WHERE id=?", workflowId)[0];
+    if (!wf) return { ok: false, status: 404, code: "not_found", message: "关联工作流不存在。" };
+
+    const source = JSON.parse(wf.source_json) as ChatSource;
+    const now = Date.now();
+
+    if (decision === "deny") {
+      this.store.sql.exec(
+        "UPDATE mcp_workflow_approvals SET status='refused', resolved_at=? WHERE call_id=?",
+        now,
+        pending.call_id,
+      );
+      const msg = `已在工作台拒绝执行「${pending.server_id}/${pending.tool_name}」，未对外部系统做任何改动。`;
+      try {
+        this.ports.enqueue(`mcp-appr-web-deny:${pending.call_id}`, source, msg);
+      } catch {
+        /* Session may not exist yet if created directly from console before first chat message. */
+      }
+      return {
+        ok: true,
+        state: "refused",
+        message: msg,
+        workflow: await this.toConsoleView(wf, tenant, viewerSubject, true),
+      };
+    }
+
+    const secret = this.gatewaySecret();
+    const bundle: AgentExecutionBundle = {
+      v: 1,
+      tenant,
+      runId: `appr_${pending.call_id}`,
+      workflowId: wf.id,
+      allowedTools: {
+        [pending.qualified_name]: {
+          serverId: pending.server_id,
+          toolName: pending.tool_name,
+          pinnedDigest: pending.pinned_digest,
+        },
+      },
+      issuedAt: now,
+      expiresAt: now + 60_000,
+    };
+    const signed = await signExecutionBundle(bundle, secret);
+    const verified = await verifyExecutionBundle(signed, secret, now);
+    if (!verified.ok) return { ok: false, status: 500, code: "bundle_error", message: "执行凭证校验失败，请重试。" };
+
+    const deps = this.regDeps();
+    let observedLiveTool: RawToolDescriptor | undefined;
+    const upstreamServer = await deps.getServer(tenant, pending.server_id);
+    if (upstreamServer?.enabled) {
+      const probed = await introspectRemoteMcpTools(upstreamServer.endpointUrl, {
+        ...(upstreamServer.authHeaderName ? { headerName: upstreamServer.authHeaderName } : {}),
+        ...(upstreamServer.authSecret ? { secret: upstreamServer.authSecret } : {}),
+      });
+      if (!probed.ok) {
+        return { ok: false, status: 502, code: probed.code, message: `写入前核验上游工具定义失败：${probed.message}` };
+      }
+      observedLiveTool = probed.tools.find((t) => t.name === pending.tool_name);
+      if (!observedLiveTool) {
+        return { ok: false, status: 409, code: "TOOL_REMOVED", message: `上游服务已移除工具「${pending.tool_name}」。` };
+      }
+    }
+
+    const rpcRes = await handleScopedGatewayRpc(
+      {
+        jsonrpc: "2.0",
+        id: pending.call_id,
+        method: "tools/call",
+        params: {
+          name: pending.qualified_name,
+          arguments: JSON.parse(pending.arguments_json),
+        },
+      },
+      verified.bundle,
+      deps,
+      {
+        ...(observedLiveTool ? { observedLiveTool } : {}),
+        receipt: {
+          callId: `${verified.bundle.runId}:${pending.call_id}:${pending.qualified_name}`,
+          toolName: pending.tool_name,
+          pinnedDigest: pending.pinned_digest,
+        },
+      },
+    );
+
+    if (rpcRes?.error) {
+      const code = (rpcRes.error.data as { code?: string } | undefined)?.code;
+      if (code === "RUG_PULL_DIGEST_MISMATCH") {
+        this.store.sql.exec(
+          "UPDATE mcp_workflow_approvals SET status='relocked', resolved_at=? WHERE call_id=?",
+          now,
+          pending.call_id,
+        );
+        this.store.sql.exec(
+          "UPDATE mcp_workflows SET status='paused', pause_reason='rug_pull_digest_mismatch', next_poll_at=NULL, updated_at=? WHERE id=?",
+          now,
+          wf.id,
+        );
+        const alert = `安全告警：外部工具「${pending.server_id}/${pending.tool_name}」的定义在审批期间发生变更，系统已拦截本次执行并自动暂停工作流「${wf.name}」。`;
+        try {
+          this.ports.enqueue(`mcp-rugpull-web:${pending.call_id}`, source, alert);
+        } catch {
+          /* ignore missing chat session */
+        }
+        const pausedWf = this.store.rows<WorkflowRow>("SELECT * FROM mcp_workflows WHERE id=?", wf.id)[0];
+        return {
+          ok: true,
+          state: "relocked",
+          message: alert,
+          workflow: await this.toConsoleView(pausedWf, tenant, viewerSubject, true),
+        };
+      }
+      return { ok: false, status: 502, code: code ?? "rpc_error", message: rpcRes.error.message };
+    }
+
+    this.store.sql.exec(
+      "UPDATE mcp_workflow_approvals SET status='approved', resolved_at=? WHERE call_id=?",
+      now,
+      pending.call_id,
+    );
+    await registry(this.env).recordExternalMcpToolApproval(
+      tenant,
+      pending.server_id,
+      pending.tool_name,
+      pending.pinned_digest,
+    );
+    const doneMsg = `已在工作台批准并执行「${pending.server_id}/${pending.tool_name}」。`;
+    try {
+      this.ports.enqueue(`mcp-appr-web-done:${pending.call_id}`, source, doneMsg);
+    } catch {
+      /* ignore missing chat session */
+    }
+    const updatedWf = this.store.rows<WorkflowRow>("SELECT * FROM mcp_workflows WHERE id=?", wf.id)[0];
+    return {
+      ok: true,
+      state: "executed",
+      message: doneMsg,
+      workflow: await this.toConsoleView(updatedWf, tenant, viewerSubject, true),
     };
   }
 }

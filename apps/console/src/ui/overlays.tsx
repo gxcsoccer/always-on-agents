@@ -2,7 +2,7 @@ import { AlertDialog as RadixDialog, DropdownMenu } from "radix-ui";
 import type { ReactElement, ReactNode } from "react";
 import { useEffect } from "react";
 import { OverlaySurface } from "./Surface";
-import { Button, Glyph } from "./controls";
+import { Action, Button, Glyph } from "./controls";
 import { IconCheck } from "./icons";
 
 export function Dialog({
@@ -106,14 +106,34 @@ export function Banner({ children, action }: { children: ReactNode; action: Reac
     </aside>
   );
 }
-export function Toast({ message, onDismiss }: { message: string; onDismiss: () => void }) {
+export function Toast({
+  message,
+  onDismiss,
+  action,
+}: {
+  message: string;
+  onDismiss: () => void;
+  action?: { label: string; onAction: () => void };
+}) {
   useEffect(() => {
-    const timer = window.setTimeout(onDismiss, 4000);
+    const timer = window.setTimeout(onDismiss, action ? 5200 : 4000);
     return () => window.clearTimeout(timer);
-  }, [message, onDismiss]);
+  }, [message, onDismiss, action]);
   return (
     <div className="aoa-toast" role="status">
-      {message}
+      <span>{message}</span>
+      {action && (
+        <Action
+          type="button"
+          onClick={() => {
+            action.onAction();
+            onDismiss();
+          }}
+          style={{ textDecoration: "underline", paddingInline: "4px" }}
+        >
+          {action.label}
+        </Action>
+      )}
     </div>
   );
 }

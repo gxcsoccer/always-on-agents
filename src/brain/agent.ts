@@ -2511,6 +2511,67 @@ export class BrainAgent extends DurableObject<Env> {
     return { ...result, mcp: this.#mcpWorkflows.inspect() };
   }
 
+  async consoleMcpWorkflowList(tenant: string, viewerSubject: string, id?: string, isAdmin = false) {
+    return this.#mcpWorkflows.consoleList(tenant, viewerSubject, id, isAdmin);
+  }
+
+  async consoleMcpWorkflowCreate(
+    tenant: string,
+    personId: string,
+    draft: import("../ontology/mcp-workflow-types").McpWorkflowDraftInput,
+  ) {
+    // Ensure the user's private web timeline exists so scheduled workflow reports always have a session.
+    ensureWebTimeline(this.#store);
+    const res = await this.#mcpWorkflows.consoleCreateAndActivate({
+      tenant,
+      personId,
+      sessionKey: webSessionKey,
+      draft,
+    });
+    if (res.ok) await this.#rearm();
+    return res;
+  }
+
+  async consoleMcpWorkflowDryRun(tenant: string, id: string) {
+    return this.#mcpWorkflows.consoleDryRun(tenant, id);
+  }
+
+  async consoleMcpWorkflowRefine(
+    tenant: string,
+    viewerSubject: string,
+    id: string,
+    patchedDraft: import("../ontology/mcp-workflow-types").McpWorkflowDraftInput,
+    isAdmin = false,
+  ) {
+    const res = await this.#mcpWorkflows.consoleRefine(tenant, viewerSubject, id, patchedDraft, isAdmin);
+    if (res.ok) await this.#rearm();
+    return res;
+  }
+
+  async consoleMcpWorkflowState(
+    tenant: string,
+    viewerSubject: string,
+    id: string,
+    action: "pause" | "resume" | "stop",
+    isAdmin = false,
+  ) {
+    const res = await this.#mcpWorkflows.consoleSetState(tenant, viewerSubject, id, action, isAdmin);
+    if (res.ok) await this.#rearm();
+    return res;
+  }
+
+  async consoleMcpWorkflowResolveApproval(
+    tenant: string,
+    viewerSubject: string,
+    workflowId: string,
+    callId: string,
+    decision: "allow" | "deny",
+  ) {
+    const res = await this.#mcpWorkflows.consoleResolveApproval(tenant, viewerSubject, workflowId, callId, decision);
+    if (res.ok) await this.#outbox.flush();
+    return res;
+  }
+
   async readMemory(path: string): Promise<string | null> {
     return this.#store.rows<Row>("SELECT content FROM memory WHERE path = ?", path)[0]?.content ?? null;
   }

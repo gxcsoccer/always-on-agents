@@ -8,7 +8,7 @@ const agentPages = [
   ["tools", /^\/settings\/tools$/],
   ["authorizations", /^\/settings\/authorizations(?:\/([a-f0-9]{32}))?$/],
   ["account-settings", /^\/settings\/account$/],
-  ["workflows", /^\/workflows(?:\/([a-f0-9]{64}))?$/],
+  ["workflows", /^\/workflows(?:\/([a-f0-9]{64}|mcpwf_[a-f0-9]{16}))?$/],
   ["works", /^\/works(?:\/([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}))?$/],
   ["runs", /^\/runs\/([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/],
 ] as const;
