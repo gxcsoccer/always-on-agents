@@ -146,10 +146,11 @@ export function McpWorkflowDetail({
   if (!workflow) return null;
 
   const statusView = mcpWorkflowStatusView(workflow);
-  const hasDriftedTool = workflow.pinnedTools.some((t) => t.digestDrifted);
-  const hasRugPullPause = workflow.pauseReason === "rug_pull_digest_mismatch" || (workflow.status === "paused" && hasDriftedTool);
+  const driftedTools = workflow.pinnedTools.filter((t) => t.digestDrifted);
+  const hasDriftedTool = driftedTools.length > 0;
+  const hasToolChangePause = workflow.pauseReason === "rug_pull_digest_mismatch" || (workflow.status === "paused" && hasDriftedTool);
   const pendingApproval = workflow.pendingApprovals[0] ?? null;
-  const hasDecisionBox = Boolean(pendingApproval || hasRugPullPause);
+  const hasDecisionBox = Boolean(pendingApproval || hasToolChangePause);
   const pageHasPrimary = hasDecisionBox || (workflow.status === "paused" && workflow.canControl);
 
   async function handleDryRun() {
@@ -164,7 +165,7 @@ export function McpWorkflowDetail({
         onExpired();
         return;
       }
-      setActionError(err instanceof Error ? err.message : "试跑推演失败，请重试。");
+      setActionError(err instanceof Error ? err.message : "检查配置失败，请重试。");
     } finally {
       setDryRunning(false);
     }
@@ -292,7 +293,7 @@ export function McpWorkflowDetail({
     `v${workflow.generation}`,
     statusView.text,
     workflow.mcpPoll ? mcpWorkflowTriggerLabel(workflow) : "按需手动触发",
-    workflow.filterSkipCount > 0 ? `已 0 消耗跳过 ${workflow.filterSkipCount} 次无关事件` : null,
+    workflow.filterSkipCount > 0 ? `已跳过 ${workflow.filterSkipCount} 次无关事件` : null,
   ].filter(Boolean);
 
   return (
@@ -334,15 +335,16 @@ export function McpWorkflowDetail({
       {actionError && <p role="alert">{actionError}</p>}
 
       {pendingApproval && (
-        <Panel title="等你决定 · 外部写入审批">
+        <Panel title="待你确认 · 外部写入">
           <PanelRow
             title={`申请调用外部写入：${pendingApproval.serverId}/${pendingApproval.toolName}`}
             description={
               <span style={{ display: "grid", gap: "6px" }}>
-                <span>{pendingApproval.promptText || "批准后将通过受控网关执行一次外部写入；拒绝则不做任何改动。"}</span>
+                <span>{pendingApproval.promptText || "批准后将执行一次外部写入；拒绝则不做任何改动。"}</span>
                 <span className="access-summary">
-                  锁定指纹 {pendingApproval.pinnedDigest.slice(0, 8)} ·{" "}
-                  {pendingApproval.destructive ? "破坏性操作 · 永不免批" : "写入前实时核验上游定义防篡改"}
+                  {pendingApproval.destructive
+                    ? "破坏性操作，每次执行前都需要你确认"
+                    : "执行前会再次核对外部工具定义是否变化"}
                 </span>
               </span>
             }
@@ -379,13 +381,21 @@ export function McpWorkflowDetail({
         </Panel>
       )}
 
-      {hasRugPullPause && (
-        <Panel title="安全防护已拦截 · 外部工具定义发生变化">
+      {hasToolChangePause && (
+        <Panel title="外部工具定义有变化，工作流已暂停">
           <PanelRow
-            title="检测到上游工具定义漂移，已自动暂停并撤销免批"
-            description="为防止上游静默篡改工具说明或参数，系统已以 0 外部写入自动暂停该工作流。请核对下方工具指纹后再决定是否恢复。"
+            title="已自动暂停，未执行外部写入"
+            description="检测到已绑定的外部工具与启用时的定义不一致，系统已自动暂停并取消免批。请先核对下方变化，再决定是否恢复运行。"
             action={<StatusWord level="unsure">已自动暂停</StatusWord>}
           />
+          {driftedTools.map((t) => (
+            <PanelRow
+              key={`drift-${t.serverId}/${t.toolName}`}
+              title={`${t.serverId}/${t.toolName}`}
+              description={t.driftSummary || "工具定义已更新"}
+              action={<StatusWord level="unsure">定义有变化</StatusWord>}
+            />
+          ))}
           {workflow.canControl && workflow.status !== "stopped" && (
             <div className="aoa-panel__row">
               <div className="detail-actions">
@@ -394,7 +404,7 @@ export function McpWorkflowDetail({
                   disabled={busy}
                   onClick={() => void handleStateChange("resume")}
                 >
-                  确认新定义并恢复（保持需审批）
+                  {driftedTools.length ? "确认以上变化并恢复" : "确认并恢复"}
                 </Button>
               </div>
             </div>
@@ -413,14 +423,14 @@ export function McpWorkflowDetail({
             tab === "rules" ? (
               <div className="detail-actions">
                 <Button variant="quiet" disabled={dryRunning} onClick={() => void handleDryRun()}>
-                  {dryRunning ? "正在推演…" : dryRunResult ? "重新试跑" : "试跑推演"}
+                  {dryRunning ? "正在检查…" : dryRunResult ? "重新检查" : "检查配置"}
                 </Button>
                 <Segment
                   label="视图层级"
                   value={rulesMode}
                   options={[
-                    { value: "mandate", label: "人话委托书" },
-                    { value: "pipeline", label: "4 段流水线 & JSON" },
+                    { value: "mandate", label: "规则说明" },
+                    { value: "pipeline", label: "流程概览与配置" },
                   ]}
                   onChange={(v) => setRulesMode(v as RulesMode)}
                 />
@@ -431,13 +441,13 @@ export function McpWorkflowDetail({
 
         <Tabs.Content value="rules">
           {dryRunResult && (
-            <Panel title="试跑推演回执（0 外部写入 · 0 算力消耗）">
+            <Panel title="配置检查结果">
               <PanelRow
                 title={dryRunResult.summary}
-                description="严格校验触发器只读属性、前置筛选语法、线上工具指纹与编译器高危门禁，不会推进游标或外发消息。"
+                description="已核对触发方式、筛选规则、外部工具状态和写入审批保护，本次检查未向外部发送任何写请求。"
                 action={
                   <Button variant="quiet" onClick={() => setDryRunResult(null)}>
-                    退出试跑
+                    关闭结果
                   </Button>
                 }
               />
@@ -448,7 +458,7 @@ export function McpWorkflowDetail({
                   description={s.detail}
                   action={
                     <StatusWord level={s.kind === "gate" ? "wait" : s.kind === "warn" ? "unsure" : undefined}>
-                      {s.kind === "gate" ? "门禁拦截 · 0 写入" : s.kind === "warn" ? "需关注" : "已通过"}
+                      {s.kind === "gate" ? "需要审批" : s.kind === "warn" ? "需关注" : "正常"}
                     </StatusWord>
                   }
                 />
@@ -459,13 +469,13 @@ export function McpWorkflowDetail({
           {rulesMode === "mandate" ? (
             <>
               <section className="workflow-rules">
-                <h2>运行委托书</h2>
+                <h2>规则说明</h2>
                 <Facts
                   values={{
-                    触发起点: mcpWorkflowTriggerLabel(workflow),
-                    前置筛选: workflow.filters.length
+                    触发方式: mcpWorkflowTriggerLabel(workflow),
+                    筛选条件: workflow.filters.length
                       ? workflow.filters.map(formatFilterLabel).join("、")
-                      : "未设置结构化前置筛选",
+                      : "未设置额外筛选条件",
                     执行说明: workflow.markdown,
                     汇报位置: workflow.destinationLabel,
                     停止条件: workflow.stopWhen,
@@ -474,16 +484,18 @@ export function McpWorkflowDetail({
                 />
               </section>
 
-              <Panel title="能力与安全边界（编译器锁定）">
+              <Panel title="使用的外部工具与权限">
                 {workflow.pinnedTools.map((t) => {
                   const risk = toolRiskDisplay(t);
-                  const trustNote = t.trust?.waived
-                    ? "已开启同指纹免批"
-                    : t.trust?.relockedReason
-                      ? "已重新上锁"
-                      : t.trust && t.trust.consecutiveApprovals > 0
-                        ? `已连续确认 ${t.trust.consecutiveApprovals} 次`
-                        : "安全校验已锁定";
+                  const trustNote = t.digestDrifted && t.driftSummary
+                    ? t.driftSummary
+                    : t.trust?.waived
+                      ? "已开启同类操作自动放行"
+                      : t.trust?.relockedReason
+                        ? "已恢复为每次需确认"
+                        : t.trust && t.trust.consecutiveApprovals > 0
+                          ? `已连续批准 ${t.trust.consecutiveApprovals} 次`
+                          : "已按当前定义锁定";
                   return (
                     <PanelRow
                       key={`${t.serverId}/${t.toolName}`}
@@ -491,9 +503,7 @@ export function McpWorkflowDetail({
                       description={
                         <span style={{ display: "grid", gap: "2px" }}>
                           {t.description && <span>{t.description}</span>}
-                          <span className="access-summary">
-                            指纹 {t.pinnedDigest.slice(0, 8)} · {trustNote}
-                          </span>
+                          <span className="access-summary">{trustNote}</span>
                         </span>
                       }
                       action={<StatusWord level={risk.level}>{risk.label}</StatusWord>}
@@ -503,41 +513,41 @@ export function McpWorkflowDetail({
               </Panel>
             </>
           ) : (
-            <Panel title="4 段精密流水线（只读本体投影）">
+            <Panel title="流程概览">
               <PanelRow
-                title="01 · 触发起点"
+                title="01 · 触发方式"
                 description={mcpWorkflowTriggerLabel(workflow)}
-                action={<span className="access-summary">{workflow.mcpPoll ? "原语：poll" : "原语：manual"}</span>}
+                action={<span className="access-summary">{workflow.mcpPoll ? "定时检查" : "按需触发"}</span>}
               />
               <PanelRow
-                title="02 · 前置筛选（0 消耗）"
+                title="02 · 筛选条件"
                 description={
                   workflow.filters.length
                     ? workflow.filters.map(formatFilterLabel).join("、")
-                    : "未设置前置筛选"
+                    : "未设置额外筛选条件"
                 }
                 action={<span className="access-summary">已跳过 {workflow.filterSkipCount} 次</span>}
               />
               <PanelRow
-                title="03 · 模型研判与受控能力"
+                title="03 · 处理规则与工具"
                 description={workflow.markdown}
-                action={<span className="access-summary">{workflow.pinnedTools.length} 个锁定工具</span>}
+                action={<span className="access-summary">{workflow.pinnedTools.length} 个工具</span>}
               />
               <PanelRow
-                title="04 · 交付与安全留证"
-                description={`结果汇报至「${workflow.destinationLabel}」；高危写入强制审批，定义漂移自动暂停。`}
+                title="04 · 汇报与保护"
+                description={`结果汇报至「${workflow.destinationLabel}」；高风险写入前会先征求你的批准，外部工具定义变化时自动暂停。`}
                 action={<span className="access-summary">v{workflow.generation}</span>}
               />
               <div className="aoa-panel__row">
                 <div className="aoa-panel__main">
-                  <Disclosure label="锁定本体规格（只读 WorkflowOntologyIR v2 JSON）">
+                  <Disclosure label="查看配置详情（JSON）">
                     <div style={{ display: "grid", gap: "8px", marginTop: "8px" }}>
                       <div>
                         <Button
                           variant="quiet"
                           onClick={() => {
                             navigator.clipboard?.writeText(irJson).catch(() => {});
-                            setToast({ message: "已复制只读 WorkflowOntologyIR v2 JSON" });
+                            setToast({ message: "已复制配置 JSON" });
                           }}
                         >
                           复制 JSON
@@ -635,7 +645,7 @@ export function McpWorkflowDetail({
             {workflow.filterSkipCount > 0 && (
               <PanelRow
                 title={`已自动跳过 ${workflow.filterSkipCount} 次不匹配事件`}
-                description="前置结构化筛选在唤醒模型前即完成拦截，消耗 0 tokens。"
+                description="不满足筛选条件的变更已在进入模型前被直接跳过。"
               />
             )}
             {workflow.runs.length ? (

@@ -168,11 +168,11 @@ export function toolRiskDisplay(tool: Pick<McpWorkflowToolView, "effect" | "dest
   label: string;
   level?: Attention;
 } {
-  if (tool.destructive) return { label: "破坏性 · 永不免批", level: "fail" };
-  if (tool.digestDrifted) return { label: "定义已变更 · 需复核", level: "unsure" };
+  if (tool.destructive) return { label: "破坏性操作 · 每次需确认", level: "fail" };
+  if (tool.digestDrifted) return { label: "定义有变化 · 需确认", level: "unsure" };
   if (tool.effect === "read") return { label: "只读 · 自动执行" };
-  if (tool.trust?.waived) return { label: "同指纹已免批" };
-  if (tool.trust?.relockedReason) return { label: "已重新上锁 · 需确认", level: "unsure" };
+  if (tool.trust?.waived) return { label: "已开启自动放行" };
+  if (tool.trust?.relockedReason) return { label: "已恢复需确认", level: "unsure" };
   if (tool.effect === "lowWrite") return { label: "写入 · 需确认", level: "unsure" };
   return { label: "高风险写入 · 每次先问你", level: "wait" };
 }
@@ -184,9 +184,9 @@ export function buildAccountabilityLine(
   const reads = wf.pinnedTools.filter((t) => t.effect === "read").map((t) => `${t.serverId}/${t.toolName}`);
   const writes = wf.pinnedTools.filter((t) => t.effect !== "read").map((t) => `${t.serverId}/${t.toolName}`);
   const parts = [
-    isDraft ? "确认启用前不会创建任何定时订阅或外部写入" : "由你设定 · 通过受控外部工具网关执行（密钥不暴露给模型）",
-    reads.length ? `只读能力：${reads.join("、")}` : "",
-    writes.length ? `受控写入（强制审批门禁）：${writes.join("、")}` : "纯只读边界，无外部写入",
+    isDraft ? "确认启用前不会创建任何定时任务或修改外部系统" : "由你设定 · 通过工作台代理调用外部工具（密钥不会暴露给模型）",
+    reads.length ? `只读工具：${reads.join("、")}` : "",
+    writes.length ? `写入工具（需你确认）：${writes.join("、")}` : "仅只读，不会修改外部系统",
     `汇报到「${wf.destinationLabel}」`,
   ];
   return parts.filter(Boolean).join(" · ") + "。";
@@ -246,7 +246,7 @@ export function buildContextualStarters(catalog: McpCatalogServerSummary[]): Con
     if (readTool && writeTool) {
       starters.push({
         id: `srv-${srv.id}`,
-        title: `${srv.label} 增量巡检与受控写入`,
+        title: `${srv.label} 定时巡检与写入确认`,
         tag: `每 15 分钟 · ${srv.label}`,
         prompt: `每 15 分钟检查一次 ${srv.label}（${srv.id}/${readTool.toolName}），排除草稿后归纳关键变化；需要时申请调用 ${srv.id}/${writeTool.toolName} 处理，并在我的网页私聊同步简报。`,
       });
@@ -263,8 +263,8 @@ export function buildContextualStarters(catalog: McpCatalogServerSummary[]): Con
 
   starters.push({
     id: "demo-missing",
-    title: "测试缺失外部能力拦截（Jira / Slack）",
-    tag: "零幻觉校验",
+    title: "体验未接入服务的提醒（Jira / Slack）",
+    tag: "工具核验",
     prompt: "Jira 一有 P1 新工单就马上同步发到 Slack 的 #oncall 频道，并自动在 Datadog 建一个监控看板。",
   });
 

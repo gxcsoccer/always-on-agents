@@ -158,7 +158,7 @@ export function WorkflowIndex({
           needsCount > 0 ? `${needsCount} 条待你确认或核验` : null,
           `${allEntries.length} 条已登记工作流`,
           mcpWorkflows.reduce((acc, w) => acc + w.filterSkipCount, 0) > 0
-            ? `已自动 0 消耗跳过 ${mcpWorkflows.reduce((acc, w) => acc + w.filterSkipCount, 0)} 次无关事件`
+            ? `已自动跳过 ${mcpWorkflows.reduce((acc, w) => acc + w.filterSkipCount, 0)} 次无关事件`
             : null,
         ].filter(Boolean).join("；") + "。",
       }
@@ -210,7 +210,7 @@ export function WorkflowIndex({
   }, [mcpAvailable, id, onOpenCreate, visibleEntries, kbdIndex, kind, cursor, navigate]);
 
   const hint = mcpAvailable
-    ? "点击上方「新建工作流」直接起草并试跑，或在对话里说明要定时/触发做什么。"
+    ? "点击上方「新建工作流」直接创建并检查配置，或在对话里说明要定时/触发做什么。"
     : "在对话里说明要定时做什么，或者什么事发生时做什么。";
   const createAction = mcpAvailable && onOpenCreate && !empty ? (
     <Button variant="primary" onClick={onOpenCreate}>

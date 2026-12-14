@@ -22,6 +22,8 @@ export interface McpWorkflowToolView {
   pinnedDigest: string;
   liveDigest?: string | null;
   digestDrifted?: boolean;
+  /** Plain-language summary of what changed when upstream definition drifted (e.g. read -> write). */
+  driftSummary?: string | null;
   effect: CapabilityEffectTier;
   destructive: boolean;
   description: string;
@@ -118,7 +120,7 @@ export type McpWorkflowCompileResponse =
       draft: McpWorkflowDraftInput;
       pinnedPreview: McpWorkflowToolView[];
       warnings: string[];
-      compilerMode: "model" | "heuristic";
+      compilerMode: "model";
     }
   | {
       outcome: "missing_capability";

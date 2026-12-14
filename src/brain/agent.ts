@@ -2511,6 +2511,10 @@ export class BrainAgent extends DurableObject<Env> {
     return { ...result, mcp: this.#mcpWorkflows.inspect() };
   }
 
+  async consoleMcpWorkflowCheckQuota(personId: string) {
+    return this.#mcpWorkflows.checkWebModelQuota(personId);
+  }
+
   async consoleMcpWorkflowList(tenant: string, viewerSubject: string, id?: string, isAdmin = false) {
     return this.#mcpWorkflows.consoleList(tenant, viewerSubject, id, isAdmin);
   }
