@@ -185,7 +185,7 @@ it("handles missing capability interception and compiled preview activation in W
   http.mockResolvedValueOnce(
     Response.json({
       outcome: "compiled",
-      compilerMode: "heuristic",
+      compilerMode: "model",
       warnings: [],
       draft: {
         name: "Cloudflare 文档每日巡检",
@@ -211,17 +211,18 @@ it("handles missing capability interception and compiled preview activation in W
     button("生成预览")?.click();
   });
 
-  expect(host.textContent).toContain("工作流委托书");
+  expect(host.textContent).toContain("规则说明");
   expect(host.textContent).toContain("只读 · 自动执行");
   expect(host.querySelectorAll(".aoa-btn--primary")).toHaveLength(1);
 
-  // Toggle 4-stage pipeline & readonly JSON
+  // Toggle workflow overview & config JSON
   await act(async () => {
     [...host.querySelectorAll<HTMLButtonElement>('[role="radio"]')]
-      .find((el) => el.textContent?.includes("4 段流水线"))
+      .find((el) => el.textContent?.includes("流程概览与配置"))
       ?.click();
   });
-  expect(host.textContent).toContain("4 段精密流水线");
+  expect(host.textContent).toContain("流程概览");
+  expect(host.textContent).toContain("查看配置详情（JSON）");
 
   // Activate
   http.mockResolvedValueOnce(Response.json({ workflow: sampleWorkflow }, { status: 201 }));
@@ -244,24 +245,24 @@ it("exercises live 0-write dry-run, in-place NL refiner diff + apply + undo, and
   expect(host.textContent).toContain("Cloudflare 文档每日巡检");
   expect(host.textContent).toContain("v1");
 
-  // 1. Live 0-write Dry-Run
+  // 1. Honest configuration check
   http.mockResolvedValueOnce(
     Response.json({
       ok: true,
       externalWrites: 0,
       digestDriftedTools: [],
-      summary: "试跑完成：全部只读与筛选边界正常，0 外部写入。",
+      summary: "配置检查通过：所有只读工具和筛选规则正常，未发送外部写请求。",
       steps: [
-        { step: "01", title: "触发起点核验", kind: "ok", detail: "每 15 分钟只读检查", durationMs: 2 },
-        { step: "02", title: "0 消耗前置筛选", kind: "ok", detail: "排除草稿", durationMs: 1 },
+        { step: "01", title: "触发方式检查", kind: "ok", detail: "每 15 分钟检查一次", durationMs: 2 },
+        { step: "02", title: "筛选规则检查", kind: "ok", detail: "排除草稿", durationMs: 1 },
       ],
     }),
   );
   await act(async () => {
-    button("试跑推演")?.click();
+    button("检查配置")?.click();
   });
-  expect(host.textContent).toContain("试跑推演回执（0 外部写入 · 0 算力消耗）");
-  expect(host.textContent).toContain("01 · 触发起点核验");
+  expect(host.textContent).toContain("配置检查结果");
+  expect(host.textContent).toContain("01 · 触发方式检查");
 
   // 2. In-place NL Refiner preview + apply + Undo Toast
   http.mockResolvedValueOnce(
@@ -323,4 +324,30 @@ it("exercises live 0-write dry-run, in-place NL refiner diff + apply + undo, and
     button("撤销")?.click();
   });
   expect(host.textContent).toContain("已撤销暂停");
+});
+
+it("displays plain-language tool driftSummary before confirming resume on paused workflow", async () => {
+  const driftedWorkflow: McpWorkflowView = {
+    ...sampleWorkflow,
+    status: "paused",
+    pauseReason: "rug_pull_digest_mismatch",
+    pinnedTools: [
+      {
+        ...sampleWorkflow.pinnedTools[0],
+        digestDrifted: true,
+        driftSummary: "权限由「只读」变为「高风险写入」；工具说明已更新",
+      },
+    ],
+  };
+  http.mockResolvedValueOnce(
+    Response.json({ workflow: driftedWorkflow, catalog: sampleCatalog, canManageTools: true }),
+  );
+
+  await act(async () => {
+    root.render(<McpWorkflowDetail agent="acme" id={driftedWorkflow.id} navigate={vi.fn()} onExpired={vi.fn()} />);
+  });
+
+  expect(host.textContent).toContain("外部工具定义有变化，工作流已暂停");
+  expect(host.textContent).toContain("权限由「只读」变为「高风险写入」；工具说明已更新");
+  expect(button("确认以上变化并恢复")).toBeTruthy();
 });

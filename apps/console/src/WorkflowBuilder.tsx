@@ -62,7 +62,6 @@ export function WorkflowBuilder({
   const [missingResult, setMissingResult] = useState<Extract<McpWorkflowCompileResponse, { outcome: "missing_capability" }> | null>(null);
   const [draft, setDraft] = useState<McpWorkflowDraftInput | null>(null);
   const [warnings, setWarnings] = useState<string[]>([]);
-  const [compilerMode, setCompilerMode] = useState<"model" | "heuristic">("heuristic");
   const [previewMode, setPreviewMode] = useState<PreviewMode>("mandate");
 
   const enabledServers = catalog.filter((s) => s.enabled && s.tools.length > 0);
@@ -89,7 +88,6 @@ export function WorkflowBuilder({
         setMissingResult(null);
         setDraft(res.draft);
         setWarnings(res.warnings);
-        setCompilerMode(res.compilerMode);
         setPreviewMode("mandate");
         setStep("preview");
       }
@@ -98,7 +96,7 @@ export function WorkflowBuilder({
         onExpired();
         return;
       }
-      setError(err instanceof Error ? err.message : "暂时无法编译工作流预览，请稍后重试。");
+      setError(err instanceof Error ? err.message : "暂时无法生成工作流预览，请稍后重试。");
     } finally {
       setCompiling(false);
     }
@@ -184,7 +182,7 @@ export function WorkflowBuilder({
         contentClassName="workflow-page"
         beforeHead={backLink}
         headline="你想让工作台长期帮你盯什么？"
-        summary="用大白话说清目标。系统会严格基于当前已接入的外部工具编译出可核对的预览草稿，确认前不会创建任何订阅或外部写入。"
+        summary="用大白话说清目标。系统会只使用当前已接入的外部工具生成预览草稿，确认前不会创建任何定时任务或修改外部系统。"
       >
         {error && <p role="alert">{error}</p>}
 
@@ -218,7 +216,7 @@ export function WorkflowBuilder({
                     </Button>
                   )}
                   <Button variant="primary" disabled={compiling} onClick={() => void runCompile()}>
-                    {compiling ? "正在编译预览…" : "生成预览"}
+                    {compiling ? "正在生成预览…" : "生成预览"}
                   </Button>
                 </div>
               </div>
@@ -249,18 +247,18 @@ export function WorkflowBuilder({
     );
   }
 
-  // Step 2a: Zero-Hallucination Missing Capability Interception
+  // Step 2a: Missing Capability Interception
   if (step === "missing" && missingResult) {
     return (
       <ListPage
         workspaceToolbar={toolbar}
         contentClassName="workflow-page"
         beforeHead={backLink}
-        headline="需要先接入缺失的外部能力"
-        summary="为保证零幻觉与安全边界，系统不会捏造尚未接入的工具。完成接入后即可一键继续编译。"
+        headline="需要先接入对应的外部工具"
+        summary="未接入的服务不会自动生成工具。完成接入后即可继续创建。"
         actions={<Button onClick={() => setStep("describe")}>修改需求描述</Button>}
       >
-        <Panel title="能力目录核验拦截 · 0 幻觉工具生成">
+        <Panel title="缺少所需外部工具">
           <PanelRow
             title={`当前工作台尚未接入：${missingResult.missingServices.join("、")}`}
             description={
@@ -312,15 +310,15 @@ export function WorkflowBuilder({
       contentClassName="workflow-page"
       beforeHead={backLink}
       headline={draft.name || "未命名工作流草稿"}
-      summary={`核对下面的触发起点、前置筛选与安全边界（${compilerMode === "model" ? "模型语义编译" : "目录规则编译"} · 草稿 v1）。确认启用前不会创建任何订阅或外部写入。`}
+      summary="核对下面的触发方式、筛选条件和工具权限（草稿 v1）。确认启用前不会创建任何定时任务或修改外部系统。"
       actions={
         <div className="detail-actions" style={{ marginTop: "12px" }}>
           <Segment
             label="视图层级"
             value={previewMode}
             options={[
-              { value: "mandate", label: "人话委托书" },
-              { value: "pipeline", label: "4 段流水线 & JSON" },
+              { value: "mandate", label: "规则说明" },
+              { value: "pipeline", label: "流程概览与配置" },
             ]}
             onChange={(value) => setPreviewMode(value as PreviewMode)}
           />
@@ -339,7 +337,7 @@ export function WorkflowBuilder({
 
       {previewMode === "mandate" ? (
         <>
-          <Panel title="工作流委托书">
+          <Panel title="规则说明">
             <div className="aoa-panel__row">
               <div className="aoa-panel__main" style={{ display: "grid", gap: "12px" }}>
                 <div style={{ display: "grid", gap: "4px" }}>
@@ -405,7 +403,7 @@ export function WorkflowBuilder({
 
                 {draft.mcpPoll && (
                   <div style={{ display: "grid", gap: "6px" }}>
-                    <span className="access-summary">0 消耗前置筛选（不命中事件直接跳过，不消耗模型额度）</span>
+                    <span className="access-summary">前置筛选（不满足条件的变更会直接跳过）</span>
                     <div className="detail-actions">
                       {FILTER_PRESETS.map((preset) => {
                         const active = (draft.filters ?? []).some(
@@ -432,19 +430,14 @@ export function WorkflowBuilder({
             </div>
           </Panel>
 
-          <Panel title="能力与安全边界（编译器自动锁定）">
+          <Panel title="使用的外部工具与权限">
             {pinnedViews.map((t) => {
               const risk = toolRiskDisplay(t);
               return (
                 <PanelRow
                   key={`${t.serverId}/${t.toolName}`}
                   title={`${t.serverId}/${t.toolName}`}
-                  description={
-                    <span style={{ display: "grid", gap: "2px" }}>
-                      {t.description && <span>{t.description}</span>}
-                      <span className="access-summary">锁定指纹 {t.pinnedDigest.slice(0, 8)}</span>
-                    </span>
-                  }
+                  description={t.description || "已核对当前外部工具定义"}
                   action={<StatusWord level={risk.level}>{risk.label}</StatusWord>}
                 />
               );
@@ -505,45 +498,45 @@ export function WorkflowBuilder({
           </Panel>
         </>
       ) : (
-        <Panel title="4 段精密流水线（只读本体投影）">
+        <Panel title="流程概览">
           <PanelRow
-            title="01 · 触发起点"
+            title="01 · 触发方式"
             description={
               draft.mcpPoll
-                ? `每 ${draft.mcpPoll.intervalMinutes} 分钟只读巡检 ${draft.mcpPoll.serverId}/${draft.mcpPoll.toolName}`
+                ? `每 ${draft.mcpPoll.intervalMinutes} 分钟检查一次 ${draft.mcpPoll.serverId}/${draft.mcpPoll.toolName}`
                 : "按需手动触发"
             }
-            action={<span className="access-summary">{draft.mcpPoll ? "原语：poll" : "原语：manual"}</span>}
+            action={<span className="access-summary">{draft.mcpPoll ? "定时检查" : "按需触发"}</span>}
           />
           <PanelRow
-            title="02 · 前置筛选（0 消耗）"
+            title="02 · 筛选条件"
             description={
               draft.filters?.length
                 ? draft.filters.map(formatFilterLabel).join("、")
-                : "未设置结构化前置筛选"
+                : "未设置额外筛选条件"
             }
             action={<span className="access-summary">{draft.filters?.length ?? 0} 条规则</span>}
           />
           <PanelRow
-            title="03 · 模型研判与受控能力"
+            title="03 · 处理规则与工具"
             description={draft.markdown}
-            action={<span className="access-summary">{pinnedViews.length} 个锁定工具</span>}
+            action={<span className="access-summary">{pinnedViews.length} 个工具</span>}
           />
           <PanelRow
-            title="04 · 交付与安全留证"
-            description="结果汇报至「我的网页私聊」；外部写入由编译器硬锁人工确认，工具定义漂移自动暂停。"
+            title="04 · 汇报与保护"
+            description="结果汇报至「我的网页私聊」；高风险写入前会先征求你的批准，外部工具定义变化时自动暂停。"
             action={<span className="access-summary">停止条件：{draft.stopWhen}</span>}
           />
           <div className="aoa-panel__row">
             <div className="aoa-panel__main">
-              <Disclosure label="锁定本体规格（只读 WorkflowOntologyIR v2 JSON）">
+              <Disclosure label="查看配置详情（JSON）">
                 <div style={{ display: "grid", gap: "8px", marginTop: "8px" }}>
                   <div>
                     <Button
                       variant="quiet"
                       onClick={() => {
                         navigator.clipboard?.writeText(irJson).catch(() => {});
-                        setToast("已复制只读 WorkflowOntologyIR v2 JSON");
+                        setToast("已复制配置 JSON");
                       }}
                     >
                       复制 JSON
