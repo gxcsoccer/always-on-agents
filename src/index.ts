@@ -26,6 +26,7 @@ import {
   type ScopedBundleTool,
 } from "./ontology/mcp-gateway";
 import { mcpWebApi } from "./ontology/mcp-web-api";
+import { mcpWorkflowWebApi } from "./ontology/mcp-workflow-web-api";
 import { parseMemberChange } from "./web/members";
 import { DEFAULT_LIMITS, LEAST, MODEL_CALL_RESERVE, MOST } from "./limits";
 
@@ -96,7 +97,7 @@ export default {
         } catch { return apiError(503,"temporarily_unavailable","Timer information is temporarily unavailable."); }
       }
       // Both URL forms use the same handlers. Keep the original request for authentication.
-      if (path[1] === "web" && path[2] === "agents" && ["connectors", "workflows", "runs", "mcp-servers"].includes(path[4]))
+      if (path[1] === "web" && path[2] === "agents" && ["connectors", "workflows", "runs", "mcp-servers", "mcp-workflows"].includes(path[4]))
         path.splice(1, 1);
       if (path[1] === "admin") {
         if (!env.ADMIN_KEY || !(await sameSecret(bearer(request), env.ADMIN_KEY))) return json({ error: "missing or wrong admin key" }, 401);
@@ -128,6 +129,17 @@ export default {
           return await mcpWebApi(request, env, path[2], path.slice(4), operator);
         } catch {
           return apiError(503, "temporarily_unavailable", "外部工具服务暂时不可用，请稍后重试。");
+        }
+      }
+      if (path[1] === "agents" && path[3] === "mcp-workflows") {
+        try {
+          const operator =
+            /^Bearer /i.test(request.headers.get("authorization") ?? "") &&
+            !!env.ADMIN_KEY &&
+            (await sameSecret(bearer(request), env.ADMIN_KEY));
+          return await mcpWorkflowWebApi(request, env, path[2], path.slice(4), operator);
+        } catch {
+          return apiError(503, "temporarily_unavailable", "工作流服务暂时不可用，请稍后重试。");
         }
       }
       if (path[1] === "agents" && path[3] === "connectors") {

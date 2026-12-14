@@ -190,8 +190,13 @@ it("renders mixed timer and event records with scoped links and the viewer's act
 
 it("keeps burst visibility changes within one workflow refresh interval", async () => {
   vi.useFakeTimers();
-  const http = vi.fn(async () => Response.json({ items: [] }));
+  const http = vi.fn(async (url: string) =>
+    String(url).includes("/mcp-workflows")
+      ? new Response(null, { status: 404 })
+      : Response.json({ items: [] }),
+  );
   vi.stubGlobal("fetch", http);
+  const workflowFeedCalls = () => http.mock.calls.filter(([url]) => String(url).endsWith("/workflows")).length;
   const root = createRoot(document.createElement("div"));
   try {
     await act(async () => root.render(<Workflows agent="sample" params={new URLSearchParams()}
@@ -202,12 +207,12 @@ it("keeps burst visibility changes within one workflow refresh interval", async 
         await vi.advanceTimersByTimeAsync(100);
       }
     });
-    expect(http).toHaveBeenCalledTimes(1);
+    expect(workflowFeedCalls()).toBe(1);
     await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
-    expect(http).toHaveBeenCalledTimes(2);
+    expect(workflowFeedCalls()).toBe(2);
   } finally {
     await act(async () => root.unmount());
-    vi.useRealTimers();
     vi.unstubAllGlobals();
+    vi.useRealTimers();
   }
 });

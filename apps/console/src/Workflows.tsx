@@ -1,5 +1,6 @@
 import { Action } from "./ui/controls";
-import { createContext, useContext, useEffect, useRef, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
+import type { McpCatalogServerSummary, McpWorkflowView } from "../../../src/ontology/mcp-workflow-types";
 import type { WorkflowDetailResponse, WorkflowFeedDetail } from "../../../src/workflow-types";
 import { WorkspaceNavigation, WorkspaceToolbar } from "./components/WorkspaceToolbar";
 import { TimerPanel, type TimerFeedback } from "./TimerPanel";
@@ -7,6 +8,9 @@ import { api, ApiError } from "./api";
 import { useWorkFeed } from "./WorkFeed";
 import { useWorkflowRun, workflowRunQuery } from "./use-workflow-run";
 import { WorkflowIndex } from "./WorkflowList";
+import { WorkflowBuilder } from "./WorkflowBuilder";
+import { McpWorkflowDetail } from "./McpWorkflowDetail";
+import { isMcpWorkflowId, listMcpWorkflows } from "./mcp-workflow-api";
 import { RunDetails } from "./RunDetails";
 import { dateTime, runStatus, sameRun, type RunTarget } from "./run-status";
 import { Button, Dialog, DetailPanel, Disclosure, Facts, ListPage, Panel, StatusWord } from "./ui";
@@ -39,17 +43,78 @@ export function Workflows(props: Props) {
   const [feedback, setFeedback] = useState<{ id: string; value: TimerFeedback }>();
   const currentFeedback = feedback?.id === id ? feedback?.value : undefined;
   useEffect(() => setFeedback(undefined), [id]);
+
+  const isCreating = !id && params.get("new") === "1";
+  const isMcpDetail = isMcpWorkflowId(id);
+  const [mcpAvailable, setMcpAvailable] = useState(false);
+  const [mcpWorkflows, setMcpWorkflows] = useState<McpWorkflowView[]>([]);
+  const [mcpCatalog, setMcpCatalog] = useState<McpCatalogServerSummary[]>([]);
+  const [canManageTools, setCanManageTools] = useState(false);
+
+  const loadMcp = useCallback(
+    async (signal?: AbortSignal) => {
+      try {
+        const res = await listMcpWorkflows(agent, signal);
+        if (signal?.aborted) return;
+        setMcpAvailable(res.available);
+        if (res.available && res.data) {
+          setMcpWorkflows(res.data.workflows);
+          setMcpCatalog(res.data.catalog);
+          setCanManageTools(res.data.canManageTools);
+        }
+      } catch (err) {
+        if (signal?.aborted) return;
+        if (err instanceof ApiError && err.status === 401) onExpired();
+      }
+    },
+    [agent, onExpired],
+  );
+
+  useEffect(() => {
+    if (isMcpDetail) return;
+    const controller = new AbortController();
+    void loadMcp(controller.signal);
+    return () => controller.abort();
+  }, [isMcpDetail, isCreating, loadMcp]);
+
   const toolbar = <WorkspaceToolbar navigation={navigation} title={workflowPageTitle} locationOnly />;
   const base = "/a/" + encodeURIComponent(agent) + "/workflows";
-  const feed = useWorkFeed<WorkflowFeedDetail>(id ? "agents/" + agent + "/workflows/" + id : null, onExpired);
+  const feed = useWorkFeed<WorkflowFeedDetail>(id && !isMcpDetail ? "agents/" + agent + "/workflows/" + id : null, onExpired);
   const query = workflowRunQuery(params);
   const close = () => navigate(base + (query.size ? "?" + query : ""));
   const row = () => document.querySelector<HTMLElement>('main .workflow-index .template-list-row[aria-current="true"]');
+
+  if (isCreating) {
+    return (
+      <WorkflowBuilder
+        agent={agent}
+        catalog={mcpCatalog}
+        canManageTools={canManageTools}
+        navigate={navigate}
+        onExpired={onExpired}
+        onCreated={(workflow) => {
+          setMcpWorkflows((prev) => [workflow, ...prev.filter((w) => w.id !== workflow.id)]);
+          navigate(base + "/" + encodeURIComponent(workflow.id));
+        }}
+      />
+    );
+  }
+  if (isMcpDetail && id) {
+    return <McpWorkflowDetail key={id} agent={agent} id={id} navigate={navigate} onExpired={onExpired} />;
+  }
   if (id && feed.data && feed.data.kind !== "timer" && !feed.error)
     return <WorkflowView key={id} {...props} id={id} detail={feed.data} refresh={feed.refresh} invalidate={feed.invalidate} />;
   return (
     <div className="run-layout" data-open={!!id || undefined}>
-      <div className="workspace" style={{ flex: 1 }}>{toolbar}<WorkflowIndex {...props} /></div>
+      <div className="workspace" style={{ flex: 1 }}>
+        {toolbar}
+        <WorkflowIndex
+          {...props}
+          mcpWorkflows={mcpWorkflows}
+          mcpAvailable={mcpAvailable}
+          onOpenCreate={() => navigate(base + "?new=1")}
+        />
+      </div>
       {id && (feed.data?.kind === "timer" && !feed.error ? (
         <TimerPanel key={id} {...props} timer={feed.data} close={close} row={row}
           feedback={currentFeedback} inform={value => setFeedback(value ? { id, value } : undefined)}

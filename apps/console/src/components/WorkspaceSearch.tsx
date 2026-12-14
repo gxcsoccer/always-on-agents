@@ -114,6 +114,8 @@ export function WorkspaceSearch({ agent, viewer, rooms, works, open, change, rea
   } else if (typed && (places.status || places.data?.incomplete)) resultNote = "部分会话暂时无法加载。";
   const settingsItems: CommandGroup["items"] = typed
     ? [
+        { id: base + "/workflows", title: "工作流", detail: "快捷跳转", icon: IconWebhook },
+        { id: base + "/workflows?new=1", title: "新建工作流", detail: "快捷操作", icon: IconWebhook },
         { id: base + "/settings", title: "工作台设置", detail: "设置", icon: IconSettings },
         { id: base + "/settings/github", title: "GitHub 渠道设置", detail: "设置", icon: IconBrandGithub },
         { id: base + "/settings/tools", title: "外部工具设置", detail: "设置", icon: IconWorld },
