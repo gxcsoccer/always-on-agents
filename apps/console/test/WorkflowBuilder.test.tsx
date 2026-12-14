@@ -105,8 +105,8 @@ afterEach(async () => {
 const button = (label: string) =>
   [...document.querySelectorAll<HTMLButtonElement>("button")].find((el) => el.textContent?.trim() === label);
 
-function setInputValue(input: HTMLInputElement, value: string) {
-  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+function setTextareaValue(input: HTMLTextAreaElement, value: string) {
+  const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
   setter.call(input, value);
   input.dispatchEvent(new Event("input", { bubbles: true }));
 }
@@ -129,7 +129,7 @@ it("renders unified workflows list with MCP workflows, create CTA, and silent ke
 
   expect(host.textContent).toContain("Cloudflare 文档每日巡检");
   expect(host.textContent).toContain("已跳过 12 次");
-  const createBtn = button("+ 新建工作流");
+  const createBtn = button("新建工作流");
   expect(createBtn).toBeTruthy();
 
   // Keyboard cruise: press 'c' opens create view
@@ -157,6 +157,7 @@ it("handles missing capability interception and compiled preview activation in W
   });
 
   expect(host.textContent).toContain("已接入外部工具：Cloudflare Docs · Linear");
+  expect(host.querySelectorAll(".wf-starter-card").length).toBeGreaterThanOrEqual(2);
 
   // 1. Missing capability interception
   http.mockResolvedValueOnce(
@@ -167,9 +168,9 @@ it("handles missing capability interception and compiled preview activation in W
       suggestion: "前往外部工具接入。",
     }),
   );
-  const promptInput = host.querySelector<HTMLInputElement>('input[aria-label="描述你的工作流"]')!;
+  const promptInput = host.querySelector<HTMLTextAreaElement>('textarea[aria-label="描述你的工作流"]')!;
   await act(async () => {
-    setInputValue(promptInput, "Jira 一有新工单就发 Slack");
+    setTextareaValue(promptInput, "Jira 一有新工单就发 Slack");
   });
   await act(async () => {
     button("生成预览")?.click();
@@ -203,25 +204,25 @@ it("handles missing capability interception and compiled preview activation in W
     }),
   );
 
-  const promptInput2 = host.querySelector<HTMLInputElement>('input[aria-label="描述你的工作流"]')!;
+  const promptInput2 = host.querySelector<HTMLTextAreaElement>('textarea[aria-label="描述你的工作流"]')!;
   await act(async () => {
-    setInputValue(promptInput2, "每 15 分钟检查 Cloudflare 文档并总结 3 条重点");
+    setTextareaValue(promptInput2, "每 15 分钟检查 Cloudflare 文档并总结 3 条重点");
   });
   await act(async () => {
     button("生成预览")?.click();
   });
 
-  expect(host.textContent).toContain("规则说明");
+  expect(host.textContent).toContain("什么时候启动");
   expect(host.textContent).toContain("只读 · 自动执行");
   expect(host.querySelectorAll(".aoa-btn--primary")).toHaveLength(1);
 
-  // Toggle workflow overview & config JSON
+  // Toggle connected milestone spine & config JSON
   await act(async () => {
     [...host.querySelectorAll<HTMLButtonElement>('[role="radio"]')]
       .find((el) => el.textContent?.includes("流程概览与配置"))
       ?.click();
   });
-  expect(host.textContent).toContain("流程概览");
+  expect(host.querySelectorAll(".wf-ms-row")).toHaveLength(4);
   expect(host.textContent).toContain("查看配置详情（JSON）");
 
   // Activate
@@ -232,9 +233,13 @@ it("handles missing capability interception and compiled preview activation in W
   expect(onCreated).toHaveBeenCalledWith(sampleWorkflow);
 });
 
-it("exercises live 0-write dry-run, in-place NL refiner diff + apply + undo, and pause undo toast in McpWorkflowDetail", async () => {
+it("exercises config check on spine, in-place NL refiner diff + apply + undo, and pause undo toast in McpWorkflowDetail", async () => {
+  const wfWithRun: McpWorkflowView = {
+    ...sampleWorkflow,
+    runs: [{ id: "run_001", outcome: "completed", eventCount: 2, at: 1_796_950_000_000 }],
+  };
   http.mockResolvedValueOnce(
-    Response.json({ workflow: sampleWorkflow, catalog: sampleCatalog, canManageTools: true }),
+    Response.json({ workflow: wfWithRun, catalog: sampleCatalog, canManageTools: true }),
   );
   const navigate = vi.fn();
 
@@ -244,8 +249,10 @@ it("exercises live 0-write dry-run, in-place NL refiner diff + apply + undo, and
 
   expect(host.textContent).toContain("Cloudflare 文档每日巡检");
   expect(host.textContent).toContain("v1");
+  // Healthy active workflow keeps destructive stop tucked inside the overflow menu (no top-bar red stop button)
+  expect(button("停止工作流")).toBeUndefined();
 
-  // 1. Honest configuration check
+  // 1. Honest configuration check (renders check strip on L1 and inline receipts on L2 spine)
   http.mockResolvedValueOnce(
     Response.json({
       ok: true,
@@ -261,10 +268,25 @@ it("exercises live 0-write dry-run, in-place NL refiner diff + apply + undo, and
   await act(async () => {
     button("检查配置")?.click();
   });
-  expect(host.textContent).toContain("配置检查结果");
+  expect(host.textContent).toContain("配置检查通过");
   expect(host.textContent).toContain("01 · 触发方式检查");
 
-  // 2. In-place NL Refiner preview + apply + Undo Toast
+  // Switch to L2 Spine and verify on-spine check receipt is rendered directly on milestone 01
+  await act(async () => {
+    [...host.querySelectorAll<HTMLButtonElement>('[role="radio"]')]
+      .find((el) => el.textContent?.includes("流程概览与配置"))
+      ?.click();
+  });
+  expect(host.querySelectorAll('.wf-ms-row[data-check="ok"]').length).toBeGreaterThanOrEqual(2);
+
+  // Switch back to L1 rules
+  await act(async () => {
+    [...host.querySelectorAll<HTMLButtonElement>('[role="radio"]')]
+      .find((el) => el.textContent?.includes("规则说明"))
+      ?.click();
+  });
+
+  // 2. Quiet bottom NL Refiner preview (red/green diff) + apply + Undo Toast
   http.mockResolvedValueOnce(
     Response.json({
       mode: "preview",
@@ -285,6 +307,8 @@ it("exercises live 0-write dry-run, in-place NL refiner diff + apply + undo, and
   });
   expect(host.textContent).toContain("- 每 15 分钟检查一次");
   expect(host.textContent).toContain("+ 每 30 分钟检查一次");
+  expect(host.querySelector(".wf-diff-line--del")).toBeTruthy();
+  expect(host.querySelector(".wf-diff-line--add")).toBeTruthy();
 
   const v2Workflow: McpWorkflowView = {
     ...sampleWorkflow,

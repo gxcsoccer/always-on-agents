@@ -51,6 +51,14 @@ import {
   TraceLayout,
   StatusMark,
   StatusWord,
+  WorkflowHeader,
+  WorkflowComposer,
+  WorkflowDecisionBox,
+  WorkflowMandate,
+  WorkflowSpine,
+  WorkflowRefiner,
+  WorkflowRecordList,
+  HoldConfirmDialog,
 } from "../ui";
 import "./gallery.css";
 
@@ -656,8 +664,85 @@ function ControlsSample() {
   );
 }
 
+function WorkflowUiSample() {
+  const [prompt, setPrompt] = useState("每 15 分钟检查 Sentry 告警并整理摘要");
+  const [refine, setRefine] = useState("");
+  const [stopOpen, setStopOpen] = useState(false);
+  return (
+    <div className="wf-shell">
+      <WorkflowHeader data-control-case="workflow"
+        title="Sentry 告警巡检"
+        badge="v2"
+        summary="运行中 · 每 15 分钟检查一次"
+        actions={<Button variant="primary">确认并启用</Button>}
+      />
+      <WorkflowComposer data-control-case="workflow"
+        label="描述工作流"
+        placeholder="用大白话说清目标"
+        value={prompt}
+        meta="已接入外部工具：Cloudflare Docs · Sentry"
+        actions={<Button variant="primary">生成预览</Button>}
+        startersTitle="场景模板"
+        starters={[{ id: "s1", title: "定时巡检", tag: "只读", prompt: "每 30 分钟检查文档变更" }]}
+        onChange={setPrompt}
+        onSubmit={() => {}}
+        onPickStarter={setPrompt}
+      />
+      <WorkflowDecisionBox data-control-case="workflow"
+        statusLabel="外部工具定义有变化"
+        statusLevel="unsure"
+        title="已自动暂停，未执行外部写入"
+        consequence="核对具体变化后再决定是否恢复。"
+        diffLines={[
+          { kind: "del", text: "原权限：只读" },
+          { kind: "add", text: "当前变化：高风险写入" },
+        ]}
+        actions={<Button variant="primary">确认以上变化并恢复</Button>}
+      />
+      <WorkflowMandate data-control-case="workflow"
+        sections={[
+          { id: "t", label: "什么时候启动", body: <span className="wf-mandate-primary">每 15 分钟检查</span> },
+          { id: "m", label: "触发后做什么", body: <p className="wf-mandate-prose">提炼 3 条关键变化汇报给我。</p> },
+        ]}
+      />
+      <WorkflowSpine data-control-case="workflow"
+        metaLeft={<span>每 15 分钟检查</span>}
+        stages={[
+          { step: "01", title: "触发方式", tag: "定时检查", description: "检查 Sentry 新增告警", checkState: "ok", checkReceipt: "只读权限正常" },
+          { step: "02", title: "写入保护", tag: "需审批", description: "外部写入前先问你", checkState: "gate", checkReceipt: "已开启审批保护" },
+        ]}
+        specJson='{"name":"Sentry 告警巡检"}'
+      />
+      <WorkflowRefiner data-control-case="workflow"
+        value={refine}
+        placeholder="用一句话微调规则"
+        hints={["改为每 30 分钟检查"]}
+        onChange={setRefine}
+        onPreview={() => {}}
+      />
+      <WorkflowRecordList data-control-case="workflow"
+        skippedCount={4}
+        records={[{ id: "r1", summary: "处理 2 条增量变更", statusLabel: "已完成", time: "10:15" }]}
+        emptyText="尚无运行记录"
+        onSelect={() => {}}
+      />
+      <Button variant="danger" onClick={() => setStopOpen(true)}>
+        永久停止示例
+      </Button>
+      <HoldConfirmDialog data-control-case="workflow"
+        open={stopOpen}
+        onOpenChange={setStopOpen}
+        title="永久停止工作流？"
+        description="按住按钮确认停止。"
+        onConfirm={() => {}}
+      />
+    </div>
+  );
+}
+
 const examples: { id: string; label: string; render: () => ReactNode }[] = [
   { id: "controls", label: "输入与操作", render: () => <ControlsSample /> },
+  { id: "workflow", label: "工作流组件", render: () => <WorkflowUiSample /> },
   { id: "button", label: "按钮", render: () => <ButtonsExample /> },
   {
     id: "badge",

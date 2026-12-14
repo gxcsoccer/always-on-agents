@@ -49,3 +49,39 @@
     background: CanvasText;
   }
 }
+/* Workflow status & diff deletion tokens (reserved paint lives in ui/status.css). */
+.wf-diff-line--del {
+  background: var(--aoa-diff-del-bg);
+  color: var(--aoa-diff-del);
+}
+.wf-ms-row[data-check="gate"] .wf-ms-num {
+  background: var(--aoa-accent-soft);
+  color: var(--aoa-accent);
+  box-shadow: inset 0 0 0 1.5px var(--aoa-accent-dot);
+}
+.wf-ms-row[data-check="warn"] .wf-ms-num {
+  background: var(--aoa-warn-soft);
+  color: var(--aoa-warn);
+  box-shadow: inset 0 0 0 1.5px var(--aoa-warn);
+}
+.wf-ms-receipt--gate {
+  color: var(--aoa-accent);
+}
+.wf-ms-receipt--warn {
+  color: var(--aoa-warn);
+}
+.wf-hold-btn::before {
+  background: var(--aoa-diff-del);
+  opacity: 0.18;
+}
+.wf-drawer-dot[data-level="wait"] {
+  background: var(--aoa-accent-dot);
+  box-shadow: 0 0 0 3px var(--aoa-accent-soft);
+}
+.wf-drawer-dot[data-level="unsure"] {
+  border: 1.5px solid var(--aoa-warn);
+  background: transparent;
+}
+.wf-drawer-dot[data-level="fail"] {
+  background: var(--aoa-diff-del);
+}

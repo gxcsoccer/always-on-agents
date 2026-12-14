@@ -508,6 +508,14 @@ const controlRoots = {
   DetailPanel: ["template-detail-bar"],
   StatusBar: ["status-bar"],
   TraceLayout: ["trace-axis", "trace-back", "trace-bar-context", "trace-bar-fill", "trace-bar-title", "trace-bar-top", "trace-chevron", "trace-copy", "trace-empty", "trace-fields", "trace-fill", "trace-grid", "trace-head", "trace-id", "trace-inspector", "trace-inspector-body", "trace-inspector-head", "trace-inspector-title", "trace-layout", "trace-legend", "trace-list-pane", "trace-step-name", "trace-notice", "trace-num", "trace-page", "trace-pane", "trace-panes", "trace-problem", "trace-row", "trace-share", "trace-status", "trace-steps", "trace-tabs", "trace-title", "trace-totals", "trace-lane", "trace-section", "trace-card", "trace-withheld", "trace-call", "trace-call-head", "trace-tools", "trace-pairs", "trace-raw", "trace-fold", "trace-fold-body", "trace-conversation", "trace-conversation-head", "trace-more", "trace-note", "trace-copies"],
+  WorkflowHeader: ["wf-shell", "wf-crumb", "wf-head", "wf-head-main", "wf-head-actions", "wf-ver-badge"],
+  WorkflowComposer: ["wf-composer", "wf-composer-input", "wf-composer-foot", "wf-composer-meta", "wf-starter-kicker", "wf-starter-grid", "wf-starter-card", "wf-starter-head", "wf-starter-title", "wf-starter-tag", "wf-starter-desc"],
+  WorkflowDecisionBox: ["wf-decision", "wf-decision-meta", "wf-decision-title", "wf-decision-body", "wf-prop-grid", "wf-prop-row", "wf-diff-block", "wf-diff-line", "wf-diff-line--del", "wf-diff-line--add", "wf-diff-line--ctx", "wf-decision-actions", "wf-decision-hint"],
+  WorkflowMandate: ["wf-mandate", "wf-mandate-row", "wf-mandate-label", "wf-mandate-body", "wf-mandate-primary", "wf-mandate-prose", "wf-mandate-sub", "wf-mandate-controls", "wf-textarea", "wf-chips", "wf-chip", "wf-preset-chip", "wf-tool-list", "wf-tool-row", "wf-tool-main", "wf-tool-head", "wf-tool-name", "wf-tool-desc", "wf-tool-aside", "wf-accountability", "wf-accountability-text", "wf-accountability-actions"],
+  WorkflowSpine: ["wf-spine-wrap", "wf-spine-meta", "wf-spine-meta-left", "wf-spine-meta-right", "wf-spine", "wf-ms-row", "wf-ms-num-col", "wf-ms-num", "wf-ms-main", "wf-ms-head", "wf-ms-title", "wf-ms-tag", "wf-ms-desc", "wf-ms-right", "wf-ms-toggle", "wf-ms-detail", "wf-ms-receipt", "wf-ms-receipt--gate", "wf-ms-receipt--warn", "wf-check-strip", "wf-check-strip-head", "wf-check-steps", "wf-check-step", "wf-spec-box", "wf-spec-copy", "wf-spec-pre"],
+  WorkflowRefiner: ["wf-refiner", "wf-refiner-bar", "wf-refiner-icon", "wf-refiner-input", "wf-refiner-hints", "wf-refiner-hint", "wf-refiner-pending", "wf-refiner-pending-text", "wf-refiner-pending-actions"],
+  WorkflowRecordList: ["wf-records", "wf-skipped-fold", "wf-record-row", "wf-record-summary", "wf-record-meta", "wf-record-time", "wf-drawer-timeline", "wf-drawer-item", "wf-drawer-dot"],
+  HoldConfirmDialog: ["wf-hold-btn", "wf-hold-label"],
 };
 function selectorInventory(sheet) {
   const entries = new Map();

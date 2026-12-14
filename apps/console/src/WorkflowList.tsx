@@ -9,7 +9,8 @@ import { dateTime, runStatus } from "./run-status";
 import { mcpWorkflowStatusView, mcpWorkflowTriggerLabel } from "./mcp-workflow-api";
 import { pauseNotice, trigger, usage, why, workflowListStatus } from "./workflow-display";
 import { readWorkflowListPage, workflowDetailRef, type WorkflowPage, type WorkflowRow } from "./workflow-feed";
-import { Button, ListPage, ListRow, TabList } from "./ui";
+import { Button, Glyph, ListPage, ListRow, TabList, WorkflowHeader } from "./ui";
+import { IconPlus } from "./ui/icons";
 import { WorkspaceChannels } from "./workspace";
 
 type Kind = "all" | "needs" | "timer" | "event" | "mcp";
@@ -214,23 +215,30 @@ export function WorkflowIndex({
     : "在对话里说明要定时做什么，或者什么事发生时做什么。";
   const createAction = mcpAvailable && onOpenCreate && !empty ? (
     <Button variant="primary" onClick={onOpenCreate}>
-      + 新建工作流
+      <Glyph icon={IconPlus} inline />
+      <span>新建工作流</span>
     </Button>
   ) : undefined;
 
+  const pageHeadline = heading?.headline ?? (unavailable ? "暂时无法查看工作流" : empty ? "还没有工作流" : partialHeadline);
+  const pageSummary = heading?.summary ?? (empty ? hint : undefined);
+
   return (
-    <ListPage aria-labelledby="workspace-title" headline={heading?.headline ?? (unavailable ? "暂时无法查看工作流"
-      : empty ? "还没有工作流" : partialHeadline)}
-      summary={heading?.summary ?? (empty ? hint : undefined)}
-      actions={createAction}
-      contentClassName={id ? "workflow-index work-list-rows work-list-rows-open" : "workflow-index work-list-rows"}>
+    <ListPage
+      aria-labelledby="workspace-title"
+      contentClassName={id ? "workflow-index work-list-rows work-list-rows-open" : "workflow-index work-list-rows wf-shell"}
+    >
+      <WorkflowHeader title={pageHeadline} summary={pageSummary} actions={createAction} />
       {unavailable ? <p role="alert">暂时无法查看工作流。 <Button onClick={refresh}>再查一次</Button></p>
         : !data && !mcpWorkflows.length ? <footer className="workflow-index-footer"><span role="status">正在读取工作流…</span></footer>
         : empty ? (
           <div className="detail-actions">
             {mcpAvailable && onOpenCreate ? (
               <>
-                <Button variant="primary" onClick={onOpenCreate}>+ 新建工作流</Button>
+                <Button variant="primary" onClick={onOpenCreate}>
+                  <Glyph icon={IconPlus} inline />
+                  <span>新建工作流</span>
+                </Button>
                 <Button onClick={() => navigate("/a/" + encodeURIComponent(agent))}>去对话</Button>
               </>
             ) : (
