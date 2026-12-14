@@ -85,12 +85,60 @@
       {
         "component": "ListRow",
         "gallery": "controls"
+      },
+      {
+        "component": "WorkflowHeader",
+        "gallery": "workflow"
+      },
+      {
+        "component": "WorkflowComposer",
+        "gallery": "workflow"
+      },
+      {
+        "component": "WorkflowDecisionBox",
+        "gallery": "workflow"
+      },
+      {
+        "component": "WorkflowMandate",
+        "gallery": "workflow"
+      },
+      {
+        "component": "WorkflowSpine",
+        "gallery": "workflow"
+      },
+      {
+        "component": "WorkflowRefiner",
+        "gallery": "workflow"
+      },
+      {
+        "component": "WorkflowRecordList",
+        "gallery": "workflow"
+      },
+      {
+        "component": "HoldConfirmDialog",
+        "gallery": "workflow"
       }
     ],
     "ui/status.css": [
       {
         "component": "StatusBar",
         "gallery": "trace-page"
+      },
+      {
+        "component": "WorkflowDecisionBox",
+        "gallery": "workflow"
+      },
+      {
+        "component": "WorkflowSpine",
+        "gallery": "workflow"
+      },
+      {
+        "component": "WorkflowRecordList",
+        "gallery": "workflow"
+      },
+      {
+        "component": "HoldConfirmDialog",
+        "gallery": "workflow"
       }
     ]
   },
@@ -100,8 +148,8 @@
     "preview/gallery.css": 20,
     "preview/preview.css": 15,
     "style.css": 460,
-    "ui/moon-ui.css": 281,
-    "ui/status.css": 13,
+    "ui/moon-ui.css": 414,
+    "ui/status.css": 22,
     "ui/templates.css": 161
   },
   "routeChrome": {

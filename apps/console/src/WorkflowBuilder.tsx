@@ -1,4 +1,4 @@
-import { useContext, useState } from "react";
+import { useContext, useId, useState } from "react";
 import type {
   McpCatalogServerSummary,
   McpWorkflowCompileResponse,
@@ -20,7 +20,25 @@ import {
   formatFilterLabel,
   toolRiskDisplay,
 } from "./mcp-workflow-api";
-import { Action, Button, Disclosure, Input, ListPage, Panel, PanelRow, Segment, StatusWord, Toast } from "./ui";
+import {
+  Button,
+  Disclosure,
+  Input,
+  ListPage,
+  Segment,
+  StatusWord,
+  Toast,
+  WorkflowAccountability,
+  WorkflowChipBar,
+  WorkflowComposer,
+  WorkflowCrumb,
+  WorkflowDecisionBox,
+  WorkflowHeader,
+  WorkflowMandate,
+  WorkflowSpine,
+  WorkflowTextarea,
+  WorkflowToolList,
+} from "./ui";
 import { workflowPageTitle } from "./workflow-display";
 
 type BuilderStep = "describe" | "missing" | "preview";
@@ -49,6 +67,7 @@ export function WorkflowBuilder({
   onCreated: (workflow: McpWorkflowView) => void;
 }) {
   const navigation = useContext(WorkspaceNavigation);
+  const headingId = useId();
   const base = "/a/" + encodeURIComponent(agent) + "/workflows";
   const toolsUrl = "/a/" + encodeURIComponent(agent) + "/settings/tools";
 
@@ -59,7 +78,9 @@ export function WorkflowBuilder({
   const [error, setError] = useState("");
   const [toast, setToast] = useState("");
 
-  const [missingResult, setMissingResult] = useState<Extract<McpWorkflowCompileResponse, { outcome: "missing_capability" }> | null>(null);
+  const [missingResult, setMissingResult] = useState<
+    Extract<McpWorkflowCompileResponse, { outcome: "missing_capability" }> | null
+  >(null);
   const [draft, setDraft] = useState<McpWorkflowDraftInput | null>(null);
   const [warnings, setWarnings] = useState<string[]>([]);
   const [previewMode, setPreviewMode] = useState<PreviewMode>("mandate");
@@ -134,6 +155,7 @@ export function WorkflowBuilder({
         pinnedDigest: t.definitionDigest,
         liveDigest: t.definitionDigest,
         digestDrifted: false,
+        driftSummary: null,
         effect: t.effect,
         destructive: t.destructive,
         description: t.description,
@@ -146,7 +168,10 @@ export function WorkflowBuilder({
     if (!preset) return;
     const existing = draft.filters ?? [];
     const idx = existing.findIndex(
-      (f) => f.field === preset.filter.field && f.op === preset.filter.op && JSON.stringify(f.value) === JSON.stringify(preset.filter.value),
+      (f) =>
+        f.field === preset.filter.field &&
+        f.op === preset.filter.op &&
+        JSON.stringify(f.value) === JSON.stringify(preset.filter.value),
     );
     const next = idx >= 0 ? existing.filter((_, i) => i !== idx) : [...existing, preset.filter];
     setDraft({ ...draft, filters: next });
@@ -167,122 +192,95 @@ export function WorkflowBuilder({
     setDraft({ ...draft, mcpTools: next });
   }
 
-  const toolbar = <WorkspaceToolbar navigation={navigation} title={workflowPageTitle} locationOnly />;
-  const backLink = (
-    <Action className="access-back" onClick={() => navigate(base)}>
-      ← {workflowPageTitle}
-    </Action>
+  const toolbarTitle =
+    step === "preview" ? "核对工作流预览" : step === "missing" ? "缺少外部工具" : "新建工作流";
+  const toolbar = (
+    <WorkspaceToolbar
+      navigation={navigation}
+      leading={<WorkflowCrumb label={workflowPageTitle} onClick={() => navigate(base)} />}
+      title={toolbarTitle}
+      locationOnly
+    />
   );
 
-  // Step 1: Plain-language goal + contextual starters
+  // Step 1: Plain-language Composer + 2x2 starter grid
   if (step === "describe") {
     return (
-      <ListPage
-        workspaceToolbar={toolbar}
-        contentClassName="workflow-page"
-        beforeHead={backLink}
-        headline="你想让工作台长期帮你盯什么？"
-        summary="用大白话说清目标。系统会只使用当前已接入的外部工具生成预览草稿，确认前不会创建任何定时任务或修改外部系统。"
-      >
+      <ListPage workspaceToolbar={toolbar} aria-labelledby={headingId} contentClassName="wf-shell">
+        <WorkflowHeader
+          headingId={headingId}
+          title="你想让工作台长期帮你盯什么？"
+          summary="用大白话说清目标。系统会只使用当前已接入的外部工具生成预览草稿，确认前不会创建任何定时任务或修改外部系统。"
+        />
+
         {error && <p role="alert">{error}</p>}
 
-        <Panel title="描述你的工作流">
-          <div className="aoa-panel__row">
-            <div className="aoa-panel__main" style={{ display: "grid", gap: "12px" }}>
-              <Input
-                type="text"
-                aria-label="描述你的工作流"
-                placeholder="例如：每 15 分钟检查 Cloudflare Docs 或 Sentry 关键变化，提炼 3 条结论汇报给我"
-                value={prompt}
-                disabled={compiling}
-                onChange={(e) => setPrompt(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.nativeEvent.isComposing) {
-                    e.preventDefault();
-                    void runCompile();
-                  }
-                }}
-              />
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px", flexWrap: "wrap" }}>
-                <span className="access-summary">
-                  {enabledServers.length
-                    ? `已接入外部工具：${enabledServers.map((s) => s.label).join(" · ")}`
-                    : "当前尚未接入外部工具，可先前往「外部工具」一键添加。"}
-                </span>
-                <div className="detail-actions">
-                  {canManageTools && (
-                    <Button variant="quiet" onClick={() => navigate(toolsUrl)}>
-                      管理外部工具
-                    </Button>
-                  )}
-                  <Button variant="primary" disabled={compiling} onClick={() => void runCompile()}>
-                    {compiling ? "正在生成预览…" : "生成预览"}
-                  </Button>
-                </div>
-              </div>
-            </div>
-          </div>
-        </Panel>
-
-        <Panel title="或从一个场景模板开始">
-          {starters.map((s) => (
-            <PanelRow
-              key={s.id}
-              title={s.title}
-              description={
-                <span style={{ display: "grid", gap: "4px" }}>
-                  <span>{s.prompt}</span>
-                  <span className="access-summary">{s.tag}</span>
-                </span>
-              }
-              action={
-                <Button disabled={compiling} onClick={() => void runCompile(s.prompt)}>
-                  使用并预览
+        <WorkflowComposer
+          label="描述你的工作流"
+          placeholder="例如：每 15 分钟检查 Cloudflare Docs 或 Sentry 关键变化，提炼 3 条结论汇报给我"
+          value={prompt}
+          disabled={compiling}
+          meta={
+            enabledServers.length
+              ? `已接入外部工具：${enabledServers.map((s) => s.label).join(" · ")}`
+              : "当前尚未接入外部工具，可先前往「外部工具」一键添加。"
+          }
+          actions={
+            <>
+              {canManageTools && (
+                <Button variant="quiet" onClick={() => navigate(toolsUrl)}>
+                  管理外部工具
                 </Button>
-              }
-            />
-          ))}
-        </Panel>
+              )}
+              <Button variant="primary" disabled={compiling} onClick={() => void runCompile()}>
+                {compiling ? "正在生成预览…" : "生成预览"}
+              </Button>
+            </>
+          }
+          startersTitle="或从一个场景模板开始"
+          starters={starters}
+          onChange={setPrompt}
+          onSubmit={() => void runCompile()}
+          onPickStarter={(starterPrompt) => void runCompile(starterPrompt)}
+        />
       </ListPage>
     );
   }
 
-  // Step 2a: Missing Capability Interception
+  // Step 2a: Missing capability decision card
   if (step === "missing" && missingResult) {
     return (
-      <ListPage
-        workspaceToolbar={toolbar}
-        contentClassName="workflow-page"
-        beforeHead={backLink}
-        headline="需要先接入对应的外部工具"
-        summary="未接入的服务不会自动生成工具。完成接入后即可继续创建。"
-        actions={<Button onClick={() => setStep("describe")}>修改需求描述</Button>}
-      >
-        <Panel title="缺少所需外部工具">
-          <PanelRow
-            title={`当前工作台尚未接入：${missingResult.missingServices.join("、")}`}
-            description={
-              <span style={{ display: "grid", gap: "6px" }}>
-                <span>{missingResult.reason}</span>
-                <span className="access-summary">原始需求：「{prompt}」</span>
-                <span className="access-summary">{missingResult.suggestion}</span>
-              </span>
-            }
-          />
-          <div className="aoa-panel__row">
-            <div className="detail-actions">
+      <ListPage workspaceToolbar={toolbar} aria-labelledby={headingId} contentClassName="wf-shell">
+        <WorkflowHeader
+          headingId={headingId}
+          title="需要先接入对应的外部工具"
+          summary="未接入的服务不会自动生成工具。完成接入后即可继续创建。"
+          actions={<Button onClick={() => setStep("describe")}>修改需求描述</Button>}
+        />
+
+        <WorkflowDecisionBox
+          statusLabel="缺少所需外部工具"
+          statusLevel="unsure"
+          title={`当前工作台尚未接入：${missingResult.missingServices.join("、")}`}
+          consequence={missingResult.reason}
+          facts={{
+            原始需求: prompt,
+            建议操作: missingResult.suggestion,
+          }}
+          actions={
+            <>
               <Button variant="primary" onClick={() => navigate(toolsUrl)}>
                 前往「外部工具」接入
               </Button>
               <Button onClick={() => setStep("describe")}>改用已有工具重写</Button>
-            </div>
-          </div>
-        </Panel>
+            </>
+          }
+        />
       </ListPage>
     );
   }
 
-  // Step 2b: Compiled Preview (Plain-Language Mandate vs 4-Stage Pipeline & Readonly JSON)
+  // Step 2b: Compiled Preview (Frameless L1 Mandate vs Connected L2 Spine)
   if (!draft) return null;
   const pinnedViews = resolvePinnedToolViews(draft);
   const accountability = buildAccountabilityLine(
@@ -304,30 +302,256 @@ export function WorkflowBuilder({
   const currentInterval = String(draft.mcpPoll?.intervalMinutes ?? 15);
   const pollIntervalValue = INTERVAL_OPTIONS.some((o) => o.value === currentInterval) ? currentInterval : "15";
 
-  return (
-    <ListPage
-      workspaceToolbar={toolbar}
-      contentClassName="workflow-page"
-      beforeHead={backLink}
-      headline={draft.name || "未命名工作流草稿"}
-      summary="核对下面的触发方式、筛选条件和工具权限（草稿 v1）。确认启用前不会创建任何定时任务或修改外部系统。"
-      actions={
-        <div className="detail-actions" style={{ marginTop: "12px" }}>
-          <Segment
-            label="视图层级"
-            value={previewMode}
-            options={[
-              { value: "mandate", label: "规则说明" },
-              { value: "pipeline", label: "流程概览与配置" },
-            ]}
-            onChange={(value) => setPreviewMode(value as PreviewMode)}
+  const mandateSections = [
+    {
+      id: "name",
+      label: "工作流名称",
+      body: (
+        <Input
+          type="text"
+          aria-label="工作流名称"
+          value={draft.name}
+          onChange={(e) => setDraft({ ...draft, name: e.target.value })}
+        />
+      ),
+    },
+    {
+      id: "trigger",
+      label: "什么时候启动",
+      body: (
+        <>
+          <div className="wf-mandate-controls">
+            <Segment
+              label="触发方式"
+              value={pollMode}
+              options={[
+                ...(enabledReadTools.length ? [{ value: "poll", label: "定时只读巡检" }] : []),
+                { value: "manual", label: "按需手动" },
+              ]}
+              onChange={(mode) => {
+                if (mode === "manual") {
+                  setDraft({ ...draft, mcpPoll: null });
+                } else if (enabledReadTools[0]) {
+                  const first = enabledReadTools[0];
+                  setDraft({
+                    ...draft,
+                    mcpPoll: { serverId: first.serverId, toolName: first.toolName, intervalMinutes: 15 },
+                  });
+                }
+              }}
+            />
+            {draft.mcpPoll && (
+              <Segment
+                label="巡检频率"
+                value={pollIntervalValue}
+                options={INTERVAL_OPTIONS}
+                onChange={(v) =>
+                  setDraft({
+                    ...draft,
+                    mcpPoll: { ...draft.mcpPoll!, intervalMinutes: Number(v) },
+                  })
+                }
+              />
+            )}
+          </div>
+          {draft.mcpPoll && (
+            <span className="wf-mandate-sub">
+              每 {draft.mcpPoll.intervalMinutes} 分钟检查一次 {draft.mcpPoll.serverId}/{draft.mcpPoll.toolName}（首次巡检仅建立基线不刷屏）
+            </span>
+          )}
+        </>
+      ),
+    },
+    ...(draft.mcpPoll
+      ? [
+          {
+            id: "filters",
+            label: "前置筛选",
+            body: (
+              <>
+                <WorkflowChipBar
+                  presets={FILTER_PRESETS.map((preset) => {
+                    const active = (draft.filters ?? []).some(
+                      (f) =>
+                        f.field === preset.filter.field &&
+                        f.op === preset.filter.op &&
+                        JSON.stringify(f.value) === JSON.stringify(preset.filter.value),
+                    );
+                    return {
+                      key: preset.key,
+                      label: preset.label,
+                      active,
+                      onToggle: () => toggleFilterPreset(preset.key),
+                    };
+                  })}
+                />
+                <span className="wf-mandate-sub">不满足筛选条件的变更会直接跳过，减少无效通知。</span>
+              </>
+            ),
+          },
+        ]
+      : []),
+    {
+      id: "markdown",
+      label: "触发后做什么",
+      body: (
+        <WorkflowTextarea
+          label="执行说明"
+          value={draft.markdown}
+          onChange={(next) => setDraft({ ...draft, markdown: next })}
+        />
+      ),
+    },
+    {
+      id: "tools",
+      label: "使用的外部工具",
+      body: (
+        <>
+          <WorkflowToolList
+            items={pinnedViews.map((t) => {
+              const risk = toolRiskDisplay(t);
+              return {
+                id: `${t.serverId}/${t.toolName}`,
+                title: `${t.serverId}/${t.toolName}`,
+                description: t.description || "已核对当前外部工具定义",
+                riskLabel: risk.label,
+                riskLevel: risk.level,
+              };
+            })}
           />
-          <Button variant="primary" disabled={activating || !pinnedViews.length} onClick={() => void handleActivate()}>
-            {activating ? "正在启用…" : "确认并启用"}
-          </Button>
-        </div>
-      }
-    >
+          {enabledAllTools.length > 1 && (
+            <Disclosure label="调整绑定的外部工具">
+              <div className="wf-tool-list">
+                {enabledAllTools.map((t) => {
+                  const ref = `${t.serverId}/${t.toolName}`;
+                  const isPoll =
+                    draft.mcpPoll?.serverId === t.serverId && draft.mcpPoll?.toolName === t.toolName;
+                  const bound =
+                    isPoll || draft.mcpTools.some((r) => r.toLowerCase() === ref.toLowerCase());
+                  return (
+                    <div key={ref} className="wf-tool-row">
+                      <div className="wf-tool-main">
+                        <span className="wf-tool-name">{ref}</span>
+                        <span className="wf-tool-desc">{t.serverLabel}</span>
+                      </div>
+                      <div className="wf-tool-aside">
+                        {t.effect === "read" && !t.destructive && draft.mcpPoll && !isPoll && (
+                          <Button
+                            variant="quiet"
+                            onClick={() =>
+                              setDraft({
+                                ...draft,
+                                mcpPoll: {
+                                  serverId: t.serverId,
+                                  toolName: t.toolName,
+                                  intervalMinutes: draft.mcpPoll!.intervalMinutes,
+                                },
+                              })
+                            }
+                          >
+                            设为巡检源
+                          </Button>
+                        )}
+                        <Button
+                          variant="quiet"
+                          disabled={isPoll}
+                          onClick={() => toggleDraftTool(t.serverId, t.toolName)}
+                        >
+                          {isPoll ? "巡检源（已绑定）" : bound ? "移除" : "+ 绑定"}
+                        </Button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </Disclosure>
+          )}
+        </>
+      ),
+    },
+  ];
+
+  const spineStages = [
+    {
+      step: "01",
+      title: "触发方式",
+      tag: draft.mcpPoll ? "定时检查" : "按需触发",
+      description: draft.mcpPoll
+        ? `每 ${draft.mcpPoll.intervalMinutes} 分钟检查一次 ${draft.mcpPoll.serverId}/${draft.mcpPoll.toolName}`
+        : "按需手动触发，不开启后台定时轮询",
+      detail: (
+        <span className="wf-mandate-sub">
+          {draft.mcpPoll ? `轮询工具：${draft.mcpPoll.serverId}/${draft.mcpPoll.toolName}（只读校验通过）` : "无后台轮询源"}
+        </span>
+      ),
+    },
+    {
+      step: "02",
+      title: "筛选条件",
+      tag: `${draft.filters?.length ?? 0} 条规则`,
+      description: draft.filters?.length
+        ? draft.filters.map(formatFilterLabel).join("、")
+        : "未设置额外筛选条件，新增变更都会进入后续处理",
+      detail: (
+        <span className="wf-mandate-sub">
+          {draft.filters?.length ? JSON.stringify(draft.filters) : "无结构化筛选表达式"}
+        </span>
+      ),
+    },
+    {
+      step: "03",
+      title: "处理规则与工具",
+      tag: `${pinnedViews.length} 个工具`,
+      description: draft.markdown,
+      detail: (
+        <WorkflowToolList
+          items={pinnedViews.map((t) => {
+            const risk = toolRiskDisplay(t);
+            return {
+              id: `${t.serverId}/${t.toolName}`,
+              title: `${t.serverId}/${t.toolName}`,
+              description: t.description,
+              riskLabel: risk.label,
+              riskLevel: risk.level,
+            };
+          })}
+        />
+      ),
+    },
+    {
+      step: "04",
+      title: "汇报与保护",
+      tag: "需审批写入",
+      description: `结果汇报至「我的网页私聊」；高风险写入前会先征求你的批准，外部工具定义变化时自动暂停。`,
+      detail: <span className="wf-mandate-sub">停止条件：{draft.stopWhen}</span>,
+    },
+  ];
+
+  return (
+    <ListPage workspaceToolbar={toolbar} aria-labelledby={headingId} contentClassName="wf-shell">
+      <WorkflowHeader
+        headingId={headingId}
+        title={draft.name || "未命名工作流草稿"}
+        badge="草稿 v1"
+        summary="核对下面的触发方式、筛选条件和工具权限。确认启用前不会创建任何定时任务或修改外部系统。"
+        actions={
+          <>
+            <Segment
+              label="视图层级"
+              value={previewMode}
+              options={[
+                { value: "mandate", label: "规则说明" },
+                { value: "pipeline", label: "流程概览与配置" },
+              ]}
+              onChange={(value) => setPreviewMode(value as PreviewMode)}
+            />
+            <Button variant="primary" disabled={activating || !pinnedViews.length} onClick={() => void handleActivate()}>
+              {activating ? "正在启用…" : "确认并启用"}
+            </Button>
+          </>
+        }
+      />
+
       {error && <p role="alert">{error}</p>}
       {warnings.map((w, i) => (
         <p key={i} className="workflow-note">
@@ -336,231 +560,40 @@ export function WorkflowBuilder({
       ))}
 
       {previewMode === "mandate" ? (
-        <>
-          <Panel title="规则说明">
-            <div className="aoa-panel__row">
-              <div className="aoa-panel__main" style={{ display: "grid", gap: "12px" }}>
-                <div style={{ display: "grid", gap: "4px" }}>
-                  <span className="access-summary">工作流名称</span>
-                  <Input
-                    type="text"
-                    aria-label="工作流名称"
-                    value={draft.name}
-                    onChange={(e) => setDraft({ ...draft, name: e.target.value })}
-                  />
-                </div>
-                <div style={{ display: "grid", gap: "4px" }}>
-                  <span className="access-summary">触发后让工作台做什么</span>
-                  <Input
-                    type="text"
-                    aria-label="执行说明"
-                    value={draft.markdown}
-                    onChange={(e) => setDraft({ ...draft, markdown: e.target.value })}
-                  />
-                </div>
-                <div style={{ display: "grid", gap: "6px" }}>
-                  <span className="access-summary">什么时候启动</span>
-                  <div className="detail-actions">
-                    <Segment
-                      label="触发方式"
-                      value={pollMode}
-                      options={[
-                        ...(enabledReadTools.length ? [{ value: "poll", label: "定时只读巡检" }] : []),
-                        { value: "manual", label: "按需手动" },
-                      ]}
-                      onChange={(mode) => {
-                        if (mode === "manual") {
-                          setDraft({ ...draft, mcpPoll: null });
-                        } else if (enabledReadTools[0]) {
-                          const first = enabledReadTools[0];
-                          setDraft({
-                            ...draft,
-                            mcpPoll: { serverId: first.serverId, toolName: first.toolName, intervalMinutes: 15 },
-                          });
-                        }
-                      }}
-                    />
-                    {draft.mcpPoll && (
-                      <Segment
-                        label="巡检频率"
-                        value={pollIntervalValue}
-                        options={INTERVAL_OPTIONS}
-                        onChange={(v) =>
-                          setDraft({
-                            ...draft,
-                            mcpPoll: { ...draft.mcpPoll!, intervalMinutes: Number(v) },
-                          })
-                        }
-                      />
-                    )}
-                  </div>
-                  {draft.mcpPoll && (
-                    <span className="access-summary">
-                      当前只读巡检工具：{draft.mcpPoll.serverId}/{draft.mcpPoll.toolName}（每 {draft.mcpPoll.intervalMinutes} 分钟拉取增量，基线首轮不刷屏）
-                    </span>
-                  )}
-                </div>
-
-                {draft.mcpPoll && (
-                  <div style={{ display: "grid", gap: "6px" }}>
-                    <span className="access-summary">前置筛选（不满足条件的变更会直接跳过）</span>
-                    <div className="detail-actions">
-                      {FILTER_PRESETS.map((preset) => {
-                        const active = (draft.filters ?? []).some(
-                          (f) =>
-                            f.field === preset.filter.field &&
-                            f.op === preset.filter.op &&
-                            JSON.stringify(f.value) === JSON.stringify(preset.filter.value),
-                        );
-                        return (
-                          <Button
-                            key={preset.key}
-                            variant={active ? "secondary" : "quiet"}
-                            aria-pressed={active}
-                            onClick={() => toggleFilterPreset(preset.key)}
-                          >
-                            {active ? `✓ ${preset.label}` : `+ ${preset.label}`}
-                          </Button>
-                        );
-                      })}
-                    </div>
-                  </div>
-                )}
-              </div>
-            </div>
-          </Panel>
-
-          <Panel title="使用的外部工具与权限">
-            {pinnedViews.map((t) => {
-              const risk = toolRiskDisplay(t);
-              return (
-                <PanelRow
-                  key={`${t.serverId}/${t.toolName}`}
-                  title={`${t.serverId}/${t.toolName}`}
-                  description={t.description || "已核对当前外部工具定义"}
-                  action={<StatusWord level={risk.level}>{risk.label}</StatusWord>}
-                />
-              );
-            })}
-            {enabledAllTools.length > 1 && (
-              <div className="aoa-panel__row">
-                <div className="aoa-panel__main">
-                  <Disclosure label="调整绑定的外部工具">
-                    <div style={{ display: "grid", gap: "8px", marginTop: "8px" }}>
-                      {enabledAllTools.map((t) => {
-                        const ref = `${t.serverId}/${t.toolName}`;
-                        const isPoll =
-                          draft.mcpPoll?.serverId === t.serverId && draft.mcpPoll?.toolName === t.toolName;
-                        const bound =
-                          isPoll || draft.mcpTools.some((r) => r.toLowerCase() === ref.toLowerCase());
-                        return (
-                          <div
-                            key={ref}
-                            style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px" }}
-                          >
-                            <span>
-                              {ref} <span className="access-summary">({t.serverLabel})</span>
-                            </span>
-                            <div className="detail-actions">
-                              {t.effect === "read" && !t.destructive && draft.mcpPoll && !isPoll && (
-                                <Button
-                                  variant="quiet"
-                                  onClick={() =>
-                                    setDraft({
-                                      ...draft,
-                                      mcpPoll: {
-                                        serverId: t.serverId,
-                                        toolName: t.toolName,
-                                        intervalMinutes: draft.mcpPoll!.intervalMinutes,
-                                      },
-                                    })
-                                  }
-                                >
-                                  设为巡检源
-                                </Button>
-                              )}
-                              <Button
-                                variant="quiet"
-                                disabled={isPoll}
-                                onClick={() => toggleDraftTool(t.serverId, t.toolName)}
-                              >
-                                {isPoll ? "巡检源（已绑定）" : bound ? "移除" : "+ 绑定"}
-                              </Button>
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </Disclosure>
-                </div>
-              </div>
-            )}
-          </Panel>
-        </>
+        <WorkflowMandate sections={mandateSections} />
       ) : (
-        <Panel title="流程概览">
-          <PanelRow
-            title="01 · 触发方式"
-            description={
-              draft.mcpPoll
-                ? `每 ${draft.mcpPoll.intervalMinutes} 分钟检查一次 ${draft.mcpPoll.serverId}/${draft.mcpPoll.toolName}`
-                : "按需手动触发"
-            }
-            action={<span className="access-summary">{draft.mcpPoll ? "定时检查" : "按需触发"}</span>}
-          />
-          <PanelRow
-            title="02 · 筛选条件"
-            description={
-              draft.filters?.length
-                ? draft.filters.map(formatFilterLabel).join("、")
-                : "未设置额外筛选条件"
-            }
-            action={<span className="access-summary">{draft.filters?.length ?? 0} 条规则</span>}
-          />
-          <PanelRow
-            title="03 · 处理规则与工具"
-            description={draft.markdown}
-            action={<span className="access-summary">{pinnedViews.length} 个工具</span>}
-          />
-          <PanelRow
-            title="04 · 汇报与保护"
-            description="结果汇报至「我的网页私聊」；高风险写入前会先征求你的批准，外部工具定义变化时自动暂停。"
-            action={<span className="access-summary">停止条件：{draft.stopWhen}</span>}
-          />
-          <div className="aoa-panel__row">
-            <div className="aoa-panel__main">
-              <Disclosure label="查看配置详情（JSON）">
-                <div style={{ display: "grid", gap: "8px", marginTop: "8px" }}>
-                  <div>
-                    <Button
-                      variant="quiet"
-                      onClick={() => {
-                        navigator.clipboard?.writeText(irJson).catch(() => {});
-                        setToast("已复制配置 JSON");
-                      }}
-                    >
-                      复制 JSON
-                    </Button>
-                  </div>
-                  <pre style={{ overflowX: "auto", margin: 0 }}>{irJson}</pre>
-                </div>
-              </Disclosure>
-            </div>
-          </div>
-        </Panel>
+        <WorkflowSpine
+          metaLeft={
+            <>
+              <span>{draft.mcpPoll ? `每 ${draft.mcpPoll.intervalMinutes} 分钟检查` : "按需触发"}</span>
+              <span>·</span>
+              <span>{pinnedViews.length} 个已核对工具</span>
+            </>
+          }
+          metaRight={<span>4 个阶段</span>}
+          stages={spineStages}
+          specLabel="查看配置详情（JSON）"
+          specJson={irJson}
+          onCopySpec={() => {
+            navigator.clipboard?.writeText(irJson).catch(() => {});
+            setToast("已复制配置 JSON");
+          }}
+        />
       )}
 
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "16px", flexWrap: "wrap", marginTop: "20px" }}>
-        <p className="workflow-note">{accountability}</p>
-        <div className="detail-actions">
-          <Button variant="quiet" onClick={() => setStep("describe")}>
-            ← 返回重写
-          </Button>
-          <Button variant="quiet" onClick={() => navigate(base)}>
-            放弃草稿
-          </Button>
-        </div>
-      </div>
+      <WorkflowAccountability
+        text={accountability}
+        actions={
+          <>
+            <Button variant="quiet" onClick={() => setStep("describe")}>
+              ← 返回重写
+            </Button>
+            <Button variant="quiet" onClick={() => navigate(base)}>
+              放弃草稿
+            </Button>
+          </>
+        }
+      />
 
       {toast && <Toast message={toast} onDismiss={() => setToast("")} />}
     </ListPage>

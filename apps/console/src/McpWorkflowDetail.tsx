@@ -1,10 +1,11 @@
-import { useCallback, useContext, useEffect, useState } from "react";
+import { useCallback, useContext, useEffect, useId, useState } from "react";
 import { Tabs } from "radix-ui";
 import type {
   McpCatalogServerSummary,
   McpWorkflowDraftInput,
   McpWorkflowDryRunResponse,
   McpWorkflowRefinePreviewResponse,
+  McpWorkflowRunView,
   McpWorkflowView,
 } from "../../../src/ontology/mcp-workflow-types";
 import { ApiError } from "./api";
@@ -25,20 +26,32 @@ import {
 } from "./mcp-workflow-api";
 import { dateTime } from "./run-status";
 import {
-  Action,
+  AccountabilityLine,
   Button,
-  Dialog,
-  Disclosure,
-  Facts,
-  Input,
+  DetailPanel,
+  Glyph,
+  HoldConfirmDialog,
+  IconButton,
   ListPage,
-  Panel,
-  PanelRow,
+  Menu,
   Segment,
-  StatusWord,
   TabList,
   Toast,
+  WorkflowAccountability,
+  WorkflowCheckStrip,
+  WorkflowChipBar,
+  WorkflowCrumb,
+  WorkflowDecisionBox,
+  WorkflowDrawerTimeline,
+  WorkflowHeader,
+  WorkflowMandate,
+  WorkflowRecordList,
+  WorkflowRefiner,
+  WorkflowSpine,
+  WorkflowToolList,
+  type WorkflowDiffLine,
 } from "./ui";
+import { IconDots, IconPlayerPlay } from "./ui/icons";
 import { workflowPageTitle } from "./workflow-display";
 
 type DetailTab = "rules" | "runs";
@@ -62,6 +75,7 @@ export function McpWorkflowDetail({
   onExpired: () => void;
 }) {
   const navigation = useContext(WorkspaceNavigation);
+  const headingId = useId();
   const base = "/a/" + encodeURIComponent(agent) + "/workflows";
 
   const [workflow, setWorkflow] = useState<McpWorkflowView | null>(null);
@@ -74,16 +88,22 @@ export function McpWorkflowDetail({
   const [tab, setTab] = useState<DetailTab>("rules");
   const [rulesMode, setRulesMode] = useState<RulesMode>("mandate");
 
-  // Innovation 1: Live 0-write Dry-Run
+  // Configuration check (renders inline on L2 spine or as sleek strip on L1)
   const [dryRunning, setDryRunning] = useState(false);
   const [dryRunResult, setDryRunResult] = useState<McpWorkflowDryRunResponse | null>(null);
 
-  // Innovation 2: In-Place Natural-Language Refiner + Inline Diff
+  // Quiet bottom NL refiner + optical red/green diff
   const [refineInput, setRefineInput] = useState("");
   const [refining, setRefining] = useState(false);
   const [pendingRefine, setPendingRefine] = useState<McpWorkflowRefinePreviewResponse | null>(null);
 
-  // Innovation 4: Reversible Undo Toast
+  // Selected run for 560px right DetailPanel drawer
+  const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
+
+  // Controlled hold-to-confirm dialog for irreversible stop (tucked inside More menu)
+  const [stopDialogOpen, setStopDialogOpen] = useState(false);
+
+  // Reversible Undo Toast
   const [toast, setToast] = useState<{ message: string; undo?: () => void } | null>(null);
 
   const load = useCallback(
@@ -114,20 +134,25 @@ export function McpWorkflowDetail({
     setLoading(true);
     setDryRunResult(null);
     setPendingRefine(null);
+    setSelectedRunId(null);
     void load(controller.signal);
     return () => controller.abort();
   }, [load]);
 
-  const toolbar = <WorkspaceToolbar navigation={navigation} title={workflowPageTitle} locationOnly />;
-  const backLink = (
-    <Action className="access-back" onClick={() => navigate(base)}>
-      ← {workflowPageTitle}
-    </Action>
+  const crumb = <WorkflowCrumb label={workflowPageTitle} onClick={() => navigate(base)} />;
+  const toolbar = (
+    <WorkspaceToolbar
+      navigation={navigation}
+      leading={crumb}
+      title={workflow?.name ?? "工作流详情"}
+      locationOnly
+    />
   );
 
   if (loading && !workflow) {
     return (
-      <ListPage workspaceToolbar={toolbar} contentClassName="workflow-page" beforeHead={backLink} headline="工作流">
+      <ListPage workspaceToolbar={toolbar} aria-labelledby={headingId} contentClassName="wf-shell">
+        <WorkflowHeader headingId={headingId} title="工作流" />
         <p role="status">正在读取详情…</p>
       </ListPage>
     );
@@ -135,7 +160,8 @@ export function McpWorkflowDetail({
 
   if (readError && !workflow) {
     return (
-      <ListPage workspaceToolbar={toolbar} contentClassName="workflow-page" beforeHead={backLink} headline="工作流">
+      <ListPage workspaceToolbar={toolbar} aria-labelledby={headingId} contentClassName="wf-shell">
+        <WorkflowHeader headingId={headingId} title="工作流" />
         <p role="alert">
           {readError} <Button onClick={() => void load()}>再查一次</Button>
         </p>
@@ -148,10 +174,12 @@ export function McpWorkflowDetail({
   const statusView = mcpWorkflowStatusView(workflow);
   const driftedTools = workflow.pinnedTools.filter((t) => t.digestDrifted);
   const hasDriftedTool = driftedTools.length > 0;
-  const hasToolChangePause = workflow.pauseReason === "rug_pull_digest_mismatch" || (workflow.status === "paused" && hasDriftedTool);
+  const hasToolChangePause =
+    workflow.pauseReason === "rug_pull_digest_mismatch" || (workflow.status === "paused" && hasDriftedTool);
   const pendingApproval = workflow.pendingApprovals[0] ?? null;
   const hasDecisionBox = Boolean(pendingApproval || hasToolChangePause);
-  const pageHasPrimary = hasDecisionBox || (workflow.status === "paused" && workflow.canControl);
+  const selectedRun: McpWorkflowRunView | null =
+    workflow.runs.find((r) => r.id === selectedRunId) ?? null;
 
   async function handleDryRun() {
     if (!workflow || dryRunning) return;
@@ -290,390 +318,409 @@ export function McpWorkflowDetail({
   const irJson = buildReadonlyOntologyIr(workflow);
 
   const summaryParts = [
-    `v${workflow.generation}`,
     statusView.text,
     workflow.mcpPoll ? mcpWorkflowTriggerLabel(workflow) : "按需手动触发",
     workflow.filterSkipCount > 0 ? `已跳过 ${workflow.filterSkipCount} 次无关事件` : null,
   ].filter(Boolean);
 
+  // Build plain-language red/green diff lines for drifted tools
+  const driftDiffLines: WorkflowDiffLine[] = driftedTools.flatMap((t) => [
+    { kind: "ctx", text: `${t.serverId}/${t.toolName}` },
+    { kind: "del", text: `原锁定定义：${toolRiskDisplay({ ...t, digestDrifted: false }).label}` },
+    { kind: "add", text: `当前变化：${t.driftSummary || "工具定义已更新"}` },
+  ]);
+
+  // Build red/green diff lines for pending natural-language refinement
+  const refineDiffLines: WorkflowDiffLine[] = pendingRefine
+    ? pendingRefine.changes.flatMap((c) => [
+        { kind: "ctx", text: c.label },
+        { kind: "del", text: c.before },
+        { kind: "add", text: c.after },
+      ])
+    : [];
+
+  const toolItems = workflow.pinnedTools.map((t) => {
+    const risk = toolRiskDisplay(t);
+    const trustNote =
+      t.digestDrifted && t.driftSummary
+        ? t.driftSummary
+        : t.trust?.waived
+          ? "已开启同类操作自动放行"
+          : t.trust?.relockedReason
+            ? "已恢复为每次需确认"
+            : t.trust && t.trust.consecutiveApprovals > 0
+              ? `已连续批准 ${t.trust.consecutiveApprovals} 次`
+              : "已按当前定义锁定";
+    return {
+      id: `${t.serverId}/${t.toolName}`,
+      title: `${t.serverId}/${t.toolName}`,
+      description: t.description,
+      note: trustNote,
+      riskLabel: risk.label,
+      riskLevel: risk.level,
+    };
+  });
+
+  const mandateSections = [
+    {
+      id: "trigger",
+      label: "什么时候启动",
+      body: <span className="wf-mandate-primary">{mcpWorkflowTriggerLabel(workflow)}</span>,
+    },
+    ...(workflow.mcpPoll || workflow.filters.length > 0
+      ? [
+          {
+            id: "filters",
+            label: "筛选条件",
+            body: workflow.filters.length ? (
+              <WorkflowChipBar chips={workflow.filters.map(formatFilterLabel)} />
+            ) : (
+              <span className="wf-mandate-sub">未设置额外筛选条件，新增变更都会进入后续处理。</span>
+            ),
+          },
+        ]
+      : []),
+    {
+      id: "markdown",
+      label: "触发后做什么",
+      body: <p className="wf-mandate-prose">{workflow.markdown}</p>,
+    },
+    {
+      id: "tools",
+      label: "使用的外部工具",
+      body: <WorkflowToolList items={toolItems} />,
+    },
+    {
+      id: "delivery",
+      label: "汇报与停止",
+      body: (
+        <>
+          <span className="wf-mandate-primary">汇报至「{workflow.destinationLabel}」</span>
+          <span className="wf-mandate-sub">
+            停止条件：{workflow.stopWhen} · 最近更新 {dateTime(workflow.updatedAt)}
+          </span>
+        </>
+      ),
+    },
+  ];
+
+  // Map dryRunResult steps directly onto the 4 spine stages (On-Spine Live Check!)
+  const checkByStep = new Map(dryRunResult?.steps.map((s) => [s.step, s]) ?? []);
+  const spineStages = [
+    {
+      step: "01",
+      title: "触发方式",
+      tag: workflow.mcpPoll ? "定时检查" : "按需触发",
+      description: mcpWorkflowTriggerLabel(workflow),
+      checkState: checkByStep.get("01")?.kind,
+      checkReceipt: checkByStep.get("01")?.detail,
+      detail: (
+        <span className="wf-mandate-sub">
+          {workflow.nextPollAt ? `下次检查时间：${dateTime(workflow.nextPollAt)}` : "当前未排期定时轮询"}
+        </span>
+      ),
+    },
+    {
+      step: "02",
+      title: "筛选条件",
+      tag: workflow.filterSkipCount > 0 ? `已跳过 ${workflow.filterSkipCount} 次` : `${workflow.filters.length} 条规则`,
+      description: workflow.filters.length
+        ? workflow.filters.map(formatFilterLabel).join("、")
+        : "未设置额外筛选条件",
+      checkState: checkByStep.get("02")?.kind,
+      checkReceipt: checkByStep.get("02")?.detail,
+      detail: (
+        <span className="wf-mandate-sub">
+          {workflow.filters.length ? JSON.stringify(workflow.filters) : "无结构化筛选表达式"}
+        </span>
+      ),
+    },
+    {
+      step: "03",
+      title: "处理规则与工具",
+      tag: `${workflow.pinnedTools.length} 个工具`,
+      description: workflow.markdown,
+      checkState: checkByStep.get("03")?.kind,
+      checkReceipt: checkByStep.get("03")?.detail,
+      detail: <WorkflowToolList items={toolItems} />,
+    },
+    {
+      step: "04",
+      title: "汇报与保护",
+      tag: `v${workflow.generation}`,
+      description: `结果汇报至「${workflow.destinationLabel}」；高风险写入前会先征求你的批准，外部工具定义变化时自动暂停。`,
+      checkState: checkByStep.get("04")?.kind,
+      checkReceipt: checkByStep.get("04")?.detail,
+      detail: <span className="wf-mandate-sub">停止条件：{workflow.stopWhen}</span>,
+    },
+  ];
+
+  // Right 560px DetailPanel for a selected run record
+  const runDetailDrawer = selectedRun ? (
+    <DetailPanel
+      context={`${workflow.name} · v${workflow.generation}`}
+      headline={(RUN_OUTCOMES[selectedRun.outcome]?.label ?? selectedRun.outcome)}
+      summary={`${dateTime(selectedRun.at)} · 处理 ${selectedRun.eventCount} 条增量变更`}
+      onClose={() => setSelectedRunId(null)}
+      accountability={<AccountabilityLine read={accountability} />}
+    >
+      <WorkflowDrawerTimeline
+        steps={[
+          {
+            id: "trigger",
+            title: "触发检查",
+            detail: mcpWorkflowTriggerLabel(workflow),
+            time: dateTime(selectedRun.at),
+          },
+          {
+            id: "events",
+            title: `处理 ${selectedRun.eventCount} 条增量变更`,
+            detail: `运行编号：${selectedRun.id}`,
+          },
+          {
+            id: "outcome",
+            title: RUN_OUTCOMES[selectedRun.outcome]?.label ?? selectedRun.outcome,
+            detail:
+              selectedRun.outcome === "awaiting_approval"
+                ? "已暂停等待你批准外部写入操作。"
+                : selectedRun.outcome === "rug_pull_relocked"
+                  ? "检测到外部工具定义变化，已自动拦截并暂停工作流。"
+                  : `结果已按规则同步至「${workflow.destinationLabel}」。`,
+            level: RUN_OUTCOMES[selectedRun.outcome]?.level,
+          },
+        ]}
+      />
+    </DetailPanel>
+  ) : undefined;
+
   return (
     <ListPage
       workspaceToolbar={toolbar}
-      contentClassName="workflow-page"
-      beforeHead={backLink}
-      headline={workflow.name}
-      summary={summaryParts.join(" · ")}
-      actions={
-        workflow.canControl && workflow.status !== "stopped" ? (
-          <div className="detail-actions" style={{ marginTop: "12px" }}>
-            {workflow.status === "paused" && !hasDecisionBox && (
-              <Button variant="primary" disabled={busy} onClick={() => void handleStateChange("resume")}>
-                恢复运行
-              </Button>
-            )}
-            {workflow.status === "active" && (
-              <Button disabled={busy} onClick={() => void handleStateChange("pause")}>
-                暂停
-              </Button>
-            )}
-            <Dialog
-              title={`永久停止「${workflow.name}」？`}
-              description="停止后不再接收新事件或执行轮询，已有的运行记录会保留。此操作不可撤销。"
-              confirm="确认永久停止"
-              irreversible
-              onConfirm={() => void handleStateChange("stop")}
-              trigger={
-                <Button variant="danger" className="workflow-stop-button" disabled={busy}>
-                  停止工作流
-                </Button>
-              }
-            />
-          </div>
-        ) : undefined
-      }
+      aria-labelledby={headingId}
+      contentClassName="wf-shell"
+      detail={runDetailDrawer}
     >
-      {actionError && <p role="alert">{actionError}</p>}
-
-      {pendingApproval && (
-        <Panel title="待你确认 · 外部写入">
-          <PanelRow
-            title={`申请调用外部写入：${pendingApproval.serverId}/${pendingApproval.toolName}`}
-            description={
-              <span style={{ display: "grid", gap: "6px" }}>
-                <span>{pendingApproval.promptText || "批准后将执行一次外部写入；拒绝则不做任何改动。"}</span>
-                <span className="access-summary">
-                  {pendingApproval.destructive
-                    ? "破坏性操作，每次执行前都需要你确认"
-                    : "执行前会再次核对外部工具定义是否变化"}
-                </span>
-              </span>
-            }
-            action={<StatusWord level={pendingApproval.destructive ? "fail" : "wait"}>待确认</StatusWord>}
-          />
-          <div className="aoa-panel__row">
-            <div className="aoa-panel__main">
-              <Facts
-                values={{
-                  目标工具: `${pendingApproval.serverId}/${pendingApproval.toolName}`,
-                  拟传参数: JSON.stringify(pendingApproval.arguments),
-                  申请时间: dateTime(pendingApproval.createdAt),
-                }}
-              />
-            </div>
-          </div>
-          <div className="aoa-panel__row">
-            <div className="detail-actions">
-              <Button
-                variant="primary"
-                disabled={busy}
-                onClick={() => void handleApprovalDecision(pendingApproval.callId, "allow")}
-              >
-                批准这次写入
-              </Button>
-              <Button
-                disabled={busy}
-                onClick={() => void handleApprovalDecision(pendingApproval.callId, "deny")}
-              >
-                拒绝
-              </Button>
-            </div>
-          </div>
-        </Panel>
-      )}
-
-      {hasToolChangePause && (
-        <Panel title="外部工具定义有变化，工作流已暂停">
-          <PanelRow
-            title="已自动暂停，未执行外部写入"
-            description="检测到已绑定的外部工具与启用时的定义不一致，系统已自动暂停并取消免批。请先核对下方变化，再决定是否恢复运行。"
-            action={<StatusWord level="unsure">已自动暂停</StatusWord>}
-          />
-          {driftedTools.map((t) => (
-            <PanelRow
-              key={`drift-${t.serverId}/${t.toolName}`}
-              title={`${t.serverId}/${t.toolName}`}
-              description={t.driftSummary || "工具定义已更新"}
-              action={<StatusWord level="unsure">定义有变化</StatusWord>}
-            />
-          ))}
-          {workflow.canControl && workflow.status !== "stopped" && (
-            <div className="aoa-panel__row">
-              <div className="detail-actions">
-                <Button
-                  variant={pendingApproval ? "secondary" : "primary"}
-                  disabled={busy}
-                  onClick={() => void handleStateChange("resume")}
-                >
-                  {driftedTools.length ? "确认以上变化并恢复" : "确认并恢复"}
-                </Button>
-              </div>
-            </div>
-          )}
-        </Panel>
-      )}
-
-      <Tabs.Root value={tab} onValueChange={(v) => setTab(v as DetailTab)}>
-        <TabList
-          label="工作流详情页签"
-          items={[
-            { value: "rules", label: "概览与规则" },
-            { value: "runs", label: "运行记录", count: workflow.runs.length },
-          ]}
-          end={
-            tab === "rules" ? (
-              <div className="detail-actions">
-                <Button variant="quiet" disabled={dryRunning} onClick={() => void handleDryRun()}>
-                  {dryRunning ? "正在检查…" : dryRunResult ? "重新检查" : "检查配置"}
-                </Button>
-                <Segment
-                  label="视图层级"
-                  value={rulesMode}
-                  options={[
-                    { value: "mandate", label: "规则说明" },
-                    { value: "pipeline", label: "流程概览与配置" },
+      <div className="wf-shell" data-drawer={selectedRun ? "open" : undefined}>
+        <WorkflowHeader
+          headingId={headingId}
+          title={workflow.name}
+          badge={`v${workflow.generation}`}
+          summary={summaryParts.join(" · ")}
+          actions={
+            workflow.canControl && workflow.status !== "stopped" ? (
+              <>
+                {workflow.status === "paused" && !hasDecisionBox && (
+                  <Button variant="primary" disabled={busy} onClick={() => void handleStateChange("resume")}>
+                    恢复运行
+                  </Button>
+                )}
+                {workflow.status === "active" && (
+                  <Button disabled={busy} onClick={() => void handleStateChange("pause")}>
+                    暂停
+                  </Button>
+                )}
+                <Menu
+                  label="更多工作流操作"
+                  trigger={<IconButton label="更多操作" icon={IconDots} disabled={busy} />}
+                  items={[
+                    { label: "检查配置", onSelect: () => void handleDryRun() },
+                    { label: "永久停止工作流", onSelect: () => setStopDialogOpen(true) },
                   ]}
-                  onChange={(v) => setRulesMode(v as RulesMode)}
                 />
-              </div>
+              </>
             ) : undefined
           }
         />
 
-        <Tabs.Content value="rules">
-          {dryRunResult && (
-            <Panel title="配置检查结果">
-              <PanelRow
-                title={dryRunResult.summary}
-                description="已核对触发方式、筛选规则、外部工具状态和写入审批保护，本次检查未向外部发送任何写请求。"
-                action={
-                  <Button variant="quiet" onClick={() => setDryRunResult(null)}>
-                    关闭结果
-                  </Button>
-                }
-              />
-              {dryRunResult.steps.map((s) => (
-                <PanelRow
-                  key={s.step}
-                  title={`${s.step} · ${s.title}`}
-                  description={s.detail}
-                  action={
-                    <StatusWord level={s.kind === "gate" ? "wait" : s.kind === "warn" ? "unsure" : undefined}>
-                      {s.kind === "gate" ? "需要审批" : s.kind === "warn" ? "需关注" : "正常"}
-                    </StatusWord>
-                  }
-                />
-              ))}
-            </Panel>
-          )}
+        {actionError && <p role="alert">{actionError}</p>}
 
-          {rulesMode === "mandate" ? (
-            <>
-              <section className="workflow-rules">
-                <h2>规则说明</h2>
-                <Facts
-                  values={{
-                    触发方式: mcpWorkflowTriggerLabel(workflow),
-                    筛选条件: workflow.filters.length
-                      ? workflow.filters.map(formatFilterLabel).join("、")
-                      : "未设置额外筛选条件",
-                    执行说明: workflow.markdown,
-                    汇报位置: workflow.destinationLabel,
-                    停止条件: workflow.stopWhen,
-                    最近更新: dateTime(workflow.updatedAt),
-                  }}
-                />
-              </section>
+        {pendingApproval && (
+          <WorkflowDecisionBox
+            statusLabel="待你确认 · 外部写入"
+            statusLevel={pendingApproval.destructive ? "fail" : "wait"}
+            metaRight={dateTime(pendingApproval.createdAt)}
+            title={`申请调用外部写入：${pendingApproval.serverId}/${pendingApproval.toolName}`}
+            consequence={
+              pendingApproval.promptText || "批准后将执行一次外部写入；拒绝则不做任何改动。"
+            }
+            facts={{
+              目标工具: `${pendingApproval.serverId}/${pendingApproval.toolName}`,
+              拟传参数: JSON.stringify(pendingApproval.arguments),
+              安全说明: pendingApproval.destructive
+                ? "破坏性操作，每次执行前都需要你确认"
+                : "执行前会再次核对外部工具定义是否变化",
+            }}
+            actions={
+              <>
+                <Button
+                  variant="primary"
+                  disabled={busy}
+                  onClick={() => void handleApprovalDecision(pendingApproval.callId, "allow")}
+                >
+                  批准这次写入
+                </Button>
+                <Button
+                  disabled={busy}
+                  onClick={() => void handleApprovalDecision(pendingApproval.callId, "deny")}
+                >
+                  拒绝
+                </Button>
+              </>
+            }
+            hint={pendingApproval.destructive ? "不可逆操作，永不免批" : "连续批准 3 次后可按当前版本开启免批"}
+          />
+        )}
 
-              <Panel title="使用的外部工具与权限">
-                {workflow.pinnedTools.map((t) => {
-                  const risk = toolRiskDisplay(t);
-                  const trustNote = t.digestDrifted && t.driftSummary
-                    ? t.driftSummary
-                    : t.trust?.waived
-                      ? "已开启同类操作自动放行"
-                      : t.trust?.relockedReason
-                        ? "已恢复为每次需确认"
-                        : t.trust && t.trust.consecutiveApprovals > 0
-                          ? `已连续批准 ${t.trust.consecutiveApprovals} 次`
-                          : "已按当前定义锁定";
-                  return (
-                    <PanelRow
-                      key={`${t.serverId}/${t.toolName}`}
-                      title={`${t.serverId}/${t.toolName}`}
-                      description={
-                        <span style={{ display: "grid", gap: "2px" }}>
-                          {t.description && <span>{t.description}</span>}
-                          <span className="access-summary">{trustNote}</span>
-                        </span>
-                      }
-                      action={<StatusWord level={risk.level}>{risk.label}</StatusWord>}
-                    />
-                  );
-                })}
-              </Panel>
-            </>
-          ) : (
-            <Panel title="流程概览">
-              <PanelRow
-                title="01 · 触发方式"
-                description={mcpWorkflowTriggerLabel(workflow)}
-                action={<span className="access-summary">{workflow.mcpPoll ? "定时检查" : "按需触发"}</span>}
-              />
-              <PanelRow
-                title="02 · 筛选条件"
-                description={
-                  workflow.filters.length
-                    ? workflow.filters.map(formatFilterLabel).join("、")
-                    : "未设置额外筛选条件"
-                }
-                action={<span className="access-summary">已跳过 {workflow.filterSkipCount} 次</span>}
-              />
-              <PanelRow
-                title="03 · 处理规则与工具"
-                description={workflow.markdown}
-                action={<span className="access-summary">{workflow.pinnedTools.length} 个工具</span>}
-              />
-              <PanelRow
-                title="04 · 汇报与保护"
-                description={`结果汇报至「${workflow.destinationLabel}」；高风险写入前会先征求你的批准，外部工具定义变化时自动暂停。`}
-                action={<span className="access-summary">v{workflow.generation}</span>}
-              />
-              <div className="aoa-panel__row">
-                <div className="aoa-panel__main">
-                  <Disclosure label="查看配置详情（JSON）">
-                    <div style={{ display: "grid", gap: "8px", marginTop: "8px" }}>
-                      <div>
-                        <Button
-                          variant="quiet"
-                          onClick={() => {
-                            navigator.clipboard?.writeText(irJson).catch(() => {});
-                            setToast({ message: "已复制配置 JSON" });
-                          }}
-                        >
-                          复制 JSON
-                        </Button>
-                      </div>
-                      <pre style={{ overflowX: "auto", margin: 0 }}>{irJson}</pre>
-                    </div>
-                  </Disclosure>
-                </div>
-              </div>
-            </Panel>
-          )}
-
-          {workflow.canControl && workflow.status !== "stopped" && (
-            <Panel title="一句话微调规则">
-              {pendingRefine ? (
+        {hasToolChangePause && (
+          <WorkflowDecisionBox
+            statusLabel="外部工具定义有变化，工作流已暂停"
+            statusLevel="unsure"
+            title="已自动暂停，未执行外部写入"
+            consequence="检测到已绑定的外部工具与启用时的定义不一致，系统已自动暂停并取消免批。请先核对下方具体变化，再决定是否恢复运行。"
+            diffLines={driftDiffLines}
+            actions={
+              workflow.canControl && workflow.status !== "stopped" ? (
                 <>
-                  <PanelRow
-                    title={`${pendingRefine.changes.length} 处待应用变更 · ${pendingRefine.summary}`}
-                    description="核对下方逐项变化，确认后将升级为新版本（应用后仍支持一键撤销）。"
-                    action={
-                      <div className="detail-actions">
-                        <Button variant="quiet" disabled={refining} onClick={() => setPendingRefine(null)}>
-                          放弃
-                        </Button>
-                        <Button
-                          variant={pageHasPrimary ? "secondary" : "primary"}
-                          disabled={refining}
-                          onClick={() => void handleRefineApply(pendingRefine.patchedDraft)}
-                        >
-                          {refining ? "正在应用…" : `应用为 v${workflow.generation + 1}`}
-                        </Button>
-                      </div>
-                    }
-                  />
-                  {pendingRefine.changes.map((c, idx) => (
-                    <PanelRow
-                      key={idx}
-                      title={c.label}
-                      description={
-                        <span style={{ display: "grid", gap: "4px" }}>
-                          <span className="diff-del">- {c.before}</span>
-                          <span>+ {c.after}</span>
-                        </span>
-                      }
-                    />
-                  ))}
+                  <Button
+                    variant={pendingApproval ? "secondary" : "primary"}
+                    disabled={busy}
+                    onClick={() => void handleStateChange("resume")}
+                  >
+                    {driftedTools.length ? "确认以上变化并恢复" : "确认并恢复"}
+                  </Button>
+                  <Button variant="quiet" disabled={busy} onClick={() => setStopDialogOpen(true)}>
+                    永久停止工作流
+                  </Button>
                 </>
-              ) : (
-                <div className="aoa-panel__row">
-                  <div className="aoa-panel__main" style={{ display: "grid", gap: "10px" }}>
-                    <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
-                      <div style={{ flex: 1 }}>
-                        <Input
-                          type="text"
-                          aria-label="用一句话微调规则"
-                          placeholder={`例如：「${quickRefineHints[0] ?? "结果限制在 3 行以内"}」`}
-                          value={refineInput}
-                          disabled={refining}
-                          onChange={(e) => setRefineInput(e.target.value)}
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter" && !e.nativeEvent.isComposing) {
-                              e.preventDefault();
-                              void handleRefinePreview();
-                            }
-                          }}
-                        />
-                      </div>
-                      <Button disabled={refining || !refineInput.trim()} onClick={() => void handleRefinePreview()}>
-                        {refining ? "正在生成…" : "预览变更"}
-                      </Button>
-                    </div>
-                    <div className="detail-actions">
-                      <span className="access-summary">快捷微调：</span>
-                      {quickRefineHints.map((hint) => (
-                        <Button
-                          key={hint}
-                          variant="quiet"
-                          disabled={refining}
-                          onClick={() => void handleRefinePreview(hint)}
-                        >
-                          {hint}
-                        </Button>
-                      ))}
-                    </div>
-                  </div>
-                </div>
-              )}
-            </Panel>
-          )}
-        </Tabs.Content>
+              ) : undefined
+            }
+            hint="恢复后仍需重新确认写入权限"
+          />
+        )}
 
-        <Tabs.Content value="runs">
-          <Panel title="最近运行记录">
-            {workflow.filterSkipCount > 0 && (
-              <PanelRow
-                title={`已自动跳过 ${workflow.filterSkipCount} 次不匹配事件`}
-                description="不满足筛选条件的变更已在进入模型前被直接跳过。"
+        <Tabs.Root value={tab} onValueChange={(v) => setTab(v as DetailTab)}>
+          <TabList
+            label="工作流详情页签"
+            items={[
+              { value: "rules", label: "概览与规则" },
+              { value: "runs", label: "运行记录", count: workflow.runs.length },
+            ]}
+            end={
+              tab === "rules" ? (
+                <div className="wf-head-actions">
+                  {rulesMode === "mandate" && (
+                    <Button variant="quiet" disabled={dryRunning} onClick={() => void handleDryRun()}>
+                      <Glyph icon={IconPlayerPlay} inline />
+                      <span>{dryRunning ? "正在检查…" : dryRunResult ? "重新检查" : "检查配置"}</span>
+                    </Button>
+                  )}
+                  <Segment
+                    label="视图层级"
+                    value={rulesMode}
+                    options={[
+                      { value: "mandate", label: "规则说明" },
+                      { value: "pipeline", label: "流程概览与配置" },
+                    ]}
+                    onChange={(v) => setRulesMode(v as RulesMode)}
+                  />
+                </div>
+              ) : undefined
+            }
+          />
+
+          <Tabs.Content value="rules">
+            {rulesMode === "mandate" ? (
+              <>
+                {dryRunResult && (
+                  <WorkflowCheckStrip
+                    summary={dryRunResult.summary}
+                    steps={dryRunResult.steps}
+                    onClose={() => setDryRunResult(null)}
+                  />
+                )}
+                <WorkflowMandate sections={mandateSections} />
+              </>
+            ) : (
+              <WorkflowSpine
+                metaLeft={
+                  <>
+                    <span>{mcpWorkflowTriggerLabel(workflow)}</span>
+                    <span>·</span>
+                    <span>{workflow.pinnedTools.length} 个工具</span>
+                  </>
+                }
+                metaRight={dryRunResult ? <span>{dryRunResult.summary}</span> : <span>4 个阶段</span>}
+                stages={spineStages}
+                checkActionLabel={dryRunResult ? "重新检查" : "检查配置"}
+                checking={dryRunning}
+                onRunCheck={() => void handleDryRun()}
+                onClearCheck={() => setDryRunResult(null)}
+                specLabel="查看配置详情（JSON）"
+                specJson={irJson}
+                onCopySpec={() => {
+                  navigator.clipboard?.writeText(irJson).catch(() => {});
+                  setToast({ message: "已复制配置 JSON" });
+                }}
               />
             )}
-            {workflow.runs.length ? (
-              workflow.runs.map((run) => {
-                const outcome = RUN_OUTCOMES[run.outcome] ?? { label: run.outcome };
-                return (
-                  <PanelRow
-                    key={run.id}
-                    title={`${dateTime(run.at)} · 处理 ${run.eventCount} 条增量事件`}
-                    description={run.id}
-                    action={<StatusWord level={outcome.level}>{outcome.label}</StatusWord>}
-                  />
-                );
-              })
-            ) : (
-              <p className="workflow-no-runs">
-                {workflow.mcpPoll
-                  ? "尚无触发记录。首轮巡检会自动建立基线而不刷屏，之后仅在出现新变化时执行并汇报。"
-                  : "尚无运行记录。"}
-              </p>
-            )}
-          </Panel>
-        </Tabs.Content>
-      </Tabs.Root>
 
-      <p className="workflow-note" style={{ marginTop: "20px" }}>
-        {accountability}
-      </p>
+            {workflow.canControl && workflow.status !== "stopped" && (
+              <WorkflowRefiner
+                value={refineInput}
+                placeholder={`用一句话微调规则，例如：「${quickRefineHints[0] ?? "结果限制在 3 行以内"}」`}
+                busy={refining}
+                hints={quickRefineHints}
+                pendingSummary={
+                  pendingRefine
+                    ? `${pendingRefine.changes.length} 处待应用变更 · ${pendingRefine.summary}`
+                    : undefined
+                }
+                pendingDiff={pendingRefine ? refineDiffLines : undefined}
+                applyLabel={`应用为 v${workflow.generation + 1}`}
+                applyVariant={hasDecisionBox ? "secondary" : "primary"}
+                onChange={setRefineInput}
+                onPreview={(text) => void handleRefinePreview(text)}
+                onDiscard={() => setPendingRefine(null)}
+                onApply={() => pendingRefine && void handleRefineApply(pendingRefine.patchedDraft)}
+              />
+            )}
+          </Tabs.Content>
+
+          <Tabs.Content value="runs">
+            <WorkflowRecordList
+              skippedCount={workflow.filterSkipCount}
+              selectedId={selectedRunId}
+              records={workflow.runs.map((run) => {
+                const outcome = RUN_OUTCOMES[run.outcome] ?? { label: run.outcome };
+                return {
+                  id: run.id,
+                  summary: `处理 ${run.eventCount} 条增量变更`,
+                  statusLabel: outcome.label,
+                  statusLevel: outcome.level,
+                  meta: run.id.slice(0, 12),
+                  time: dateTime(run.at),
+                };
+              })}
+              emptyText={
+                workflow.mcpPoll
+                  ? "尚无运行记录。首次定时巡检会自动建立基线而不刷屏，之后仅在出现新变化时执行并汇报。"
+                  : "尚无运行记录。"
+              }
+              onSelect={(runId) => setSelectedRunId(runId === selectedRunId ? null : runId)}
+            />
+          </Tabs.Content>
+        </Tabs.Root>
+
+        <WorkflowAccountability text={accountability} />
+      </div>
+
+      <HoldConfirmDialog
+        open={stopDialogOpen}
+        onOpenChange={setStopDialogOpen}
+        title={`永久停止「${workflow.name}」？`}
+        description="停止后不再接收新事件或执行轮询，历史运行记录会保留，未处理的审批也会一并作废。此操作不可撤销。"
+        onConfirm={() => void handleStateChange("stop")}
+      />
 
       {toast && (
         <Toast
